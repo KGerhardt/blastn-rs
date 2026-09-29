@@ -1,0 +1,10 @@
+//! blast_rs: a Rust re-engineering of rmblastn, one stage at a time.
+//! See PLAN.md and docs/.
+
+pub mod batch;
+pub mod blastdb;
+pub mod digest;
+pub mod query;
+pub mod seed;
+pub mod ungapped;
+pub mod xdrop_simd;
