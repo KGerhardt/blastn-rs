@@ -3,16 +3,20 @@
 //! lines.
 //!
 //!   ungapped <db prefix> <query fasta> <word_size> <digest.tsv>
+//!            [--params <BLASTMAT dir> <matrix> <gapopen> <gapextend> <xdrop_ungap> <min_raw_gapped_score>]
 //!
-//! Step A of the ungapped stage: the matrix and each context's cutoff and
-//! X-drop are taken from the digest (BLAST's values); deriving them is
-//! step B. Batching uses this stage's own saved-extension counts.
+//! Without --params the matrix and each context's cutoff and X-drop come
+//! from the digest (BLAST's values). With --params they are derived from the
+//! call's arguments (`params`, `matrix`), checked against the digest, and
+//! used for the run. Batching uses this stage's own saved-extension counts.
 
 use blast_rs::{
     batch::{BatchSizeMixer, take_batch},
     blastdb::NuclDb,
     digest::{self, Line, mix},
     query::{Query, read_fasta},
+    matrix::NuclMatrix,
+    params::{self, Scoring},
     seed::{self, LibIndex, SeedParams},
     ungapped::{self, UngappedParams},
 };
@@ -29,16 +33,23 @@ struct Subject {
 
 fn main() {
     let a: Vec<String> = env::args().collect();
-    if a.len() != 5 {
-        eprintln!("usage: ungapped <db prefix> <query fasta> <word_size> <digest.tsv>");
+    if !(a.len() == 5 || (a.len() == 12 && a[5] == "--params")) {
+        eprintln!("usage: ungapped <db prefix> <query fasta> <word_size> <digest.tsv> [--params <BLASTMAT dir> <matrix> <gapopen> <gapextend> <xdrop_ungap> <min_raw_gapped_score>]");
         exit(2);
     }
+    let derived = (a.len() == 12).then(|| {
+        let n = |i: usize| a[i].parse::<i32>().expect("number");
+        let m = NuclMatrix::read(format!("{}/{}", a[6], a[7])).expect("read matrix");
+        (a[7].clone(), m, n(8), n(9), n(10), n(11))
+    });
     let word_size: usize = a[3].parse().expect("word_size");
     let db = NuclDb::open(&a[1]).expect("open db");
     let idx = LibIndex::build(&db);
     let seqs = read_fasta(&a[2]).expect("read query");
     let lens: Vec<usize> = seqs.iter().map(|s| s.len()).collect();
     let db_len: usize = (0..db.num_seqs()).map(|i| db.len(i)).sum();
+    let avg_len = (db_len / db.num_seqs().max(1)) as i64;
+    let mut param_diffs = 0usize;
     let dg = digest::read(&a[4]).expect("read digest");
 
     let mut by_batch: BTreeMap<u32, Vec<&Line>> = BTreeMap::new();
@@ -73,11 +84,30 @@ fn main() {
         for i in 0..16 {
             matrix[i].copy_from_slice(&m[16 * i..16 * i + 16]);
         }
-        let up = UngappedParams {
+        let mut up = UngappedParams {
             matrix,
             x_dropoff: params.iter().map(|p| p.x_dropoff).collect(),
             cutoff: params.iter().map(|p| p.cutoff_score).collect(),
         };
+        if let Some((name, nm, go, ge, xu, mrg)) = &derived {
+            let sc = Scoring { matrix_name: name, matrix: nm, gap_open: *go, gap_extend: *ge,
+                               xdrop_ungap: *xu, min_raw_gapped_score: *mrg };
+            let cp = params::derive(&sc, &q, avg_len);
+            if nm.m != up.matrix {
+                param_diffs += 1;
+                println!("batch {b}: derived matrix differs");
+            }
+            for (c, p) in params.iter().enumerate() {
+                if (cp.cutoff[c], cp.x_dropoff[c]) != (p.cutoff_score, p.x_dropoff) {
+                    param_diffs += 1;
+                    if param_diffs <= 5 {
+                        println!("batch {b} context {c} (len {}): derived cutoff {} xdrop {}, BLAST {} {}",
+                                 q.contexts[c].len, cp.cutoff[c], cp.x_dropoff[c], p.cutoff_score, p.x_dropoff);
+                    }
+                }
+            }
+            up = UngappedParams { matrix: nm.m, x_dropoff: cp.x_dropoff, cutoff: cp.cutoff };
+        }
 
         let t = Instant::now();
         let hits = seed::find_hits(&db, &idx, &q, &sp);
@@ -139,6 +169,10 @@ fn main() {
         ok = false;
     }
     println!("totals\t{n_hits} hits, {n_ext} extensions, {n_saved} saved; seeding {t_seed:.1?}, ungapped {t_ext:.1?}");
+    if derived.is_some() {
+        println!("params\t{param_diffs} parameter differences from BLAST's");
+        ok &= param_diffs == 0;
+    }
     println!("RESULT\t{}", if ok { "identical (seeds and extensions, every subject)" } else { "DIFFERENT" });
     exit(if ok { 0 } else { 1 });
 }

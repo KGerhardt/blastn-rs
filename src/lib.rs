@@ -4,7 +4,10 @@
 pub mod batch;
 pub mod blastdb;
 pub mod digest;
+pub mod matrix;
+pub mod params;
 pub mod query;
+pub mod rmblast_ka;
 pub mod seed;
 pub mod ungapped;
 pub mod xdrop_simd;
