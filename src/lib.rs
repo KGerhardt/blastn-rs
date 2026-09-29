@@ -4,6 +4,7 @@
 pub mod batch;
 pub mod blastdb;
 pub mod digest;
+pub mod gapped;
 pub mod matrix;
 pub mod params;
 pub mod query;

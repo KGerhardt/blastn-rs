@@ -1,0 +1,840 @@
+//! Exact-mode preliminary gapped stage: `BLAST_GetGappedScore` as rmblastn
+//! runs it (`blast_gapalign.c`, `blast_itree.c`, `blast_extend.c`; BLAST
+//! 2.17 with the RMBlast patch): dynamic programming, score only, no greedy.
+//!
+//! Per subject, over the saved ungapped extensions (initial HSPs):
+//! 1. Sort them (`score_compare_match`): score descending, then s_start
+//!    ascending, length descending, q_start ascending.
+//! 2. In that order, skip an initial HSP if the interval tree holds a gapped
+//!    HSP of the same query strand that contains it: tree score >= its
+//!    ungapped score, both of its endpoints inside the tree HSP's query and
+//!    subject ranges (inclusive), and (min_diag_separation 50) its start or
+//!    end within 50 diagonals of the tree HSP's.
+//! 3. Otherwise align from its seed (q_off, s_off), moved 3 bases right
+//!    when the ungapped alignment reaches 8 or more past s_off, then rounded
+//!    up to the next multiple of 4 on the subject (4 more if already one, 4
+//!    back if that passes an end): an X-drop DP to the left and one to the
+//!    right (`s_BlastAlignPackedNucl`). The X-drop is the smaller of
+//!    `-xdrop_gap` and the ungapped score, but at least gap_open +
+//!    gap_extend. The DP scores with `matrix[subject][query]`, the
+//!    transpose of what the ungapped extension reads.
+//! 4. Keep the result if it reaches the cutoff (`min_raw_gapped_score`),
+//!    and add it to the tree unless it shares its start or its end with a
+//!    better HSP already there; worse ones sharing one are unlinked from the
+//!    tree (not from the list). The tree is ported node for node, since its
+//!    unlinking has a quirk (see `midpoint_has_endpoint`).
+//!
+//! The output is the HSP list in save order, before
+//! `Blast_HSPListPurgeHSPsWithCommonEndpoints`.
+
+use crate::query::Query;
+use crate::ungapped::Extension;
+use std::cmp::Ordering;
+
+/// Gapped-stage parameters: raw scores, as rmblastn uses them
+/// (`matrix_only_scoring`).
+pub struct GappedParams {
+    /// BLAST's matrix, read here as `dp[s][q]` (the ungapped stage reads
+    /// the same array as `m[q][s]`)
+    pub dp: [[i32; 16]; 16],
+    pub gap_open: i32,
+    pub gap_extend: i32,
+    /// `-xdrop_gap`
+    pub x_dropoff: i32,
+    /// per context: `min_raw_gapped_score`
+    pub cutoff: Vec<i32>,
+    pub min_diag_separation: i32,
+}
+
+impl GappedParams {
+    /// From BLAST's matrix (the ungapped stage's `m`) and the call's options.
+    pub fn new(m: &[[i32; 16]; 16], gap_open: i32, gap_extend: i32, xdrop_gap: i32,
+               min_raw_gapped_score: i32, contexts: usize) -> Self {
+        GappedParams { dp: *m, gap_open, gap_extend, x_dropoff: xdrop_gap,
+                       cutoff: vec![min_raw_gapped_score; contexts], min_diag_separation: 50 }
+    }
+}
+
+/// An initial HSP: a saved ungapped extension, concatenated-query offsets.
+#[derive(Clone, Copy, Debug)]
+pub struct InitHsp {
+    pub q_off: i32,
+    pub s_off: i32,
+    pub q_start: i32,
+    pub s_start: i32,
+    pub length: i32,
+    pub score: i32,
+}
+
+impl From<&Extension> for InitHsp {
+    fn from(e: &Extension) -> Self {
+        InitHsp { q_off: e.q_off, s_off: e.s_off, q_start: e.q_start, s_start: e.s_start,
+                  length: e.length, score: e.score }
+    }
+}
+
+/// `score_compare_match`
+pub fn compare_init(a: &InitHsp, b: &InitHsp) -> Ordering {
+    b.score.cmp(&a.score)
+        .then(a.s_start.cmp(&b.s_start))
+        .then(b.length.cmp(&a.length))
+        .then(a.q_start.cmp(&b.q_start))
+}
+
+/// A gapped HSP, context coordinates (`BlastHSP` fields the stage sets).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hsp {
+    pub context: i32,
+    pub score: i32,
+    pub q_off: i32,
+    pub q_end: i32,
+    pub s_off: i32,
+    pub s_end: i32,
+    pub q_gapped_start: i32,
+    pub s_gapped_start: i32,
+}
+
+/// A gapped extension performed, as the RMB_DIGEST try hash sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Try {
+    pub index: i32,
+    pub context: i32,
+    pub q_off: i32,
+    pub s_off: i32,
+    pub score: i32,
+    pub q_start: i32,
+    pub q_stop: i32,
+    pub s_start: i32,
+    pub s_stop: i32,
+    pub saved: bool,
+}
+
+const MININT: i32 = i32::MIN / 2;
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct Cell {
+    best: i32,
+    best_gap: i32,
+}
+
+/// Reusable DP memory, plus counters kept when `STATS` is set.
+#[derive(Default)]
+pub struct Workspace {
+    cells: Vec<Cell>,
+    pub stats: DpStats,
+}
+
+/// Per-DP counters (only with `STATS`): one entry per `align` call.
+#[derive(Default)]
+pub struct DpStats {
+    /// (rows, cells, widest row, row of the best score)
+    pub runs: Vec<(u32, u32, u32, u32)>,
+}
+
+/// `s_BlastAlignPackedNucl`, ported literally: X-drop DP from a corner, `n` letters of B
+/// (query, `b(i)` for i in 0..=n, n being a sentinel) and `m` of A (subject,
+/// `a(j)` for j in 1..=m). Returns (best score, b letters, a letters).
+#[inline(always)]
+fn align<const STATS: bool>(ws: &mut Workspace, dp: &[[i32; 16]; 16], n: i32, m: i32, b: impl Fn(i32) -> u8,
+         a: impl Fn(i32) -> u8, gap_open: i32, gap_extend: i32, x_dropoff: i32) -> (i32, i32, i32) {
+    let goe = gap_open + gap_extend;
+    let x = x_dropoff.max(goe);
+    if n <= 0 || m <= 0 {
+        return (0, 0, 0);
+    }
+    if ws.cells.len() < n as usize + 2 {
+        ws.cells.resize(n as usize + 2, Cell::default());
+    }
+    let (mut rows, mut cells, mut widest) = (0u32, 0u32, 0u32);
+    let sa = &mut ws.cells[..];
+    let (mut a_off, mut b_off) = (0, 0);
+    let mut score = -goe;
+    sa[0] = Cell { best: 0, best_gap: -goe };
+    let mut i = 1;
+    while i <= n {
+        if score < -x {
+            break;
+        }
+        sa[i as usize] = Cell { best: score, best_gap: score - goe };
+        score -= gap_extend;
+        i += 1;
+    }
+    let mut b_size = i;
+    let mut best_score = 0;
+    let mut first_b = 0;
+    for a_index in 1..=m {
+        let row = &dp[a(a_index) as usize];
+        let mut score = MININT;
+        let mut score_gap_row = MININT;
+        let mut last_b = first_b;
+        if STATS {
+            rows += 1;
+            cells += (b_size - first_b) as u32;
+            widest = widest.max((b_size - first_b) as u32);
+        }
+        for b_index in first_b..b_size {
+            let c = sa[b_index as usize];
+            let mut score_gap_col = c.best_gap;
+            let next_score = c.best + row[b(b_index) as usize];
+            if score < score_gap_col {
+                score = score_gap_col;
+            }
+            if score < score_gap_row {
+                score = score_gap_row;
+            }
+            if best_score - score > x {
+                if b_index == first_b {
+                    first_b += 1;
+                } else {
+                    sa[b_index as usize].best = MININT;
+                }
+            } else {
+                last_b = b_index;
+                if score > best_score {
+                    best_score = score;
+                    a_off = a_index;
+                    b_off = b_index;
+                }
+                score_gap_row -= gap_extend;
+                score_gap_col -= gap_extend;
+                sa[b_index as usize] = Cell { best: score, best_gap: (score - goe).max(score_gap_col) };
+                score_gap_row = (score - goe).max(score_gap_row);
+            }
+            score = next_score;
+        }
+        if first_b == b_size {
+            break;
+        }
+        if last_b < b_size - 1 {
+            b_size = last_b + 1;
+        } else {
+            while score_gap_row >= best_score - x && b_size <= n {
+                sa[b_size as usize] = Cell { best: score_gap_row, best_gap: score_gap_row - goe };
+                score_gap_row -= gap_extend;
+                b_size += 1;
+            }
+        }
+        if b_size <= n {
+            sa[b_size as usize] = Cell { best: MININT, best_gap: MININT };
+            b_size += 1;
+        }
+    }
+    if STATS {
+        ws.stats.runs.push((rows, cells, widest, a_off as u32));
+    }
+    (best_score, b_off, a_off)
+}
+
+/// `s_BlastDynProgNtGappedAlignment` for one context, on the literal
+/// `align` (the reference for `dyn_prog`): `ctx` is the context's
+/// start in `q.buf` coordinates (q_off), `q_off`/`s_off` the start point in
+/// context/subject coordinates. Returns (score, q_start, q_stop, s_start, s_stop).
+pub fn dyn_prog_ref<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, q: &Query, ctx_start: usize, q_len: i32,
+                sb: &[u8], q_off: i32, s_off: i32, ungapped_score: i32) -> (i32, i32, i32, i32, i32) {
+    let x = gp.x_dropoff.min(ungapped_score);
+    let s_len = sb.len() as i32;
+    let adj = 4 - s_off % 4;
+    let (mut ql, mut sl) = (q_off + adj, s_off + adj);
+    if ql > q_len || sl > s_len {
+        ql -= 4;
+        sl -= 4;
+    }
+    // B[k] of the context is q.buf[ctx_start + 1 + k]; k = -1 and k = q_len
+    // are the sentinels around it
+    let base = ctx_start as i32 + 1;
+    let buf = &q.buf;
+    let (left, qb, sbl) = align::<STATS>(ws, &gp.dp, ql, sl,
+                                |i| buf[(base + ql - 1 - i) as usize],
+                                |j| sb[(sl - j) as usize],
+                                gp.gap_open, gp.gap_extend, x);
+    let (q_start, s_start) = (ql - qb, sl - sbl);
+    let (right, q_stop, s_stop) = if ql < q_len && sl < s_len {
+        let (r, qf, sf) = align::<STATS>(ws, &gp.dp, q_len - ql, s_len - sl,
+                                |i| buf[(base + ql + i) as usize],
+                                |j| sb[(sl + j - 1) as usize],
+                                gp.gap_open, gp.gap_extend, x);
+        (r, ql + qf, sl + sf)
+    } else {
+        (0, ql, sl)
+    };
+    (left + right, q_start, q_stop, s_start, s_stop)
+}
+
+/// Per-row values the assembly row loop reads and writes through one
+/// pointer (the loop needs every general register but rbx/rbp/rsp).
+#[repr(C)]
+struct RowCtl {
+    x: i32,
+    gap_extend: i32,
+    goe: i32,
+    first_b: i32,
+    /// column of the row's last strict improvement of the best score, or -1
+    best_b: i32,
+}
+
+/// One row of `align`'s inner loop in x86-64 assembly, shaped like GCC's
+/// code for BLAST's loop: conditional moves for the four maxima (their
+/// outcome is data-dependent), branches only for the X-drop failure and a
+/// new best (both rare, so predictable). `$step` is `add` (query forward)
+/// or `sub` (backward). Integer arithmetic wraps, as GCC's does.
+#[cfg(target_arch = "x86_64")]
+macro_rules! row_asm {
+    ($step:literal, $sa:expr, $q:expr, $row:expr, $ctl:expr, $i:expr, $b_size:expr, $grow:expr, $best:expr, $last:expr) => {
+        unsafe { std::arch::asm!(
+            "2:",
+            "mov {gcol:e}, dword ptr [{sa} + {i}*8 + 4]",
+            "movzx {t:e}, byte ptr [{q}]",
+            concat!($step, " {q}, 1"),
+            "mov {next:e}, dword ptr [{row} + {t}*4]",
+            "add {next:e}, dword ptr [{sa} + {i}*8]",
+            "cmp {score:e}, {gcol:e}",
+            "cmovl {score:e}, {gcol:e}",
+            "cmp {score:e}, {grow:e}",
+            "cmovl {score:e}, {grow:e}",
+            "mov {t:e}, {best:e}",
+            "sub {t:e}, {score:e}",
+            "cmp {t:e}, dword ptr [{ctl}]",
+            "jg 4f",
+            "mov {last:e}, {i:e}",
+            "cmp {score:e}, {best:e}",
+            "jle 3f",
+            "mov {best:e}, {score:e}",
+            "mov dword ptr [{ctl} + 16], {i:e}",
+            "3:",
+            "sub {grow:e}, dword ptr [{ctl} + 4]",
+            "sub {gcol:e}, dword ptr [{ctl} + 4]",
+            "mov {t:e}, {score:e}",
+            "sub {t:e}, dword ptr [{ctl} + 8]",
+            "cmp {gcol:e}, {t:e}",
+            "cmovl {gcol:e}, {t:e}",
+            "mov dword ptr [{sa} + {i}*8], {score:e}",
+            "mov dword ptr [{sa} + {i}*8 + 4], {gcol:e}",
+            "cmp {grow:e}, {t:e}",
+            "cmovl {grow:e}, {t:e}",
+            "jmp 5f",
+            "4:",
+            "cmp {i:e}, dword ptr [{ctl} + 12]",
+            "jne 6f",
+            "inc dword ptr [{ctl} + 12]",
+            "jmp 5f",
+            "6:",
+            "mov dword ptr [{sa} + {i}*8], -1073741824",
+            "5:",
+            "mov {score:e}, {next:e}",
+            "inc {i}",
+            "cmp {i}, {b_size}",
+            "jl 2b",
+            sa = in(reg) $sa,
+            row = in(reg) $row,
+            ctl = in(reg) $ctl,
+            b_size = in(reg) $b_size,
+            q = inout(reg) $q => _,
+            i = inout(reg) $i => _,
+            score = inout(reg) MININT => _,
+            grow = inout(reg) $grow,
+            best = inout(reg) $best,
+            last = inout(reg) $last,
+            gcol = out(reg) _,
+            next = out(reg) _,
+            t = out(reg) _,
+            options(nostack),
+        ) }
+    };
+}
+
+/// `align` with its inner loop in assembly (`row_asm!`); B is read from
+/// `b0` (the address of b(0)) forwards, or backwards when `REV`.
+/// Identical results to `align` (`tests/gapped_random.rs`).
+///
+/// # Safety
+/// b(i) must be readable at `b0 ± i` for i in 0..=n.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn align_asm<const STATS: bool, const REV: bool>(ws: &mut Workspace, dp: &[[i32; 16]; 16], n: i32, m: i32,
+                                                        b0: *const u8, a: impl Fn(i32) -> u8, gap_open: i32,
+                                                        gap_extend: i32, x_dropoff: i32) -> (i32, i32, i32) {
+    let goe = gap_open + gap_extend;
+    let x = x_dropoff.max(goe);
+    if n <= 0 || m <= 0 {
+        return (0, 0, 0);
+    }
+    if ws.cells.len() < n as usize + 2 {
+        ws.cells.resize(n as usize + 2, Cell::default());
+    }
+    let (mut rows, mut cells, mut widest) = (0u32, 0u32, 0u32);
+    let sa = &mut ws.cells[..];
+    let (mut a_off, mut b_off) = (0, 0);
+    let mut score = -goe;
+    sa[0] = Cell { best: 0, best_gap: -goe };
+    let mut i = 1;
+    while i <= n {
+        if score < -x {
+            break;
+        }
+        sa[i as usize] = Cell { best: score, best_gap: score - goe };
+        score -= gap_extend;
+        i += 1;
+    }
+    let mut b_size = i;
+    let mut best_score = 0;
+    let mut ctl = RowCtl { x, gap_extend, goe, first_b: 0, best_b: -1 };
+    for a_index in 1..=m {
+        let row = dp[a(a_index) as usize].as_ptr();
+        let first_b = ctl.first_b;
+        debug_assert!(first_b < b_size && b_size as usize <= sa.len());
+        if STATS {
+            rows += 1;
+            cells += (b_size - first_b) as u32;
+            widest = widest.max((b_size - first_b) as u32);
+        }
+        let mut score_gap_row = MININT;
+        let mut last_b = first_b;
+        ctl.best_b = -1;
+        let q = if REV { b0.wrapping_sub(first_b as usize) } else { b0.wrapping_add(first_b as usize) };
+        let (sp, cp) = (sa.as_mut_ptr(), &mut ctl as *mut RowCtl);
+        let (mut i64_, bs) = (first_b as i64, b_size as i64);
+        let (mut grow, mut best, mut last) = (score_gap_row as i64, best_score as i64, last_b as i64);
+        if REV {
+            row_asm!("sub", sp, q, row, cp, i64_, bs, grow, best, last);
+        } else {
+            row_asm!("add", sp, q, row, cp, i64_, bs, grow, best, last);
+        }
+        let _ = &mut i64_;
+        (score_gap_row, best_score, last_b) = (grow as i32, best as i32, last as i32);
+        if ctl.best_b >= 0 {
+            a_off = a_index;
+            b_off = ctl.best_b;
+        }
+        if ctl.first_b == b_size {
+            break;
+        }
+        if last_b < b_size - 1 {
+            b_size = last_b + 1;
+        } else {
+            while score_gap_row >= best_score - x && b_size <= n {
+                sa[b_size as usize] = Cell { best: score_gap_row, best_gap: score_gap_row - goe };
+                score_gap_row -= gap_extend;
+                b_size += 1;
+            }
+        }
+        if b_size <= n {
+            sa[b_size as usize] = Cell { best: MININT, best_gap: MININT };
+            b_size += 1;
+        }
+    }
+    if STATS {
+        ws.stats.runs.push((rows, cells, widest, a_off as u32));
+    }
+    (best_score, b_off, a_off)
+}
+
+/// `dyn_prog_ref` with the assembly row loop on x86-64 (elsewhere the same
+/// function).
+pub fn dyn_prog<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, q: &Query, ctx_start: usize, q_len: i32,
+                                   sb: &[u8], q_off: i32, s_off: i32, ungapped_score: i32) -> (i32, i32, i32, i32, i32) {
+    #[cfg(not(target_arch = "x86_64"))]
+    return dyn_prog_ref::<STATS>(ws, gp, q, ctx_start, q_len, sb, q_off, s_off, ungapped_score);
+    #[cfg(target_arch = "x86_64")]
+    {
+        let x = gp.x_dropoff.min(ungapped_score);
+        let s_len = sb.len() as i32;
+        let adj = 4 - s_off % 4;
+        let (mut ql, mut sl) = (q_off + adj, s_off + adj);
+        if ql > q_len || sl > s_len {
+            ql -= 4;
+            sl -= 4;
+        }
+        // context base k is q.buf[base + k]; the left DP reads k = ql - 1
+        // down to -1 (the sentinel before), the right one k = ql up to
+        // q_len (the sentinel after)
+        let base = ctx_start + 1;
+        assert!(base + q_len as usize + 1 <= q.buf.len() && (0..=s_len).contains(&sl) && (0..=q_len).contains(&ql));
+        let lb = base + ql as usize;
+        // SAFETY: by the assert, both b0 ± i stay within q.buf
+        let (left, qb, sbl) = unsafe {
+            align_asm::<STATS, true>(ws, &gp.dp, ql, sl, q.buf.as_ptr().add(lb - 1), |j| sb[(sl - j) as usize],
+                                     gp.gap_open, gp.gap_extend, x)
+        };
+        let (q_start, s_start) = (ql - qb, sl - sbl);
+        let (right, q_stop, s_stop) = if ql < q_len && sl < s_len {
+            let (r, qf, sf) = unsafe {
+                align_asm::<STATS, false>(ws, &gp.dp, q_len - ql, s_len - sl, q.buf.as_ptr().add(lb),
+                                          |j| sb[(sl + j - 1) as usize], gp.gap_open, gp.gap_extend, x)
+            };
+            (r, ql + qf, sl + sf)
+        } else {
+            (0, ql, sl)
+        };
+        (left + right, q_start, q_stop, s_start, s_stop)
+    }
+}
+
+// ---- the interval tree (blast_itree.c), node for node ----
+
+#[derive(Clone, Copy)]
+struct Node {
+    leftend: i32,
+    rightend: i32,
+    /// for leaves: the query strand offset of the HSP
+    leftptr: i32,
+    midptr: i32,
+    rightptr: i32,
+    /// index into the HSP list, for leaves
+    hsp: Option<u32>,
+}
+
+struct Tree {
+    nodes: Vec<Node>,
+    s_min: i32,
+    s_max: i32,
+}
+
+const EMPTY: Node = Node { leftend: 0, rightend: 0, leftptr: 0, midptr: 0, rightptr: 0, hsp: None };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dir { Left, Right }
+
+fn mid(n: &Node) -> i64 {
+    (n.leftend as i64 + n.rightend as i64) / 2
+}
+
+/// `CONTAINED_IN_HSP`
+#[inline]
+fn contained(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32) -> bool {
+    a <= c && b >= c && d <= f && e >= f
+}
+
+/// `MB_HSP_CLOSE`
+#[inline]
+fn close(q1: i32, s1: i32, q2: i32, s2: i32, c: i32) -> bool {
+    ((q1 - s1) - (q2 - s2)).abs() < c
+}
+
+/// `s_HSPIsContained`
+fn is_contained(inh: &Hsp, in_q: i32, t: &Hsp, t_q: i32, sep: i32) -> bool {
+    if in_q != t_q {
+        return false;
+    }
+    if inh.score <= t.score
+        && contained(t.q_off, t.q_end, inh.q_off, t.s_off, t.s_end, inh.s_off)
+        && contained(t.q_off, t.q_end, inh.q_end, t.s_off, t.s_end, inh.s_end)
+    {
+        if sep == 0 {
+            return true;
+        }
+        if close(t.q_off, t.s_off, inh.q_off, inh.s_off, sep) || close(t.q_end, t.s_end, inh.q_end, inh.s_end, sep) {
+            return true;
+        }
+    }
+    false
+}
+
+/// What `s_HSPsHaveCommonEndpoint` keeps.
+#[derive(PartialEq, Eq)]
+enum Keep { None, In, Tree }
+
+fn common_endpoint(inh: &Hsp, in_q: i32, t: &Hsp, t_q: i32, which: Dir) -> Keep {
+    if in_q != t_q {
+        return Keep::None;
+    }
+    let matched = match which {
+        Dir::Left => inh.q_off == t.q_off && inh.s_off == t.s_off,
+        Dir::Right => inh.q_end == t.q_end && inh.s_end == t.s_end,
+    };
+    if !matched {
+        return Keep::None;
+    }
+    if inh.score > t.score {
+        return Keep::In;
+    }
+    if inh.score < t.score {
+        return Keep::Tree;
+    }
+    let (iq, tq) = (inh.q_end - inh.q_off, t.q_end - t.q_off);
+    if iq > tq {
+        return Keep::Tree;
+    }
+    if iq < tq {
+        return Keep::In;
+    }
+    let (is, ts) = (inh.s_end - inh.s_off, t.s_end - t.s_off);
+    if is > ts {
+        return Keep::Tree;
+    }
+    if is < ts {
+        return Keep::In;
+    }
+    Keep::Tree
+}
+
+impl Tree {
+    fn new(q_end: i32, s_end: i32) -> Self {
+        Tree { nodes: vec![Node { leftend: 0, rightend: q_end, ..EMPTY }], s_min: 0, s_max: s_end }
+    }
+
+    /// `s_IntervalNodeInit` with a parent
+    fn child(&mut self, parent: usize, dir: Dir) -> usize {
+        let p = self.nodes[parent];
+        let midpt = mid(&p) as i32;
+        let n = match dir {
+            Dir::Left => Node { leftend: p.leftend, rightend: midpt, ..EMPTY },
+            Dir::Right => Node { leftend: midpt + 1, rightend: p.rightend, ..EMPTY },
+        };
+        self.nodes.push(n);
+        self.nodes.len() - 1
+    }
+
+    fn root(&mut self, start: i32, end: i32) -> usize {
+        self.nodes.push(Node { leftend: start, rightend: end, ..EMPTY });
+        self.nodes.len() - 1
+    }
+
+    /// `BlastIntervalTreeContainsHSP`
+    fn contains(&self, hsps: &[Hsp], h: &Hsp, q_start: i32, sep: i32) -> bool {
+        let (rs, re) = (q_start + h.q_off, q_start + h.q_end);
+        let mut node = 0usize;
+        while self.nodes[node].hsp.is_none() {
+            let n = &self.nodes[node];
+            if n.midptr > 0 && self.midpoint_contains(hsps, n.midptr as usize, h, q_start, sep) {
+                return true;
+            }
+            let m = mid(n);
+            let next = if (re as i64) < m { n.leftptr } else if (rs as i64) > m { n.rightptr } else { 0 };
+            if next == 0 {
+                return false;
+            }
+            node = next as usize;
+        }
+        let n = &self.nodes[node];
+        is_contained(h, q_start, &hsps[n.hsp.unwrap() as usize], n.leftptr, sep)
+    }
+
+    /// `s_MidpointTreeContainsHSP`
+    fn midpoint_contains(&self, hsps: &[Hsp], root: usize, h: &Hsp, q_start: i32, sep: i32) -> bool {
+        let (rs, re) = (h.s_off, h.s_end);
+        let mut node = root;
+        while self.nodes[node].hsp.is_none() {
+            let n = &self.nodes[node];
+            let mut t = n.midptr;
+            while t != 0 {
+                let tn = &self.nodes[t as usize];
+                if is_contained(h, q_start, &hsps[tn.hsp.unwrap() as usize], tn.leftptr, sep) {
+                    return true;
+                }
+                t = tn.midptr;
+            }
+            let m = mid(n);
+            let next = if (re as i64) < m { n.leftptr } else if (rs as i64) > m { n.rightptr } else { 0 };
+            if next == 0 {
+                return false;
+            }
+            node = next as usize;
+        }
+        let n = &self.nodes[node];
+        is_contained(h, q_start, &hsps[n.hsp.unwrap() as usize], n.leftptr, sep)
+    }
+
+    /// `s_MidpointTreeHasHSPEndpoint`. Its list walk keeps `list_node` on a
+    /// node it just unlinked, so of two consecutive worse HSPs in a
+    /// midpoint list only the first is unlinked; kept as is.
+    fn midpoint_has_endpoint(&mut self, hsps: &[Hsp], root: usize, h: &Hsp, q_start: i32, which: Dir) -> bool {
+        let target = match which { Dir::Left => h.s_off, Dir::Right => h.s_end } as i64;
+        let mut root_node = root;
+        loop {
+            let mut t = self.nodes[root_node].midptr;
+            let mut list_node = root_node;
+            let mut next_node = t as usize;
+            while t != 0 {
+                let nn = self.nodes[next_node];
+                let keep = common_endpoint(h, q_start, &hsps[nn.hsp.unwrap() as usize], nn.leftptr, which);
+                t = nn.midptr;
+                if keep == Keep::Tree {
+                    return true;
+                } else if keep == Keep::In {
+                    self.nodes[list_node].midptr = t;
+                }
+                list_node = next_node;
+                next_node = t as usize;
+            }
+            let n = self.nodes[root_node];
+            let midpt = mid(&n);
+            let next = if target < midpt { n.leftptr } else if target > midpt { n.rightptr } else { 0 };
+            if next == 0 {
+                return false;
+            }
+            let nn = self.nodes[next as usize];
+            if let Some(hi) = nn.hsp {
+                match common_endpoint(h, q_start, &hsps[hi as usize], nn.leftptr, which) {
+                    Keep::Tree => return true,
+                    Keep::In => {
+                        if target < midpt {
+                            self.nodes[root_node].leftptr = 0;
+                        } else if target > midpt {
+                            self.nodes[root_node].rightptr = 0;
+                        }
+                        return false;
+                    }
+                    Keep::None => return false,
+                }
+            }
+            root_node = next as usize;
+        }
+    }
+
+    /// `s_IntervalTreeHasHSPEndpoint`
+    fn has_endpoint(&mut self, hsps: &[Hsp], h: &Hsp, q_start: i32, which: Dir) -> bool {
+        let target = (q_start + match which { Dir::Left => h.q_off, Dir::Right => h.q_end }) as i64;
+        let mut root_node = 0usize;
+        loop {
+            let mp = self.nodes[root_node].midptr;
+            if mp != 0 && self.midpoint_has_endpoint(hsps, mp as usize, h, q_start, which) {
+                return true;
+            }
+            let n = self.nodes[root_node];
+            let midpt = mid(&n);
+            let next = if target < midpt { n.leftptr } else if target > midpt { n.rightptr } else { 0 };
+            if next == 0 {
+                return false;
+            }
+            let nn = self.nodes[next as usize];
+            if let Some(hi) = nn.hsp {
+                match common_endpoint(h, q_start, &hsps[hi as usize], nn.leftptr, which) {
+                    Keep::Tree => return true,
+                    Keep::In => {
+                        if target < midpt {
+                            self.nodes[root_node].leftptr = 0;
+                        } else if target > midpt {
+                            self.nodes[root_node].rightptr = 0;
+                        }
+                        return false;
+                    }
+                    Keep::None => return false,
+                }
+            }
+            root_node = next as usize;
+        }
+    }
+
+    /// `BlastIntervalTreeAddHSP` with `eQueryAndSubject`; `hi` indexes `hsps`.
+    fn add(&mut self, hsps: &[Hsp], hi: usize, q_start: i32) {
+        let h = &hsps[hi];
+        if self.has_endpoint(hsps, h, q_start, Dir::Left) || self.has_endpoint(hsps, h, q_start, Dir::Right) {
+            return;
+        }
+        let (mut rs, mut re) = (q_start + h.q_off, q_start + h.q_end);
+        let mut subject_range = false;
+        self.nodes.push(Node { leftptr: q_start, midptr: 0, hsp: Some(hi as u32), ..EMPTY });
+        let new = self.nodes.len() - 1;
+        let mut root = 0usize;
+        loop {
+            let middle = mid(&self.nodes[root]);
+            let (which, old);
+            if (re as i64) < middle {
+                if self.nodes[root].leftptr == 0 {
+                    self.nodes[root].leftptr = new as i32;
+                    return;
+                }
+                old = self.nodes[root].leftptr as usize;
+                if self.nodes[old].hsp.is_none() {
+                    root = old;
+                    continue;
+                }
+                which = Dir::Left;
+            } else if (rs as i64) > middle {
+                if self.nodes[root].rightptr == 0 {
+                    self.nodes[root].rightptr = new as i32;
+                    return;
+                }
+                old = self.nodes[root].rightptr as usize;
+                if self.nodes[old].hsp.is_none() {
+                    root = old;
+                    continue;
+                }
+                which = Dir::Right;
+            } else {
+                if subject_range {
+                    self.nodes[new].midptr = self.nodes[root].midptr;
+                    self.nodes[root].midptr = new as i32;
+                    return;
+                }
+                subject_range = true;
+                if self.nodes[root].midptr == 0 {
+                    let r = self.root(self.s_min, self.s_max);
+                    self.nodes[root].midptr = r as i32;
+                }
+                root = self.nodes[root].midptr as usize;
+                (rs, re) = (h.s_off, h.s_end);
+                continue;
+            }
+            // two leaves in one subtree: split
+            let m = self.child(root, which);
+            match which {
+                Dir::Left => self.nodes[root].leftptr = m as i32,
+                Dir::Right => self.nodes[root].rightptr = m as i32,
+            }
+            let on = self.nodes[old];
+            let oh = &hsps[on.hsp.unwrap() as usize];
+            let (ors, ore) = if subject_range { (oh.s_off, oh.s_end) } else { (on.leftptr + oh.q_off, on.leftptr + oh.q_end) };
+            root = m;
+            let middle = mid(&self.nodes[root]);
+            if (ore as i64) < middle {
+                self.nodes[m].leftptr = old as i32;
+            } else if (ors as i64) > middle {
+                self.nodes[m].rightptr = old as i32;
+            } else if subject_range {
+                self.nodes[m].midptr = old as i32;
+            } else {
+                let m2 = self.root(self.s_min, self.s_max);
+                self.nodes[m].midptr = m2 as i32;
+                let middle2 = mid(&self.nodes[m2]);
+                if (oh.s_end as i64) < middle2 {
+                    self.nodes[m2].leftptr = old as i32;
+                } else if (oh.s_off as i64) > middle2 {
+                    self.nodes[m2].rightptr = old as i32;
+                } else {
+                    self.nodes[m2].midptr = old as i32;
+                }
+            }
+        }
+    }
+}
+
+/// The gapped stage for one subject: `inits` are its saved ungapped
+/// extensions in save order (sorted here). `ctx_of(q_off)` gives the context
+/// of a concatenated-query offset. Returns the extensions performed and the
+/// HSP list.
+pub fn run_subject<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, q: &Query, sb: &[u8],
+                                      inits: &mut [InitHsp]) -> (Vec<Try>, Vec<Hsp>) {
+    inits.sort_by(compare_init);
+    let qlen = q.blast_len() as i32;
+    let mut tree = Tree::new(qlen + 1, sb.len() as i32 + 1);
+    let mut hsps: Vec<Hsp> = Vec::new();
+    let mut tries = Vec::new();
+    for (index, ih) in inits.iter().enumerate() {
+        let context = q.contexts.partition_point(|c| c.start as i32 <= ih.q_off) - 1;
+        let cs = q.contexts[context].start as i32;
+        let clen = q.contexts[context].len as i32;
+        let (mut q_off, mut s_off) = (ih.q_off - cs, ih.s_off);
+        let q_start = ih.q_start - cs;
+        let tmp = Hsp { context: context as i32, score: ih.score, q_off: q_start, q_end: q_start + ih.length,
+                        s_off: ih.s_start, s_end: ih.s_start + ih.length, q_gapped_start: 0, s_gapped_start: 0 };
+        if tree.contains(&hsps, &tmp, cs, gp.min_diag_separation) {
+            continue;
+        }
+        if tmp.s_end >= s_off + 8 {
+            s_off += 3;
+            q_off += 3;
+        }
+        let (score, qs, qe, ss, se) = dyn_prog::<STATS>(ws, gp, q, cs as usize, clen, sb, q_off, s_off, ih.score);
+        let saved = score >= gp.cutoff[context];
+        tries.push(Try { index: index as i32, context: context as i32, q_off, s_off, score,
+                         q_start: qs, q_stop: qe, s_start: ss, s_stop: se, saved });
+        if saved {
+            hsps.push(Hsp { context: context as i32, score, q_off: qs, q_end: qe, s_off: ss, s_end: se,
+                            q_gapped_start: q_off, s_gapped_start: s_off });
+            tree.add(&hsps, hsps.len() - 1, cs);
+        }
+    }
+    (tries, hsps)
+}

@@ -40,13 +40,36 @@ pub struct Param {
     pub query_length: i32,
 }
 
-/// A digest file: subject lines, plus the per-batch parameter (`P`) and
+/// The gapped stage of one subject (`G` line, instrument_gapalign.py).
+/// `batch` is that of the subject line it follows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Gapped {
+    pub batch: u32,
+    pub oid: u32,
+    pub inits: u64,
+    pub in_hash: u64,
+    pub tries: u64,
+    pub try_hash: u64,
+    pub hsps: u64,
+    pub out_hash: u64,
+    pub x_dropoff: i32,
+    pub gap_open: i32,
+    pub gap_extend: i32,
+    pub min_diag_separation: i32,
+    pub greedy: bool,
+    pub cutoff_lo: i32,
+    pub cutoff_hi: i32,
+    pub cutoff_hash: u64,
+}
+
+/// A digest file: subject lines, the gapped stage's `G` lines, plus the per-batch parameter (`P`) and
 /// matrix (`M`, 16x16 `matrix[q][s]`) lines when the binary writes them.
 #[derive(Default)]
 pub struct Digest {
     pub lines: Vec<Line>,
     pub params: Vec<Param>,
     pub matrices: Vec<(u32, Vec<i32>)>,
+    pub gapped: Vec<Gapped>,
 }
 
 pub fn read(path: &str) -> io::Result<Digest> {
@@ -65,6 +88,28 @@ pub fn read(path: &str) -> io::Result<Digest> {
                 query_offset: int(5)? as i32,
                 query_length: int(6)? as i32,
             }),
+            "G" => {
+                let x = |i: usize| f.get(i).and_then(|v| u64::from_str_radix(v, 16).ok()).ok_or_else(|| bad(l));
+                let batch = d.lines.last().ok_or_else(|| bad(l))?.batch;
+                d.gapped.push(Gapped {
+                    batch,
+                    oid: int(1)? as u32,
+                    inits: int(2)? as u64,
+                    in_hash: x(3)?,
+                    tries: int(4)? as u64,
+                    try_hash: x(5)?,
+                    hsps: int(6)? as u64,
+                    out_hash: x(7)?,
+                    x_dropoff: int(8)? as i32,
+                    gap_open: int(9)? as i32,
+                    gap_extend: int(10)? as i32,
+                    min_diag_separation: int(11)? as i32,
+                    greedy: int(12)? != 0,
+                    cutoff_lo: int(13)? as i32,
+                    cutoff_hi: int(14)? as i32,
+                    cutoff_hash: x(15)?,
+                });
+            }
             "M" => {
                 let m = (0..256).map(|k| int(k + 2).map(|v| v as i32)).collect::<Result<Vec<_>, _>>()?;
                 d.matrices.push((int(1)? as u32, m));

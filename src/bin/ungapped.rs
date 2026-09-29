@@ -3,17 +3,23 @@
 //! lines.
 //!
 //!   ungapped <db prefix> <query fasta> <word_size> <digest.tsv>
-//!            [--params <BLASTMAT dir> <matrix> <gapopen> <gapextend> <xdrop_ungap> <min_raw_gapped_score>]
+//!            [--params <BLASTMAT dir> <matrix> <gapopen> <gapextend> <xdrop_ungap> <min_raw_gapped_score> [<xdrop_gap>]]
 //!
 //! Without --params the matrix and each context's cutoff and X-drop come
 //! from the digest (BLAST's values). With --params they are derived from the
 //! call's arguments (`params`, `matrix`), checked against the digest, and
 //! used for the run. Batching uses this stage's own saved-extension counts.
+//!
+//! When the digest has G lines, the gapped stage (`gapped`) runs on each
+//! subject's saved extensions and is checked too: the sorted input, every
+//! gapped extension and the HSP list. Its parameters come from the G lines,
+//! or with --params (and xdrop_gap) from the call's arguments.
 
 use blast_rs::{
     batch::{BatchSizeMixer, take_batch},
     blastdb::NuclDb,
     digest::{self, Line, mix},
+    gapped::{self, GappedParams, InitHsp},
     query::{Query, read_fasta},
     matrix::NuclMatrix,
     params::{self, Scoring},
@@ -33,11 +39,12 @@ struct Subject {
 
 fn main() {
     let a: Vec<String> = env::args().collect();
-    if !(a.len() == 5 || (a.len() == 12 && a[5] == "--params")) {
-        eprintln!("usage: ungapped <db prefix> <query fasta> <word_size> <digest.tsv> [--params <BLASTMAT dir> <matrix> <gapopen> <gapextend> <xdrop_ungap> <min_raw_gapped_score>]");
+    if !(a.len() == 5 || ((a.len() == 12 || a.len() == 13) && a[5] == "--params")) {
+        eprintln!("usage: ungapped <db prefix> <query fasta> <word_size> <digest.tsv> [--params <BLASTMAT dir> <matrix> <gapopen> <gapextend> <xdrop_ungap> <min_raw_gapped_score> [<xdrop_gap>]]");
         exit(2);
     }
-    let derived = (a.len() == 12).then(|| {
+    let xdrop_gap: Option<i32> = a.get(12).map(|v| v.parse().expect("xdrop_gap"));
+    let derived = (a.len() >= 12).then(|| {
         let n = |i: usize| a[i].parse::<i32>().expect("number");
         let m = NuclMatrix::read(format!("{}/{}", a[6], a[7])).expect("read matrix");
         (a[7].clone(), m, n(8), n(9), n(10), n(11))
@@ -61,6 +68,8 @@ fn main() {
     let mut size = mixer.batch_size(None);
     let (mut next, mut b, mut ok) = (0, 0u32, true);
     let (mut t_seed, mut t_ext, mut n_hits, mut n_ext, mut n_saved) = (Duration::ZERO, Duration::ZERO, 0, 0, 0);
+    let (mut t_gap, mut n_tries, mut n_hsps, mut gapped_subjects) = (Duration::ZERO, 0usize, 0usize, 0usize);
+    let mut ws = gapped::Workspace::default();
     while next < seqs.len() {
         let n = take_batch(&lens[next..], size);
         let q = Query::from_seqs(&seqs[next..next + n]);
@@ -161,6 +170,71 @@ fn main() {
             ok = false;
             break;
         }
+
+        // gapped stage, per subject with saved extensions
+        let theirs_g: BTreeMap<u32, &digest::Gapped> = dg.gapped.iter().filter(|g| g.batch == b).map(|g| (g.oid, g)).collect();
+        if let Some(g0) = theirs_g.values().next() {
+            let gp = match (&derived, xdrop_gap) {
+                (Some((_, _, go, ge, _, mrg)), Some(xg)) => {
+                    let gp = GappedParams::new(&up.matrix, *go, *ge, xg, *mrg, q.contexts.len());
+                    let ch = gp.cutoff.iter().fold(0, |h, &c| mix(h, c as u32));
+                    for g in theirs_g.values() {
+                        if (g.x_dropoff, g.gap_open, g.gap_extend, g.min_diag_separation, g.greedy, g.cutoff_hash)
+                            != (gp.x_dropoff, gp.gap_open, gp.gap_extend, gp.min_diag_separation, false, ch) {
+                            param_diffs += 1;
+                            println!("batch {b} oid {}: derived gapped parameters differ from the G line", g.oid);
+                            break;
+                        }
+                    }
+                    gp
+                }
+                _ => {
+                    if g0.greedy || g0.cutoff_lo != g0.cutoff_hi {
+                        println!("batch {b}: greedy or per-context gapped cutoffs; not supported");
+                        exit(1);
+                    }
+                    GappedParams { min_diag_separation: g0.min_diag_separation,
+                                   ..GappedParams::new(&up.matrix, g0.gap_open, g0.gap_extend, g0.x_dropoff, g0.cutoff_lo, q.contexts.len()) }
+                }
+            };
+            let mut by_oid: BTreeMap<u32, Vec<InitHsp>> = BTreeMap::new();
+            for e in exts.iter().filter(|e| e.saved) {
+                by_oid.entry(e.oid).or_default().push(InitHsp::from(e));
+            }
+            let mut bad = Vec::new();
+            let oids: BTreeSet<u32> = by_oid.keys().chain(theirs_g.keys()).copied().collect();
+            for oid in &oids {
+                let (Some(inits), Some(g)) = (by_oid.get_mut(oid), theirs_g.get(oid)) else {
+                    bad.push(format!("oid {oid}: G line only on one side"));
+                    continue;
+                };
+                let t = Instant::now();
+                let (tries, hsps) = gapped::run_subject::<false>(&mut ws, &gp, &q, db.bases(*oid as usize), inits);
+                t_gap += t.elapsed();
+                (n_tries, n_hsps, gapped_subjects) = (n_tries + tries.len(), n_hsps + hsps.len(), gapped_subjects + 1);
+                let in_hash = inits.iter().fold(0, |h, i| [i.q_off, i.s_off, i.q_start, i.s_start, i.length, i.score]
+                    .iter().fold(h, |h, &v| mix(h, v as u32)));
+                let try_hash = tries.iter().fold(0, |h, t| [t.index, t.context, t.q_off, t.s_off, t.score, t.q_start,
+                    t.q_stop, t.s_start, t.s_stop, t.saved as i32].iter().fold(h, |h, &v| mix(h, v as u32)));
+                let out_hash = hsps.iter().fold(0, |h, x| [x.context, x.score, x.q_off, x.q_end, x.s_off, x.s_end,
+                    x.q_gapped_start, x.s_gapped_start].iter().fold(h, |h, &v| mix(h, v as u32)));
+                if (inits.len() as u64, in_hash) != (g.inits, g.in_hash) {
+                    bad.push(format!("oid {oid}: sorted input differs ({} vs BLAST {})", inits.len(), g.inits));
+                } else if (tries.len() as u64, try_hash) != (g.tries, g.try_hash) {
+                    bad.push(format!("oid {oid}: gapped extensions differ ({} vs BLAST {})", tries.len(), g.tries));
+                } else if (hsps.len() as u64, out_hash) != (g.hsps, g.out_hash) {
+                    bad.push(format!("oid {oid}: HSP list differs ({} vs BLAST {})", hsps.len(), g.hsps));
+                }
+            }
+            if bad.is_empty() {
+                println!("gapped {b}\t{} subjects identical", theirs_g.len());
+            } else {
+                println!("gapped {b}\tDIFFER in {} subjects", bad.len());
+                bad.iter().take(8).for_each(|x| println!("    {x}"));
+                ok = false;
+                break;
+            }
+        }
         size = mixer.batch_size(Some(saved as i32));
         b += 1;
     }
@@ -169,6 +243,7 @@ fn main() {
         ok = false;
     }
     println!("totals\t{n_hits} hits, {n_ext} extensions, {n_saved} saved; seeding {t_seed:.1?}, ungapped {t_ext:.1?}");
+    println!("gapped\t{gapped_subjects} subjects, {n_tries} gapped extensions, {n_hsps} HSPs; {t_gap:.1?}");
     if derived.is_some() {
         println!("params\t{param_diffs} parameter differences from BLAST's");
         ok &= param_diffs == 0;
