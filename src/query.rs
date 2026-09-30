@@ -46,6 +46,15 @@ pub fn read_fasta(path: impl AsRef<Path>) -> io::Result<Vec<Vec<u8>>> {
     Ok(seqs)
 }
 
+/// Each sequence's title: its FASTA defline without the `>`.
+pub fn read_fasta_titles(path: impl AsRef<Path>) -> io::Result<Vec<Vec<u8>>> {
+    let text = fs::read(path)?;
+    Ok(text.split(|&b| b == b'\n')
+        .filter(|l| l.first() == Some(&b'>'))
+        .map(|l| l[1..].strip_suffix(b"\r").unwrap_or(&l[1..]).to_vec())
+        .collect())
+}
+
 impl Query {
     pub fn from_fasta(path: impl AsRef<Path>) -> io::Result<Self> {
         Ok(Self::from_seqs(&read_fasta(path)?))

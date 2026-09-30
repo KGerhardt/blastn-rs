@@ -7,6 +7,7 @@ pub mod digest;
 pub mod gapped;
 pub mod gapped_simd;
 pub mod matrix;
+pub mod output;
 pub mod params;
 pub mod query;
 pub mod rmblast_ka;

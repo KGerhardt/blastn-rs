@@ -21,6 +21,7 @@ use blast_rs::{
     blastdb::NuclDb,
     digest::{self, Line, mix},
     gapped::{self, GappedParams, InitHsp},
+    output,
     traceback,
     query::{Query, read_fasta},
     matrix::NuclMatrix,
@@ -55,6 +56,9 @@ fn main() {
     let db = NuclDb::open(&a[1]).expect("open db");
     let idx = LibIndex::build(&db);
     let seqs = read_fasta(&a[2]).expect("read query");
+    let titles = blast_rs::query::read_fasta_titles(&a[2]).expect("read query titles");
+    // the tabular output, built batch by batch (with --params and T lines)
+    let mut out_rows: Vec<u8> = Vec::new();
     let lens: Vec<usize> = seqs.iter().map(|s| s.len()).collect();
     let db_len: usize = (0..db.num_seqs()).map(|i| db.len(i)).sum();
     let avg_len = (db_len / db.num_seqs().max(1)) as i64;
@@ -79,6 +83,7 @@ fn main() {
     let scalar_gapped = env::var("BLAST_RS_GAPPED").as_deref() == Ok("scalar");
     while next < seqs.len() {
         let n = take_batch(&lens[next..], size);
+        let batch_first = next;
         let q = Query::from_seqs(&seqs[next..next + n]);
         next += n;
         let sp = SeedParams::for_query(&q, word_size);
@@ -281,6 +286,7 @@ fn main() {
                 }
             }
             let mut tb_seen = 0usize;
+            let mut by_query: BTreeMap<u32, Vec<output::HitList>> = BTreeMap::new();
             for (oid, (_, hsps)) in both.iter().zip(&results) {
                 let mut list = hsps.clone();
                 gapped::finish_prelim(&mut list, gp.cutoff[0]);
@@ -294,6 +300,7 @@ fn main() {
                         for (qi, ql) in &queries {
                             let t = Instant::now();
                             let (fin, tries) = traceback::traceback_list(tp, &q, &sb, ql);
+                            by_query.entry(*qi).or_default().push(output::HitList { oid: *oid, hsps: fin.clone() });
                             t_tb += t.elapsed();
                             n_tb_hsps += fin.len();
                             tb_seen += 1;
@@ -352,6 +359,20 @@ fn main() {
                 bad.push(format!("{} subjects with stream lists vs BLAST {}", n_u, theirs_u.len()));
             }
             n_stream += n_u;
+            // the batch's rows, query by query
+            for (qi, lists) in by_query {
+                let qg = batch_first + qi as usize;
+                let qid = output::first_token(&titles[qg]).to_vec();
+                for l in output::order_hit_lists(lists) {
+                    let sb = db.blastna(l.oid as usize);
+                    let sid = output::first_token(db.title(l.oid as usize).expect("subject title")).to_vec();
+                    for h in &l.hsps {
+                        let c = &q.contexts[h.context as usize];
+                        let q_ctx = &q.buf[c.start + 1..c.start + 1 + c.len];
+                        output::format_row(&mut out_rows, h, &qid, q_ctx, c.len as i32, h.context % 2 == 1, &sid, &sb);
+                    }
+                }
+            }
             if tbp.is_some() && tb_seen != theirs_t.len() {
                 bad.push(format!("{tb_seen} traced lists vs BLAST {}", theirs_t.len()));
             }
@@ -392,6 +413,37 @@ fn main() {
     println!("totals\t{n_hits} hits, {n_ext} extensions, {n_saved} saved; seeding {t_seed:.1?}, ungapped {t_ext:.1?}");
     println!("stream\t{n_stream} subjects with HSP lists after the purge, sort and reap{}",
              if dg.prelim.is_empty() { " (no U lines in this digest: not checked)" } else { "" });
+    // BLAST_RS_EXPECT=<stock rmblastn output>: compare our rows with it
+    if let Some(path) = env::var("BLAST_RS_EXPECT").ok().filter(|p| !p.is_empty()) {
+        let want = std::fs::read(&path).expect("read expected output");
+        let (ours, theirs): (Vec<&[u8]>, Vec<&[u8]>) =
+            (out_rows.split(|&c| c == b'\n').collect(), want.split(|&c| c == b'\n').collect());
+        let (mut exact, mut rounding, mut differ) = (0usize, 0usize, Vec::new());
+        let n_ours = ours.len() - (ours.last() == Some(&&b""[..])) as usize;
+        let n_theirs = theirs.len() - (theirs.last() == Some(&&b""[..])) as usize;
+        for (i, (x, y)) in ours[..n_ours].iter().zip(&theirs[..n_theirs]).enumerate() {
+            if x == y {
+                exact += 1;
+                continue;
+            }
+            let (fx, fy): (Vec<&[u8]>, Vec<&[u8]>) = (x.split(|&c| c == b'\t').collect(), y.split(|&c| c == b'\t').collect());
+            let decimal = [1usize, 2, 3, 13, 14]; // perc_sub, perc_query_gap, perc_db_gap, kdiv, cpg_kdiv
+            let close = fx.len() == fy.len() && fx.iter().zip(&fy).enumerate().all(|(k, (a, b))| {
+                a == b || (decimal.contains(&k) && {
+                    let p = |v: &[u8]| std::str::from_utf8(v).ok().and_then(|t| t.parse::<f64>().ok());
+                    matches!((p(a), p(b)), (Some(u), Some(v)) if (u - v).abs() <= 0.0100001)
+                })
+            });
+            if close { rounding += 1 } else { differ.push(i) }
+        }
+        println!("output\t{n_ours} rows vs rmblastn {n_theirs}: {exact} identical, {rounding} differ only by a last-digit rounding (0.01 in a 2-decimal field), {} differ",
+                 differ.len());
+        for &i in differ.iter().take(3) {
+            println!("  row {}:\n    ours   {}\n    theirs {}", i + 1, String::from_utf8_lossy(&ours[i][..ours[i].len().min(200)]),
+                     String::from_utf8_lossy(&theirs[i][..theirs[i].len().min(200)]));
+        }
+        ok &= differ.is_empty() && n_ours == n_theirs;
+    }
     println!("traceback\t{n_tb_lists} lists, {n_tb_hsps} final HSPs; {t_tb:.1?}{}",
              if dg.traced.is_empty() || derived.is_none() { " (needs T lines and --params: not checked)" } else { "" });
     println!("gapped\t{gapped_subjects} subjects, {n_tries} gapped extensions, {n_hsps} HSPs; {t_gap:.1?} ({})",

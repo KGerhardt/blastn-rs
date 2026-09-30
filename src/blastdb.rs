@@ -27,6 +27,9 @@ pub struct NuclDb {
     /// byte range of each sequence's ambiguity data in `nsq`
     amb_off: Vec<u32>,
     amb_end: Vec<u32>,
+    /// the whole `.nhr` file and each sequence's header range in it
+    nhr: Vec<u8>,
+    hdr: Vec<u32>,
 }
 
 /// ncbi4na code to blastna (SeqDB_ncbina8_to_blastna8)
@@ -76,6 +79,7 @@ impl NuclDb {
         };
         let nin = fs::read(with(".nin"))?;
         let nsq = fs::read(with(".nsq"))?;
+        let nhr = fs::read(with(".nhr"))?;
         let mut c = Cursor { b: &nin, at: 0 };
         let version = c.be32()?;
         if version != 4 && version != 5 {
@@ -95,7 +99,7 @@ impl NuclDb {
         let n = c.be32()? as usize;
         let _total = c.le64()?;
         let _max_len = c.be32()?;
-        let _hdr = c.be32s(n + 1)?;
+        let hdr = c.be32s(n + 1)?;
         let seq = c.be32s(n + 1)?;
         let amb = c.be32s(n + 1)?;
 
@@ -124,7 +128,7 @@ impl NuclDb {
             }
         }
         Ok(NuclDb { nsq, seq_off: seq[..n].to_vec(), seq_end: amb[..n].to_vec(), len, bases, bases_at,
-                    amb_off: amb[..n].to_vec(), amb_end: seq[1..=n].to_vec() })
+                    amb_off: amb[..n].to_vec(), amb_end: seq[1..=n].to_vec(), nhr, hdr })
     }
 
     pub fn num_seqs(&self) -> usize {
@@ -192,6 +196,39 @@ impl NuclDb {
             i += if long { 2 } else { 1 };
         }
         out
+    }
+
+    /// The sequence's title, as makeblastdb stored it in its
+    /// `Blast-def-line` (BER in `.nhr`), for a database built without
+    /// `-parse_seqids` (Seq-id `gnl|BL_ORD_ID|n`, the only kind BLAST then
+    /// replaces by the title's first token). Err for any other layout.
+    pub fn title(&self, oid: usize) -> io::Result<&[u8]> {
+        let rec = &self.nhr[self.hdr[oid] as usize..self.hdr[oid + 1] as usize];
+        let head = [0x30, 0x80, 0x30, 0x80, 0xa0, 0x80, 0x1a];
+        if !rec.starts_with(&head) {
+            return Err(bad(format!("oid {oid}: unexpected header layout")));
+        }
+        let mut at = head.len();
+        let first = *rec.get(at).ok_or_else(|| bad("header truncated"))?;
+        at += 1;
+        let len = if first < 0x80 {
+            first as usize
+        } else {
+            let nb = (first & 0x7f) as usize;
+            let mut l = 0usize;
+            for _ in 0..nb {
+                l = (l << 8) | *rec.get(at).ok_or_else(|| bad("header truncated"))? as usize;
+                at += 1;
+            }
+            l
+        };
+        let title = rec.get(at..at + len).ok_or_else(|| bad("header truncated"))?;
+        let rest = &rec[at + len..];
+        let id_head = [0x00, 0x00, 0xa1, 0x80, 0x30, 0x80, 0xaa, 0x80, 0x30, 0x80, 0xa0, 0x80, 0x1a, 0x09];
+        if !(rest.starts_with(&id_head) && rest[id_head.len()..].starts_with(b"BL_ORD_ID")) {
+            return Err(bad(format!("oid {oid}: Seq-id is not gnl|BL_ORD_ID (built with -parse_seqids?)")));
+        }
+        Ok(title)
     }
 
     /// 2-bit code (A0 C1 G2 T3) of base `pos`.
