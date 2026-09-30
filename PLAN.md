@@ -70,6 +70,15 @@ Output: numbers written into `docs/profile.md`, and a go/no-go on phase 1.
   (the alligator `.out`, 5.3 M lines) plus CPU-seconds. Never used by
   MaskerAide's exact mode.
 
+## Tasks
+
+- [ ] **Port the ungapped SIMD kernel to the portable lane scheme.**
+  `src/xdrop_simd.rs` is AVX2-only (x86-64 intrinsics, byte shuffles);
+  elsewhere it is compiled out and the scalar extension runs. Rewrite it
+  over a lane abstraction like `gapped_simd::Lanes` (SSE4.1, AVX2,
+  AVX-512, NEON, chosen at runtime), using only operations every ISA has,
+  and keep it exact on all 670 digest calls and the random tests.
+
 ## Open questions
 
 - The RMBlast patch's licence (see decisions.md).

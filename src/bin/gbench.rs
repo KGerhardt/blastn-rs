@@ -88,8 +88,79 @@ fn main() {
     println!("  rows after best {:?}", col(&|r| r.0 - r.3));
     let tail: u64 = runs.iter().map(|r| if r.0 > 0 { (r.0 - r.3) as u64 * (r.1 / r.0) as u64 } else { 0 }).sum();
     println!("  cells after the best row (approx.): {:.0}%", 100.0 * tail as f64 / cells as f64);
+    lane_sim(&ws.stats);
     let cut = gp.cutoff[0];
     let pass = scores.iter().filter(|&&s| s >= cut).count();
     let mut sc: Vec<u32> = scores.iter().map(|&s| s.max(0) as u32).collect();
     println!("extension scores {:?} (cutoff {cut}); {pass} of {} reach it", pct(&mut sc, &ps), scores.len());
+}
+
+/// Lanes across DPs, one row per lane per sweep, cells indexed by diagonal
+/// d = b - a + c (c chosen per DP when it enters a lane, to line its first
+/// band up with the group). A sweep covers the union of the lanes' bands.
+/// With `recenter` = R, a lane whose band centre strays more than R from the
+/// group's is shifted back (costing its band width in moves).
+fn lane_sim(st: &gapped::DpStats) {
+    let mut tasks = Vec::with_capacity(st.runs.len());
+    let mut at = 0;
+    for r in &st.runs {
+        tasks.push(&st.bands[at..at + r.0 as usize]);
+        at += r.0 as usize;
+    }
+    let useful: u64 = st.bands.iter().map(|b| (b.1 - b.0) as u64).sum();
+    for lanes in [4usize, 8, 16] {
+        for recenter in [i32::MAX, 16, 8, 4] {
+            let mut lane: Vec<Option<(usize, usize, i32)>> = vec![None; lanes]; // task, row, c
+            let (mut next, mut steps, mut sweeps, mut moves) = (0usize, 0u64, 0u64, 0u64);
+            loop {
+                // group centre of active lanes (for placing / recentering)
+                let cen = |lane: &Vec<Option<(usize, usize, i32)>>| {
+                    let v: Vec<i32> = lane.iter().flatten().map(|&(t, r, c)| { let b = tasks[t][r]; (b.0 + b.1) / 2 + c }).collect();
+                    if v.is_empty() { 0 } else { let mut v = v; v.sort_unstable(); v[v.len() / 2] }
+                };
+                for l in 0..lanes {
+                    if lane[l].is_none() && next < tasks.len() {
+                        let g = cen(&lane);
+                        let b = tasks[next][0];
+                        lane[l] = Some((next, 0, g - (b.0 + b.1) / 2));
+                        next += 1;
+                    }
+                }
+                if lane.iter().all(|x| x.is_none()) {
+                    break;
+                }
+                if recenter != i32::MAX {
+                    let g = cen(&lane);
+                    for x in lane.iter_mut().flatten() {
+                        let b = tasks[x.0][x.1];
+                        let c0 = (b.0 + b.1) / 2 + x.2;
+                        if (c0 - g).abs() > recenter {
+                            x.2 += g - c0;
+                            moves += (b.1 - b.0) as u64;
+                        }
+                    }
+                }
+                let (mut lo, mut hi) = (i32::MAX, i32::MIN);
+                for &(t, r, c) in lane.iter().flatten() {
+                    let b = tasks[t][r];
+                    lo = lo.min(b.0 + c);
+                    hi = hi.max(b.1 + c);
+                }
+                steps += (hi - lo) as u64;
+                sweeps += 1;
+                for x in lane.iter_mut() {
+                    if let Some((t, r, _)) = x {
+                        *r += 1;
+                        if *r == tasks[*t].len() {
+                            *x = None;
+                        }
+                    }
+                }
+            }
+            println!("lanes {lanes:2} recenter {:>4}: utilization {:.0}% ({} steps, {} sweeps, {:.1} steps/sweep), moves {:.1}% of cells",
+                     if recenter == i32::MAX { "off".to_string() } else { recenter.to_string() },
+                     100.0 * useful as f64 / (steps as f64 * lanes as f64), steps, sweeps,
+                     steps as f64 / sweeps as f64, 100.0 * moves as f64 / useful as f64);
+        }
+    }
 }

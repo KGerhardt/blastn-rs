@@ -97,3 +97,55 @@ fn asm_dp_matches_reference() {
     }
     eprintln!("{runs} DPs identical");
 }
+
+/// The lane engine (`gapped_simd`), every backend this CPU runs, against the
+/// literal DP on the same kind of random tasks, in batches (so lanes are
+/// refilled mid-flight), with some huge X-drops that force evictions.
+#[test]
+fn simd_engine_matches_reference() {
+    use blast_rs::gapped_simd::{self, Engine};
+    use lane_gen::{Rng, gen_round};
+    let mut rng = Rng(0x2545f4914f6cdd1d);
+    let mut ws = gapped::Workspace::default();
+    let mut eng = Engine::default();
+    let (mut total, mut evicted) = (0usize, 0u64);
+    for round in 0..300 {
+        let (gp, _q, _sb, tasks) = gen_round(&mut rng, round);
+        let want: Vec<_> = tasks.iter().map(|t| unsafe { t.run_ref(&mut ws, &gp) }).collect();
+        let mut backends: Vec<(&str, Box<dyn Fn(&mut Engine, &mut gapped::Workspace, &mut [(i32, i32, i32)])>)> = Vec::new();
+        backends.push(("dispatch", Box::new(|e, w, o| gapped_simd::run(e, w, &gp, &tasks, o))));
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::is_x86_feature_detected!("avx2") {
+                backends.push(("avx2", Box::new(|e, w, o| unsafe { gapped_simd::x86::run_avx2(e, w, &gp, &tasks, o) })));
+            }
+            if std::is_x86_feature_detected!("sse4.1") {
+                backends.push(("sse4.1", Box::new(|e, w, o| unsafe { gapped_simd::x86::run_sse41(e, w, &gp, &tasks, o) })));
+            }
+            if std::is_x86_feature_detected!("avx512f") {
+                backends.push(("avx512", Box::new(|e, w, o| unsafe { gapped_simd::x86::run_avx512(e, w, &gp, &tasks, o) })));
+            }
+        }
+        for (name, f) in &backends {
+            let mut got = vec![(0, 0, 0); tasks.len()];
+            let before = eng.counts.3;
+            f(&mut eng, &mut ws, &mut got);
+            evicted += eng.counts.3 - before;
+            for (k, (g, w)) in got.iter().zip(&want).enumerate() {
+                if g != w {
+                    let mut alone = [(0, 0, 0)];
+                    gapped_simd::run(&mut eng, &mut ws, &gp, &tasks[k..k + 1], &mut alone);
+                    panic!("{name}: round {round} task {k} of {} {:?}: got {g:?}, want {w:?} (alone {:?}); \
+                            gapped_lane_debug traces the first failing pair", tasks.len(), tasks[k], alone[0]);
+                }
+            }
+        }
+        total += tasks.len() * backends.len();
+    }
+    eprintln!("{total} lane DPs identical ({} backend: {}; {evicted} evicted to scalar)", gapped_simd::backend(), total);
+}
+
+mod lane_gen {
+    use blast_rs::{gapped::{DpTask, GappedParams}, matrix::SENTINEL_SCORE, query::Query};
+    include!("gapped_random_gen.rs");
+}

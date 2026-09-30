@@ -130,6 +130,9 @@ pub struct Workspace {
 pub struct DpStats {
     /// (rows, cells, widest row, row of the best score)
     pub runs: Vec<(u32, u32, u32, u32)>,
+    /// every row's band in diagonal coordinates, (first_b - a, b_size - a),
+    /// runs in order (`runs[k].0` rows each; `align_asm` only)
+    pub bands: Vec<(i32, i32)>,
 }
 
 /// `s_BlastAlignPackedNucl`, ported literally: X-drop DP from a corner, `n` letters of B
@@ -226,6 +229,60 @@ fn align<const STATS: bool>(ws: &mut Workspace, dp: &[[i32; 16]; 16], n: i32, m:
     (best_score, b_off, a_off)
 }
 
+/// One X-drop DP (one half of a gapped extension) as data: B (query) is
+/// read as `b(i) = *q.offset(i * q_step)` for i in 0..=n, A (subject) as
+/// `a(j) = *s.offset(j * s_step)` for j in 1..=m; `x` is the X-drop before
+/// the gap_open + gap_extend floor.
+#[derive(Clone, Copy, Debug)]
+pub struct DpTask {
+    pub n: i32,
+    pub m: i32,
+    pub x: i32,
+    pub q: *const u8,
+    pub q_step: isize,
+    pub s: *const u8,
+    pub s_step: isize,
+}
+
+impl DpTask {
+    /// The left and right DPs of `dyn_prog` (the right one `None` when it
+    /// is skipped), and the start point (ql, sl) they share.
+    pub fn pair(gp: &GappedParams, q: &Query, ctx_start: usize, q_len: i32, sb: &[u8], q_off: i32, s_off: i32,
+                ungapped_score: i32) -> (DpTask, Option<DpTask>, i32, i32) {
+        let x = gp.x_dropoff.min(ungapped_score);
+        let s_len = sb.len() as i32;
+        let adj = 4 - s_off % 4;
+        let (mut ql, mut sl) = (q_off + adj, s_off + adj);
+        if ql > q_len || sl > s_len {
+            ql -= 4;
+            sl -= 4;
+        }
+        let base = ctx_start + 1;
+        assert!(base + q_len as usize + 1 <= q.buf.len() && (0..=s_len).contains(&sl) && (0..=q_len).contains(&ql));
+        let lb = base + ql as usize;
+        let qp = q.buf.as_ptr();
+        let sp = sb.as_ptr();
+        // SAFETY (of the pointers' later use): by the assert, b(i) stays in
+        // q.buf for i in 0..=n and a(j) in sb for j in 1..=m
+        let left = DpTask { n: ql, m: sl, x, q: qp.wrapping_add(lb - 1), q_step: -1, s: sp.wrapping_add(sl as usize), s_step: -1 };
+        let right = (ql < q_len && sl < s_len).then(|| DpTask {
+            n: q_len - ql, m: s_len - sl, x, q: qp.wrapping_add(lb), q_step: 1,
+            s: sp.wrapping_add(sl as usize).wrapping_sub(1), s_step: 1,
+        });
+        (left, right, ql, sl)
+    }
+
+    /// The task on the literal `align`: (best score, b letters, a letters).
+    ///
+    /// # Safety
+    /// The task's pointers must be valid as described on `DpTask`.
+    pub unsafe fn run_ref(&self, ws: &mut Workspace, gp: &GappedParams) -> (i32, i32, i32) {
+        let (q, qs, s, ss) = (self.q, self.q_step, self.s, self.s_step);
+        align::<false>(ws, &gp.dp, self.n, self.m, |i| unsafe { *q.offset(i as isize * qs) },
+                       |j| unsafe { *s.offset(j as isize * ss) }, gp.gap_open, gp.gap_extend, self.x)
+    }
+}
+
 /// `s_BlastDynProgNtGappedAlignment` for one context, on the literal
 /// `align` (the reference for `dyn_prog`): `ctx` is the context's
 /// start in `q.buf` coordinates (q_off), `q_off`/`s_off` the start point in
@@ -263,6 +320,7 @@ pub fn dyn_prog_ref<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, q:
 
 /// Per-row values the assembly row loop reads and writes through one
 /// pointer (the loop needs every general register but rbx/rbp/rsp).
+#[cfg(target_arch = "x86_64")]
 #[repr(C)]
 struct RowCtl {
     x: i32,
@@ -384,6 +442,7 @@ unsafe fn align_asm<const STATS: bool, const REV: bool>(ws: &mut Workspace, dp: 
         let first_b = ctl.first_b;
         debug_assert!(first_b < b_size && b_size as usize <= sa.len());
         if STATS {
+            ws.stats.bands.push((first_b - a_index, b_size - a_index));
             rows += 1;
             cells += (b_size - first_b) as u32;
             widest = widest.max((b_size - first_b) as u32);
@@ -800,41 +859,115 @@ impl Tree {
     }
 }
 
-/// The gapped stage for one subject: `inits` are its saved ungapped
-/// extensions in save order (sorted here). `ctx_of(q_off)` gives the context
-/// of a concatenated-query offset. Returns the extensions performed and the
-/// HSP list.
-pub fn run_subject<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, q: &Query, sb: &[u8],
-                                      inits: &mut [InitHsp]) -> (Vec<Try>, Vec<Hsp>) {
-    inits.sort_by(compare_init);
+/// Where an initial HSP's gapped extension starts: its context, the
+/// context's start and length, its ungapped alignment as a context HSP (for
+/// the tree), and the start point (q_off moved into the context, both moved
+/// 3 bases right when the ungapped alignment reaches 8 past s_off).
+struct Start {
+    context: usize,
+    cs: i32,
+    clen: i32,
+    tmp: Hsp,
+    q_off: i32,
+    s_off: i32,
+}
+
+fn start_of(q: &Query, ih: &InitHsp) -> Start {
+    let context = q.contexts.partition_point(|c| c.start as i32 <= ih.q_off) - 1;
+    let cs = q.contexts[context].start as i32;
+    let clen = q.contexts[context].len as i32;
+    let (mut q_off, mut s_off) = (ih.q_off - cs, ih.s_off);
+    let q_start = ih.q_start - cs;
+    let tmp = Hsp { context: context as i32, score: ih.score, q_off: q_start, q_end: q_start + ih.length,
+                    s_off: ih.s_start, s_end: ih.s_start + ih.length, q_gapped_start: 0, s_gapped_start: 0 };
+    if tmp.s_end >= s_off + 8 {
+        s_off += 3;
+        q_off += 3;
+    }
+    Start { context, cs, clen, tmp, q_off, s_off }
+}
+
+/// The tree logic of `BLAST_GetGappedScore` over sorted initial HSPs, with
+/// each gapped extension's result from `dp(index, start)`: (score, q_start,
+/// q_stop, s_start, s_stop).
+fn replay(gp: &GappedParams, q: &Query, s_len: usize, inits: &[InitHsp],
+          mut dp: impl FnMut(usize, &Start) -> (i32, i32, i32, i32, i32)) -> (Vec<Try>, Vec<Hsp>) {
     let qlen = q.blast_len() as i32;
-    let mut tree = Tree::new(qlen + 1, sb.len() as i32 + 1);
+    let mut tree = Tree::new(qlen + 1, s_len as i32 + 1);
     let mut hsps: Vec<Hsp> = Vec::new();
     let mut tries = Vec::new();
     for (index, ih) in inits.iter().enumerate() {
-        let context = q.contexts.partition_point(|c| c.start as i32 <= ih.q_off) - 1;
-        let cs = q.contexts[context].start as i32;
-        let clen = q.contexts[context].len as i32;
-        let (mut q_off, mut s_off) = (ih.q_off - cs, ih.s_off);
-        let q_start = ih.q_start - cs;
-        let tmp = Hsp { context: context as i32, score: ih.score, q_off: q_start, q_end: q_start + ih.length,
-                        s_off: ih.s_start, s_end: ih.s_start + ih.length, q_gapped_start: 0, s_gapped_start: 0 };
-        if tree.contains(&hsps, &tmp, cs, gp.min_diag_separation) {
+        let st = start_of(q, ih);
+        if tree.contains(&hsps, &st.tmp, st.cs, gp.min_diag_separation) {
             continue;
         }
-        if tmp.s_end >= s_off + 8 {
-            s_off += 3;
-            q_off += 3;
-        }
-        let (score, qs, qe, ss, se) = dyn_prog::<STATS>(ws, gp, q, cs as usize, clen, sb, q_off, s_off, ih.score);
+        let (score, qs, qe, ss, se) = dp(index, &st);
+        let (context, q_off, s_off) = (st.context, st.q_off, st.s_off);
         let saved = score >= gp.cutoff[context];
         tries.push(Try { index: index as i32, context: context as i32, q_off, s_off, score,
                          q_start: qs, q_stop: qe, s_start: ss, s_stop: se, saved });
         if saved {
             hsps.push(Hsp { context: context as i32, score, q_off: qs, q_end: qe, s_off: ss, s_end: se,
                             q_gapped_start: q_off, s_gapped_start: s_off });
-            tree.add(&hsps, hsps.len() - 1, cs);
+            tree.add(&hsps, hsps.len() - 1, st.cs);
         }
     }
     (tries, hsps)
+}
+
+/// The gapped stage for one subject: `inits` are its saved ungapped
+/// extensions in save order (sorted here). Returns the extensions performed
+/// and the HSP list.
+pub fn run_subject<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, q: &Query, sb: &[u8],
+                                      inits: &mut [InitHsp]) -> (Vec<Try>, Vec<Hsp>) {
+    inits.sort_by(compare_init);
+    replay(gp, q, sb.len(), inits, |_, st| {
+        dyn_prog::<STATS>(ws, gp, q, st.cs as usize, st.clen, sb, st.q_off, st.s_off, st.tmp.score)
+    })
+}
+
+/// The gapped stage for many subjects at once, with every initial HSP's DPs
+/// run up front in SIMD lanes (`gapped_simd`); the tree logic then replays
+/// per subject. About 1% of initial HSPs end up skipped by the tree, so
+/// that much DP work is wasted. `subjects` pairs each subject's bases with
+/// its initial HSPs (sorted here); results are in the same order.
+pub fn run_subjects_simd(eng: &mut crate::gapped_simd::Engine, ws: &mut Workspace, gp: &GappedParams, q: &Query,
+                         subjects: &mut [(&[u8], Vec<InitHsp>)]) -> Vec<(Vec<Try>, Vec<Hsp>)> {
+    // every DP: (left task index, right task index or usize::MAX, ql, sl)
+    let mut tasks = Vec::new();
+    let mut slots = Vec::new();
+    for (sb, inits) in subjects.iter_mut() {
+        inits.sort_by(compare_init);
+        for ih in inits.iter() {
+            let st = start_of(q, ih);
+            let (l, r, ql, sl) = DpTask::pair(gp, q, st.cs as usize, st.clen, sb, st.q_off, st.s_off, st.tmp.score);
+            let li = tasks.len();
+            tasks.push(l);
+            let ri = r.map_or(usize::MAX, |r| {
+                tasks.push(r);
+                tasks.len() - 1
+            });
+            slots.push((li, ri, ql, sl));
+        }
+    }
+    let mut res = vec![(0, 0, 0); tasks.len()];
+    crate::gapped_simd::run(eng, ws, gp, &tasks, &mut res);
+    let mut out = Vec::with_capacity(subjects.len());
+    let mut at = 0;
+    for (sb, inits) in subjects.iter() {
+        let slots = &slots[at..at + inits.len()];
+        at += inits.len();
+        out.push(replay(gp, q, sb.len(), inits, |index, _| {
+            let (li, ri, ql, sl) = slots[index];
+            let (left, qb, sbl) = res[li];
+            let (right, q_stop, s_stop) = if ri == usize::MAX {
+                (0, ql, sl)
+            } else {
+                let (r, qf, sf) = res[ri];
+                (r, ql + qf, sl + sf)
+            };
+            (left + right, ql - qb, q_stop, sl - sbl, s_stop)
+        }));
+    }
+    out
 }

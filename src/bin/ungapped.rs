@@ -10,8 +10,9 @@
 //! call's arguments (`params`, `matrix`), checked against the digest, and
 //! used for the run. Batching uses this stage's own saved-extension counts.
 //!
-//! When the digest has G lines, the gapped stage (`gapped`) runs on each
-//! subject's saved extensions and is checked too: the sorted input, every
+//! When the digest has G lines, the gapped stage (`gapped`, SIMD lanes; with
+//! BLAST_RS_GAPPED=scalar one DP at a time) runs on each subject's saved
+//! extensions and is checked too: the sorted input, every
 //! gapped extension and the HSP list. Its parameters come from the G lines,
 //! or with --params (and xdrop_gap) from the call's arguments.
 
@@ -70,6 +71,9 @@ fn main() {
     let (mut t_seed, mut t_ext, mut n_hits, mut n_ext, mut n_saved) = (Duration::ZERO, Duration::ZERO, 0, 0, 0);
     let (mut t_gap, mut n_tries, mut n_hsps, mut gapped_subjects) = (Duration::ZERO, 0usize, 0usize, 0usize);
     let mut ws = gapped::Workspace::default();
+    let mut eng = blast_rs::gapped_simd::Engine::default();
+    // BLAST_RS_GAPPED=scalar: the one-at-a-time DP instead of SIMD lanes
+    let scalar_gapped = env::var("BLAST_RS_GAPPED").as_deref() == Ok("scalar");
     while next < seqs.len() {
         let n = take_batch(&lens[next..], size);
         let q = Query::from_seqs(&seqs[next..next + n]);
@@ -203,14 +207,21 @@ fn main() {
             }
             let mut bad = Vec::new();
             let oids: BTreeSet<u32> = by_oid.keys().chain(theirs_g.keys()).copied().collect();
-            for oid in &oids {
-                let (Some(inits), Some(g)) = (by_oid.get_mut(oid), theirs_g.get(oid)) else {
-                    bad.push(format!("oid {oid}: G line only on one side"));
-                    continue;
-                };
-                let t = Instant::now();
-                let (tries, hsps) = gapped::run_subject::<false>(&mut ws, &gp, &q, db.bases(*oid as usize), inits);
-                t_gap += t.elapsed();
+            let both: Vec<u32> = oids.iter().copied().filter(|o| by_oid.contains_key(o) && theirs_g.contains_key(o)).collect();
+            for oid in oids.iter().filter(|o| !both.contains(o)) {
+                bad.push(format!("oid {oid}: G line only on one side"));
+            }
+            let mut subjects: Vec<(&[u8], Vec<InitHsp>)> =
+                both.iter().map(|o| (db.bases(*o as usize), by_oid.remove(o).unwrap())).collect();
+            let t = Instant::now();
+            let results = if scalar_gapped {
+                subjects.iter_mut().map(|(sb, inits)| gapped::run_subject::<false>(&mut ws, &gp, &q, sb, inits)).collect()
+            } else {
+                gapped::run_subjects_simd(&mut eng, &mut ws, &gp, &q, &mut subjects)
+            };
+            t_gap += t.elapsed();
+            for ((oid, (_, inits)), (tries, hsps)) in both.iter().zip(&subjects).zip(&results) {
+                let g = theirs_g[oid];
                 (n_tries, n_hsps, gapped_subjects) = (n_tries + tries.len(), n_hsps + hsps.len(), gapped_subjects + 1);
                 let in_hash = inits.iter().fold(0, |h, i| [i.q_off, i.s_off, i.q_start, i.s_start, i.length, i.score]
                     .iter().fold(h, |h, &v| mix(h, v as u32)));
@@ -243,7 +254,13 @@ fn main() {
         ok = false;
     }
     println!("totals\t{n_hits} hits, {n_ext} extensions, {n_saved} saved; seeding {t_seed:.1?}, ungapped {t_ext:.1?}");
-    println!("gapped\t{gapped_subjects} subjects, {n_tries} gapped extensions, {n_hsps} HSPs; {t_gap:.1?}");
+    println!("gapped\t{gapped_subjects} subjects, {n_tries} gapped extensions, {n_hsps} HSPs; {t_gap:.1?} ({})",
+             if scalar_gapped { "scalar" } else { blast_rs::gapped_simd::backend() });
+    if !scalar_gapped {
+        let c = eng.counts;
+        println!("lanes\t{} vector steps, {} sweeps ({:.1} steps/sweep), {} recentres, {} evictions",
+                 c.0, c.1, c.0 as f64 / c.1.max(1) as f64, c.2, c.3);
+    }
     if derived.is_some() {
         println!("params\t{param_diffs} parameter differences from BLAST's");
         ok &= param_diffs == 0;

@@ -103,9 +103,13 @@ impl SimdQuery {
     pub fn extend(&self, bases: &[u8], s0: usize, s_len: usize, q_off: usize, s_off: usize, x: i32) -> (i32, i32, i32, i32) {
         // SAFETY: constructed only when AVX2 is present; all loads stay
         // within the QPAD / blastdb::PAD padding (checked by debug asserts)
-        unsafe { self.extend_avx2(bases, s0, s_len, q_off, s_off, x) }
+        #[cfg(target_arch = "x86_64")]
+        return unsafe { self.extend_avx2(bases, s0, s_len, q_off, s_off, x) };
+        #[cfg(not(target_arch = "x86_64"))]
+        unreachable!("SimdQuery is only built on x86-64 with AVX2 ({bases:p} {s0} {s_len} {q_off} {s_off} {x})")
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     unsafe fn extend_avx2(&self, bases: &[u8], s0: usize, s_len: usize, q_off: usize, s_off: usize, x: i32) -> (i32, i32, i32, i32) {
         unsafe {
