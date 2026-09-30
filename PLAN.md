@@ -74,9 +74,49 @@ Output: numbers written into `docs/profile.md`, and a go/no-go on phase 1.
 
 - [x] **Port the ungapped SIMD kernel to the portable lane scheme.**
   Done 2026-09-29: `src/xdrop_simd.rs` is written once over a block-of-16
-  trait (`B16`) with SSE4.1 (preferred on x86: 8% faster than AVX2 on
-  Alder Lake), AVX2 and NEON backends, chosen at runtime; exact on all 670
-  digest calls and 800k random extensions.
+  trait (`B16`) with SSE4.1 (preferred on x86: 0.52 s vs AVX2's 0.58 s on
+  the median EDTA call, Alder Lake), AVX2 and NEON backends, chosen at
+  runtime; exact on all 670 digest calls and 800k random extensions.
+
+### Remaining rmblastn pipeline (to byte-identical output)
+
+Done and exact on all 670 calls: query batching, the library reader,
+seeding (all three lookup tables), the ungapped stage and its parameters,
+and the preliminary gapped stage (sort, interval tree, DP scores). Our
+checks currently end at the per-subject gapped HSP list.
+
+- [ ] **HSP list processing after the gapped stage:** purge HSPs with
+  common endpoints (`Blast_HSPListPurgeHSPsWithCommonEndpoints`) and sort
+  by score; how lists enter the HSP stream (limits, per-query saving).
+- [ ] **Traceback** (`BLAST_ComputeTraceback`, `ALIGN_EX` with
+  `-xdrop_gap_final`): full alignments and final scores and endpoints for
+  the surviving HSPs. Needs a new digest (final HSPs after traceback) in
+  the instrumented rmblastn.
+- [ ] **RMBlast post-processing:** `-complexity_adjust` score
+  adjustment, the final score cutoff, `mask_level` culling, redundancy
+  removal, final ordering.
+- [ ] **Output:** RepeatMasker's custom `-outfmt 6` columns (score,
+  perc_sub, perc_query_gap, perc_db_gap, qseqid, qstart, qend, qlen,
+  sstrand, sseqid, sstart, send, slen, kdiv, cpg_kdiv, transi, transv,
+  cpg_sites, qseq, sseq), then the gate: byte-identical to stock rmblastn
+  on every captured call.
+
+### Edge cases that may be common in practice
+
+- [ ] **Queries over 1 Mb:** BLAST splits long queries into overlapping
+  pieces and merges the HSPs across the overlaps. The captured runs used
+  ~120 kb query chunks, but RepeatMasker/MaskerAide chunk sizes are a
+  setting, so larger queries must work. (The limit is on the query, i.e.
+  the genome chunk; library entries (subjects) are split only past
+  BLAST's ~5 Mb subject chunk size, which no TE reaches. TEs over 1 kb are
+  already covered by the EDTA runs.)
+- [ ] **Subject chunking** past `MAX_DBSEQ_LEN`, for completeness (not
+  expected for TE libraries).
+- [ ] **Multi-threading:** rmblastn's `-num_threads`; the captured calls
+  all ran with one thread. Decide whether to reproduce BLAST's threading
+  or parallelize our own way with identical output.
+- [ ] **Run the NEON and AVX-512 backends on real hardware** (both
+  kernels); so far they are only compiled / type-checked.
 
 ## Open questions
 
