@@ -2,9 +2,11 @@
 //! a time, with the same result as the scalar kernel. Written once over a
 //! small block-of-16 trait (`B16`) with SSE4.1, AVX2 and NEON backends,
 //! chosen at runtime. On x86 the SSE4.1 form (two 128-bit halves) is
-//! preferred: it avoids AVX2's cross-lane shuffles and measured 8% faster
-//! on an Alder Lake core (median EDTA call: 0.56 s vs 0.61 s). AVX-512
-//! would not help either: most extensions end in their first block or two.
+//! preferred: it avoids AVX2's cross-lane shuffles and measured faster on
+//! an Alder Lake core (median EDTA call: 0.52 s vs 0.58 s). The same code
+//! built with AVX's three-operand encoding was slower (0.545 s, with 25%
+//! more instructions), so there is no such backend. AVX-512 would not
+//! help either: most extensions end in their first block or two.
 //!
 //! The serial loop keeps `score` (best total) and `sum` (change since the
 //! last improvement): step k improves when the running total `P_k` exceeds
@@ -173,11 +175,18 @@ pub trait B16: Copy {
     unsafe fn rev_bytes(b: Self::Bytes) -> Self::Bytes;
     /// bit j set when byte j of a and b are equal
     unsafe fn eq_bytes(a: Self::Bytes, b: Self::Bytes) -> u32;
-    /// Scores of 16 steps from their query codes and subject bases (in
-    /// step order), by table lookup per subject base (`t[s]`, i8, -128 =
-    /// wall). Walls become -32768; steps from `n` on score 0 (no
-    /// improvement, never a stop).
-    unsafe fn score(t: &[Self::Bytes; 4], qc: Self::Bytes, sc: Self::Bytes, n: usize) -> Self;
+    /// The i8 scores of 16 steps from their query codes and subject bases
+    /// (in step order), by table lookup per subject base (`t[s]`, -128 =
+    /// wall).
+    unsafe fn lookup(t: &[Self::Bytes; 4], qc: Self::Bytes, sc: Self::Bytes) -> Self::Bytes;
+    /// whether any byte is a wall (-128)
+    unsafe fn has_wall(r: Self::Bytes) -> bool;
+    /// the scores as i16
+    unsafe fn widen(r: Self::Bytes) -> Self;
+    /// the scores as i16, walls as -32768
+    unsafe fn widen_walls(r: Self::Bytes) -> Self;
+    /// lanes from `n` on set to 0 (no improvement, never a stop)
+    unsafe fn keep_first(self, n: usize) -> Self;
     unsafe fn splat(v: i16) -> Self;
     /// wrapping
     unsafe fn add(self, o: Self) -> Self;
@@ -203,6 +212,19 @@ pub trait B16: Copy {
     unsafe fn lanes(self) -> [i16; 16];
     /// bit j set when lane j of the mask is
     unsafe fn bits(m: Self) -> u32;
+}
+
+/// Scores of 16 steps: walls as -32768, steps from `n` on as 0. The wall
+/// fix-up and the end mask are skipped when they would change nothing
+/// (walls come only from sentinels and ambiguity codes; only a pass's last
+/// block is partial).
+#[inline(always)]
+unsafe fn score<B: B16>(t: &[B::Bytes; 4], qc: B::Bytes, sc: B::Bytes, n: usize) -> B {
+    unsafe {
+        let r = B::lookup(t, qc, sc);
+        let v = if B::has_wall(r) { B::widen_walls(r) } else { B::widen(r) };
+        if n < 16 { v.keep_first(n) } else { v }
+    }
 }
 
 /// Length of the exact-match run forward from `q[0]` / `s[0]`, at most `n`:
@@ -360,7 +382,7 @@ unsafe fn extend_blocks<B: B16>(sq: &SimdQuery, bases: &[u8], s0: usize, s_len: 
             let n = (nl - k0).min(16);
             let qc = B::rev_bytes(B::load_bytes(qp.offset(q_off as isize - k0 as isize - 16)));
             let sc = B::rev_bytes(B::load_bytes(sp.offset(s_off as isize - k0 as isize - 16)));
-            let v = B::score(&t, qc, sc, n);
+            let v = score::<B>(&t, qc, sc, n);
             // Fast path: when nothing in the block can improve (sum + max
             // prefix <= 0), the best and the threshold stay fixed, so the
             // block is either quiet (sum + min prefix >= X: add its total)
@@ -402,7 +424,7 @@ unsafe fn extend_blocks<B: B16>(sq: &SimdQuery, bases: &[u8], s0: usize, s_len: 
         let mut k0 = run_right;
         while k0 < nr {
             let n = (nr - k0).min(16);
-            let v = B::score(&t, B::load_bytes(qp.add(q_off + k0)), B::load_bytes(sp.add(s_off + k0)), n);
+            let v = score::<B>(&t, B::load_bytes(qp.add(q_off + k0)), B::load_bytes(sp.add(s_off + k0)), n);
             // fast path as in the left pass; with no improvement in the
             // block the threshold is fixed: X before the pass's first
             // improvement, else max(X, -(left + best))
@@ -476,6 +498,11 @@ mod x86 {
         }
     }
 
+    #[inline(always)]
+    unsafe fn has_wall128(r: __m128i) -> bool {
+        unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(r, _mm_set1_epi8(-128))) != 0 }
+    }
+
     /// signed horizontal min of 8 i16 lanes
     #[inline(always)]
     unsafe fn hmin128(m: __m128i) -> i32 {
@@ -490,12 +517,19 @@ mod x86 {
         #[inline(always)] unsafe fn load_bytes(p: *const u8) -> __m128i { unsafe { _mm_loadu_si128(p as *const __m128i) } }
         #[inline(always)] unsafe fn rev_bytes(b: __m128i) -> __m128i { unsafe { rev128(b) } }
         #[inline(always)] unsafe fn eq_bytes(a: __m128i, b: __m128i) -> u32 { unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(a, b)) as u32 } }
-        #[inline(always)] unsafe fn score(t: &[__m128i; 4], qc: __m128i, sc: __m128i, n: usize) -> Self {
+        #[inline(always)] unsafe fn lookup(t: &[__m128i; 4], qc: __m128i, sc: __m128i) -> __m128i { unsafe { lookup128(t, qc, sc) } }
+        #[inline(always)] unsafe fn has_wall(r: __m128i) -> bool { unsafe { has_wall128(r) } }
+        #[inline(always)] unsafe fn widen(r: __m128i) -> Self { unsafe { Avx2(_mm256_cvtepi8_epi16(r)) } }
+        #[inline(always)] unsafe fn widen_walls(r: __m128i) -> Self {
             unsafe {
-                let v = _mm256_cvtepi8_epi16(lookup128(t, qc, sc));
-                let v = _mm256_blendv_epi8(v, _mm256_set1_epi16(i16::MIN), _mm256_cmpeq_epi16(v, _mm256_set1_epi16(-128)));
+                let v = _mm256_cvtepi8_epi16(r);
+                Avx2(_mm256_blendv_epi8(v, _mm256_set1_epi16(i16::MIN), _mm256_cmpeq_epi16(v, _mm256_set1_epi16(-128))))
+            }
+        }
+        #[inline(always)] unsafe fn keep_first(self, n: usize) -> Self {
+            unsafe {
                 let lanes = _mm256_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
-                Avx2(_mm256_and_si256(v, _mm256_cmpgt_epi16(_mm256_set1_epi16(n as i16), lanes)))
+                Avx2(_mm256_and_si256(self.0, _mm256_cmpgt_epi16(_mm256_set1_epi16(n as i16), lanes)))
             }
         }
         #[inline(always)] unsafe fn splat(v: i16) -> Self { unsafe { Avx2(_mm256_set1_epi16(v)) } }
@@ -564,17 +598,24 @@ mod x86 {
         #[inline(always)] unsafe fn load_bytes(p: *const u8) -> __m128i { unsafe { _mm_loadu_si128(p as *const __m128i) } }
         #[inline(always)] unsafe fn rev_bytes(b: __m128i) -> __m128i { unsafe { rev128(b) } }
         #[inline(always)] unsafe fn eq_bytes(a: __m128i, b: __m128i) -> u32 { unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(a, b)) as u32 } }
-        #[inline(always)] unsafe fn score(t: &[__m128i; 4], qc: __m128i, sc: __m128i, n: usize) -> Self {
+        #[inline(always)] unsafe fn lookup(t: &[__m128i; 4], qc: __m128i, sc: __m128i) -> __m128i { unsafe { lookup128(t, qc, sc) } }
+        #[inline(always)] unsafe fn has_wall(r: __m128i) -> bool { unsafe { has_wall128(r) } }
+        #[inline(always)] unsafe fn widen(r: __m128i) -> Self {
+            unsafe { Sse41(_mm_cvtepi8_epi16(r), _mm_cvtepi8_epi16(_mm_srli_si128(r, 8))) }
+        }
+        #[inline(always)] unsafe fn widen_walls(r: __m128i) -> Self {
             unsafe {
-                let r = lookup128(t, qc, sc);
-                let (lo, hi) = (_mm_cvtepi8_epi16(r), _mm_cvtepi8_epi16(_mm_srli_si128(r, 8)));
+                let Sse41(lo, hi) = Self::widen(r);
                 let (wall, min) = (_mm_set1_epi16(-128), _mm_set1_epi16(i16::MIN));
-                let lo = _mm_blendv_epi8(lo, min, _mm_cmpeq_epi16(lo, wall));
-                let hi = _mm_blendv_epi8(hi, min, _mm_cmpeq_epi16(hi, wall));
+                Sse41(_mm_blendv_epi8(lo, min, _mm_cmpeq_epi16(lo, wall)), _mm_blendv_epi8(hi, min, _mm_cmpeq_epi16(hi, wall)))
+            }
+        }
+        #[inline(always)] unsafe fn keep_first(self, n: usize) -> Self {
+            unsafe {
                 let nv = _mm_set1_epi16(n as i16);
                 let l0 = _mm_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7);
                 let l1 = _mm_setr_epi16(8, 9, 10, 11, 12, 13, 14, 15);
-                Sse41(_mm_and_si128(lo, _mm_cmpgt_epi16(nv, l0)), _mm_and_si128(hi, _mm_cmpgt_epi16(nv, l1)))
+                Sse41(_mm_and_si128(self.0, _mm_cmpgt_epi16(nv, l0)), _mm_and_si128(self.1, _mm_cmpgt_epi16(nv, l1)))
             }
         }
         #[inline(always)] unsafe fn splat(v: i16) -> Self { unsafe { let x = _mm_set1_epi16(v); Sse41(x, x) } }
@@ -680,21 +721,35 @@ mod neon {
                 lo | hi << 8
             }
         }
-        #[inline(always)] unsafe fn score(t: &[uint8x16_t; 4], qc: uint8x16_t, sc: uint8x16_t, n: usize) -> Self {
+        #[inline(always)] unsafe fn lookup(t: &[uint8x16_t; 4], qc: uint8x16_t, sc: uint8x16_t) -> uint8x16_t {
             unsafe {
                 let b1 = vtstq_u8(sc, vdupq_n_u8(1));
                 let b2 = vtstq_u8(sc, vdupq_n_u8(2));
                 let lo = vbslq_u8(b1, vqtbl1q_u8(t[1], qc), vqtbl1q_u8(t[0], qc));
                 let hi = vbslq_u8(b1, vqtbl1q_u8(t[3], qc), vqtbl1q_u8(t[2], qc));
-                let r = vreinterpretq_s8_u8(vbslq_u8(b2, hi, lo));
-                let (l, h) = (vmovl_s8(vget_low_s8(r)), vmovl_s8(vget_high_s8(r)));
+                vbslq_u8(b2, hi, lo)
+            }
+        }
+        #[inline(always)] unsafe fn has_wall(r: uint8x16_t) -> bool { unsafe { vmaxvq_u8(vceqq_u8(r, vdupq_n_u8(0x80))) != 0 } }
+        #[inline(always)] unsafe fn widen(r: uint8x16_t) -> Self {
+            unsafe {
+                let r = vreinterpretq_s8_u8(r);
+                Neon(vmovl_s8(vget_low_s8(r)), vmovl_s8(vget_high_s8(r)))
+            }
+        }
+        #[inline(always)] unsafe fn widen_walls(r: uint8x16_t) -> Self {
+            unsafe {
+                let Neon(l, h) = Self::widen(r);
                 let (wall, min) = (vdupq_n_s16(-128), vdupq_n_s16(i16::MIN));
-                let l = vbslq_s16(vceqq_s16(l, wall), min, l);
-                let h = vbslq_s16(vceqq_s16(h, wall), min, h);
+                Neon(vbslq_s16(vceqq_s16(l, wall), min, l), vbslq_s16(vceqq_s16(h, wall), min, h))
+            }
+        }
+        #[inline(always)] unsafe fn keep_first(self, n: usize) -> Self {
+            unsafe {
                 let nv = vdupq_n_s16(n as i16);
                 let l0 = vld1q_s16([0i16, 1, 2, 3, 4, 5, 6, 7].as_ptr());
                 let l1 = vld1q_s16([8i16, 9, 10, 11, 12, 13, 14, 15].as_ptr());
-                Neon(vandq_s16(l, s(vcgtq_s16(nv, l0))), vandq_s16(h, s(vcgtq_s16(nv, l1))))
+                Neon(vandq_s16(self.0, s(vcgtq_s16(nv, l0))), vandq_s16(self.1, s(vcgtq_s16(nv, l1))))
             }
         }
         #[inline(always)] unsafe fn splat(v: i16) -> Self { unsafe { let x = vdupq_n_s16(v); Neon(x, x) } }
