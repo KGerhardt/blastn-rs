@@ -106,3 +106,107 @@ pub fn derive(sc: &Scoring, q: &Query, avg_subject_len: i64) -> ContextParams {
     }
     ContextParams { valid, x_dropoff, cutoff }
 }
+
+/// Traceback's per-context statistics (step B of traceback): the gapped
+/// Karlin block, length adjustment and effective search space.
+pub struct TracebackParams {
+    pub karlin: Vec<Option<crate::traceback::Karlin>>,
+    pub length_adjustment: Vec<i32>,
+    pub eff_searchsp: Vec<i64>,
+}
+
+/// As RMBlast sets them (`Blast_ScoreBlkKbpGappedCalc`,
+/// `BLAST_CalcEffLengths`, both -RMH- patched):
+/// - invalid contexts: no Karlin block, search space 0;
+/// - Mode 1, RMBlast's table has the matrix at exactly these gap costs:
+///   (lambda, K, log K, H) from the table; alpha = lambda / H, beta = 0;
+///   length adjustment by `BLAST_ComputeLengthAdjustment` over the whole
+///   database; search space (db length - seqs x adjustment, at least 1)
+///   x (context length - adjustment);
+/// - Mode 3 (no table entry; RepeatMasker passes no -matrix_lambda etc.):
+///   all four values -1, adjustment and search space 0.
+pub fn derive_traceback(sc: &Scoring, q: &Query, valid: &[bool], db_length: i64, db_num_seqs: i32) -> TracebackParams {
+    use crate::traceback::Karlin;
+    let ka = table_ka(sc.matrix_name, sc.gap_open, sc.gap_extend);
+    let (mut karlin, mut length_adjustment, mut eff_searchsp) = (Vec::new(), Vec::new(), Vec::new());
+    for (c, &ok) in q.contexts.iter().zip(valid) {
+        if !ok {
+            karlin.push(None);
+            length_adjustment.push(0);
+            eff_searchsp.push(0);
+            continue;
+        }
+        let kb = match ka {
+            Some((lambda, k, h)) => Karlin { lambda, k, log_k: k.ln(), h },
+            None => Karlin { lambda: -1.0, k: -1.0, log_k: -1.0, h: -1.0 },
+        };
+        karlin.push(Some(kb));
+        let qlen = c.len as i32;
+        if kb.lambda <= 0.0 || qlen <= 0 {
+            length_adjustment.push(0);
+            eff_searchsp.push(0);
+            continue;
+        }
+        let (alpha, beta) = if kb.h > 0.0 && kb.lambda > 0.0 { (kb.lambda / kb.h, 0.0) } else { (0.0, 0.0) };
+        let adj = length_adjustment_for(kb.k, kb.log_k, alpha / kb.lambda, beta, qlen, db_length, db_num_seqs);
+        let mut eff_db = db_length - db_num_seqs as i64 * adj as i64;
+        if eff_db <= 0 {
+            eff_db = 1;
+        }
+        length_adjustment.push(adj);
+        eff_searchsp.push(eff_db * (qlen - adj) as i64);
+    }
+    TracebackParams { karlin, length_adjustment, eff_searchsp }
+}
+
+/// `BLAST_ComputeLengthAdjustment`: the integer part of the fixed point of
+/// l = alpha/lambda (log K + log((m - l)(n - N l))) + beta, by at most 20
+/// bounded iterations, as in BLAST (same operations and order).
+pub fn length_adjustment_for(k: f64, log_k: f64, alpha_d_lambda: f64, beta: f64, query_length: i32, db_length: i64,
+                             db_num_seqs: i32) -> i32 {
+    let (m, n, nn) = (query_length as f64, db_length as f64, db_num_seqs as f64);
+    let (a, mb, c) = (nn, m * nn + n, n * m - m.max(n) / k);
+    if c < 0.0 {
+        return 0;
+    }
+    let mut ell_max = 2.0 * c / (mb + (mb * mb - 4.0 * a * c).sqrt());
+    let (mut ell_min, mut ell_next) = (0.0f64, 0.0f64);
+    let mut converged = false;
+    for i in 1..=20 {
+        let ell = ell_next;
+        let ss = (m - ell) * (n - nn * ell);
+        let ell_bar = alpha_d_lambda * (log_k + ss.ln()) + beta;
+        if ell_bar >= ell {
+            ell_min = ell;
+            if ell_bar - ell_min <= 1.0 {
+                converged = true;
+                break;
+            }
+            if ell_min == ell_max {
+                break;
+            }
+        } else {
+            ell_max = ell;
+        }
+        ell_next = if ell_min <= ell_bar && ell_bar <= ell_max {
+            ell_bar
+        } else if i == 1 {
+            ell_max
+        } else {
+            (ell_min + ell_max) / 2.0
+        };
+    }
+    if converged {
+        let mut adj = ell_min as i32;
+        let ell = ell_min.ceil();
+        if ell <= ell_max {
+            let ss = (m - ell) * (n - nn * ell);
+            if alpha_d_lambda * (log_k + ss.ln()) + beta >= ell {
+                adj = ell as i32;
+            }
+        }
+        adj
+    } else {
+        ell_min as i32
+    }
+}

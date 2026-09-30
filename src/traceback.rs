@@ -1,6 +1,7 @@
 //! Exact-mode traceback: the gapped alignment with traceback that
 //! rmblastn runs on each surviving HSP (`BLAST_GappedAlignmentWithTraceback`
-//! with RMBlast's `ALIGN_EX`, blast_gapalign.c), its start-point search
+//! with `ALIGN_EX`, NCBI's traceback aligner, unmodified by RMBlast;
+//! blast_gapalign.c), its start-point search
 //! (`BlastGetStartForGappedAlignmentNucl`) and subject trimming
 //! (`AdjustSubjectRange`), and RMBlast's complexity-adjusted scoring
 //! (blast_traceback.c, blast_stat.c).
@@ -381,6 +382,46 @@ pub fn start_for_gapped(q: impl Fn(i32) -> u8, s: impl Fn(i32) -> u8, q_off: i32
         max_offset = index - score / 2;
     }
     if max_score > 0 { (max_offset, max_offset + s0 - q0) } else { (q_gs, s_gs) }
+}
+
+/// window of `offsets_for_gapped` (HSP_MAX_WINDOW)
+const HSP_MAX_WINDOW: i32 = 11;
+
+/// `BlastGetOffsetsForGappedAlignment` (not position-based), for HSPs whose
+/// gapped start is (0, 0): the middle of a short HSP; else the end of the
+/// best-scoring 11-letter window along its start diagonal (first best
+/// wins), if positive; else near the HSP's end, if the window ending there
+/// scores positive; else None (BLAST deletes the HSP).
+///
+/// Not seen in any captured call (a (0, 0) start needs a seed at the start
+/// of both the query strand and the subject whose ungapped extension is
+/// under 8 bases, which cannot reach the ungapped cutoff), so this port is
+/// checked against the C source only, not against BLAST's output.
+pub fn offsets_for_gapped(m: &[[i32; 16]; 16], q: impl Fn(i32) -> u8, s: impl Fn(i32) -> u8, h: &TbHsp)
+                          -> Option<(i32, i32)> {
+    let (q_len, s_len) = (h.q_end - h.q_off, h.s_end - h.s_off);
+    let (q0, s0) = (h.q_off, h.s_off);
+    if q_len <= HSP_MAX_WINDOW {
+        return Some((q0 + q_len / 2, s0 + q_len / 2));
+    }
+    let sc = |k: i32| m[q(q0 + k) as usize][s(s0 + k) as usize];
+    let mut score: i32 = (0..HSP_MAX_WINDOW).map(sc).sum();
+    let (mut max_score, mut max_offset) = (score, q0 + HSP_MAX_WINDOW - 1);
+    for k in HSP_MAX_WINDOW..q_len.min(s_len) {
+        score -= sc(k - HSP_MAX_WINDOW);
+        score += sc(k);
+        if score > max_score {
+            max_score = score;
+            max_offset = q0 + k;
+        }
+    }
+    if max_score > 0 {
+        return Some((max_offset, max_offset - q0 + s0));
+    }
+    let tail: i32 = (0..HSP_MAX_WINDOW)
+        .map(|k| m[q(q0 + q_len - HSP_MAX_WINDOW + k) as usize][s(s0 + s_len - HSP_MAX_WINDOW + k) as usize])
+        .sum();
+    (tail > 0).then_some((h.q_end - HSP_MAX_WINDOW / 2, h.s_end - HSP_MAX_WINDOW / 2))
 }
 
 const MAX_SUBJECT_OFFSET: i32 = 90000;
@@ -838,8 +879,14 @@ pub fn traceback_list(p: &TbParams, q: &Query, sb: &[u8], list: &[Hsp]) -> (Vec<
             tries.push(TbTry { index: index as i32, done: None });
             continue;
         }
-        assert!(!(h.q_gs == 0 && h.s_gs == 0), "BlastGetOffsetsForGappedAlignment path not ported");
-        (h.q_gs, h.s_gs) = start_for_gapped(&qc, &sub, h.q_off, h.q_end, h.s_off, h.s_end, h.q_gs, h.s_gs);
+        if h.q_gs == 0 && h.s_gs == 0 {
+            // no start from the preliminary stage: BLAST's generic ungapped
+            // start finder; an HSP it finds none for is dropped (no attempt)
+            let Some(st) = offsets_for_gapped(&p.m, &qc, &sub, &h) else { continue };
+            (h.q_gs, h.s_gs) = st;
+        } else {
+            (h.q_gs, h.s_gs) = start_for_gapped(&qc, &sub, h.q_off, h.q_end, h.s_off, h.s_end, h.q_gs, h.s_gs);
+        }
         let q_start = h.q_gs;
         let (s_start, s_len_adj, shift) = adjust_subject_range(h.s_gs, s_len, q_start, clen);
         h.s_gs = s_start;

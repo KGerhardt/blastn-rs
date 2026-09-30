@@ -231,6 +231,32 @@ fn main() {
             let ectx: Vec<&digest::TbContext> = dg.tb_contexts.iter().filter(|e| e.batch == b).collect();
             let theirs_t: BTreeMap<(u32, u32), &digest::Traced> =
                 dg.traced.iter().filter(|t| t.batch == b).map(|t| ((t.oid, t.query_index), t)).collect();
+            // step B: traceback statistics derived from the call, checked
+            // against the E lines, then used
+            let derived_tb = derived.as_ref().map(|(name, nm, go, ge, xu, mrg)| {
+                let sc = Scoring { matrix_name: name, matrix: nm, gap_open: *go, gap_extend: *ge, xdrop_ungap: *xu,
+                                   min_raw_gapped_score: *mrg };
+                let valid = params::derive(&sc, &q, avg_len).valid;
+                params::derive_traceback(&sc, &q, &valid, db_len as i64, db.num_seqs() as i32)
+            });
+            if let Some(d) = &derived_tb {
+                if ectx.len() == q.contexts.len() {
+                    for (c, e) in ectx.iter().enumerate() {
+                        let kb = d.karlin[c].map(|k| (k.lambda.to_bits(), k.k.to_bits(), k.log_k.to_bits(), k.h.to_bits()))
+                            .unwrap_or((0f64.to_bits(), 0f64.to_bits(), 0f64.to_bits(), 0f64.to_bits()));
+                        let theirs = (e.lambda.to_bits(), e.k.to_bits(), e.log_k.to_bits(), e.h.to_bits());
+                        if (kb, d.eff_searchsp[c], d.length_adjustment[c], d.karlin[c].is_some())
+                            != (theirs, e.eff_searchsp, e.length_adjustment, e.valid) {
+                            param_diffs += 1;
+                            if param_diffs <= 5 {
+                                println!("batch {b} context {c}: derived traceback stats {:?} searchsp {} adj {}, BLAST {:?} {} {}",
+                                         d.karlin[c], d.eff_searchsp[c], d.length_adjustment[c],
+                                         (e.lambda, e.k, e.log_k, e.h), e.eff_searchsp, e.length_adjustment);
+                            }
+                        }
+                    }
+                }
+            }
             let tbp = match (ep, &derived) {
                 (Some(ep), Some((_, nm, ..))) if ectx.len() == q.contexts.len() => Some(traceback::TbParams {
                     m: up.matrix,
@@ -242,8 +268,8 @@ fn main() {
                     complexity: ep.complexity.then(|| (traceback::complexity_lambda(&nm.m, &nm.freqs), nm.freqs)),
                     reward: 0,
                     expect: ep.expect,
-                    karlin: ectx.iter().map(|e| Some(traceback::Karlin { lambda: e.lambda, k: e.k, log_k: e.log_k, h: e.h })).collect(),
-                    eff_searchsp: ectx.iter().map(|e| e.eff_searchsp).collect(),
+                    karlin: derived_tb.as_ref().unwrap().karlin.clone(),
+                    eff_searchsp: derived_tb.as_ref().unwrap().eff_searchsp.clone(),
                 }),
                 _ => None,
             };

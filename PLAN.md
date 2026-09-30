@@ -85,13 +85,21 @@ seeding (all three lookup tables), the ungapped stage and its parameters,
 and the preliminary gapped stage (sort, interval tree, DP scores). Our
 checks currently end at the per-subject gapped HSP list.
 
-- [ ] **HSP list processing after the gapped stage:** purge HSPs with
+- [x] **HSP list processing after the gapped stage:** purge HSPs with
   common endpoints (`Blast_HSPListPurgeHSPsWithCommonEndpoints`) and sort
   by score; how lists enter the HSP stream (limits, per-query saving).
-- [ ] **Traceback** (`BLAST_ComputeTraceback`, `ALIGN_EX` with
+  Done 2026-09-30 (`gapped::finish_prelim`; exact on all 670 calls).
+- [x] **Traceback** (`BLAST_ComputeTraceback`, `ALIGN_EX` with
   `-xdrop_gap_final`): full alignments and final scores and endpoints for
-  the surviving HSPs. Needs a new digest (final HSPs after traceback) in
-  the instrumented rmblastn.
+  the surviving HSPs. Done 2026-09-30 (`traceback.rs`, literal scalar
+  port; U/EP/E/T digests; exact on all 670 calls, including real
+  Karlin-Altschul contexts and libraries with ambiguity codes). Its
+  statistics (Karlin blocks by RMBlast's modes, length adjustment,
+  effective search space) are derived from the call
+  (`params::derive_traceback`). `ALIGN_EX` is NCBI's own, unmodified; the
+  RMBlast parts are the complexity adjustment and the statistics
+  handling. The (0, 0)-start fallback (`offsets_for_gapped`) is ported but
+  never reached by real calls.
 - [ ] **RMBlast post-processing:** `-complexity_adjust` score
   adjustment, the final score cutoff, `mask_level` culling, redundancy
   removal, final ordering.
