@@ -1,8 +1,9 @@
-//! The AVX2 X-drop kernel against the reference `extend_exact` on random
+//! The SIMD X-drop kernel, every backend this CPU runs, against the
+//! reference `extend_exact` on random
 //! matrices (with walls), sequences (with ambiguity codes and several
 //! contexts), X-drops and seed positions.
 
-use blast_rs::{query::Query, ungapped, xdrop_simd::SimdQuery};
+use blast_rs::{query::Query, ungapped, xdrop_simd::{Kernel, SimdQuery}};
 
 struct Rng(u64);
 impl Rng {
@@ -35,8 +36,9 @@ fn subject(rng: &mut Rng, len: usize) -> (Vec<u8>, usize, Vec<u8>) {
 
 #[test]
 fn simd_matches_reference_on_random_inputs() {
-    if !is_x86_feature_detected!("avx2") {
-        eprintln!("no AVX2; skipping");
+    let kernels = Kernel::available();
+    if kernels.is_empty() {
+        eprintln!("no SIMD kernel here; skipping");
         return;
     }
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
@@ -89,18 +91,20 @@ fn simd_matches_reference_on_random_inputs() {
             }
         }
         let xs: Vec<i32> = vec![max_x; q.contexts.len()];
-        let Some(simd) = SimdQuery::new(&q.buf, q.blast_len(), &m, &xs) else {
-            panic!("round {round}: matrix should qualify");
-        };
+        let simds: Vec<SimdQuery> = kernels.iter().map(|&k| {
+            SimdQuery::new_with(k, &q.buf, q.blast_len(), &m, &xs).unwrap_or_else(|| panic!("round {round}: matrix should qualify"))
+        }).collect();
         for _ in 0..200 {
             let q_off = rng.below(q.blast_len() as u64) as usize;
             let s_off = rng.below(s_len as u64) as usize;
             let x = rng.range(0, max_x as i64) as i32;
             let a = ungapped::extend_exact(&q, &packed, s_len, &m, q_off, s_off, x);
-            let b = simd.extend(&padded, s0, s_len, q_off, s_off, x);
-            assert_eq!(a, b, "round {round}: q_off {q_off} s_off {s_off} x {x} max_x {max_x}");
-            checked += 1;
+            for simd in &simds {
+                let b = simd.extend(&padded, s0, s_len, q_off, s_off, x);
+                assert_eq!(a, b, "{:?}: round {round}: q_off {q_off} s_off {s_off} x {x} max_x {max_x}", simd.kernel());
+                checked += 1;
+            }
         }
     }
-    eprintln!("{checked} random extensions identical");
+    eprintln!("{checked} random extensions identical ({kernels:?})");
 }

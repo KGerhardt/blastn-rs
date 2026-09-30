@@ -12,6 +12,4 @@ pub mod query;
 pub mod rmblast_ka;
 pub mod seed;
 pub mod ungapped;
-// AVX2 only so far (a portable rewrite is pending); elsewhere unused
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub mod xdrop_simd;

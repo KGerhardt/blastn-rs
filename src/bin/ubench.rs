@@ -106,7 +106,17 @@ fn main() {
         mismatches += (a != b) as usize;
     }
     println!("check\tprofile vs reference kernel on every seed: {mismatches} mismatches");
-    let simd = blast_rs::xdrop_simd::SimdQuery::new(&q.buf, q.blast_len(), &up.matrix, &up.x_dropoff);
+    // UBENCH_KERNEL=avx2|sse41|neon picks a backend (default: the best here)
+    use blast_rs::xdrop_simd::{Kernel, SimdQuery};
+    let simd = match std::env::var("UBENCH_KERNEL").as_deref() {
+        Ok("avx2") => SimdQuery::new_with(Kernel::Avx2, &q.buf, q.blast_len(), &up.matrix, &up.x_dropoff),
+        Ok("sse41") => SimdQuery::new_with(Kernel::Sse41, &q.buf, q.blast_len(), &up.matrix, &up.x_dropoff),
+        Ok("neon") => SimdQuery::new_with(Kernel::Neon, &q.buf, q.blast_len(), &up.matrix, &up.x_dropoff),
+        _ => SimdQuery::new(&q.buf, q.blast_len(), &up.matrix, &up.x_dropoff),
+    };
+    if let Some(v) = &simd {
+        println!("kernel	{:?}", v.kernel());
+    }
     match &simd {
         None => println!("simd\tnot eligible for this batch"),
         Some(v) => {
