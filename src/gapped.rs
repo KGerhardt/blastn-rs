@@ -529,6 +529,64 @@ pub fn dyn_prog<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, q: &Qu
     }
 }
 
+// ---- after the gapped stage (blast_engine.c, blast_hits.c) ----
+
+/// `s_QueryOffsetCompareHSPs`: context, query start, subject start, then
+/// score descending, query end descending, subject end descending.
+fn cmp_start(a: &Hsp, b: &Hsp) -> Ordering {
+    a.context.cmp(&b.context)
+        .then(a.q_off.cmp(&b.q_off))
+        .then(a.s_off.cmp(&b.s_off))
+        .then(b.score.cmp(&a.score))
+        .then(b.q_end.cmp(&a.q_end))
+        .then(b.s_end.cmp(&a.s_end))
+}
+
+/// `s_QueryEndCompareHSPs`: context, query end, subject end, then score
+/// descending, query start descending, subject start descending.
+fn cmp_end(a: &Hsp, b: &Hsp) -> Ordering {
+    a.context.cmp(&b.context)
+        .then(a.q_end.cmp(&b.q_end))
+        .then(a.s_end.cmp(&b.s_end))
+        .then(b.score.cmp(&a.score))
+        .then(b.q_off.cmp(&a.q_off))
+        .then(b.s_off.cmp(&a.s_off))
+}
+
+/// `ScoreCompareHSPs`: score descending, subject start, subject end
+/// descending, query start, query end descending.
+pub fn cmp_score(a: &Hsp, b: &Hsp) -> Ordering {
+    b.score.cmp(&a.score)
+        .then(a.s_off.cmp(&b.s_off))
+        .then(b.s_end.cmp(&a.s_end))
+        .then(a.q_off.cmp(&b.q_off))
+        .then(b.q_end.cmp(&a.q_end))
+}
+
+/// `Blast_HSPListPurgeHSPsWithCommonEndpoints` with `purge` set (as the
+/// preliminary stage calls it for blastn): of HSPs sharing a start
+/// (context, query and subject offsets), keep the first in `cmp_start`
+/// order; then likewise for ends. BLAST sorts with glibc's `qsort`, a
+/// stable merge sort (glibc 2.35), so ties keep list order; `sort_by` is
+/// stable too.
+pub fn purge_common_endpoints(hsps: &mut Vec<Hsp>) {
+    hsps.sort_by(cmp_start);
+    hsps.dedup_by(|b, a| a.context == b.context && a.q_off == b.q_off && a.s_off == b.s_off);
+    hsps.sort_by(cmp_end);
+    hsps.dedup_by(|b, a| a.context == b.context && a.q_end == b.q_end && a.s_end == b.s_end);
+}
+
+/// What a subject's gapped HSP list goes through before the HSP stream
+/// (`s_BlastSearchEngineOneContext`, `s_BlastSearchEngineCore`): the
+/// common-endpoint purge, the score sort, and (rmblastn's
+/// `matrix_only_scoring`) `Blast_HSPListReapByRawScore` at the hit-saving
+/// cutoff, `min_raw_gapped_score`.
+pub fn finish_prelim(hsps: &mut Vec<Hsp>, cutoff: i32) {
+    purge_common_endpoints(hsps);
+    hsps.sort_by(cmp_score);
+    hsps.retain(|h| h.score >= cutoff);
+}
+
 // ---- the interval tree (blast_itree.c), node for node ----
 
 #[derive(Clone, Copy)]
@@ -543,7 +601,7 @@ struct Node {
     hsp: Option<u32>,
 }
 
-struct Tree {
+pub(crate) struct Tree {
     nodes: Vec<Node>,
     s_min: i32,
     s_max: i32,
@@ -628,7 +686,7 @@ fn common_endpoint(inh: &Hsp, in_q: i32, t: &Hsp, t_q: i32, which: Dir) -> Keep 
 }
 
 impl Tree {
-    fn new(q_end: i32, s_end: i32) -> Self {
+    pub(crate) fn new(q_end: i32, s_end: i32) -> Self {
         Tree { nodes: vec![Node { leftend: 0, rightend: q_end, ..EMPTY }], s_min: 0, s_max: s_end }
     }
 
@@ -650,7 +708,7 @@ impl Tree {
     }
 
     /// `BlastIntervalTreeContainsHSP`
-    fn contains(&self, hsps: &[Hsp], h: &Hsp, q_start: i32, sep: i32) -> bool {
+    pub(crate) fn contains(&self, hsps: &[Hsp], h: &Hsp, q_start: i32, sep: i32) -> bool {
         let (rs, re) = (q_start + h.q_off, q_start + h.q_end);
         let mut node = 0usize;
         while self.nodes[node].hsp.is_none() {
@@ -776,7 +834,7 @@ impl Tree {
     }
 
     /// `BlastIntervalTreeAddHSP` with `eQueryAndSubject`; `hi` indexes `hsps`.
-    fn add(&mut self, hsps: &[Hsp], hi: usize, q_start: i32) {
+    pub(crate) fn add(&mut self, hsps: &[Hsp], hi: usize, q_start: i32) {
         let h = &hsps[hi];
         if self.has_endpoint(hsps, h, q_start, Dir::Left) || self.has_endpoint(hsps, h, q_start, Dir::Right) {
             return;

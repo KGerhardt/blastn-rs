@@ -11,5 +11,6 @@ pub mod params;
 pub mod query;
 pub mod rmblast_ka;
 pub mod seed;
+pub mod traceback;
 pub mod ungapped;
 pub mod xdrop_simd;

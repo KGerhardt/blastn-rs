@@ -21,6 +21,7 @@ use blast_rs::{
     blastdb::NuclDb,
     digest::{self, Line, mix},
     gapped::{self, GappedParams, InitHsp},
+    traceback,
     query::{Query, read_fasta},
     matrix::NuclMatrix,
     params::{self, Scoring},
@@ -70,6 +71,8 @@ fn main() {
     let (mut next, mut b, mut ok) = (0, 0u32, true);
     let (mut t_seed, mut t_ext, mut n_hits, mut n_ext, mut n_saved) = (Duration::ZERO, Duration::ZERO, 0, 0, 0);
     let (mut t_gap, mut n_tries, mut n_hsps, mut gapped_subjects) = (Duration::ZERO, 0usize, 0usize, 0usize);
+    let mut n_stream = 0usize;
+    let (mut n_tb_lists, mut n_tb_hsps, mut t_tb) = (0usize, 0usize, Duration::ZERO);
     let mut ws = gapped::Workspace::default();
     let mut eng = blast_rs::gapped_simd::Engine::default();
     // BLAST_RS_GAPPED=scalar: the one-at-a-time DP instead of SIMD lanes
@@ -220,6 +223,113 @@ fn main() {
                 gapped::run_subjects_simd(&mut eng, &mut ws, &gp, &q, &mut subjects)
             };
             t_gap += t.elapsed();
+            // the lists as written to the HSP stream (U lines)
+            let theirs_u: BTreeMap<u32, &digest::Prelim> = dg.prelim.iter().filter(|u| u.batch == b).map(|u| (u.oid, u)).collect();
+            let mut n_u = 0usize;
+            // traceback parameters from the batch's EP / E lines
+            let ep = dg.tb_params.iter().find(|e| e.batch == b);
+            let ectx: Vec<&digest::TbContext> = dg.tb_contexts.iter().filter(|e| e.batch == b).collect();
+            let theirs_t: BTreeMap<(u32, u32), &digest::Traced> =
+                dg.traced.iter().filter(|t| t.batch == b).map(|t| ((t.oid, t.query_index), t)).collect();
+            let tbp = match (ep, &derived) {
+                (Some(ep), Some((_, nm, ..))) if ectx.len() == q.contexts.len() => Some(traceback::TbParams {
+                    m: up.matrix,
+                    gap_open: gp.gap_open,
+                    gap_extend: gp.gap_extend,
+                    x_dropoff: ep.x_dropoff_final,
+                    cutoff: ectx.iter().map(|e| e.cutoff).collect(),
+                    min_diag_separation: gp.min_diag_separation,
+                    complexity: ep.complexity.then(|| (traceback::complexity_lambda(&nm.m, &nm.freqs), nm.freqs)),
+                    reward: 0,
+                    expect: ep.expect,
+                    karlin: ectx.iter().map(|e| Some(traceback::Karlin { lambda: e.lambda, k: e.k, log_k: e.log_k, h: e.h })).collect(),
+                    eff_searchsp: ectx.iter().map(|e| e.eff_searchsp).collect(),
+                }),
+                _ => None,
+            };
+            if let (Some(ep), Some(t)) = (ep, &tbp) {
+                if let Some((lambda, _)) = t.complexity {
+                    if lambda.to_bits() != ep.matrix_lambda.to_bits() {
+                        bad.push(format!("complexity lambda {lambda} vs BLAST {}", ep.matrix_lambda));
+                    }
+                }
+            }
+            let mut tb_seen = 0usize;
+            for (oid, (_, hsps)) in both.iter().zip(&results) {
+                let mut list = hsps.clone();
+                gapped::finish_prelim(&mut list, gp.cutoff[0]);
+                if let Some(tp) = &tbp {
+                    if !list.is_empty() {
+                        let sb = db.blastna(*oid as usize);
+                        let mut queries: BTreeMap<u32, Vec<gapped::Hsp>> = BTreeMap::new();
+                        for h in &list {
+                            queries.entry(h.context as u32 / 2).or_default().push(*h);
+                        }
+                        for (qi, ql) in &queries {
+                            let t = Instant::now();
+                            let (fin, tries) = traceback::traceback_list(tp, &q, &sb, ql);
+                            t_tb += t.elapsed();
+                            n_tb_hsps += fin.len();
+                            tb_seen += 1;
+                            let mut th = 0u64;
+                            for x in &tries {
+                                th = mix(th, x.index as u32);
+                                match &x.done {
+                                    None => th = mix(th, -1i32 as u32),
+                                    Some(d) => {
+                                        for v in [d.kept as i32, d.q_start, d.s_start, d.shift, d.raw, d.score, d.a.q_start,
+                                                  d.a.q_stop, d.a.s_start, d.a.s_stop] {
+                                            th = mix(th, v as u32);
+                                        }
+                                        th = mix_esp(th, if d.kept { Some(&d.a.edit) } else { None });
+                                    }
+                                }
+                            }
+                            let mut fh = 0u64;
+                            for x in &fin {
+                                for v in [x.context, x.score, x.q_off, x.q_end, x.s_off, x.s_end, x.q_gs, x.s_gs, x.num_ident] {
+                                    fh = mix(fh, v as u32);
+                                }
+                                fh = mix_esp(fh, x.edit.as_ref());
+                                for d in [x.evalue, x.bit_score] {
+                                    let bits = d.to_bits();
+                                    fh = mix(mix(fh, bits as u32), (bits >> 32) as u32);
+                                }
+                            }
+                            match theirs_t.get(&(*oid, *qi)) {
+                                None => bad.push(format!("oid {oid} query {qi}: no T line")),
+                                Some(tt) => {
+                                    if (tries.len() as u64, th) != (tt.tries, tt.try_hash) {
+                                        bad.push(format!("oid {oid} query {qi}: traceback attempts differ ({} vs BLAST {})",
+                                                         tries.len(), tt.tries));
+                                    } else if (fin.len() as u64, fh) != (tt.hsps, tt.hash) {
+                                        bad.push(format!("oid {oid} query {qi}: traced list differs ({} vs BLAST {})",
+                                                         fin.len(), tt.hsps));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !dg.prelim.is_empty() {
+                    let hash = list.iter().fold(0, |h, x| [x.context, x.score, x.q_off, x.q_end, x.s_off, x.s_end,
+                        x.q_gapped_start, x.s_gapped_start].iter().fold(h, |h, &v| mix(h, v as u32)));
+                    let ours = (!list.is_empty()).then_some((list.len() as u64, hash));
+                    if ours != theirs_u.get(oid).map(|u| (u.hsps, u.hash)) {
+                        bad.push(format!("oid {oid}: stream list differs ({:?} vs BLAST {:?})", ours.map(|o| o.0),
+                                         theirs_u.get(oid).map(|u| u.hsps)));
+                    }
+                }
+                n_u += !list.is_empty() as usize;
+            }
+            if !dg.prelim.is_empty() && n_u != theirs_u.len() {
+                bad.push(format!("{} subjects with stream lists vs BLAST {}", n_u, theirs_u.len()));
+            }
+            n_stream += n_u;
+            if tbp.is_some() && tb_seen != theirs_t.len() {
+                bad.push(format!("{tb_seen} traced lists vs BLAST {}", theirs_t.len()));
+            }
+            n_tb_lists += tb_seen;
             for ((oid, (_, inits)), (tries, hsps)) in both.iter().zip(&subjects).zip(&results) {
                 let g = theirs_g[oid];
                 (n_tries, n_hsps, gapped_subjects) = (n_tries + tries.len(), n_hsps + hsps.len(), gapped_subjects + 1);
@@ -254,6 +364,10 @@ fn main() {
         ok = false;
     }
     println!("totals\t{n_hits} hits, {n_ext} extensions, {n_saved} saved; seeding {t_seed:.1?}, ungapped {t_ext:.1?}");
+    println!("stream\t{n_stream} subjects with HSP lists after the purge, sort and reap{}",
+             if dg.prelim.is_empty() { " (no U lines in this digest: not checked)" } else { "" });
+    println!("traceback\t{n_tb_lists} lists, {n_tb_hsps} final HSPs; {t_tb:.1?}{}",
+             if dg.traced.is_empty() || derived.is_none() { " (needs T lines and --params: not checked)" } else { "" });
     println!("gapped\t{gapped_subjects} subjects, {n_tries} gapped extensions, {n_hsps} HSPs; {t_gap:.1?} ({})",
              if scalar_gapped { "scalar" } else { blast_rs::gapped_simd::backend() });
     if !scalar_gapped {
@@ -271,4 +385,13 @@ fn main() {
     }
     println!("RESULT\t{}", if ok { "identical (seeds and extensions, every subject)" } else { "DIFFERENT" });
     exit(if ok { 0 } else { 1 });
+}
+
+/// Fold an edit script as the instrumentation does: -1 when absent, else
+/// its size and (op, num) pairs.
+fn mix_esp(h: u64, e: Option<&traceback::EditScript>) -> u64 {
+    match e {
+        None => mix(h, -1i32 as u32),
+        Some(e) => e.iter().fold(mix(h, e.len() as u32), |h, &(op, n)| mix(mix(h, op as u32), n as u32)),
+    }
 }

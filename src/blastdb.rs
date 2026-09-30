@@ -3,7 +3,8 @@
 //!
 //! Exact mode must seed from the database's 2-bit sequence, not the FASTA:
 //! makeblastdb stores ambiguous bases as substitute bases in `.nsq` (with
-//! the true codes kept separately), and BLAST scans that 2-bit data.
+//! the true codes kept separately), and BLAST scans that 2-bit data. The
+//! traceback stage sees the true codes (`blastna`).
 
 use std::{fs, io, path::Path};
 
@@ -23,7 +24,13 @@ pub struct NuclDb {
     bases: Vec<u8>,
     /// index in `bases` of each sequence's first base
     bases_at: Vec<usize>,
+    /// byte range of each sequence's ambiguity data in `nsq`
+    amb_off: Vec<u32>,
+    amb_end: Vec<u32>,
 }
+
+/// ncbi4na code to blastna (SeqDB_ncbina8_to_blastna8)
+const NCBI4NA_TO_BLASTNA: [u8; 16] = [15, 0, 1, 6, 2, 4, 9, 13, 3, 8, 5, 12, 7, 11, 10, 14];
 
 /// Padding around each unpacked sequence, in bytes.
 pub const PAD: usize = 64;
@@ -111,7 +118,13 @@ impl NuclDb {
             bases.extend((0..len[i] as usize).map(|p| base_at(packed, p)));
         }
         bases.resize(bases.len() + PAD, 0);
-        Ok(NuclDb { nsq, seq_off: seq[..n].to_vec(), seq_end: amb[..n].to_vec(), len, bases, bases_at })
+        for i in 0..n {
+            if amb[i] > seq[i + 1] || seq[i + 1] as usize > nsq.len() {
+                return Err(bad(format!("bad ambiguity offsets for oid {i}")));
+            }
+        }
+        Ok(NuclDb { nsq, seq_off: seq[..n].to_vec(), seq_end: amb[..n].to_vec(), len, bases, bases_at,
+                    amb_off: amb[..n].to_vec(), amb_end: seq[1..=n].to_vec() })
     }
 
     pub fn num_seqs(&self) -> usize {
@@ -138,6 +151,47 @@ impl NuclDb {
     /// `PAD` bytes before and after every sequence are readable.
     pub fn bases_padded(&self, oid: usize) -> (&[u8], usize) {
         (&self.bases, self.bases_at[oid])
+    }
+
+    /// The sequence as BLAST's traceback reads it (`GetAmbigSeq` in
+    /// blastna with sentinels): the 2-bit bases (which are their own blastna
+    /// codes) with the ambiguity runs put back, framed by a sentinel (15) at
+    /// index 0 and index len + 1; base k is at k + 1.
+    pub fn blastna(&self, oid: usize) -> Vec<u8> {
+        let mut v = Vec::with_capacity(self.len(oid) + 2);
+        v.push(15);
+        v.extend_from_slice(self.bases(oid));
+        v.push(15);
+        for (pos, len, code) in self.ambiguities(oid) {
+            let (a, b) = ((pos as usize).min(self.len(oid)), (pos as usize + len as usize).min(self.len(oid)));
+            v[a + 1..b + 1].fill(NCBI4NA_TO_BLASTNA[code as usize]);
+        }
+        v
+    }
+
+    /// The ambiguity runs of a sequence, as (position, length, ncbi4na
+    /// code), decoded as SeqDB does (`s_SeqDBRebuildDNA_NA8`): big-endian
+    /// words, the first a count whose top bit marks the long format (two
+    /// words per run).
+    pub fn ambiguities(&self, oid: usize) -> Vec<(u32, u32, u8)> {
+        let raw = &self.nsq[self.amb_off[oid] as usize..self.amb_end[oid] as usize];
+        let w: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_be_bytes(c.try_into().unwrap())).collect();
+        let mut out = Vec::new();
+        let Some(&first) = w.first() else { return out };
+        let long = first & 0x8000_0000 != 0;
+        let num = (first & 0x7FFF_FFFF) as usize;
+        let mut i = 1;
+        while i < num + 1 && i < w.len() {
+            let code = ((w[i] >> 28) & 0xF) as u8;
+            let (len, pos) = if long {
+                (((w[i] >> 16) & 0xFFF) + 1, *w.get(i + 1).unwrap_or(&0))
+            } else {
+                (((w[i] >> 24) & 0xF) + 1, w[i] & 0xFF_FFFF)
+            };
+            out.push((pos, len, code));
+            i += if long { 2 } else { 1 };
+        }
+        out
     }
 
     /// 2-bit code (A0 C1 G2 T3) of base `pos`.

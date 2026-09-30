@@ -62,6 +62,58 @@ pub struct Gapped {
     pub cutoff_hash: u64,
 }
 
+/// A subject's HSP list as written to the HSP stream (`U` line,
+/// instrument_traceback.py).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Prelim {
+    pub batch: u32,
+    pub oid: u32,
+    pub hsps: u64,
+    pub hash: u64,
+}
+
+/// An HSP list after traceback (`T` line).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Traced {
+    pub batch: u32,
+    pub oid: u32,
+    pub query_index: u32,
+    pub hsps: u64,
+    pub hash: u64,
+    pub tries: u64,
+    pub try_hash: u64,
+}
+
+/// Traceback parameters of a batch (`EP` line) and per context (`E`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TbParams {
+    pub batch: u32,
+    pub x_dropoff_final: i32,
+    pub expect: f64,
+    pub gbp: bool,
+    pub round_down: bool,
+    pub complexity: bool,
+    pub mask_level: i32,
+    pub per_subject_masklevel: bool,
+    pub matrix_lambda: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TbContext {
+    pub batch: u32,
+    pub context: u32,
+    pub q_offset: i32,
+    pub q_length: i32,
+    pub eff_searchsp: i64,
+    pub length_adjustment: i32,
+    pub valid: bool,
+    pub cutoff: i32,
+    pub lambda: f64,
+    pub k: f64,
+    pub log_k: f64,
+    pub h: f64,
+}
+
 /// A digest file: subject lines, the gapped stage's `G` lines, plus the per-batch parameter (`P`) and
 /// matrix (`M`, 16x16 `matrix[q][s]`) lines when the binary writes them.
 #[derive(Default)]
@@ -70,12 +122,17 @@ pub struct Digest {
     pub params: Vec<Param>,
     pub matrices: Vec<(u32, Vec<i32>)>,
     pub gapped: Vec<Gapped>,
+    pub prelim: Vec<Prelim>,
+    pub traced: Vec<Traced>,
+    pub tb_params: Vec<TbParams>,
+    pub tb_contexts: Vec<TbContext>,
 }
 
 pub fn read(path: &str) -> io::Result<Digest> {
     let text = fs::read_to_string(path)?;
     let bad = |l: &str| io::Error::new(io::ErrorKind::InvalidData, format!("bad digest line: {l}"));
     let mut d = Digest::default();
+    let mut tb_batches = 0u32;
     for l in text.lines() {
         let f: Vec<&str> = l.split('\t').collect();
         let int = |i: usize| f.get(i).and_then(|x| x.parse::<i64>().ok()).ok_or_else(|| bad(l));
@@ -109,6 +166,36 @@ pub fn read(path: &str) -> io::Result<Digest> {
                     cutoff_hi: int(14)? as i32,
                     cutoff_hash: x(15)?,
                 });
+            }
+            "U" | "T" | "EP" | "E" => {
+                let x = |i: usize| f.get(i).and_then(|v| u64::from_str_radix(v, 16).ok()).ok_or_else(|| bad(l));
+                let fl = |i: usize| f.get(i).and_then(|v| v.parse::<f64>().ok()).ok_or_else(|| bad(l));
+                // U lines follow their batch's subject lines; traceback
+                // lines (EP, E, T) follow the batch's EP line, one per
+                // batch, written even when the batch had no hits
+                let batch = if f[0] == "U" {
+                    d.lines.last().ok_or_else(|| bad(l))?.batch
+                } else {
+                    if f[0] == "EP" {
+                        tb_batches += 1;
+                    }
+                    tb_batches.checked_sub(1).ok_or_else(|| bad(l))?
+                };
+                match f[0] {
+                    "U" => d.prelim.push(Prelim { batch, oid: int(1)? as u32, hsps: int(2)? as u64, hash: x(3)? }),
+                    "T" => d.traced.push(Traced { batch, oid: int(1)? as u32, query_index: int(2)? as u32,
+                                                  hsps: int(3)? as u64, hash: x(4)?, tries: int(5)? as u64,
+                                                  try_hash: x(6)? }),
+                    "EP" => d.tb_params.push(TbParams { batch, x_dropoff_final: int(1)? as i32, expect: fl(2)?,
+                                                        gbp: int(3)? != 0, round_down: int(4)? != 0,
+                                                        complexity: int(5)? != 0, mask_level: int(6)? as i32,
+                                                        per_subject_masklevel: int(7)? != 0, matrix_lambda: fl(8)? }),
+                    _ => d.tb_contexts.push(TbContext { batch, context: int(1)? as u32, q_offset: int(2)? as i32,
+                                                        q_length: int(3)? as i32, eff_searchsp: int(4)?,
+                                                        length_adjustment: int(5)? as i32, valid: int(6)? != 0,
+                                                        cutoff: int(7)? as i32, lambda: fl(8)?, k: fl(9)?,
+                                                        log_k: fl(10)?, h: fl(11)? }),
+                }
             }
             "M" => {
                 let m = (0..256).map(|k| int(k + 2).map(|v| v as i32)).collect::<Result<Vec<_>, _>>()?;
