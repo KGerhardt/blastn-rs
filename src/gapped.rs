@@ -984,6 +984,79 @@ pub fn run_subject<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, q: 
     })
 }
 
+/// How far (query positions) a gapped extension from a seed on a subject of
+/// `s_len` bases can reach on either side: the subject's length, plus the
+/// most query bases gaps can add, since a cell is only explored while its
+/// score is within the X-drop of the best (each subject base can earn at
+/// most the largest match score; each inserted query base costs at least
+/// gap_extend).
+pub fn reach(gp: &GappedParams, s_len: usize) -> i64 {
+    let maxpos = gp.dp[..4].iter().flat_map(|r| r[..4].iter()).copied().max().unwrap_or(0).max(1) as i64;
+    let ge = gp.gap_extend.max(1) as i64;
+    let s = s_len as i64 + 1;
+    s + (s * maxpos + gp.x_dropoff.max(gp.gap_open + gp.gap_extend) as i64) / ge + 8
+}
+
+/// Experiment counter: groups formed by `run_subject_grouped`.
+pub static GROUPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Initial HSPs (sorted) split into groups whose possible extents don't
+/// overlap on the query; each group's members in sorted order.
+pub fn groups(gp: &GappedParams, s_len: usize, inits: &[InitHsp]) -> Vec<Vec<usize>> {
+    let r = reach(gp, s_len);
+    // components over query intervals (concatenated coordinates)
+    let mut order: Vec<usize> = (0..inits.len()).collect();
+    order.sort_by_key(|&i| inits[i].q_start);
+    let mut group = vec![0usize; inits.len()];
+    let (mut g, mut hi) = (0usize, i64::MIN);
+    for (k, &i) in order.iter().enumerate() {
+        let (lo, top) = (inits[i].q_start as i64 - r, (inits[i].q_start + inits[i].length) as i64 + r);
+        if k > 0 && lo > hi {
+            g += 1;
+        }
+        hi = if k == 0 || lo > hi { top } else { hi.max(top) };
+        group[i] = g;
+    }
+    let mut members: Vec<Vec<usize>> = vec![Vec::new(); if inits.is_empty() { 0 } else { g + 1 }];
+    for i in 0..inits.len() {
+        members[group[i]].push(i); // keeps sorted (BLAST) order within a group
+    }
+    members
+}
+
+/// Experiment: `run_subject` with the initial HSPs split into groups that
+/// can't interact (their possible extents, `reach` around each ungapped
+/// alignment, don't overlap on the query), each group replayed on its own
+/// tree over the whole query range, and the results merged back into
+/// BLAST's order. Should equal `run_subject` exactly.
+pub fn run_subject_grouped(ws: &mut Workspace, gp: &GappedParams, q: &Query, sb: &[u8],
+                           inits: &mut [InitHsp]) -> (Vec<Try>, Vec<Hsp>) {
+    inits.sort_by(compare_init);
+    let members = groups(gp, sb.len(), inits);
+    GROUPS.fetch_add(members.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    // (global init index, try, hsp)
+    let mut tries: Vec<Try> = Vec::new();
+    let mut kept: Vec<(i32, Hsp)> = Vec::new();
+    for m in &members {
+        let sub: Vec<InitHsp> = m.iter().map(|&i| inits[i]).collect();
+        let (t, h) = replay(gp, q, sb.len(), &sub, |_, st| {
+            dyn_prog::<false>(ws, gp, q, st.cs as usize, st.clen, sb, st.q_off, st.s_off, st.tmp.score)
+        });
+        let mut hi = 0;
+        for mut x in t {
+            x.index = m[x.index as usize] as i32;
+            if x.saved {
+                kept.push((x.index, h[hi]));
+                hi += 1;
+            }
+            tries.push(x);
+        }
+    }
+    tries.sort_by_key(|t| t.index);
+    kept.sort_by_key(|k| k.0);
+    (tries, kept.into_iter().map(|k| k.1).collect())
+}
+
 /// The gapped stage for many subjects at once, with every initial HSP's DPs
 /// run up front in SIMD lanes (`gapped_simd`); the tree logic then replays
 /// per subject. About 1% of initial HSPs end up skipped by the tree, so

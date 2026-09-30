@@ -55,10 +55,22 @@ pub fn table_ka(name: &str, gap_open: i32, gap_extend: i32) -> Option<(f64, f64,
 /// Whether BLAST's ungapped Karlin-Altschul calculation succeeds for a
 /// context with these residues (blastna codes).
 pub fn context_valid(m: &NuclMatrix, residues: &[u8]) -> bool {
-    let mut comp = [0f64; 16];
+    context_valid_counts(m, &residue_counts(residues))
+}
+
+/// How many of each blastna code (low four bits) `residues` holds.
+pub fn residue_counts(residues: &[u8]) -> [u64; 16] {
+    let mut n = [0u64; 16];
     for &c in residues {
-        comp[(c & 0x0f) as usize] += 1.0;
+        n[(c & 0x0f) as usize] += 1;
     }
+    n
+}
+
+/// `context_valid` from residue counts.
+pub fn context_valid_counts(m: &NuclMatrix, counts: &[u64; 16]) -> bool {
+    // counts are exact in f64 (as BLAST's repeated += 1.0 is)
+    let mut comp = counts.map(|n| n as f64);
     comp[14] = 0.0; // N and '-' are BLAST's ambiguous residues here
     comp[15] = 0.0;
     let sum: f64 = comp.iter().sum();
@@ -90,21 +102,32 @@ pub fn derive(sc: &Scoring, q: &Query, avg_subject_len: i64) -> ContextParams {
     let cutoff_max = sc.min_raw_gapped_score / 2;
     let (mut valid, mut x_dropoff, mut cutoff) = (Vec::new(), Vec::new(), Vec::new());
     for c in &q.contexts {
-        let ok = context_valid(sc.matrix, &q.buf[c.start + 1..c.start + 1 + c.len]);
+        let counts = residue_counts(&q.buf[c.start + 1..c.start + 1 + c.len]);
+        let (ok, x, cut) = context_params(sc, ka, cutoff_max, &counts, c.len as i64, avg_subject_len);
         valid.push(ok);
-        x_dropoff.push(if ok { sc.xdrop_ungap } else { 0 });
-        cutoff.push(if !ok {
-            i32::MAX
-        } else if let Some((lambda, k, _h)) = ka {
-            let query_len = 2 * c.len as i64; // blastn counts both strands
-            let searchsp = (avg_subject_len.min(query_len) as u64 * avg_subject_len as u64) as f64;
-            let s = (((k * searchsp / 0.05).ln()) / lambda).ceil() as i32;
-            s.max(1).min(cutoff_max)
-        } else {
-            cutoff_max
-        });
+        x_dropoff.push(x);
+        cutoff.push(cut);
     }
     ContextParams { valid, x_dropoff, cutoff }
+}
+
+/// One context's (valid, X-drop, cutoff) from its residue counts and
+/// length; `ka` is `table_ka` for the call and `cutoff_max`
+/// `min_raw_gapped_score / 2`.
+pub fn context_params(sc: &Scoring, ka: Option<(f64, f64, f64)>, cutoff_max: i32, counts: &[u64; 16], len: i64,
+                      avg_subject_len: i64) -> (bool, i32, i32) {
+    let ok = context_valid_counts(sc.matrix, counts);
+    let cutoff = if !ok {
+        i32::MAX
+    } else if let Some((lambda, k, _h)) = ka {
+        let query_len = 2 * len; // blastn counts both strands
+        let searchsp = (avg_subject_len.min(query_len) as u64 * avg_subject_len as u64) as f64;
+        let s = (((k * searchsp / 0.05).ln()) / lambda).ceil() as i32;
+        s.max(1).min(cutoff_max)
+    } else {
+        cutoff_max
+    };
+    (ok, if ok { sc.xdrop_ungap } else { 0 }, cutoff)
 }
 
 /// Traceback's per-context statistics (step B of traceback): the gapped

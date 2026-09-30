@@ -1,0 +1,625 @@
+//! Performance mode (docs/performance_mode.md): BLAST's search with each
+//! whole sequence as the query, instead of RepeatMasker's 60 kb fragments.
+//! Only the feeding changes; the results are BLAST's.
+//!
+//! This part is seeding and the ungapped stage, streamed along the
+//! sequence so memory stays bounded and the work splits into regions.
+//! BLAST's roles are kept: the sequence is the query (its minus strand is
+//! BLAST's second query context, the reverse complement), library
+//! sequences are the subjects, scored `m[query][subject]`.
+//!
+//! - Seeds: the library's plus strand is indexed by `lut`-mer at BLAST's
+//!   subject scan positions (every `W - lut + 1`th); each query strand is
+//!   looked up at every position and each hit extended to a W-long exact
+//!   word as BLAST does (`s_BlastNaExtend`, left first). For whole
+//!   sequences BLAST uses `lut = W` whenever W <= 12, so every exact W-mer
+//!   match is a seed.
+//! - Diagonals: each strand is scanned forward, so every diagonal is
+//!   walked in the order BLAST walks it (query and subject offsets both
+//!   increase along it). The last extension's end is kept per diagonal
+//!   exactly; BLAST's tables alias diagonals or take over cells still live
+//!   for a few positions, which across the 670 captured calls only ever
+//!   added unsaved extensions (0.04%) and never changed a saved one or any
+//!   later result.
+//! - BLAST keys diagonals by subject minus concatenated query offset, so a
+//!   plus- and a minus-strand diagonal share a key when the query is
+//!   shorter than the subject. Scanning strands separately can't reproduce
+//!   that, so sequences no longer than the longest subject + 1 go through
+//!   the compatibility path instead (`needs_whole_call`).
+//! - Regions: a region's scan starts `warm_up` (longest subject + W)
+//!   before it, with an empty diagonal table. All seeds on one diagonal of
+//!   a subject lie within that subject's length, so this rebuilds exactly
+//!   the state a scan from the start would have; results don't depend on
+//!   how the sequence is cut or on the thread count. Only diagonals that
+//!   reach the region are extended in the warm-up (where a diagonal leaves
+//!   its subject is the same for all its seeds), so its cost follows each
+//!   diagonal's own reach, not the longest subject.
+//! - The kernel's query buffer is a cache-sized window of the strand, plus
+//!   the reach on each side (farther than any ungapped extension goes).
+//!   Per-strand validity and cutoffs come from the whole sequence.
+
+use crate::{
+    blastdb::NuclDb,
+    params,
+    query::{BLASTNA_COMPLEMENT, Query},
+    search::{Library, SearchParams},
+    ungapped::{self, Profile},
+    xdrop_simd::SimdQuery,
+};
+
+/// A lookup table of the library's plus-strand `lut`-mers at BLAST's
+/// subject scan positions.
+pub struct WordIndex {
+    lut: usize,
+    /// entries of word w: `entries[offsets[w]..offsets[w + 1]]`
+    offsets: Vec<u32>,
+    /// `start[oid] + position`
+    entries: Vec<u32>,
+    /// first base of each sequence in the concatenated library, plus the
+    /// total
+    starts: Vec<u32>,
+    max_len: usize,
+    /// per 256 positions of the concatenated library, the sequence that
+    /// holds the first of them
+    oid_at: Vec<u32>,
+}
+
+impl WordIndex {
+    /// The table BLAST would use for a whole-sequence query: `lut =
+    /// min(W, 12)`, subject positions every `W - lut + 1`.
+    pub fn for_params(db: &NuclDb, p: &SearchParams) -> Self {
+        let lut = p.word_size.min(12);
+        Self::build(db, lut, p.word_size - lut + 1)
+    }
+
+    /// `lut` at most 13; library positions that are multiples of `step`.
+    pub fn build(db: &NuclDb, lut: usize, step: usize) -> Self {
+        assert!((1..=13).contains(&lut) && step >= 1);
+        let n = db.num_seqs();
+        let mut starts = Vec::with_capacity(n + 1);
+        let mut total = 0u64;
+        for oid in 0..n {
+            starts.push(total as u32);
+            total += db.len(oid) as u64;
+        }
+        assert!(total < 1 << 32, "library over 4 Gbp");
+        starts.push(total as u32);
+        let max_len = (0..n).map(|o| db.len(o)).max().unwrap_or(0);
+        let mask = (1u64 << (2 * lut)) - 1;
+        let words = |f: &mut dyn FnMut(usize, u32)| {
+            for oid in 0..n {
+                let mut code = 0u64;
+                for (p, &b) in db.bases(oid).iter().enumerate() {
+                    code = ((code << 2) | b as u64) & mask;
+                    if p + 1 >= lut && (p + 1 - lut) % step == 0 {
+                        f(code as usize, starts[oid] + (p + 1 - lut) as u32);
+                    }
+                }
+            }
+        };
+        let mut offsets = vec![0u32; (1usize << (2 * lut)) + 1];
+        words(&mut |w, _| offsets[w + 1] += 1);
+        for i in 1..offsets.len() {
+            offsets[i] += offsets[i - 1];
+        }
+        let mut fill = offsets.clone();
+        let mut entries = vec![0u32; *offsets.last().unwrap() as usize];
+        words(&mut |w, at| {
+            entries[fill[w] as usize] = at;
+            fill[w] += 1;
+        });
+        let oid_at = (0..total.div_ceil(256)).map(|b| (starts.partition_point(|&s| s as u64 <= b * 256) - 1) as u32).collect();
+        WordIndex { lut, offsets, entries, starts, max_len, oid_at }
+    }
+
+    /// (oid, position) of an entry.
+    #[inline]
+    fn locate(&self, e: u32) -> (usize, usize) {
+        let mut oid = self.oid_at[(e >> 8) as usize] as usize;
+        while self.starts[oid + 1] <= e {
+            oid += 1;
+        }
+        (oid, (e - self.starts[oid]) as usize)
+    }
+
+    pub fn max_len(&self) -> usize {
+        self.max_len
+    }
+}
+
+/// Whether a sequence must be searched as one whole compatibility-mode
+/// call rather than streamed: when it is not longer than the longest
+/// subject + 1, BLAST's diagonal keys can join its two strands.
+pub fn needs_whole_call(idx: &WordIndex, seq_len: usize) -> bool {
+    seq_len <= idx.max_len + 1
+}
+
+/// A saved ungapped extension, in the coordinates BLAST would report for
+/// a query that is this whole sequence: `minus` extensions are on the
+/// sequence's reverse complement (query) against the subject's plus
+/// strand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Saved {
+    pub oid: u32,
+    pub minus: bool,
+    /// the seed (word start) the extension ran from, on the query strand
+    /// and the subject
+    pub seed_q: usize,
+    pub seed_s: usize,
+    /// start on the query strand (the sequence, or its reverse complement)
+    pub q_start: usize,
+    pub s_start: usize,
+    pub length: usize,
+    pub score: i32,
+}
+
+/// Counts from one sequence's scan.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScanStats {
+    /// W-long seeds found
+    pub seeds: u64,
+    /// ungapped extensions run (seeds not skipped by their diagonal)
+    pub extensions: u64,
+    /// extensions run in the warm-up before the region
+    pub warm_up_extensions: u64,
+    pub saved: u64,
+    /// the most live diagonals at a window's end
+    pub max_diagonals: usize,
+    /// cells in the diagonal table at the end
+    pub table_slots: usize,
+}
+
+/// Diagonals: key -> genome end of the last extension on it. Chained
+/// buckets, as BLAST's diagonal hash: an insert updates the key's cell or
+/// takes over the first dead cell on its chain (one whose end the scan has
+/// passed: exact, where BLAST's staleness is a window), so chains stay as
+/// short as the live set allows.
+struct DiagTable {
+    /// first cell of each bucket's chain, + 1 (0 = empty)
+    heads: Vec<u32>,
+    cells: Vec<DiagCell>,
+    mask: u64,
+}
+
+#[derive(Clone, Copy)]
+struct DiagCell {
+    key: u64,
+    end: usize,
+    /// next cell + 1 (0 = end of chain)
+    next: u32,
+}
+
+impl DiagTable {
+    fn new(bits: u32) -> Self {
+        DiagTable { heads: vec![0; 1 << bits], cells: Vec::new(), mask: (1 << bits) - 1 }
+    }
+
+    #[inline]
+    fn bucket(&self, key: u64) -> usize {
+        (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40 & self.mask) as usize
+    }
+
+    /// The end stored for `key`, if any (possibly dead).
+    #[inline]
+    fn get(&self, key: u64) -> Option<usize> {
+        let mut i = self.heads[self.bucket(key)];
+        while i != 0 {
+            let c = &self.cells[i as usize - 1];
+            if c.key == key {
+                return Some(c.end);
+            }
+            i = c.next;
+        }
+        None
+    }
+
+    /// Set `key`'s end; entries ending at or before `now` are dead.
+    #[inline]
+    fn insert(&mut self, key: u64, end: usize, now: usize) {
+        let b = self.bucket(key);
+        let mut i = self.heads[b];
+        while i != 0 {
+            let c = &mut self.cells[i as usize - 1];
+            if c.key == key || c.end <= now {
+                // a dead cell taken over ahead of a live one for the same
+                // key is found first from now on; the older one dies
+                c.key = key;
+                c.end = end;
+                return;
+            }
+            i = c.next;
+        }
+        self.cells.push(DiagCell { key, end, next: self.heads[b] });
+        self.heads[b] = self.cells.len() as u32;
+    }
+
+    fn live(&self, now: usize) -> usize {
+        self.cells.iter().filter(|c| c.end > now).count()
+    }
+}
+
+/// Genome positions scanned per window (the kernel's query buffer is this
+/// plus the warm-up on each side; kept cache-sized: 1 Mb windows ran 17%
+/// slower).
+const WINDOW: usize = 1 << 17;
+
+/// Region length for parallel scans (a multiple of the 256 kb split
+/// spacing).
+pub const REGION: usize = 1 << 20;
+
+/// One sequence's per-strand ungapped parameters (validity, X-drop and
+/// cutoff from the whole sequence's composition and length).
+#[derive(Clone, Copy, Debug)]
+pub struct StrandParams {
+    x_dropoff: [i32; 2],
+    cutoff: [i32; 2],
+}
+
+impl StrandParams {
+    pub fn new(lib: &Library, p: &SearchParams, seq: &[u8]) -> Self {
+        let sc = p.scoring();
+        let ka = params::table_ka(sc.matrix_name, sc.gap_open, sc.gap_extend);
+        let cutoff_max = sc.min_raw_gapped_score / 2;
+        let plus = params::residue_counts(seq);
+        let mut minus = [0u64; 16];
+        for (c, &n) in plus.iter().enumerate() {
+            minus[BLASTNA_COMPLEMENT[c] as usize] += n;
+        }
+        let s = [plus, minus].map(|c| params::context_params(&sc, ka, cutoff_max, &c, seq.len() as i64, lib.avg_len()));
+        StrandParams { x_dropoff: [s[0].1, s[1].1], cutoff: [s[0].2, s[1].2] }
+    }
+}
+
+/// Seeding and the ungapped stage over one sequence (blastna): the plus
+/// strand, then the minus strand; each saved extension goes to `on_saved`.
+pub fn scan_sequence(lib: &Library, idx: &WordIndex, p: &SearchParams, seq: &[u8],
+                     mut on_saved: impl FnMut(Saved)) -> ScanStats {
+    let sp = StrandParams::new(lib, p, seq);
+    let mut st = scan_region(lib, idx, p, &sp, seq, false, 0..seq.len(), &mut on_saved);
+    let m = scan_region(lib, idx, p, &sp, seq, true, 0..seq.len(), &mut on_saved);
+    st.add(&m);
+    st
+}
+
+/// How far before a region its scan starts (the longest subject plus the
+/// word size).
+pub fn warm_up(idx: &WordIndex, p: &SearchParams) -> usize {
+    idx.max_len + p.word_size
+}
+
+impl ScanStats {
+    pub fn add(&mut self, o: &ScanStats) {
+        self.seeds += o.seeds;
+        self.extensions += o.extensions;
+        self.warm_up_extensions += o.warm_up_extensions;
+        self.saved += o.saved;
+        self.max_diagonals = self.max_diagonals.max(o.max_diagonals);
+        self.table_slots = self.table_slots.max(o.table_slots);
+    }
+}
+
+/// Seeding and the ungapped stage for the lookup positions in `region` of
+/// one strand of `seq` (`minus`: the reverse complement, positions on it),
+/// starting from an empty diagonal table `warm_up` positions earlier; only
+/// seeds looked up inside the region are counted and reported.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_region(lib: &Library, idx: &WordIndex, p: &SearchParams, sp: &StrandParams, seq: &[u8], minus: bool,
+                   region: std::ops::Range<usize>, mut on_saved: impl FnMut(Saved)) -> ScanStats {
+    let db = &lib.db;
+    let (w, lut) = (p.word_size, idx.lut);
+    assert!(lut <= w);
+    let ext = w - lut;
+    let len = seq.len();
+    let mut st = ScanStats::default();
+    if len < w {
+        return st;
+    }
+    let ctx = minus as usize;
+    let (x, cutoff) = (sp.x_dropoff[ctx], sp.cutoff[ctx]);
+    let m = &p.matrix().m;
+    // base i of this strand
+    let strand = |i: usize| if minus { BLASTNA_COMPLEMENT[seq[len - 1 - i] as usize] } else { seq[i] };
+
+    let reach = warm_up(idx, p);
+    let mask = (1u64 << (2 * lut)) - 1;
+    let mut diags = DiagTable::new(12);
+    let end = region.end.min(len);
+    let mut w0 = region.start.saturating_sub(reach);
+    let mut win: Vec<u8> = Vec::new();
+    while w0 < end && w0 + w <= len {
+        let w1 = (w0 + WINDOW).min(end);
+        // the window: strand positions [b0, b1), laid out as a BLAST query
+        let (b0, b1) = (w0.saturating_sub(reach), (w1 + reach).min(len));
+        win.clear();
+        win.extend((b0..b1).map(strand));
+        let q = Query::from_seqs(&[&win[..]]);
+        let c0 = q.contexts[0].start;
+        let xs = [x, x];
+        let simd = SimdQuery::new(&q.buf, q.blast_len(), m, &xs);
+        let prof = simd.is_none().then(|| Profile::new(&q, m));
+
+        let mut g = w0;
+        while g < w1 && g + lut <= len {
+            // entries ending here or before can't matter to seeds from this
+            // position on (they start at g - ext or later)
+            let now = g.saturating_sub(ext);
+            let at = g - b0;
+            // the lut-mer at g (none if it holds an ambiguity code)
+            let word = win[at..at + lut].iter().try_fold(0u64, |c, &b| (b < 4).then_some((c << 2) | b as u64));
+            let Some(code) = word.map(|c| (c & mask) as usize) else {
+                g += 1;
+                continue;
+            };
+            for &e in &idx.entries[idx.offsets[code] as usize..idx.offsets[code + 1] as usize] {
+                let (oid, pos) = idx.locate(e);
+                let lb = db.bases(oid);
+                // extend to a W-long exact word, left first (s_BlastNaExtend)
+                let mut left = 0;
+                while left < ext && left < pos && left < at && win[at - left - 1] == lb[pos - left - 1] {
+                    left += 1;
+                }
+                let need = ext - left;
+                let (gr, pr) = (at + lut, pos + lut);
+                if pr + need > lb.len() || gr + need > win.len() || (0..need).any(|k| win[gr + k] != lb[pr + k]) {
+                    continue;
+                }
+                let (gs, ps) = (g - left, pos - left);
+                let own = g >= region.start;
+                // a warm-up seed matters only if its diagonal reaches the
+                // region: along a diagonal, gs + (subject length - ps) is
+                // where it leaves the subject, the same for all its seeds
+                if !own && gs + (lb.len() - ps) <= region.start {
+                    continue;
+                }
+                st.seeds += own as u64;
+                let dkey = (oid as u64) << 40 | ((gs as u64).wrapping_sub(ps as u64) & ((1 << 40) - 1));
+                if diags.get(dkey).is_some_and(|end| gs < end) {
+                    continue;
+                }
+                let s_len = db.len(oid);
+                let q_off = c0 + (gs - b0);
+                let (qs, ss, length, score) = match &simd {
+                    Some(v) => {
+                        let (buf, s0) = db.bases_padded(oid);
+                        v.extend(buf, s0, s_len, q_off, ps, x)
+                    }
+                    None => ungapped::extend_profile(prof.as_ref().unwrap(), lb, q_off, ps, x),
+                };
+                st.extensions += own as u64;
+                st.warm_up_extensions += !own as u64;
+                let saved = score >= cutoff;
+                // strand end the diagonal is covered to
+                let end = if saved { b0 + (qs as usize - c0) + length as usize } else { gs + w };
+                diags.insert(dkey, end, now);
+                if saved && own {
+                    st.saved += 1;
+                    on_saved(Saved { oid: oid as u32, minus, seed_q: gs, seed_s: ps, q_start: qs as usize - c0 + b0,
+                                     s_start: ss as usize, length: length as usize, score });
+                }
+            }
+            g += 1;
+        }
+        st.max_diagonals = st.max_diagonals.max(diags.live(w1));
+        st.table_slots = diags.cells.len();
+        w0 = w1;
+    }
+    st
+}
+
+// ---- the whole pipeline ----
+
+use crate::{
+    gapped::{self, GappedParams, InitHsp},
+    output::HitList,
+    search::{self, Workspace},
+    traceback::{self, TbHsp, TbParams},
+};
+use rayon::prelude::*;
+
+/// Everything one sequence's search needs besides its bases.
+struct SeqSearch<'a> {
+    seq: &'a [u8],
+    /// the sequence as BLAST's query: both strands, concatenated
+    q: Query,
+    sp: StrandParams,
+    gp: GappedParams,
+    tp: TbParams,
+}
+
+impl<'a> SeqSearch<'a> {
+    fn new(lib: &Library, p: &SearchParams, seq: &'a [u8]) -> Self {
+        let q = Query::from_seqs(&[seq]);
+        let sc = p.scoring();
+        let cp = params::derive(&sc, &q, lib.avg_len());
+        let gp = GappedParams::new(&p.matrix().m, p.gap_open, p.gap_extend, p.xdrop_gap, p.min_raw_gapped_score, 2);
+        let stats = params::derive_traceback(&sc, &q, &cp.valid, lib.total_len(), lib.db.num_seqs() as i32);
+        let tp = search::traceback_params(p, &gp, 2, &stats);
+        SeqSearch { seq, sp: StrandParams::new(lib, p, seq), q, gp, tp }
+    }
+
+    /// A saved extension as BLAST's initial HSP (concatenated query
+    /// offsets: the minus strand's context starts at len + 1).
+    fn init(&self, x: &Saved) -> InitHsp {
+        let at = if x.minus { self.seq.len() + 1 } else { 0 };
+        InitHsp { q_off: (at + x.seed_q) as i32, s_off: x.seed_s as i32, q_start: (at + x.q_start) as i32,
+                  s_start: x.s_start as i32, length: x.length as i32, score: x.score }
+    }
+}
+
+/// How far apart (query positions) two initial HSPs of a subject of
+/// `s_len` bases must be for neither stage to connect them: a preliminary
+/// gapped alignment reaches `gapped::reach` from its seed, and traceback
+/// from inside that alignment reaches as far again with its own X-drop.
+fn group_reach(ss: &SeqSearch, s_len: usize) -> i64 {
+    let tb = GappedParams::new(&ss.tp.m, ss.tp.gap_open, ss.tp.gap_extend, ss.tp.x_dropoff, 0, 0);
+    gapped::reach(&ss.gp, s_len) + gapped::reach(&tb, s_len)
+}
+
+/// Split one subject's initial HSPs into groups whose extents (`reach`
+/// around each) don't overlap; `(group, extent)` in query order.
+fn group_inits(mut inits: Vec<InitHsp>, reach: i64) -> Vec<(Vec<InitHsp>, (i64, i64))> {
+    inits.sort_by_key(|h| h.q_start);
+    let mut out: Vec<(Vec<InitHsp>, (i64, i64))> = Vec::new();
+    for h in inits {
+        let (lo, hi) = (h.q_start as i64 - reach, (h.q_start + h.length) as i64 + reach);
+        match out.last_mut() {
+            Some((g, e)) if lo <= e.1 => {
+                g.push(h);
+                e.1 = e.1.max(hi);
+            }
+            _ => out.push((vec![h], (lo, hi))),
+        }
+    }
+    out
+}
+
+/// The gapped stage, the purge and traceback for groups (each one
+/// subject's initial HSPs): every group's DPs run together in SIMD lanes,
+/// then each is replayed, purged and traced on its own. Returns each
+/// group's final HSPs.
+fn run_groups(lib: &Library, ss: &SeqSearch, w: &mut Workspace, groups: Vec<(u32, Vec<InitHsp>)>)
+              -> Vec<(u32, Vec<TbHsp>)> {
+    let db = &lib.db;
+    let oids: Vec<u32> = groups.iter().map(|g| g.0).collect();
+    let mut subjects: Vec<(&[u8], Vec<InitHsp>)> =
+        groups.into_iter().map(|(o, v)| (db.bases(o as usize), v)).collect();
+    let results = gapped::run_subjects_simd(&mut w.lanes, &mut w.dp, &ss.gp, &ss.q, &mut subjects);
+    let mut out = Vec::new();
+    for (oid, (_, mut list)) in oids.into_iter().zip(results) {
+        gapped::finish_prelim(&mut list, ss.gp.cutoff[0]);
+        if list.is_empty() {
+            continue;
+        }
+        let sb = db.blastna(oid as usize);
+        let (fin, _) = traceback::traceback_list(&ss.tp, &ss.q, &sb, &list);
+        if !fin.is_empty() {
+            out.push((oid, fin));
+        }
+    }
+    out
+}
+
+/// Performance mode: each sequence (blastna) searched as one whole BLAST
+/// query, with the same results as rmblastn given that sequence alone
+/// (BLAST's internal splitting of queries over 1 Mb aside, which is a
+/// feeding artifact like RepeatMasker's fragments). For each sequence, its
+/// subjects' hit lists in rmblastn's order; HSP contexts 0 (plus) and 1
+/// (minus). Runs on the current rayon pool.
+///
+/// Each strand of each sequence is a chain of regions (`region_len`),
+/// taken in order in batches of twice the pool's threads, each batch in
+/// parallel. A region scans its seeds and groups its saved extensions per
+/// subject (`group_inits`); a group no initial HSP from outside the region
+/// can join (its extent stays one subject length plus the reach inside
+/// both edges) runs at once. The rest are carried along the chain and
+/// regrouped as the following regions arrive; a carried group runs as soon
+/// as no later region can reach it. Groups are a partition of the whole
+/// sequence's initial HSPs that doesn't depend on the regions, so neither
+/// do the results; memory follows the batch, not the sequence length.
+pub fn search(lib: &Library, idx: &WordIndex, p: &SearchParams, seqs: &[&[u8]], region_len: usize)
+              -> Vec<Vec<HitList>> {
+    // sequences short enough for BLAST's diagonal keys to join their
+    // strands run as one whole call
+    let streamed: Vec<bool> = seqs.iter().map(|s| !needs_whole_call(idx, s.len())).collect();
+    let searches: Vec<Option<SeqSearch>> =
+        seqs.iter().zip(&streamed).map(|(s, &st)| st.then(|| SeqSearch::new(lib, p, s))).collect();
+    let region_len = region_len.max(1);
+    // (sequence, minus, strand positions), in chain order
+    let regions: Vec<(usize, bool, std::ops::Range<usize>)> = seqs.iter().enumerate()
+        .filter(|(i, _)| streamed[*i])
+        .flat_map(|(i, s)| [false, true].into_iter().flat_map(move |m| {
+            (0..s.len()).step_by(region_len).map(move |a| (i, m, a..(a + region_len).min(s.len())))
+        }))
+        .collect();
+    // per subject: its length and grouping reach, for one sequence
+    let reach_of = |i: usize, oid: u32| {
+        let ls = lib.db.len(oid as usize) as i64;
+        (ls, group_reach(searches[i].as_ref().unwrap(), ls as usize))
+    };
+
+    let mut found: Vec<Vec<(u32, Vec<TbHsp>)>> = seqs.iter().map(|_| Vec::new()).collect();
+    // carried initial HSPs of the chain being walked
+    let mut carry: std::collections::BTreeMap<u32, Vec<InitHsp>> = Default::default();
+    let batch = 2 * rayon::current_num_threads();
+    for chunk in regions.chunks(batch) {
+        let outs: Vec<(Vec<(u32, Vec<TbHsp>)>, Vec<(u32, InitHsp)>)> =
+            chunk.par_iter().map_init(Workspace::default, |w, (i, minus, r)| {
+                let ss = searches[*i].as_ref().unwrap();
+                let mut by_oid: std::collections::BTreeMap<u32, Vec<InitHsp>> = Default::default();
+                scan_region(lib, idx, p, &ss.sp, ss.seq, *minus, r.clone(), |x| {
+                    by_oid.entry(x.oid).or_default().push(ss.init(&x));
+                });
+                // the region in concatenated query offsets; no initial HSP
+                // from outside comes nearer than one subject length (its
+                // ungapped part) plus the reach, except past a chain end
+                let at = if *minus { ss.seq.len() as i64 + 1 } else { 0 };
+                let (lo, hi) = (at + r.start as i64, at + r.end as i64);
+                let (first, last) = (r.start == 0, r.end == ss.seq.len());
+                let (mut inner, mut open) = (Vec::new(), Vec::new());
+                for (oid, inits) in by_oid {
+                    let (ls, reach) = reach_of(*i, oid);
+                    for (g, (a, b)) in group_inits(inits, reach) {
+                        if (first || a > lo + ls + reach) && (last || b < hi - ls - reach) {
+                            inner.push((oid, g));
+                        } else {
+                            open.extend(g.into_iter().map(|h| (oid, h)));
+                        }
+                    }
+                }
+                (run_groups(lib, ss, w, inner), open)
+            }).collect();
+
+        // walk the chains: carried groups that no later region can reach
+        let mut ready: Vec<(usize, u32, Vec<InitHsp>)> = Vec::new();
+        for ((i, minus, r), (done, open)) in chunk.iter().zip(outs) {
+            found[*i].extend(done);
+            for (oid, h) in open {
+                carry.entry(oid).or_default().push(h);
+            }
+            let ss = searches[*i].as_ref().unwrap();
+            let at = if *minus { ss.seq.len() as i64 + 1 } else { 0 };
+            let last = r.end == ss.seq.len();
+            let mut keep: std::collections::BTreeMap<u32, Vec<InitHsp>> = Default::default();
+            for (oid, inits) in std::mem::take(&mut carry) {
+                let (ls, reach) = reach_of(*i, oid);
+                // the next region's initial HSPs start no earlier than this
+                let bound = at + r.end as i64 - ls - reach;
+                for (g, (_, b)) in group_inits(inits, reach) {
+                    if last || b < bound {
+                        ready.push((*i, oid, g));
+                    } else {
+                        keep.entry(oid).or_default().extend(g);
+                    }
+                }
+            }
+            carry = keep;
+        }
+        let done: Vec<(usize, Vec<(u32, Vec<TbHsp>)>)> = ready.into_par_iter().map_init(Workspace::default, |w, (i, oid, g)| {
+            (i, run_groups(lib, searches[i].as_ref().unwrap(), w, vec![(oid, g)]))
+        }).collect();
+        for (i, d) in done {
+            found[i].extend(d);
+        }
+    }
+
+    // per sequence: each subject's groups merged in BLAST's score order,
+    // then the subjects in rmblastn's order
+    let mut out: Vec<Vec<HitList>> = found.into_par_iter().map(|groups| {
+        let mut by_oid: std::collections::BTreeMap<u32, Vec<TbHsp>> = Default::default();
+        for (oid, hsps) in groups {
+            by_oid.entry(oid).or_default().extend(hsps);
+        }
+        let lists = by_oid.into_iter().map(|(oid, mut hsps)| {
+            hsps.sort_by(traceback::cmp_final);
+            HitList { oid, hsps }
+        }).collect();
+        crate::output::order_hit_lists(lists)
+    }).collect();
+    // short sequences: one whole call each
+    let whole: Vec<(usize, Vec<HitList>)> = seqs.par_iter().enumerate().filter(|(i, _)| !streamed[*i])
+        .map(|(i, s)| (i, search::search_call(lib, p, &[s]).pop().unwrap())).collect();
+    for (i, h) in whole {
+        out[i] = h;
+    }
+    out
+}

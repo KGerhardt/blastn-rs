@@ -217,6 +217,9 @@ enum Diagonals {
     /// `BLAST_DiagTable`: `last_hit` per (diagonal mod length)
     Array { last_hit: Vec<i32>, len: i32 },
     Hash(DiagHash),
+    /// not BLAST's: every diagonal's `last_hit` kept exactly (no aliasing,
+    /// no stale-cell takeover), for measuring what BLAST's tables change
+    Exact(std::collections::HashMap<i32, i32>),
 }
 
 /// `kQueryLenForHashTable`
@@ -295,8 +298,16 @@ pub struct Ungapped<'a> {
 
 impl<'a> Ungapped<'a> {
     pub fn new(q: &'a Query, sp: &'a SeedParams, up: &'a UngappedParams) -> Self {
+        Self::with_diagonals(q, sp, up, false)
+    }
+
+    /// `exact`: keep every diagonal exactly instead of BLAST's table (an
+    /// experiment; not rmblastn's behaviour).
+    pub fn with_diagonals(q: &'a Query, sp: &'a SeedParams, up: &'a UngappedParams, exact: bool) -> Self {
         let qlen = q.blast_len();
-        let diags = if qlen > QUERY_LEN_FOR_HASH {
+        let diags = if exact {
+            Diagonals::Exact(Default::default())
+        } else if qlen > QUERY_LEN_FOR_HASH {
             Diagonals::Hash(DiagHash::new())
         } else {
             let len = (qlen as u32).max(1).next_power_of_two() as i32;
@@ -333,6 +344,7 @@ impl<'a> Ungapped<'a> {
                 let last_hit = match &*diags {
                     Diagonals::Array { last_hit, len } => last_hit[((diag + len) & (len - 1)) as usize],
                     Diagonals::Hash(t) => t.get(diag).unwrap_or(0),
+                    Diagonals::Exact(t) => t.get(&diag).copied().unwrap_or(0),
                 };
                 if s_off_pos < last_hit {
                     continue;
@@ -360,6 +372,9 @@ impl<'a> Ungapped<'a> {
                         last_hit[((diag + *len) & (*len - 1)) as usize] = bits31(s_end_pos)
                     }
                     Diagonals::Hash(t) => t.insert(diag, s_end_pos, s_off_pos, stale_window),
+                    Diagonals::Exact(t) => {
+                        t.insert(diag, bits31(s_end_pos));
+                    }
                 }
                 out.push(Extension {
                     oid: oid as u32,
@@ -378,9 +393,15 @@ impl<'a> Ungapped<'a> {
                 match diags {
                     Diagonals::Array { last_hit, .. } => last_hit.fill(0),
                     Diagonals::Hash(t) => t.clear(),
+                    Diagonals::Exact(t) => t.clear(),
                 }
             } else {
                 offset += s_len as i32;
+                // earlier subjects' entries end before this offset and can
+                // never skip a hit again
+                if let Diagonals::Exact(t) = diags {
+                    t.clear();
+                }
             }
         }
         assert_eq!(h, hits.len(), "hits outside the subject range");

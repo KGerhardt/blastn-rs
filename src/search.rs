@@ -63,7 +63,7 @@ impl Library {
     }
 
     /// The average subject length, truncated (the ungapped cutoffs use it).
-    fn avg_len(&self) -> i64 {
+    pub(crate) fn avg_len(&self) -> i64 {
         self.total_len / self.db.num_seqs().max(1) as i64
     }
 }
@@ -76,6 +76,9 @@ pub enum GappedEngine {
     Lanes,
     /// one DP at a time
     Scalar,
+    /// experiment: one DP at a time, each subject's HSPs split into groups
+    /// that can't interact (`gapped::run_subject_grouped`)
+    Grouped,
 }
 
 /// A search's parameters, as rmblastn's command line gives them.
@@ -95,6 +98,9 @@ pub struct SearchParams {
     /// `-complexity_adjust`: (the matrix's lambda, its base frequencies)
     complexity: Option<(f64, [f64; 16])>,
     pub gapped_engine: GappedEngine,
+    /// Experiment, not rmblastn's behaviour: track ungapped diagonals
+    /// exactly instead of with BLAST's aliasing tables.
+    pub exact_diagonals: bool,
 }
 
 impl SearchParams {
@@ -165,6 +171,7 @@ impl SearchParams {
             expect,
             complexity,
             gapped_engine: GappedEngine::default(),
+            exact_diagonals: false,
         })
     }
 
@@ -176,7 +183,7 @@ impl SearchParams {
         self.complexity.is_some()
     }
 
-    fn scoring(&self) -> Scoring<'_> {
+    pub(crate) fn scoring(&self) -> Scoring<'_> {
         Scoring {
             matrix_name: &self.matrix_name,
             matrix: &self.matrix,
@@ -191,8 +198,8 @@ impl SearchParams {
 /// Per-thread working memory, reused across calls.
 #[derive(Default)]
 pub struct Workspace {
-    dp: gapped::Workspace,
-    lanes: gapped_simd::Engine,
+    pub(crate) dp: gapped::Workspace,
+    pub(crate) lanes: gapped_simd::Engine,
     seed_scratch: Vec<(u32, u32, u32, Hit)>,
     hits: Vec<Hit>,
     exts: Vec<Extension>,
@@ -266,26 +273,14 @@ pub fn search_call_with<O: Observer>(lib: &Library, p: &SearchParams, seqs: &[&[
         let up = UngappedParams { matrix: p.matrix.m, x_dropoff: cp.x_dropoff.clone(), cutoff: cp.cutoff.clone() };
         let gp = GappedParams::new(&up.matrix, p.gap_open, p.gap_extend, p.xdrop_gap, p.min_raw_gapped_score, nctx);
         let stats = params::derive_traceback(&sc, &q, &cp.valid, lib.total_len, db.num_seqs() as i32);
-        let tp = TbParams {
-            m: up.matrix,
-            gap_open: p.gap_open,
-            gap_extend: p.gap_extend,
-            x_dropoff: p.xdrop_gap_final,
-            cutoff: vec![p.min_raw_gapped_score; nctx],
-            min_diag_separation: gp.min_diag_separation,
-            complexity: p.complexity,
-            reward: 0,
-            expect: p.expect,
-            karlin: stats.karlin.clone(),
-            eff_searchsp: stats.eff_searchsp.clone(),
-        };
+        let tp = traceback_params(p, &gp, nctx, &stats);
         obs.batch(&BatchInfo { first, query: &q, seed: &sp, context: &cp, ungapped: &up, gapped: &gp,
                                traceback: &tp, stats: &stats });
 
         // seeding and the ungapped stage, one block of subjects at a time;
         // only the saved extensions are kept
         let words = seed::QueryWords::new(&q, &sp);
-        let mut ug = ungapped::Ungapped::new(&q, &sp, &up);
+        let mut ug = ungapped::Ungapped::with_diagonals(&q, &sp, &up, p.exact_diagonals);
         let mut by_oid: BTreeMap<u32, Vec<InitHsp>> = BTreeMap::new();
         let mut saved = 0usize;
         for block in lib.idx.blocks() {
@@ -312,6 +307,10 @@ pub fn search_call_with<O: Observer>(lib: &Library, p: &SearchParams, seqs: &[&[
                 .map(|(sb, inits)| gapped::run_subject::<false>(&mut w.dp, &gp, &q, sb, inits))
                 .collect(),
             GappedEngine::Lanes => gapped::run_subjects_simd(&mut w.lanes, &mut w.dp, &gp, &q, &mut subjects),
+            GappedEngine::Grouped => subjects
+                .iter_mut()
+                .map(|(sb, inits)| gapped::run_subject_grouped(&mut w.dp, &gp, &q, sb, inits))
+                .collect(),
         };
         for ((oid, (_, inits)), (tries, hsps)) in oids.iter().zip(&subjects).zip(&results) {
             obs.gapped(*oid, inits, tries, hsps);
@@ -331,7 +330,11 @@ pub fn search_call_with<O: Observer>(lib: &Library, p: &SearchParams, seqs: &[&[
                 queries.entry(h.context as u32 / 2).or_default().push(*h);
             }
             for (qi, ql) in &queries {
-                let (fin, tries) = traceback::traceback_list(&tp, &q, &sb, ql);
+                let (fin, tries) = if p.gapped_engine == GappedEngine::Grouped {
+                    (traceback::traceback_list_grouped(&tp, &q, &sb, ql), Vec::new())
+                } else {
+                    traceback::traceback_list(&tp, &q, &sb, ql)
+                };
                 obs.traced(*oid, *qi, &tries, &fin);
                 out[first + *qi as usize].push(HitList { oid: *oid, hsps: fin });
             }
@@ -346,6 +349,23 @@ pub fn search_call_with<O: Observer>(lib: &Library, p: &SearchParams, seqs: &[&[
         size = mixer.batch_size(Some(saved as i32));
     }
     out
+}
+
+/// Traceback's parameters for a batch with `nctx` contexts.
+pub(crate) fn traceback_params(p: &SearchParams, gp: &GappedParams, nctx: usize, stats: &TracebackParams) -> TbParams {
+    TbParams {
+        m: p.matrix.m,
+        gap_open: p.gap_open,
+        gap_extend: p.gap_extend,
+        x_dropoff: p.xdrop_gap_final,
+        cutoff: vec![p.min_raw_gapped_score; nctx],
+        min_diag_separation: gp.min_diag_separation,
+        complexity: p.complexity,
+        reward: 0,
+        expect: p.expect,
+        karlin: stats.karlin.clone(),
+        eff_searchsp: stats.eff_searchsp.clone(),
+    }
 }
 
 /// rmblastn's tabular output (RepeatMasker's `-outfmt 6 ...` columns) for

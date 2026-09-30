@@ -978,3 +978,53 @@ pub fn traceback_list(p: &TbParams, q: &Query, sb: &[u8], list: &[Hsp]) -> (Vec<
     }
     (out, tries)
 }
+
+/// The final score order of a (query, subject) list, for merging lists
+/// traced in independent groups (HSPs of different groups can only tie
+/// across strands; broken by context here).
+pub fn cmp_final(a: &TbHsp, b: &TbHsp) -> std::cmp::Ordering {
+    crate::gapped::cmp_score(&a.coords(), &b.coords()).then(a.context.cmp(&b.context))
+}
+
+/// Experiment: `traceback_list` with the list split into groups whose
+/// possible extents (`gapped::reach` with traceback's X-drop around each
+/// preliminary HSP) don't overlap on the query, each traced on its own,
+/// then merged into BLAST's final order (score order; HSPs of different
+/// groups can only tie across strands, broken here by context). Should
+/// equal `traceback_list`'s final list.
+pub fn traceback_list_grouped(p: &TbParams, q: &Query, sb: &[u8], list: &[Hsp]) -> Vec<TbHsp> {
+    let gp = crate::gapped::GappedParams::new(&p.m, p.gap_open, p.gap_extend, p.x_dropoff, 0, 0);
+    let r = crate::gapped::reach(&gp, sb.len() - 2);
+    let at = |h: &Hsp| q.contexts[h.context as usize].start as i64;
+    let mut order: Vec<usize> = (0..list.len()).collect();
+    order.sort_by_key(|&i| at(&list[i]) + list[i].q_off as i64);
+    let mut group = vec![0usize; list.len()];
+    let (mut g, mut hi) = (0usize, i64::MIN);
+    for (k, &i) in order.iter().enumerate() {
+        let (lo, top) = (at(&list[i]) + list[i].q_off as i64 - r, at(&list[i]) + list[i].q_end as i64 + r);
+        if k > 0 && lo > hi {
+            g += 1;
+        }
+        hi = if k == 0 || lo > hi { top } else { hi.max(top) };
+        group[i] = g;
+    }
+    TB_GROUPS.fetch_add(g as u64 + 1, std::sync::atomic::Ordering::Relaxed);
+    TB_SPLIT_LISTS.fetch_add((g > 0) as u64, std::sync::atomic::Ordering::Relaxed);
+    let mut out = Vec::new();
+    for gi in 0..=g {
+        let sub: Vec<Hsp> = (0..list.len()).filter(|&i| group[i] == gi).map(|i| list[i]).collect();
+        if !sub.is_empty() {
+            out.extend(traceback_list(p, q, sb, &sub).0);
+        }
+    }
+    out.sort_by(cmp_final);
+    let ties = out.windows(2).filter(|w| crate::gapped::cmp_score(&w[0].coords(), &w[1].coords()).is_eq()).count();
+    TB_TIES.fetch_add(ties as u64, std::sync::atomic::Ordering::Relaxed);
+    out
+}
+
+/// Experiment counters: groups, lists split into more than one group, and
+/// equal-comparing neighbours after the merge.
+pub static TB_GROUPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static TB_SPLIT_LISTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static TB_TIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

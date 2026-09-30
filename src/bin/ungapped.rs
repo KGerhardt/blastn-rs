@@ -44,6 +44,8 @@ struct Check<'a> {
     gp: (i32, i32, i32, i32, u64),
     ours: BTreeMap<u32, Subject>,
     hits: usize,
+    exact_diagonals: bool,
+    ext_diff_subjects: usize,
     b_exts: usize,
     b_saved: usize,
     gapped_seen: BTreeSet<u32>,
@@ -194,7 +196,12 @@ impl Observer for Check<'_> {
                 bad_seed.iter().take(3).for_each(|o| println!("    seeds differ, oid {o}"));
                 bad_ext.iter().take(8).for_each(|(o, x, y)| println!("    oid {o}: ours (exts, saved) {x:?}, BLAST {y:?}"));
             }
-            self.bad.push("seeds or extensions differ".into());
+            if self.exact_diagonals && bad_seed.is_empty() {
+                // expected with exact diagonals; later stages still checked
+                self.ext_diff_subjects += bad_ext.len();
+            } else {
+                self.bad.push("seeds or extensions differ".into());
+            }
         }
         (self.hits, self.b_exts, self.b_saved) = (0, 0, 0);
         self.reopen();
@@ -348,10 +355,17 @@ fn main() {
         eprintln!("rmblastn arguments: {e}");
         exit(2);
     });
-    let scalar_gapped = env::var("BLAST_RS_GAPPED").as_deref() == Ok("scalar");
+    let scalar_gapped = matches!(env::var("BLAST_RS_GAPPED").as_deref(), Ok("scalar") | Ok("grouped"));
     if scalar_gapped {
-        p.gapped_engine = GappedEngine::Scalar;
+        p.gapped_engine = if env::var("BLAST_RS_GAPPED").as_deref() == Ok("grouped") {
+            GappedEngine::Grouped
+        } else {
+            GappedEngine::Scalar
+        };
     }
+    // BLAST_RS_DIAG=exact: exact diagonal tracking (an experiment; stages
+    // will then differ from BLAST's where its tables forget or alias)
+    p.exact_diagonals = env::var("BLAST_RS_DIAG").as_deref() == Ok("exact");
     let lib = Library::open(&a[1]).expect("open library");
     let seqs = read_fasta(&a[2]).expect("read query");
     let titles = read_fasta_titles(&a[2]).expect("read query titles");
@@ -359,7 +373,7 @@ fn main() {
 
     let mut ck = Check {
         dg: &dg, b: 0, ok: true, failed_batch: None, param_diffs: 0, gp: (0, 0, 0, 0, 0), ours: BTreeMap::new(),
-        hits: 0, b_exts: 0, b_saved: 0, gapped_seen: BTreeSet::new(), n_u: 0, tb_seen: 0, bad: Vec::new(), n_hits: 0, n_ext: 0, n_saved: 0,
+        hits: 0, exact_diagonals: p.exact_diagonals, ext_diff_subjects: 0, b_exts: 0, b_saved: 0, gapped_seen: BTreeSet::new(), n_u: 0, tb_seen: 0, bad: Vec::new(), n_hits: 0, n_ext: 0, n_saved: 0,
         n_tries: 0, n_hsps: 0, gapped_subjects: 0, n_stream: 0, n_tb_lists: 0, n_tb_hsps: 0, last: Instant::now(),
         time: [Duration::ZERO; 6],
     };
@@ -383,6 +397,8 @@ fn main() {
     let tm = |i: usize| ck.time[i];
     println!("totals\t{} hits, {} extensions, {} saved; seeding {:.1?}, ungapped {:.1?}", ck.n_hits, ck.n_ext,
              ck.n_saved, tm(1), tm(2));
+    let (te, ts): (u64, u64) = dg.lines.iter().fold((0, 0), |(e, s), l| (e + l.exts, s + l.saved));
+    println!("blast\t{te} extensions, {ts} saved; {} subjects' extensions differ", ck.ext_diff_subjects);
     println!("stream\t{} subjects with HSP lists after the purge, sort and reap{}", ck.n_stream,
              if dg.prelim.is_empty() { " (no U lines in this digest: not checked)" } else { "" });
     // BLAST_RS_EXPECT=<stock rmblastn output>: compare our rows with it
