@@ -162,18 +162,27 @@ fn main() {
         let titles = blast_rs::query::read_fasta_titles(&a[1]).expect("titles");
         let ids: Vec<&[u8]> = titles.iter().map(|t| blast_rs::output::first_token(t)).collect();
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("thread pool");
+        // each sequence's rows are written as it is emitted, not kept
+        let out_path = env::var("PERF_OUT").unwrap_or_else(|_| "/dev/null".into());
+        let file = std::sync::Mutex::new((std::io::BufWriter::new(std::fs::File::create(&out_path).expect("output file")), 0usize));
         let t = Instant::now();
-        let hits = pool.install(|| perf::search(&lib, &idx, &p, &qs, rl));
+        pool.install(|| perf::search_with(&lib, &idx, &p, &qs, rl, |i, hits| {
+            let mut txt = Vec::new();
+            search::write_tabular(&mut txt, &lib, &ids[i..i + 1], &qs[i..i + 1], std::slice::from_ref(&hits));
+            let mut f = file.lock().unwrap();
+            use std::io::Write;
+            f.0.write_all(&txt).expect("write output");
+            f.1 += txt.iter().filter(|&&c| c == b'\n').count();
+        }));
+        let (mut w, rows) = file.into_inner().unwrap();
+        use std::io::Write;
+        w.flush().expect("flush");
         let t_pipe = t.elapsed();
-        let mut ours = Vec::new();
-        search::write_tabular(&mut ours, &lib, &ids, &qs, &hits);
-        println!("pipeline: {} rows on {threads} threads, regions of {rl}; {t_pipe:.2?}",
-                 ours.iter().filter(|&&c| c == b'\n').count());
-        if let Ok(path) = env::var("PERF_OUT") {
-            std::fs::write(path, &ours).expect("write output");
-        }
+        println!("pipeline: {rows} rows on {threads} threads, regions of {rl}; {t_pipe:.2?}");
         // PERF_EXPECT=<stock rmblastn output for the same sequences, whole>
+        // (needs PERF_OUT)
         if let Ok(path) = env::var("PERF_EXPECT") {
+            let ours = std::fs::read(&out_path).expect("read output");
             let want = std::fs::read(&path).expect("read expected");
             let (a, b): (Vec<&[u8]>, Vec<&[u8]>) = (ours.split(|&c| c == b'\n').collect(), want.split(|&c| c == b'\n').collect());
             let differ = a.iter().zip(&b).filter(|(x, y)| x != y).count();
@@ -185,6 +194,7 @@ fn main() {
             }
         }
         if env::var("PERF_REFERENCE").is_ok() {
+            let ours = std::fs::read(&out_path).expect("read output (needs PERF_OUT)");
             let t = Instant::now();
             let reference: Vec<Vec<blast_rs::output::HitList>> =
                 qs.iter().map(|s| search::search_call(&lib, &p, &[s]).pop().unwrap()).collect();
