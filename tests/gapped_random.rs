@@ -98,7 +98,7 @@ fn asm_dp_matches_reference() {
     eprintln!("{runs} DPs identical");
 }
 
-/// The lane engine (`gapped_simd`), every backend this CPU runs, against the
+/// The lane engine (`gapped_simd`), every backend and width this CPU runs, against the
 /// literal DP on the same kind of random tasks, in batches (so lanes are
 /// refilled mid-flight), with some huge X-drops that force evictions.
 #[test]
@@ -118,12 +118,17 @@ fn simd_engine_matches_reference() {
         {
             if std::is_x86_feature_detected!("avx2") {
                 backends.push(("avx2", Box::new(|e, w, o| unsafe { gapped_simd::x86::run_avx2(e, w, &gp, &tasks, o) })));
+                backends.push(("avx2 i16", Box::new(|e, w, o| unsafe { gapped_simd::x86::run_avx2_16(e, w, &gp, &tasks, o) })));
             }
             if std::is_x86_feature_detected!("sse4.1") {
                 backends.push(("sse4.1", Box::new(|e, w, o| unsafe { gapped_simd::x86::run_sse41(e, w, &gp, &tasks, o) })));
+                backends.push(("sse4.1 i16", Box::new(|e, w, o| unsafe { gapped_simd::x86::run_sse41_16(e, w, &gp, &tasks, o) })));
             }
             if std::is_x86_feature_detected!("avx512f") {
                 backends.push(("avx512", Box::new(|e, w, o| unsafe { gapped_simd::x86::run_avx512(e, w, &gp, &tasks, o) })));
+            }
+            if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw") {
+                backends.push(("avx512 i16", Box::new(|e, w, o| unsafe { gapped_simd::x86::run_avx512_16(e, w, &gp, &tasks, o) })));
             }
         }
         for (name, f) in &backends {
@@ -142,7 +147,7 @@ fn simd_engine_matches_reference() {
         }
         total += tasks.len() * backends.len();
     }
-    eprintln!("{total} lane DPs identical ({} backend: {}; {evicted} evicted to scalar)", gapped_simd::backend(), total);
+    eprintln!("{total} lane DPs identical over every backend here (dispatch: {}); {evicted} evicted to scalar", gapped_simd::backend());
 }
 
 mod lane_gen {
