@@ -147,7 +147,8 @@ fn simd_engine_matches_reference() {
         }
         total += tasks.len() * backends.len();
     }
-    eprintln!("{total} lane DPs identical over every backend here (dispatch: {}); {evicted} evicted to scalar", gapped_simd::backend());
+    let ev = if gapped_simd::COUNTING { format!("{evicted} evicted to scalar") } else { "eviction count needs --features kstats".into() };
+    eprintln!("{total} lane DPs identical over every backend here (dispatch: {}); {ev}", gapped_simd::backend());
 }
 
 mod lane_gen {

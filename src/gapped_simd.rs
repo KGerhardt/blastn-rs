@@ -200,7 +200,8 @@ pub struct Engine {
     g16: Vec<i16>,
     st16: Vec<i16>,
     sb16: Vec<i16>,
-    /// counters: (vector steps, sweeps, re-centrings, evictions)
+    /// counters: (vector steps, sweeps, re-centrings, evictions); kept only
+    /// with the `kstats` feature (zero otherwise)
     pub counts: (u64, u64, u64, u64),
 }
 
@@ -269,6 +270,10 @@ pub fn backend() -> &'static str {
     #[allow(unreachable_code)]
     "scalar"
 }
+
+/// Whether the engine keeps its counters (feature `kstats`); when false the
+/// counting code compiles away.
+pub const COUNTING: bool = cfg!(feature = "kstats");
 
 /// Set bits of a lane mask, lowest first.
 #[inline(always)]
@@ -376,7 +381,7 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes>(eng: &mut Engine, ws: &mut Workspace,
                     }
                     if b_size + 1 > MAX_BAND || x > x_lim {
                         out[ti] = tk.run_ref(ws, gp);
-                        evictions += 1;
+                        if COUNTING { evictions += 1; }
                         continue;
                     }
                     let gc = if cnt > 0 { (sum / cnt) as i32 } else { g };
@@ -478,8 +483,10 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes>(eng: &mut Engine, ws: &mut Workspace,
             score = K::blend(act, score, nxt);
             iv = iv.add(one);
         }
-        steps += (imax - imin) as u64;
-        sweeps += 1;
+        if COUNTING {
+            steps += (imax - imin) as u64;
+            sweeps += 1;
+        }
         best.to_i32s(best_a.as_mut_ptr());
         best_i.to_i32s(bi_a.as_mut_ptr());
         last.to_i32s(last_a.as_mut_ptr());
@@ -574,7 +581,7 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes>(eng: &mut Engine, ws: &mut Workspace,
         each_bit(R::bits(fin), |li| {
             let l = &mut lanes[li];
             out[l.task] = if ev_bits >> li & 1 != 0 {
-                evictions += 1;
+                if COUNTING { evictions += 1; }
                 l.tk.run_ref(ws, gp)
             } else {
                 (best_a[li], boff_a[li], aoff_a[li])
@@ -603,7 +610,7 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes>(eng: &mut Engine, ws: &mut Workspace,
             off_a[li] -= d;
             nlim_a[li] += d;
             filled_a[li] = lo_a[li] + off_a[li]; // refill from the band's first column
-            recenters += 1;
+            if COUNTING { recenters += 1; }
         });
         // top up the query and subject streams where they run short
         let hi_v2 = R::load(hi_a.as_ptr());
@@ -624,7 +631,9 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes>(eng: &mut Engine, ws: &mut Workspace,
         });
         t += 1;
     }
-    eng.counts = (eng.counts.0 + steps, eng.counts.1 + sweeps, eng.counts.2 + recenters, eng.counts.3 + evictions);
+    if COUNTING {
+        eng.counts = (eng.counts.0 + steps, eng.counts.1 + sweeps, eng.counts.2 + recenters, eng.counts.3 + evictions);
+    }
     }
 }
 

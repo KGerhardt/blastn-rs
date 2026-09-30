@@ -5,7 +5,9 @@ edition = "2024"
 description = "Rust re-engineering of rmblastn (RepeatMasker's blastn), stage by stage"
 
 [features]
-# count kernel block paths (ubench prints them)
+# kernel counters, off in production builds: the ungapped kernel's block
+# paths (ubench prints them) and the gapped lane engine's vector steps,
+# sweeps, re-centrings and evictions (the checker prints them)
 kstats = []
 
 [dependencies]

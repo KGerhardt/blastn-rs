@@ -257,9 +257,13 @@ fn main() {
     println!("gapped\t{gapped_subjects} subjects, {n_tries} gapped extensions, {n_hsps} HSPs; {t_gap:.1?} ({})",
              if scalar_gapped { "scalar" } else { blast_rs::gapped_simd::backend() });
     if !scalar_gapped {
-        let c = eng.counts;
-        println!("lanes\t{} vector steps, {} sweeps ({:.1} steps/sweep), {} recentres, {} evictions",
-                 c.0, c.1, c.0 as f64 / c.1.max(1) as f64, c.2, c.3);
+        if blast_rs::gapped_simd::COUNTING {
+            let c = eng.counts;
+            println!("lanes\t{} vector steps, {} sweeps ({:.1} steps/sweep), {} recentres, {} evictions",
+                     c.0, c.1, c.0 as f64 / c.1.max(1) as f64, c.2, c.3);
+        } else {
+            println!("lanes\tcounters off (build with --features kstats)");
+        }
     }
     if derived.is_some() {
         println!("params\t{param_diffs} parameter differences from BLAST's");
