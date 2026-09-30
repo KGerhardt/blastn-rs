@@ -273,85 +273,117 @@ fn type_of_word(q: &Query, p: &SeedParams, packed: &[u8], s_len: usize,
 /// Run the ungapped stage over one batch's hits (in BLAST's order). Returns
 /// every extension performed, in order.
 pub fn run_batch(db: &NuclDb, q: &Query, sp: &SeedParams, up: &UngappedParams, hits: &[Hit]) -> Vec<Extension> {
-    let qlen = q.blast_len();
-    let mut diags = if qlen > QUERY_LEN_FOR_HASH {
-        Diagonals::Hash(DiagHash::new())
-    } else {
-        let len = (qlen as u32).max(1).next_power_of_two() as i32;
-        Diagonals::Array { last_hit: vec![0; len as usize], len }
-    };
-    let check_word = sp.table == LutType::SmallNa && sp.extender != Extender::Direct;
-    let w = sp.word_size as i32;
-    // stale-cell window of the hash insert: window_size + Delta + 1, with
-    // Delta = MIN(scan_range 0, window_size 0 - word_size)
-    let stale_window = 1 - w;
-    let context_of = |q_off: usize| q.contexts.partition_point(|c| c.start <= q_off) - 1;
-
-    let prof = Profile::new(q, &up.matrix);
-    let simd = crate::xdrop_simd::SimdQuery::new(&q.buf, qlen, &up.matrix, &up.x_dropoff);
     let mut out = Vec::new();
-    let mut offset: i32 = 0;
-    let mut h = 0;
-    for oid in 0..db.num_seqs() {
-        let (packed, s_len, sb) = (db.packed(oid), db.len(oid), db.bases(oid));
-        while h < hits.len() && hits[h].oid as usize == oid {
-            let (q0, s0) = (hits[h].q_off as usize, hits[h].s_off as usize);
-            h += 1;
-            let s_off_pos = s0 as i32 + offset;
-            let mut s_end_pos = s_off_pos + w;
-            let diag = s0 as i32 - q0 as i32;
-            let last_hit = match &diags {
-                Diagonals::Array { last_hit, len } => last_hit[((diag + len) & (len - 1)) as usize],
-                Diagonals::Hash(t) => t.get(diag).unwrap_or(0),
-            };
-            if s_off_pos < last_hit {
-                continue;
-            }
-            let (mut q_off, mut s_off) = (q0, s0);
-            if check_word {
-                let Some((qo, so, extended)) = type_of_word(q, sp, packed, s_len, q0, s0) else { continue };
-                (q_off, s_off) = (qo, so);
-                s_end_pos += extended as i32;
-            }
-            let ctx = context_of(q_off);
-            let (q_start, s_start, length, score) = match &simd {
-                Some(v) => {
-                    let (buf, s0) = db.bases_padded(oid);
-                    v.extend(buf, s0, s_len, q_off, s_off, up.x_dropoff[ctx])
-                }
-                None => extend_profile(&prof, sb, q_off, s_off, up.x_dropoff[ctx]),
-            };
-            let saved = score >= up.cutoff[ctx];
-            if saved {
-                s_end_pos = length + s_start + offset;
-            }
-            match &mut diags {
-                Diagonals::Array { last_hit, len } => {
-                    last_hit[((diag + *len) & (*len - 1)) as usize] = bits31(s_end_pos)
-                }
-                Diagonals::Hash(t) => t.insert(diag, s_end_pos, s_off_pos, stale_window),
-            }
-            out.push(Extension {
-                oid: oid as u32,
-                q_off: q_off as i32,
-                s_off: s_off as i32,
-                saved,
-                q_start,
-                s_start,
-                length,
-                score,
-            });
-        }
-        // Blast_ExtendWordExit
-        if offset >= i32::MAX / 4 {
-            offset = 0;
-            match &mut diags {
-                Diagonals::Array { last_hit, .. } => last_hit.fill(0),
-                Diagonals::Hash(t) => t.clear(),
-            }
-        } else {
-            offset += s_len as i32;
-        }
-    }
+    Ungapped::new(q, sp, up).run(db, 0..db.num_seqs(), hits, &mut out);
     out
+}
+
+/// The ungapped stage of one query batch, run over the library's subjects
+/// in order, a range of them at a time (the diagonal table and subject
+/// offset carry from one range to the next, as from one subject to the
+/// next).
+pub struct Ungapped<'a> {
+    q: &'a Query,
+    sp: &'a SeedParams,
+    up: &'a UngappedParams,
+    diags: Diagonals,
+    offset: i32,
+    prof: Profile,
+    simd: Option<crate::xdrop_simd::SimdQuery>,
+    next_oid: usize,
+}
+
+impl<'a> Ungapped<'a> {
+    pub fn new(q: &'a Query, sp: &'a SeedParams, up: &'a UngappedParams) -> Self {
+        let qlen = q.blast_len();
+        let diags = if qlen > QUERY_LEN_FOR_HASH {
+            Diagonals::Hash(DiagHash::new())
+        } else {
+            let len = (qlen as u32).max(1).next_power_of_two() as i32;
+            Diagonals::Array { last_hit: vec![0; len as usize], len }
+        };
+        let prof = Profile::new(q, &up.matrix);
+        let simd = crate::xdrop_simd::SimdQuery::new(&q.buf, qlen, &up.matrix, &up.x_dropoff);
+        Ungapped { q, sp, up, diags, offset: 0, prof, simd, next_oid: 0 }
+    }
+
+    /// Extend `hits` (BLAST's order, all within `oids`), appending every
+    /// extension performed to `out`. Ranges must follow on from the last.
+    pub fn run(&mut self, db: &NuclDb, oids: std::ops::Range<usize>, hits: &[Hit], out: &mut Vec<Extension>) {
+        assert_eq!(oids.start, self.next_oid, "subject ranges must be consecutive");
+        self.next_oid = oids.end;
+        let (q, sp, up) = (self.q, self.sp, self.up);
+        let check_word = sp.table == LutType::SmallNa && sp.extender != Extender::Direct;
+        let w = sp.word_size as i32;
+        // stale-cell window of the hash insert: window_size + Delta + 1, with
+        // Delta = MIN(scan_range 0, window_size 0 - word_size)
+        let stale_window = 1 - w;
+        let context_of = |q_off: usize| q.contexts.partition_point(|c| c.start <= q_off) - 1;
+        let (diags, prof, simd) = (&mut self.diags, &self.prof, &self.simd);
+        let mut offset = self.offset;
+        let mut h = 0;
+        for oid in oids {
+            let (packed, s_len, sb) = (db.packed(oid), db.len(oid), db.bases(oid));
+            while h < hits.len() && hits[h].oid as usize == oid {
+                let (q0, s0) = (hits[h].q_off as usize, hits[h].s_off as usize);
+                h += 1;
+                let s_off_pos = s0 as i32 + offset;
+                let mut s_end_pos = s_off_pos + w;
+                let diag = s0 as i32 - q0 as i32;
+                let last_hit = match &*diags {
+                    Diagonals::Array { last_hit, len } => last_hit[((diag + len) & (len - 1)) as usize],
+                    Diagonals::Hash(t) => t.get(diag).unwrap_or(0),
+                };
+                if s_off_pos < last_hit {
+                    continue;
+                }
+                let (mut q_off, mut s_off) = (q0, s0);
+                if check_word {
+                    let Some((qo, so, extended)) = type_of_word(q, sp, packed, s_len, q0, s0) else { continue };
+                    (q_off, s_off) = (qo, so);
+                    s_end_pos += extended as i32;
+                }
+                let ctx = context_of(q_off);
+                let (q_start, s_start, length, score) = match simd {
+                    Some(v) => {
+                        let (buf, s0) = db.bases_padded(oid);
+                        v.extend(buf, s0, s_len, q_off, s_off, up.x_dropoff[ctx])
+                    }
+                    None => extend_profile(prof, sb, q_off, s_off, up.x_dropoff[ctx]),
+                };
+                let saved = score >= up.cutoff[ctx];
+                if saved {
+                    s_end_pos = length + s_start + offset;
+                }
+                match diags {
+                    Diagonals::Array { last_hit, len } => {
+                        last_hit[((diag + *len) & (*len - 1)) as usize] = bits31(s_end_pos)
+                    }
+                    Diagonals::Hash(t) => t.insert(diag, s_end_pos, s_off_pos, stale_window),
+                }
+                out.push(Extension {
+                    oid: oid as u32,
+                    q_off: q_off as i32,
+                    s_off: s_off as i32,
+                    saved,
+                    q_start,
+                    s_start,
+                    length,
+                    score,
+                });
+            }
+            // Blast_ExtendWordExit
+            if offset >= i32::MAX / 4 {
+                offset = 0;
+                match diags {
+                    Diagonals::Array { last_hit, .. } => last_hit.fill(0),
+                    Diagonals::Hash(t) => t.clear(),
+                }
+            } else {
+                offset += s_len as i32;
+            }
+        }
+        assert_eq!(h, hits.len(), "hits outside the subject range");
+        self.offset = offset;
+    }
 }

@@ -7,7 +7,7 @@ use std::{fs, io, path::Path};
 /// blastna: A C G T R Y M K W S B D H V N, then the gap code.
 const BLASTNA: &[u8; 16] = b"ACGTRYMKWSBDHVN-";
 /// complement of each blastna code
-const BLASTNA_COMPLEMENT: [u8; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 13, 12, 11, 10, 14, 15];
+pub const BLASTNA_COMPLEMENT: [u8; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 13, 12, 11, 10, 14, 15];
 /// separates contexts (BLAST's kNuclSentinel)
 pub const SENTINEL: u8 = 15;
 /// codes above 3 are ambiguous (BLAST2NA_MASK)
@@ -25,7 +25,8 @@ pub struct Query {
     pub contexts: Vec<Context>,
 }
 
-fn encode(c: u8) -> u8 {
+/// An IUPAC letter in blastna (anything else is N).
+pub fn encode(c: u8) -> u8 {
     let c = c.to_ascii_uppercase();
     let c = if c == b'U' { b'T' } else { c };
     BLASTNA.iter().position(|&b| b == c).map_or(14, |i| i as u8)
@@ -60,10 +61,11 @@ impl Query {
         Ok(Self::from_seqs(&read_fasta(path)?))
     }
 
-    pub fn from_seqs(seqs: &[Vec<u8>]) -> Self {
+    pub fn from_seqs<S: AsRef<[u8]>>(seqs: &[S]) -> Self {
         let mut buf = vec![SENTINEL];
         let mut contexts = Vec::new();
         for s in seqs {
+            let s = s.as_ref();
             contexts.push(Context { start: buf.len() - 1, len: s.len() });
             buf.extend_from_slice(s);
             buf.push(SENTINEL);

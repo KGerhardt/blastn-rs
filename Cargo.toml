@@ -11,6 +11,7 @@ description = "Rust re-engineering of rmblastn (RepeatMasker's blastn), stage by
 kstats = []
 
 [dependencies]
+rayon = "1"
 
 [profile.release]
 debug = 1

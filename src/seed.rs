@@ -88,16 +88,32 @@ pub fn choose_lookup(word_size: usize, approx_entries: usize, max_q_off: usize) 
     if t == SmallNa && (e >= 32767 || max_q_off >= 32768) { (Na, w) } else { (t, w) }
 }
 
-/// Library side: every position of every sequence, sorted by the 16 bases
-/// starting there (zero-padded past the end).
+/// Library side: every position of every sequence, keyed by the 16 bases
+/// starting there (zero-padded past the end), in blocks of whole
+/// sequences, each block sorted by key. Seeding one block at a time keeps
+/// a search's seed hits to one block's worth; blocks come in OID order, so
+/// block by block is BLAST's subject order.
 pub struct LibIndex {
     /// `key << 32 | global position`
     entries: Vec<u64>,
     /// global position of each sequence's first base, plus the total
     starts: Vec<u64>,
+    blocks: Vec<Block>,
+}
+
+/// A run of whole sequences and their index entries.
+#[derive(Clone, Debug)]
+pub struct Block {
+    pub oids: std::ops::Range<usize>,
+    entries: std::ops::Range<usize>,
 }
 
 pub const INDEX_K: usize = 16;
+
+/// Blocks: about this many per library, but none under `MIN_BLOCK_BASES`
+/// (each block's seeding walks all of the query's words once).
+const TARGET_BLOCKS: u64 = 64;
+const MIN_BLOCK_BASES: u64 = 256 * 1024;
 
 impl LibIndex {
     pub fn build(db: &NuclDb) -> Self {
@@ -109,8 +125,11 @@ impl LibIndex {
         }
         starts.push(total);
         assert!(total < 1 << 32, "library over 4 Gbp");
+        let block_bases = (total / TARGET_BLOCKS).max(MIN_BLOCK_BASES);
 
         let mut entries = Vec::with_capacity(total as usize);
+        let mut blocks = Vec::new();
+        let (mut first_oid, mut first_entry) = (0, 0);
         for oid in 0..db.num_seqs() {
             let (packed, len) = (db.packed(oid), db.len(oid));
             let mut key = 0u32;
@@ -123,9 +142,17 @@ impl LibIndex {
                     entries.push((key as u64) << 32 | (starts[oid] + pos as u64));
                 }
             }
+            if starts[oid + 1] - starts[first_oid] >= block_bases || oid + 1 == db.num_seqs() {
+                entries[first_entry..].sort_unstable();
+                blocks.push(Block { oids: first_oid..oid + 1, entries: first_entry..entries.len() });
+                (first_oid, first_entry) = (oid + 1, entries.len());
+            }
         }
-        entries.sort_unstable();
-        LibIndex { entries, starts }
+        LibIndex { entries, starts, blocks }
+    }
+
+    pub fn blocks(&self) -> &[Block] {
+        &self.blocks
     }
 
     fn locate(&self, gpos: u64) -> (usize, usize) {
@@ -223,15 +250,38 @@ fn query_words(q: &Query, word_size: usize, lut: usize) -> Vec<u64> {
 
 /// BLAST's hits for one query batch against the library, in BLAST's order.
 pub fn find_hits(db: &NuclDb, idx: &LibIndex, q: &Query, p: &SeedParams) -> Vec<Hit> {
-    let qw = query_words(q, p.word_size, p.lut);
+    let words = QueryWords::new(q, p);
+    let mut hits = Vec::new();
+    let mut scratch = Vec::new();
+    for b in idx.blocks() {
+        find_hits_block(db, idx, q, p, &words, b, &mut scratch, &mut hits);
+    }
+    hits
+}
+
+/// A query batch's lookup words, made once per batch.
+pub struct QueryWords(Vec<u64>);
+
+impl QueryWords {
+    pub fn new(q: &Query, p: &SeedParams) -> Self {
+        QueryWords(query_words(q, p.word_size, p.lut))
+    }
+}
+
+/// BLAST's hits in one block of the library, in BLAST's order, appended to
+/// `hits`; `scratch` is reusable memory.
+#[allow(clippy::too_many_arguments)]
+pub fn find_hits_block(db: &NuclDb, idx: &LibIndex, q: &Query, p: &SeedParams, words: &QueryWords, block: &Block,
+                       scratch: &mut Vec<(u32, u32, u32, Hit)>, hits: &mut Vec<Hit>) {
+    let qw = &words.0;
     let shift = 32 + 2 * (INDEX_K - p.lut);
     let cq = CompressedQuery::new(q);
 
     // (oid, scan position, query lookup offset) of each accepted hit, plus
     // the reported offsets; sorted into BLAST's order at the end
-    let mut hits: Vec<(u32, u32, u32, Hit)> = Vec::new();
+    scratch.clear();
     let (mut i, mut j) = (0, 0);
-    let lib = &idx.entries;
+    let lib = &idx.entries[block.entries.clone()];
     while i < qw.len() && j < lib.len() {
         let (qk, lk) = (qw[i] >> 32, lib[j] >> shift);
         if qk < lk {
@@ -260,7 +310,7 @@ pub fn find_hits(db: &NuclDb, idx: &LibIndex, q: &Query, p: &SeedParams) -> Vec<
                     Extender::Small => extend_small(q, &cq, packed, len, qo, s, p),
                 };
                 if let Some((qw_off, sw_off)) = word {
-                    hits.push((
+                    scratch.push((
                         oid as u32,
                         s as u32,
                         qo as u32,
@@ -273,11 +323,11 @@ pub fn find_hits(db: &NuclDb, idx: &LibIndex, q: &Query, p: &SeedParams) -> Vec<
         j = j_end;
     }
     if p.table == LutType::Mb {
-        hits.sort_unstable_by(|a, b| (a.0, a.1, b.2).cmp(&(b.0, b.1, a.2)));
+        scratch.sort_unstable_by(|a, b| (a.0, a.1, b.2).cmp(&(b.0, b.1, a.2)));
     } else {
-        hits.sort_unstable_by_key(|h| (h.0, h.1, h.2));
+        scratch.sort_unstable_by_key(|h| (h.0, h.1, h.2));
     }
-    hits.into_iter().map(|h| h.3).collect()
+    hits.extend(scratch.iter().map(|h| h.3));
 }
 
 /// `s_BlastNaExtend`: from a `lut`-long exact match at (q_off, s_off), find

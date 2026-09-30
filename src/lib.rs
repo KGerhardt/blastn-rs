@@ -3,6 +3,7 @@
 
 pub mod batch;
 pub mod blastdb;
+pub mod compat;
 pub mod digest;
 pub mod gapped;
 pub mod gapped_simd;
@@ -11,6 +12,7 @@ pub mod output;
 pub mod params;
 pub mod query;
 pub mod rmblast_ka;
+pub mod search;
 pub mod seed;
 pub mod traceback;
 pub mod ungapped;
