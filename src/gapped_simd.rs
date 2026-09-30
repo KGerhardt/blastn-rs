@@ -36,6 +36,10 @@ const MAX_BAND: i32 = W as i32 / 2 - 8;
 const RECENTER: i32 = 8;
 /// stream positions: a ring over p (a power of two, at least W)
 const S: usize = 2 * W;
+/// subject-base stream: a ring over sweeps (a power of two)
+const SR: usize = 32;
+/// query columns and subject rows streamed ahead, per top-up
+const AHEAD: i32 = 16;
 
 /// ring positions
 #[inline(always)]
@@ -74,6 +78,8 @@ pub trait Lanes: Copy {
     unsafe fn or(a: Self::M, b: Self::M) -> Self::M;
     /// bit L set when lane L of the mask is
     unsafe fn bits(m: Self::M) -> u32;
+    /// self >> 1 (arithmetic)
+    unsafe fn half(self) -> Self;
 }
 
 /// Per-lane state the row ends need; the values the sweep reads as vectors
@@ -85,8 +91,6 @@ struct Lane {
     /// cell (a, b) is at i = b - a + c; its column's scores at p = b + k
     c: i32,
     k: i32,
-    /// the stream holds this lane's columns below this
-    filled: i32,
     tk: DpTask,
 }
 
@@ -96,6 +100,7 @@ pub struct Engine {
     best: Vec<i32>,
     gap: Vec<i32>,
     stream: Vec<i32>,
+    sbase: Vec<i32>,
     /// counters: (vector steps, sweeps, re-centrings, evictions)
     pub counts: (u64, u64, u64, u64),
 }
@@ -169,6 +174,7 @@ unsafe fn run_lanes<V: Lanes>(eng: &mut Engine, ws: &mut Workspace, gp: &GappedP
     // buffer sizes); task pointers are valid by DpTask's contract
     unsafe {
     let n_l = V::N;
+    let full = if n_l == 32 { u32::MAX } else { (1u32 << n_l) - 1 };
     let (ge, goe) = (gp.gap_extend, gp.gap_open + gp.gap_extend);
     eng.best.clear();
     eng.best.resize(W * n_l, MININT);
@@ -176,108 +182,117 @@ unsafe fn run_lanes<V: Lanes>(eng: &mut Engine, ws: &mut Workspace, gp: &GappedP
     eng.gap.resize(W * n_l, MININT);
     eng.stream.clear();
     eng.stream.resize(S * 4 * n_l, 0);
-    let (mb, mg, st) = (eng.best.as_mut_ptr(), eng.gap.as_mut_ptr(), eng.stream.as_mut_ptr());
+    eng.sbase.clear();
+    eng.sbase.resize(SR * n_l, 0);
+    let (mb, mg, st, sr) = (eng.best.as_mut_ptr(), eng.gap.as_mut_ptr(), eng.stream.as_mut_ptr(), eng.sbase.as_mut_ptr());
     let dp = &gp.dp;
-    let idle = Lane { task: 0, active: false, c: 0, k: 0, filled: 0,
+    let idle = Lane { task: 0, active: false, c: 0, k: 0,
                       tk: DpTask { n: 0, m: 0, x: 0, q: std::ptr::null(), q_step: 0, s: std::ptr::null(), s_step: 0 } };
     let mut lanes = vec![idle; n_l];
     // Per-lane arrays (vectors in the sweep and row end): the row's band
-    // [lo, hi) in i, X-drop, best, subject base, row a, off = a - c (column
-    // = i + off), nlim = n - off (b_size <= n is hi <= nlim), rows left
-    // m - a, the best cell's row and column, active (-1) or not (0)
+    // [lo, hi) in i ((MAX, MIN) when idle), X-drop, best, row a, off = a - c
+    // (column = i + off), nlim = n - off (b_size <= n is hi <= nlim), rows
+    // left m - a, the best cell's row and column, active (-1) or not (0),
+    // query columns streamed (below), subject rows streamed (up to)
     let arr = || vec![0i32; n_l];
-    let (mut lo_a, mut hi_a, mut x_a, mut best_a, mut s_a) = (arr(), arr(), arr(), arr(), arr());
-    let (mut a_a, mut off_a, mut nlim_a, mut ml_a, mut aoff_a, mut boff_a, mut act_a) =
-        (arr(), arr(), arr(), arr(), arr(), arr(), arr());
+    let (mut lo_a, mut hi_a) = (vec![i32::MAX; n_l], vec![i32::MIN; n_l]);
+    let (mut x_a, mut best_a, mut a_a, mut off_a, mut nlim_a, mut ml_a) = (arr(), arr(), arr(), arr(), arr(), arr());
+    let (mut aoff_a, mut boff_a, mut act_a, mut filled_a, mut srow_a) = (arr(), arr(), arr(), arr(), arr());
     let (mut t1, mut t2) = (arr(), arr());
     let mut next = 0usize;
-    let (mut t, mut g_prev) = (0i32, 0i32);
+    let (mut t, mut g) = (0i32, 0i32);
     let (mut steps, mut sweeps, mut recenters, mut evictions) = (0u64, 0u64, 0u64, 0u64);
 
     let cell = |i: i32, l: usize| ri(i) * n_l + l;
-    let fill = |l: &Lane, li: usize, from: i32, to: i32| {
+    // query columns [from, to) of lane li into the score stream
+    let fill = |tk: &DpTask, k: i32, li: usize, from: i32, to: i32| {
         for b in from..to {
-            let code = *l.tk.q.offset(b as isize * l.tk.q_step) as usize;
-            let p = rp(b + l.k) * 4 * n_l + li;
+            let code = *tk.q.offset(b as isize * tk.q_step) as usize;
+            let p = rp(b + k) * 4 * n_l + li;
             *st.add(p) = dp[0][code];
             *st.add(p + n_l) = dp[1][code];
             *st.add(p + 2 * n_l) = dp[2][code];
             *st.add(p + 3 * n_l) = dp[3][code];
         }
     };
-    let s_at = |tk: &DpTask, j: i32| *tk.s.offset(j as isize * tk.s_step) as i32;
-    // columns filled ahead of the band, per refill
-    const AHEAD: i32 = 16;
+    // subject rows [from, to) of lane li into the base stream; row `a` is
+    // computed at sweep `ta`
+    let fill_rows = |tk: &DpTask, li: usize, a: i32, ta: i32, from: i32, to: i32| {
+        for r in from..to {
+            *sr.add(((ta + r - a) as usize & (SR - 1)) * n_l + li) = *tk.s.offset(r as isize * tk.s_step) as i32;
+        }
+    };
 
     loop {
-        // refill idle lanes
-        let mut cnt = 0i64;
-        let mut cen_sum = 0i64;
-        for li in 0..n_l {
-            if lanes[li].active {
+        // refill idle lanes (placed at the group's mean band centre)
+        let mut act_bits = full & !lanes.iter().enumerate().fold(0u32, |b, (li, l)| b | ((!l.active as u32) << li));
+        if act_bits != full && next < tasks.len() {
+            let (mut sum, mut cnt) = (0i64, 0i64);
+            each_bit(act_bits, |li| {
+                sum += ((lo_a[li] + hi_a[li]) >> 1) as i64;
                 cnt += 1;
-                cen_sum += ((lo_a[li] + hi_a[li]) >> 1) as i64;
+            });
+            for li in 0..n_l {
+                while !lanes[li].active && next < tasks.len() {
+                    let (ti, tk) = (next, tasks[next]);
+                    next += 1;
+                    if tk.n <= 0 || tk.m <= 0 {
+                        out[ti] = (0, 0, 0);
+                        continue;
+                    }
+                    let x = tk.x.max(goe);
+                    // row 0: b_size as in align
+                    let mut b_size = 1;
+                    let mut sc = -goe;
+                    while b_size <= tk.n && sc >= -x {
+                        sc -= ge;
+                        b_size += 1;
+                    }
+                    if b_size + 1 > MAX_BAND {
+                        out[ti] = tk.run_ref(ws, gp);
+                        evictions += 1;
+                        continue;
+                    }
+                    let gc = if cnt > 0 { (sum / cnt) as i32 } else { g };
+                    let c = gc - ((b_size - 2) >> 1);
+                    *mb.add(cell(c, li)) = 0;
+                    *mg.add(cell(c, li)) = -goe;
+                    let mut sc = -goe;
+                    for b in 1..b_size {
+                        *mb.add(cell(b + c, li)) = sc;
+                        *mg.add(cell(b + c, li)) = sc - goe;
+                        sc -= ge;
+                    }
+                    let k = c + t - 1;
+                    let filled = (b_size + AHEAD).min(tk.n + 1);
+                    fill(&tk, k, li, 0, filled);
+                    let srow = (1 + AHEAD).min(tk.m);
+                    fill_rows(&tk, li, 1, t, 1, srow + 1);
+                    let (lo, hi) = (c - 1, b_size - 1 + c);
+                    (lo_a[li], hi_a[li], x_a[li], best_a[li], filled_a[li], srow_a[li]) = (lo, hi, x, 0, filled, srow);
+                    (a_a[li], off_a[li], nlim_a[li], ml_a[li], aoff_a[li], boff_a[li], act_a[li]) =
+                        (1, 1 - c, tk.n - (1 - c), tk.m - 1, 0, 0, -1);
+                    sum += ((lo + hi) >> 1) as i64;
+                    cnt += 1;
+                    lanes[li] = Lane { task: ti, active: true, c, k, tk };
+                    act_bits |= 1 << li;
+                }
             }
         }
-        for li in 0..n_l {
-            while !lanes[li].active && next < tasks.len() {
-                let (ti, tk) = (next, tasks[next]);
-                next += 1;
-                if tk.n <= 0 || tk.m <= 0 {
-                    out[ti] = (0, 0, 0);
-                    continue;
-                }
-                let x = tk.x.max(goe);
-                // row 0: b_size as in align
-                let mut b_size = 1;
-                let mut sc = -goe;
-                while b_size <= tk.n && sc >= -x {
-                    sc -= ge;
-                    b_size += 1;
-                }
-                if b_size + 1 > MAX_BAND {
-                    out[ti] = tk.run_ref(ws, gp);
-                    evictions += 1;
-                    continue;
-                }
-                let g = if cnt > 0 { (cen_sum / cnt) as i32 } else { g_prev };
-                let c = g - ((b_size - 2) >> 1);
-                *mb.add(cell(c, li)) = 0;
-                *mg.add(cell(c, li)) = -goe;
-                let mut sc = -goe;
-                for b in 1..b_size {
-                    *mb.add(cell(b + c, li)) = sc;
-                    *mg.add(cell(b + c, li)) = sc - goe;
-                    sc -= ge;
-                }
-                let filled = (b_size + AHEAD).min(tk.n + 1);
-                let l = Lane { task: ti, active: true, c, k: c + t - 1, filled, tk };
-                fill(&l, li, 0, filled);
-                let (lo, hi) = (c - 1, b_size - 1 + c);
-                (lo_a[li], hi_a[li], x_a[li], best_a[li], s_a[li]) = (lo, hi, x, 0, s_at(&tk, 1));
-                (a_a[li], off_a[li], nlim_a[li], ml_a[li], aoff_a[li], boff_a[li], act_a[li]) =
-                    (1, 1 - c, tk.n - (1 - c), tk.m - 1, 0, 0, -1);
-                cen_sum += ((lo + hi) >> 1) as i64;
-                cnt += 1;
-                lanes[li] = l;
-            }
-        }
-        if cnt == 0 {
+        if act_bits == 0 {
             break;
         }
 
-        // the sweep: row a of every active lane
+        // the sweep: row a of every active lane (idle lanes' bands are empty)
         let (mut imin, mut imax) = (i32::MAX, i32::MIN);
         for li in 0..n_l {
-            if lanes[li].active {
-                imin = imin.min(lo_a[li]);
-                imax = imax.max(hi_a[li]);
-            }
+            imin = imin.min(lo_a[li]);
+            imax = imax.max(hi_a[li]);
         }
         let lo_v = V::load(lo_a.as_ptr());
         let hi_v = V::load(hi_a.as_ptr());
         let x_v = V::load(x_a.as_ptr());
-        let s_v = V::load(s_a.as_ptr());
+        let s_v = V::load(sr.add((t as usize & (SR - 1)) * n_l));
         // plane s = 2 * bit1 + bit0 of the row's subject base
         let bit0 = s_v.and_bits(1);
         let bit1 = s_v.and_bits(2);
@@ -377,10 +392,24 @@ unsafe fn run_lanes<V: Lanes>(eng: &mut Engine, ws: &mut Workspace, gp: &GappedP
         ml_v = V::blend(adv, ml_v, ml_v.sub(one));
         off_v = V::blend(adv, off_v, off_v.add(one));
         nlim_v = V::blend(adv, nlim_v, nlim_v.sub(one));
-        let lo_n = locur.sub(one);
-        let hi_n = hi.sub(one);
+        let mut lo_n = locur.sub(one);
+        let mut hi_n = hi.sub(one);
         let done = V::or(done0, V::and(adv, zero.gt(ml_v)));
         let evict = V::or(evict0, V::and(V::andnot(adv, done), hi_n.add(one).sub(lo_n).gt(maxb)));
+        let fin = V::or(done, evict);
+        let cont = V::andnot(act, fin);
+        // group centre of the continuing lanes; strays and stream top-ups
+        let cen = lo_n.add(hi_n).half();
+        V::blend(cont, zero, cen).store(t1.as_mut_ptr());
+        let cont_bits = V::bits(cont);
+        if cont_bits != 0 {
+            g = (t1.iter().map(|&v| v as i64).sum::<i64>() / cont_bits.count_ones() as i64) as i32;
+        }
+        let gv = V::splat(g);
+        let rv = V::splat(RECENTER);
+        let stray = V::and(cont, V::or(cen.sub(gv).gt(rv), gv.sub(cen).gt(rv)));
+        lo_n = V::blend(cont, V::splat(i32::MAX), lo_n);
+        hi_n = V::blend(cont, V::splat(i32::MIN), hi_n);
         a_v.store(a_a.as_mut_ptr());
         ml_v.store(ml_a.as_mut_ptr());
         off_v.store(off_a.as_mut_ptr());
@@ -388,7 +417,7 @@ unsafe fn run_lanes<V: Lanes>(eng: &mut Engine, ws: &mut Workspace, gp: &GappedP
         lo_n.store(lo_a.as_mut_ptr());
         hi_n.store(hi_a.as_mut_ptr());
         let ev_bits = V::bits(evict);
-        each_bit(V::bits(V::or(done, evict)), |li| {
+        each_bit(V::bits(fin), |li| {
             let l = &mut lanes[li];
             out[l.task] = if ev_bits >> li & 1 != 0 {
                 evictions += 1;
@@ -397,56 +426,48 @@ unsafe fn run_lanes<V: Lanes>(eng: &mut Engine, ws: &mut Workspace, gp: &GappedP
                 (best_a[li], boff_a[li], aoff_a[li])
             };
             l.active = false;
-            (act_a[li], lo_a[li], hi_a[li]) = (0, 0, 0);
+            act_a[li] = 0;
         });
-
-        // re-centre strays; top up streams; next rows' subject bases
-        let (mut sum, mut n_act) = (0i64, 0i64);
-        for li in 0..n_l {
-            if lanes[li].active {
-                sum += ((lo_a[li] + hi_a[li]) >> 1) as i64;
-                n_act += 1;
-            }
-        }
-        let g = if n_act > 0 { (sum / n_act) as i32 } else { g_prev };
-        g_prev = g;
-        for li in 0..n_l {
+        each_bit(V::bits(stray), |li| {
+            // move the cells the next row reads, [lo + 1, hi + 1)
             let l = &mut lanes[li];
-            if !l.active {
-                continue;
+            let (lo, hi) = (lo_a[li], hi_a[li]);
+            let d = g - ((lo + hi) >> 1);
+            let mv = |i: i32| {
+                *mb.add(cell(i + d, li)) = *mb.add(cell(i, li));
+                *mg.add(cell(i + d, li)) = *mg.add(cell(i, li));
+            };
+            if d > 0 {
+                for i in (lo + 1..hi + 1).rev() { mv(i); }
+            } else {
+                for i in lo + 1..hi + 1 { mv(i); }
             }
-            let (lo_n, hi_n) = (lo_a[li], hi_a[li]);
-            let cen = (lo_n + hi_n) >> 1;
-            if (cen - g).abs() > RECENTER {
-                // move the cells the next row reads, [lo_n + 1, hi_n + 1)
-                let d = g - cen;
-                let mv = |i: i32| {
-                    *mb.add(cell(i + d, li)) = *mb.add(cell(i, li));
-                    *mg.add(cell(i + d, li)) = *mg.add(cell(i, li));
-                };
-                if d > 0 {
-                    for i in (lo_n + 1..hi_n + 1).rev() { mv(i); }
-                } else {
-                    for i in lo_n + 1..hi_n + 1 { mv(i); }
-                }
-                l.c += d;
-                l.k += d;
-                lo_a[li] += d;
-                hi_a[li] += d;
-                off_a[li] -= d;
-                nlim_a[li] += d;
-                l.filled = lo_a[li] + off_a[li]; // refill from the band's first column
-                recenters += 1;
-            }
-            let b_size = hi_a[li] + off_a[li];
-            if l.filled < b_size {
-                let to = (b_size + AHEAD).min(l.tk.n + 1);
-                let lc = *l;
-                fill(&lc, li, lc.filled, to);
-                l.filled = to;
-            }
-            s_a[li] = s_at(&l.tk, a_a[li]);
-        }
+            l.c += d;
+            l.k += d;
+            lo_a[li] += d;
+            hi_a[li] += d;
+            off_a[li] -= d;
+            nlim_a[li] += d;
+            filled_a[li] = lo_a[li] + off_a[li]; // refill from the band's first column
+            recenters += 1;
+        });
+        // top up the query and subject streams where they run short
+        let hi_v2 = V::load(hi_a.as_ptr());
+        let off_v2 = V::load(off_a.as_ptr());
+        let need_q = V::and(cont, hi_v2.add(off_v2).gt(V::load(filled_a.as_ptr())));
+        let need_s = V::and(cont, a_v.gt(V::load(srow_a.as_ptr())));
+        each_bit(V::bits(need_q), |li| {
+            let l = &lanes[li];
+            let to = (hi_a[li] + off_a[li] + AHEAD).min(l.tk.n + 1);
+            fill(&l.tk, l.k, li, filled_a[li], to);
+            filled_a[li] = to;
+        });
+        each_bit(V::bits(need_s), |li| {
+            let l = &lanes[li];
+            let to = (a_a[li] + AHEAD).min(l.tk.m);
+            fill_rows(&l.tk, li, a_a[li], t + 1, srow_a[li] + 1, to + 1);
+            srow_a[li] = to;
+        });
         t += 1;
     }
     eng.counts = (eng.counts.0 + steps, eng.counts.1 + sweeps, eng.counts.2 + recenters, eng.counts.3 + evictions);
@@ -482,6 +503,7 @@ pub mod x86 {
         #[inline(always)] unsafe fn blend(m: __m128i, a: Self, b: Self) -> Self { unsafe { Sse41(_mm_blendv_epi8(a.0, b.0, m)) } }
         #[inline(always)] unsafe fn inc_mask(self, m: __m128i) -> Self { unsafe { Sse41(_mm_sub_epi32(self.0, m)) } }
         #[inline(always)] unsafe fn or(a: __m128i, b: __m128i) -> __m128i { unsafe { _mm_or_si128(a, b) } }
+        #[inline(always)] unsafe fn half(self) -> Self { unsafe { Sse41(_mm_srai_epi32(self.0, 1)) } }
         #[inline(always)] unsafe fn bits(m: __m128i) -> u32 { unsafe { _mm_movemask_ps(_mm_castsi128_ps(m)) as u32 } }
         #[inline(always)] unsafe fn and_bits(self, bits: i32) -> __m128i { unsafe { let b = _mm_set1_epi32(bits); _mm_cmpeq_epi32(_mm_and_si128(self.0, b), b) } }
     }
@@ -503,6 +525,7 @@ pub mod x86 {
         #[inline(always)] unsafe fn blend(m: __m256i, a: Self, b: Self) -> Self { unsafe { Avx2(_mm256_blendv_epi8(a.0, b.0, m)) } }
         #[inline(always)] unsafe fn inc_mask(self, m: __m256i) -> Self { unsafe { Avx2(_mm256_sub_epi32(self.0, m)) } }
         #[inline(always)] unsafe fn or(a: __m256i, b: __m256i) -> __m256i { unsafe { _mm256_or_si256(a, b) } }
+        #[inline(always)] unsafe fn half(self) -> Self { unsafe { Avx2(_mm256_srai_epi32(self.0, 1)) } }
         #[inline(always)] unsafe fn bits(m: __m256i) -> u32 { unsafe { _mm256_movemask_ps(_mm256_castsi256_ps(m)) as u32 } }
         #[inline(always)] unsafe fn and_bits(self, bits: i32) -> __m256i { unsafe { let b = _mm256_set1_epi32(bits); _mm256_cmpeq_epi32(_mm256_and_si256(self.0, b), b) } }
     }
@@ -524,6 +547,7 @@ pub mod x86 {
         #[inline(always)] unsafe fn blend(m: __mmask16, a: Self, b: Self) -> Self { unsafe { Avx512(_mm512_mask_blend_epi32(m, a.0, b.0)) } }
         #[inline(always)] unsafe fn inc_mask(self, m: __mmask16) -> Self { unsafe { Avx512(_mm512_mask_add_epi32(self.0, m, self.0, _mm512_set1_epi32(1))) } }
         #[inline(always)] unsafe fn or(a: __mmask16, b: __mmask16) -> __mmask16 { a | b }
+        #[inline(always)] unsafe fn half(self) -> Self { unsafe { Avx512(_mm512_srai_epi32(self.0, 1)) } }
         #[inline(always)] unsafe fn bits(m: __mmask16) -> u32 { m as u32 }
         #[inline(always)] unsafe fn and_bits(self, bits: i32) -> __mmask16 { unsafe { _mm512_test_epi32_mask(self.0, _mm512_set1_epi32(bits)) } }
     }
@@ -572,6 +596,7 @@ pub mod neon {
         #[inline(always)] unsafe fn blend(m: uint32x4_t, a: Self, b: Self) -> Self { unsafe { Neon(vbslq_s32(m, b.0, a.0)) } }
         #[inline(always)] unsafe fn inc_mask(self, m: uint32x4_t) -> Self { unsafe { Neon(vsubq_s32(self.0, vreinterpretq_s32_u32(m))) } }
         #[inline(always)] unsafe fn or(a: uint32x4_t, b: uint32x4_t) -> uint32x4_t { unsafe { vorrq_u32(a, b) } }
+        #[inline(always)] unsafe fn half(self) -> Self { unsafe { Neon(vshrq_n_s32(self.0, 1)) } }
         #[inline(always)] unsafe fn bits(m: uint32x4_t) -> u32 {
             unsafe { vaddvq_u32(vandq_u32(m, vld1q_u32([1u32, 2, 4, 8].as_ptr()))) }
         }
