@@ -749,12 +749,26 @@ pub fn search_with<F: Fn(usize, Vec<HitList>) + Sync>(lib: &Library, idx: &WordI
             scan_region(lib, idx, p, &ss.sp, ss.seq, *minus, r.clone(), |x| {
                 by_oid.entry(x.oid).or_default().push(ss.init(&x));
             });
-            let groups: Vec<(u32, Vec<InitHsp>)> = by_oid.into_iter()
-                .flat_map(|(oid, inits)| modest_groups(oid, lib.db.len(oid as usize) as i64, inits)).collect();
             let at = if *minus { ss.seq.len() as i64 + 1 } else { 0 };
             let (lo, hi) = (at + r.start as i64, at + r.end as i64);
             let (first, last) = (r.start == 0, r.end == ss.seq.len());
             let (mut done, mut seam, mut near) = (Vec::new(), Vec::new(), Vec::new());
+            // groups whose initial HSPs lie near an edge go to the seams
+            // unrun (they would likely end up there anyway, and would be run
+            // twice); the rest run here
+            let mut groups: Vec<(u32, Vec<InitHsp>)> = Vec::new();
+            for (oid, inits) in by_oid {
+                let m = margin(oid);
+                for (o, g) in modest_groups(oid, lib.db.len(oid as usize) as i64, inits) {
+                    let a = g.iter().map(|h| h.q_start as i64).min().unwrap();
+                    let b = g.iter().map(|h| (h.q_start + h.length) as i64).max().unwrap();
+                    if (first || a > lo + 2 * m) && (last || b < hi - 2 * m) {
+                        groups.push((o, g));
+                    } else {
+                        seam.extend(g.into_iter().map(|h| (o, h)));
+                    }
+                }
+            }
             for g in run_resolved(lib, ss, groups) {
                 // inert groups: no results, no effect on anything
                 if !g.active {
