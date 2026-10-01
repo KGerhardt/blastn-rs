@@ -1,3 +1,0 @@
-# building on the Windows mount is slow; keep artifacts on the Linux filesystem
-[build]
-target-dir = "/home/kenji/rmfast-work/build/blast_rs-target"
