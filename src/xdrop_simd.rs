@@ -84,6 +84,8 @@ pub struct SimdQuery {
     codes: Vec<u8>,
     /// per subject base, the 16 query codes' scores as i8 (-128 = wall)
     tables: [[i8; 16]; 4],
+    /// the A/C/G/T scores by pair code `q * 4 + s`, when none is a wall
+    pair: Option<[i8; 16]>,
     qlen: usize,
     max_x: i32,
     /// when every same-base score (A:A .. T:T) is positive: `self_sum[k]` is
@@ -119,6 +121,13 @@ impl SimdQuery {
                 };
             }
         }
+        let mut pair = [0i8; 16];
+        for q in 0..4 {
+            for (s, t) in tables.iter().enumerate() {
+                pair[q * 4 + s] = t[q];
+            }
+        }
+        let pair = pair.iter().all(|&v| v != -128).then_some(pair);
         let mut codes = vec![15u8; QPAD];
         codes.extend_from_slice(buf);
         codes.resize(codes.len() + QPAD, 15);
@@ -133,7 +142,7 @@ impl SimdQuery {
             }
             v
         });
-        Some(SimdQuery { kernel, codes, tables, qlen, max_x, self_sum })
+        Some(SimdQuery { kernel, codes, tables, pair, qlen, max_x, self_sum })
     }
 
     pub fn max_x(&self) -> i32 {
@@ -179,6 +188,11 @@ pub trait B16: Copy {
     /// (in step order), by table lookup per subject base (`t[s]`, -128 =
     /// wall).
     unsafe fn lookup(t: &[Self::Bytes; 4], qc: Self::Bytes, sc: Self::Bytes) -> Self::Bytes;
+    /// whether every query code is A/C/G/T (0..=3)
+    unsafe fn all_acgt(qc: Self::Bytes) -> bool;
+    /// The i8 scores of 16 steps whose query codes are all A/C/G/T, from one
+    /// table indexed by the pair code `q * 4 + s` (no walls among them).
+    unsafe fn lookup_pair(t: Self::Bytes, qc: Self::Bytes, sc: Self::Bytes) -> Self::Bytes;
     /// whether any byte is a wall (-128)
     unsafe fn has_wall(r: Self::Bytes) -> bool;
     /// the scores as i16
@@ -219,8 +233,15 @@ pub trait B16: Copy {
 /// (walls come only from sentinels and ambiguity codes; only a pass's last
 /// block is partial).
 #[inline(always)]
-unsafe fn score<B: B16>(t: &[B::Bytes; 4], qc: B::Bytes, sc: B::Bytes, n: usize) -> B {
+unsafe fn score<B: B16>(t: &[B::Bytes; 4], tp: Option<B::Bytes>, qc: B::Bytes, sc: B::Bytes, n: usize) -> B {
     unsafe {
+        // all A/C/G/T: one lookup by pair code, and no walls to fix up
+        if let Some(tp) = tp {
+            if B::all_acgt(qc) {
+                let v = B::widen(B::lookup_pair(tp, qc, sc));
+                return if n < 16 { v.keep_first(n) } else { v };
+            }
+        }
         let r = B::lookup(t, qc, sc);
         let v = if B::has_wall(r) { B::widen_walls(r) } else { B::widen(r) };
         if n < 16 { v.keep_first(n) } else { v }
@@ -356,6 +377,7 @@ unsafe fn extend_blocks<B: B16>(sq: &SimdQuery, bases: &[u8], s0: usize, s_len: 
     unsafe {
         let xs = -x;
         let t = sq.tables.map(|t| B::load_bytes(t.as_ptr() as *const u8));
+        let tp = sq.pair.as_ref().map(|p| B::load_bytes(p.as_ptr() as *const u8));
         let qp = sq.codes.as_ptr().add(QPAD + 1); // q_off k at qp[k]
         let sp = bases.as_ptr().add(s0);
 
@@ -382,7 +404,7 @@ unsafe fn extend_blocks<B: B16>(sq: &SimdQuery, bases: &[u8], s0: usize, s_len: 
             let n = (nl - k0).min(16);
             let qc = B::rev_bytes(B::load_bytes(qp.offset(q_off as isize - k0 as isize - 16)));
             let sc = B::rev_bytes(B::load_bytes(sp.offset(s_off as isize - k0 as isize - 16)));
-            let v = score::<B>(&t, qc, sc, n);
+            let v = score::<B>(&t, tp, qc, sc, n);
             // Fast path: when nothing in the block can improve (sum + max
             // prefix <= 0), the best and the threshold stay fixed, so the
             // block is either quiet (sum + min prefix >= X: add its total)
@@ -424,7 +446,7 @@ unsafe fn extend_blocks<B: B16>(sq: &SimdQuery, bases: &[u8], s0: usize, s_len: 
         let mut k0 = run_right;
         while k0 < nr {
             let n = (nr - k0).min(16);
-            let v = score::<B>(&t, B::load_bytes(qp.add(q_off + k0)), B::load_bytes(sp.add(s_off + k0)), n);
+            let v = score::<B>(&t, tp, B::load_bytes(qp.add(q_off + k0)), B::load_bytes(sp.add(s_off + k0)), n);
             // fast path as in the left pass; with no improvement in the
             // block the threshold is fixed: X before the pass's first
             // improvement, else max(X, -(left + best))
@@ -518,6 +540,11 @@ mod x86 {
         #[inline(always)] unsafe fn rev_bytes(b: __m128i) -> __m128i { unsafe { rev128(b) } }
         #[inline(always)] unsafe fn eq_bytes(a: __m128i, b: __m128i) -> u32 { unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(a, b)) as u32 } }
         #[inline(always)] unsafe fn lookup(t: &[__m128i; 4], qc: __m128i, sc: __m128i) -> __m128i { unsafe { lookup128(t, qc, sc) } }
+        #[inline(always)] unsafe fn all_acgt(qc: __m128i) -> bool { unsafe { _mm_testz_si128(qc, _mm_set1_epi8(0xFCu8 as i8)) != 0 } }
+        #[inline(always)] unsafe fn lookup_pair(t: __m128i, qc: __m128i, sc: __m128i) -> __m128i {
+            // codes are below 4, so the 16-bit shift can't carry across bytes
+            unsafe { _mm_shuffle_epi8(t, _mm_or_si128(_mm_slli_epi16(qc, 2), sc)) }
+        }
         #[inline(always)] unsafe fn has_wall(r: __m128i) -> bool { unsafe { has_wall128(r) } }
         #[inline(always)] unsafe fn widen(r: __m128i) -> Self { unsafe { Avx2(_mm256_cvtepi8_epi16(r)) } }
         #[inline(always)] unsafe fn widen_walls(r: __m128i) -> Self {
@@ -599,6 +626,11 @@ mod x86 {
         #[inline(always)] unsafe fn rev_bytes(b: __m128i) -> __m128i { unsafe { rev128(b) } }
         #[inline(always)] unsafe fn eq_bytes(a: __m128i, b: __m128i) -> u32 { unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(a, b)) as u32 } }
         #[inline(always)] unsafe fn lookup(t: &[__m128i; 4], qc: __m128i, sc: __m128i) -> __m128i { unsafe { lookup128(t, qc, sc) } }
+        #[inline(always)] unsafe fn all_acgt(qc: __m128i) -> bool { unsafe { _mm_testz_si128(qc, _mm_set1_epi8(0xFCu8 as i8)) != 0 } }
+        #[inline(always)] unsafe fn lookup_pair(t: __m128i, qc: __m128i, sc: __m128i) -> __m128i {
+            // codes are below 4, so the 16-bit shift can't carry across bytes
+            unsafe { _mm_shuffle_epi8(t, _mm_or_si128(_mm_slli_epi16(qc, 2), sc)) }
+        }
         #[inline(always)] unsafe fn has_wall(r: __m128i) -> bool { unsafe { has_wall128(r) } }
         #[inline(always)] unsafe fn widen(r: __m128i) -> Self {
             unsafe { Sse41(_mm_cvtepi8_epi16(r), _mm_cvtepi8_epi16(_mm_srli_si128(r, 8))) }
@@ -720,6 +752,10 @@ mod neon {
                 let hi = vaddv_u8(vand_u8(vget_high_u8(eq), w)) as u32;
                 lo | hi << 8
             }
+        }
+        #[inline(always)] unsafe fn all_acgt(qc: uint8x16_t) -> bool { unsafe { vmaxvq_u8(qc) < 4 } }
+        #[inline(always)] unsafe fn lookup_pair(t: uint8x16_t, qc: uint8x16_t, sc: uint8x16_t) -> uint8x16_t {
+            unsafe { vqtbl1q_u8(t, vorrq_u8(vshlq_n_u8::<2>(qc), sc)) }
         }
         #[inline(always)] unsafe fn lookup(t: &[uint8x16_t; 4], qc: uint8x16_t, sc: uint8x16_t) -> uint8x16_t {
             unsafe {
