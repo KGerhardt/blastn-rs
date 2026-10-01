@@ -382,7 +382,7 @@ pub fn write_tabular(out: &mut Vec<u8>, lib: &Library, ids: &[&[u8]], seqs: &[&[
             for h in &l.hsps {
                 let m = h.context == 1;
                 let q_ctx = if m { &minus[..] } else { plus };
-                output::format_row(out, h, qid, q_ctx, plus.len() as i32, m, lib.id(l.oid), &sb);
+                output::format_row(out, h, qid, q_ctx, 0, plus.len() as i32, m, lib.id(l.oid), &sb);
             }
         }
     }

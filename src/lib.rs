@@ -9,6 +9,7 @@ pub mod gapped;
 pub mod gapped_simd;
 pub mod matrix;
 pub mod output;
+pub mod packed;
 pub mod params;
 pub mod perf;
 pub mod query;

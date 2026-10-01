@@ -40,6 +40,7 @@
 
 use crate::{
     blastdb::NuclDb,
+    packed::PackedSeq,
     params,
     query::{BLASTNA_COMPLEMENT, Query},
     search::{Library, SearchParams},
@@ -256,23 +257,27 @@ pub struct StrandParams {
 }
 
 impl StrandParams {
-    pub fn new(lib: &Library, p: &SearchParams, seq: &[u8]) -> Self {
+    pub fn new(lib: &Library, p: &SearchParams, seq: &PackedSeq) -> Self {
+        Self::from_counts(lib, p, seq.counts(), seq.len())
+    }
+
+    /// From the sequence's residue counts (blastna codes) and length.
+    pub fn from_counts(lib: &Library, p: &SearchParams, plus: [u64; 16], len: usize) -> Self {
         let sc = p.scoring();
         let ka = params::table_ka(sc.matrix_name, sc.gap_open, sc.gap_extend);
         let cutoff_max = sc.min_raw_gapped_score / 2;
-        let plus = params::residue_counts(seq);
         let mut minus = [0u64; 16];
         for (c, &n) in plus.iter().enumerate() {
             minus[BLASTNA_COMPLEMENT[c] as usize] += n;
         }
-        let s = [plus, minus].map(|c| params::context_params(&sc, ka, cutoff_max, &c, seq.len() as i64, lib.avg_len()));
+        let s = [plus, minus].map(|c| params::context_params(&sc, ka, cutoff_max, &c, len as i64, lib.avg_len()));
         StrandParams { x_dropoff: [s[0].1, s[1].1], cutoff: [s[0].2, s[1].2] }
     }
 }
 
 /// Seeding and the ungapped stage over one sequence (blastna): the plus
 /// strand, then the minus strand; each saved extension goes to `on_saved`.
-pub fn scan_sequence(lib: &Library, idx: &WordIndex, p: &SearchParams, seq: &[u8],
+pub fn scan_sequence(lib: &Library, idx: &WordIndex, p: &SearchParams, seq: &PackedSeq,
                      mut on_saved: impl FnMut(Saved)) -> ScanStats {
     let sp = StrandParams::new(lib, p, seq);
     let mut st = scan_region(lib, idx, p, &sp, seq, false, 0..seq.len(), &mut on_saved);
@@ -303,7 +308,7 @@ impl ScanStats {
 /// starting from an empty diagonal table `warm_up` positions earlier; only
 /// seeds looked up inside the region are counted and reported.
 #[allow(clippy::too_many_arguments)]
-pub fn scan_region(lib: &Library, idx: &WordIndex, p: &SearchParams, sp: &StrandParams, seq: &[u8], minus: bool,
+pub fn scan_region(lib: &Library, idx: &WordIndex, p: &SearchParams, sp: &StrandParams, seq: &PackedSeq, minus: bool,
                    region: std::ops::Range<usize>, on_saved: impl FnMut(Saved)) -> ScanStats {
     scan_region_for(lib, idx, p, sp, seq, minus, region, None, on_saved)
 }
@@ -311,7 +316,7 @@ pub fn scan_region(lib: &Library, idx: &WordIndex, p: &SearchParams, sp: &Strand
 /// `scan_region`, keeping only seeds on subject `only` when given (each
 /// subject's diagonals are independent, so its results are the same).
 #[allow(clippy::too_many_arguments)]
-pub fn scan_region_for(lib: &Library, idx: &WordIndex, p: &SearchParams, sp: &StrandParams, seq: &[u8], minus: bool,
+pub fn scan_region_for(lib: &Library, idx: &WordIndex, p: &SearchParams, sp: &StrandParams, seq: &PackedSeq, minus: bool,
                        region: std::ops::Range<usize>, only: Option<u32>, mut on_saved: impl FnMut(Saved)) -> ScanStats {
     let db = &lib.db;
     let (w, lut) = (p.word_size, idx.lut);
@@ -325,8 +330,6 @@ pub fn scan_region_for(lib: &Library, idx: &WordIndex, p: &SearchParams, sp: &St
     let ctx = minus as usize;
     let (x, cutoff) = (sp.x_dropoff[ctx], sp.cutoff[ctx]);
     let m = &p.matrix().m;
-    // base i of this strand
-    let strand = |i: usize| if minus { BLASTNA_COMPLEMENT[seq[len - 1 - i] as usize] } else { seq[i] };
 
     let reach = warm_up(idx, p);
     let mask = (1u64 << (2 * lut)) - 1;
@@ -339,7 +342,11 @@ pub fn scan_region_for(lib: &Library, idx: &WordIndex, p: &SearchParams, sp: &St
         // the window: strand positions [b0, b1), laid out as a BLAST query
         let (b0, b1) = (w0.saturating_sub(reach), (w1 + reach).min(len));
         win.clear();
-        win.extend((b0..b1).map(strand));
+        if minus {
+            seq.decode_minus(b0..b1, &mut win);
+        } else {
+            seq.decode(b0..b1, &mut win);
+        }
         let q = Query::from_seqs(&[&win[..]]);
         let c0 = q.contexts[0].start;
         let xs = [x, x];
@@ -430,8 +437,9 @@ use crate::{
 use rayon::prelude::*;
 
 /// Everything one sequence's search needs besides its bases.
-struct SeqSearch<'a> {
-    seq: &'a [u8],
+struct SeqSearch {
+    /// the sequence's length
+    len: usize,
     /// the sequence as BLAST's query: both strands, concatenated
     q: Query,
     sp: StrandParams,
@@ -439,21 +447,21 @@ struct SeqSearch<'a> {
     tp: TbParams,
 }
 
-impl<'a> SeqSearch<'a> {
-    fn new(lib: &Library, p: &SearchParams, seq: &'a [u8]) -> Self {
-        let q = Query::from_seqs(&[seq]);
+impl SeqSearch {
+    fn new(lib: &Library, p: &SearchParams, seq: &PackedSeq) -> Self {
+        let q = Query::from_seqs(&[seq.to_blastna()]);
         let sc = p.scoring();
         let cp = params::derive(&sc, &q, lib.avg_len());
         let gp = GappedParams::new(&p.matrix().m, p.gap_open, p.gap_extend, p.xdrop_gap, p.min_raw_gapped_score, 2);
         let stats = params::derive_traceback(&sc, &q, &cp.valid, lib.total_len(), lib.db.num_seqs() as i32);
         let tp = search::traceback_params(p, &gp, 2, &stats);
-        SeqSearch { seq, sp: StrandParams::new(lib, p, seq), q, gp, tp }
+        SeqSearch { len: seq.len(), sp: StrandParams::new(lib, p, seq), q, gp, tp }
     }
 
     /// A saved extension as BLAST's initial HSP (concatenated query
     /// offsets: the minus strand's context starts at len + 1).
     fn init(&self, x: &Saved) -> InitHsp {
-        let at = if x.minus { self.seq.len() + 1 } else { 0 };
+        let at = if x.minus { self.len + 1 } else { 0 };
         InitHsp { q_off: (at + x.seed_q) as i32, s_off: x.seed_s as i32, q_start: (at + x.q_start) as i32,
                   s_start: x.s_start as i32, length: x.length as i32, score: x.score }
     }
@@ -678,11 +686,12 @@ fn run_resolved(lib: &Library, ss: &SeqSearch, groups: Vec<(u32, Vec<InitHsp>)>)
 /// One subject's results for a whole sequence, exactly and without
 /// assumptions: both strands scanned for that subject alone, its initial
 /// HSPs grouped with the worst-case reach, every group run.
-fn recompute(lib: &Library, idx: &WordIndex, p: &SearchParams, ss: &SeqSearch, oid: u32) -> Vec<TbHsp> {
+fn recompute(lib: &Library, idx: &WordIndex, p: &SearchParams, ss: &SeqSearch, seq: &PackedSeq, oid: u32)
+             -> Vec<TbHsp> {
     let reach = group_reach(ss, lib.db.len(oid as usize));
     let mut inits = Vec::new();
     for minus in [false, true] {
-        scan_region_for(lib, idx, p, &ss.sp, ss.seq, minus, 0..ss.seq.len(), Some(oid), |x| inits.push(ss.init(&x)));
+        scan_region_for(lib, idx, p, &ss.sp, seq, minus, 0..seq.len(), Some(oid), |x| inits.push(ss.init(&x)));
     }
     inits.sort_by_key(|h| h.q_start);
     let mut groups: Vec<(u32, Vec<InitHsp>)> = Vec::new();
@@ -722,16 +731,19 @@ pub fn search(lib: &Library, idx: &WordIndex, p: &SearchParams, seqs: &[&[u8]], 
               -> Vec<Vec<HitList>> {
     let out = std::sync::Mutex::new(seqs.iter().map(|_| Vec::new()).collect::<Vec<Vec<HitList>>>());
     let opts = PerfOptions { region_len, ..Default::default() };
-    search_with(lib, idx, p, seqs, &opts, |i, h| out.lock().unwrap()[i] = h);
+    let packed = seqs.iter().map(|s| ((), PackedSeq::from_blastna(s)));
+    search_with(lib, idx, p, packed, &opts, |i, _, _, h| out.lock().unwrap()[i] = h);
     out.into_inner().unwrap()
 }
 
 /// One batch of sequences after its regions ran: what the finish needs.
-struct Phase<'a> {
+struct Phase<T> {
     /// index of the batch's first sequence
     first: usize,
+    /// the batch's sequences, with the caller's payloads
+    items: Vec<(T, PackedSeq)>,
     whole: Vec<Option<Vec<HitList>>>,
-    searches: Vec<Option<SeqSearch<'a>>>,
+    searches: Vec<Option<SeqSearch>>,
     found: Vec<Vec<(u32, Vec<TbHsp>)>>,
     seams: std::collections::BTreeMap<(usize, u32), Vec<Ran>>,
     nears: std::collections::BTreeMap<(usize, u32), Vec<(i64, i64)>>,
@@ -750,17 +762,18 @@ impl PerfStats {
 
 /// A batch's regions (every region of every strand of its sequences, in
 /// parallel) and its whole-call sequences.
-fn regions_phase<'a>(lib: &Library, idx: &WordIndex, p: &SearchParams, seqs: &'a [&'a [u8]], first: usize,
-                     opts: &PerfOptions) -> Phase<'a> {
-    let streamed: Vec<bool> = seqs.iter().map(|s| !needs_whole_call(idx, s.len())).collect();
-    let whole: Vec<Option<Vec<HitList>>> = seqs.par_iter().zip(&streamed)
-        .map(|(s, &st)| (!st).then(|| search::search_call(lib, p, &[s]).pop().unwrap())).collect();
+fn regions_phase<T: Send + Sync>(lib: &Library, idx: &WordIndex, p: &SearchParams, items: Vec<(T, PackedSeq)>,
+                                 first: usize, opts: &PerfOptions) -> Phase<T> {
+    let streamed: Vec<bool> = items.iter().map(|(_, s)| !needs_whole_call(idx, s.len())).collect();
+    let whole: Vec<Option<Vec<HitList>>> = items.par_iter().zip(&streamed)
+        .map(|((_, s), &st)| (!st).then(|| search::search_call(lib, p, &[&s.to_blastna()[..]]).pop().unwrap()))
+        .collect();
     let searches: Vec<Option<SeqSearch>> =
-        seqs.iter().zip(&streamed).map(|(s, &st)| st.then(|| SeqSearch::new(lib, p, s))).collect();
+        items.iter().zip(&streamed).map(|((_, s), &st)| st.then(|| SeqSearch::new(lib, p, s))).collect();
     let rl = opts.region_len.max(1);
-    let regions: Vec<Region> = seqs.iter().enumerate()
+    let regions: Vec<Region> = items.iter().enumerate()
         .filter(|(i, _)| streamed[*i])
-        .flat_map(|(i, s)| [false, true].into_iter().flat_map(move |m| {
+        .flat_map(|(i, (_, s))| [false, true].into_iter().flat_map(move |m| {
             (0..s.len()).step_by(rl).map(move |a| (i, m, a..(a + rl).min(s.len())))
         }))
         .collect();
@@ -771,16 +784,16 @@ fn regions_phase<'a>(lib: &Library, idx: &WordIndex, p: &SearchParams, seqs: &'a
     // footprints of final active groups
     let outs: Vec<(usize, Vec<(u32, Vec<TbHsp>)>, Vec<Ran>, Vec<(u32, i64, i64)>, (usize, usize, usize))> =
         regions.par_iter().map(|(i, minus, r)| {
-            let ss = searches[*i].as_ref().unwrap();
+            let (ss, seq) = (searches[*i].as_ref().unwrap(), &items[*i].1);
             let mut by_oid: std::collections::BTreeMap<u32, Vec<InitHsp>> = Default::default();
-            scan_region(lib, idx, p, &ss.sp, ss.seq, *minus, r.clone(), |x| {
+            scan_region(lib, idx, p, &ss.sp, seq, *minus, r.clone(), |x| {
                 by_oid.entry(x.oid).or_default().push(ss.init(&x));
             });
             let groups: Vec<(u32, Vec<InitHsp>)> = by_oid.into_iter()
                 .flat_map(|(oid, inits)| modest_groups(oid, lib.db.len(oid as usize) as i64, inits)).collect();
-            let at = if *minus { ss.seq.len() as i64 + 1 } else { 0 };
+            let at = if *minus { seq.len() as i64 + 1 } else { 0 };
             let (lo, hi) = (at + r.start as i64, at + r.end as i64);
-            let (first, last) = (r.start == 0, r.end == ss.seq.len());
+            let (first, last) = (r.start == 0, r.end == seq.len());
             let (mut done, mut seam, mut near) = (Vec::new(), Vec::new(), Vec::new());
             let (ran, rr) = run_resolved(lib, ss, groups);
             let mut seam_actives = 0;
@@ -805,7 +818,7 @@ fn regions_phase<'a>(lib: &Library, idx: &WordIndex, p: &SearchParams, seqs: &'a
             (*i, done, seam, near, (rr.0, rr.1, seam_actives))
         }).collect();
 
-    let mut found: Vec<Vec<(u32, Vec<TbHsp>)>> = seqs.iter().map(|_| Vec::new()).collect();
+    let mut found: Vec<Vec<(u32, Vec<TbHsp>)>> = items.iter().map(|_| Vec::new()).collect();
     let mut seams: std::collections::BTreeMap<(usize, u32), Vec<Ran>> = Default::default();
     let mut nears: std::collections::BTreeMap<(usize, u32), Vec<(i64, i64)>> = Default::default();
     let mut stats = PerfStats::default();
@@ -822,13 +835,15 @@ fn regions_phase<'a>(lib: &Library, idx: &WordIndex, p: &SearchParams, seqs: &'a
             nears.entry((i, oid)).or_default().push((a, b));
         }
     }
-    Phase { first, whole, searches, found, seams, nears, stats }
+    Phase { first, items, whole, searches, found, seams, nears, stats }
 }
 
 /// A batch's seams, exact fallback and ordering: each sequence's hit
 /// lists, in order.
-fn finish_phase(lib: &Library, idx: &WordIndex, p: &SearchParams, ph: Phase) -> (usize, Vec<Vec<HitList>>, PerfStats) {
-    let Phase { first, mut whole, searches, mut found, seams, nears, mut stats } = ph;
+#[allow(clippy::type_complexity)]
+fn finish_phase<T: Send + Sync>(lib: &Library, idx: &WordIndex, p: &SearchParams, ph: Phase<T>)
+                                -> (usize, Vec<(T, PackedSeq, Vec<HitList>)>, PerfStats) {
+    let Phase { first, items, mut whole, searches, mut found, seams, nears, mut stats } = ph;
     // the seams: per sequence and subject, in parallel. An active seam
     // group must not meet a region's final active group (else: recompute
     // the subject exactly).
@@ -855,7 +870,7 @@ fn finish_phase(lib: &Library, idx: &WordIndex, p: &SearchParams, ph: Phase) -> 
         }
     }
     let redone: Vec<(usize, u32, Vec<TbHsp>)> = redo.into_par_iter()
-        .map(|(i, oid)| (i, oid, recompute(lib, idx, p, searches[i].as_ref().unwrap(), oid))).collect();
+        .map(|(i, oid)| (i, oid, recompute(lib, idx, p, searches[i].as_ref().unwrap(), &items[i].1, oid))).collect();
     for (i, oid, fin) in redone {
         found[i].retain(|g| g.0 != oid);
         if !fin.is_empty() {
@@ -863,7 +878,8 @@ fn finish_phase(lib: &Library, idx: &WordIndex, p: &SearchParams, ph: Phase) -> 
         }
         stats.recomputed += 1;
     }
-    let out = found.into_iter().enumerate().map(|(i, f)| whole[i].take().unwrap_or_else(|| order_groups(f))).collect();
+    let out = found.into_iter().zip(items).enumerate()
+        .map(|(i, (f, (t, seq)))| (t, seq, whole[i].take().unwrap_or_else(|| order_groups(f)))).collect();
     (first, out, stats)
 }
 
@@ -884,37 +900,43 @@ fn finish_phase(lib: &Library, idx: &WordIndex, p: &SearchParams, ph: Phase) -> 
 /// footprints, a meeting recomputing that subject exactly; then ordering
 /// and emitting) runs alongside the next batch's regions. The results are
 /// BLAST's whatever the regions and batches; memory follows two batches.
-pub fn search_with<F: Fn(usize, Vec<HitList>) + Sync>(lib: &Library, idx: &WordIndex, p: &SearchParams,
-                                                      seqs: &[&[u8]], opts: &PerfOptions, emit: F) -> PerfStats {
+pub fn search_with<T, I, F>(lib: &Library, idx: &WordIndex, p: &SearchParams, seqs: I, opts: &PerfOptions,
+                           emit: F) -> PerfStats
+where
+    T: Send + Sync,
+    I: IntoIterator<Item = (T, PackedSeq)>,
+    F: Fn(usize, &T, &PackedSeq, Vec<HitList>) + Sync,
+{
     let rl = opts.region_len.max(1);
     let target = 4 * rayon::current_num_threads();
-    let units = |s: &[u8]| if needs_whole_call(idx, s.len()) { 1 } else { 2 * s.len().div_ceil(rl) };
-    let mut batches: Vec<std::ops::Range<usize>> = Vec::new();
-    let (mut start, mut n) = (0, 0);
-    for (i, s) in seqs.iter().enumerate() {
-        n += units(s);
-        if n >= target {
-            batches.push(start..i + 1);
-            (start, n) = (i + 1, 0);
+    let units = |s: &PackedSeq| if needs_whole_call(idx, s.len()) { 1 } else { 2 * s.len().div_ceil(rl) };
+    let mut input = seqs.into_iter().peekable();
+    let mut next_index = 0;
+    // the next batch: consecutive sequences until there's enough work
+    let mut take_batch = || {
+        let (first, mut items, mut n) = (next_index, Vec::new(), 0);
+        while n < target {
+            let Some(it) = input.next() else { break };
+            n += units(&it.1);
+            items.push(it);
         }
-    }
-    if start < seqs.len() {
-        batches.push(start..seqs.len());
-    }
+        next_index += items.len();
+        (!items.is_empty()).then_some((first, items))
+    };
     let mut stats = PerfStats::default();
-    let mut emit_all = |done: (usize, Vec<Vec<HitList>>, PerfStats)| {
+    let mut emit_all = |done: (usize, Vec<(T, PackedSeq, Vec<HitList>)>, PerfStats)| {
         let (first, out, st) = done;
-        for (j, h) in out.into_iter().enumerate() {
-            emit(first + j, h);
+        for (j, (t, seq, h)) in out.into_iter().enumerate() {
+            emit(first + j, &t, &seq, h);
         }
         stats.add(&st);
     };
-    let mut pending: Option<Phase> = None;
-    for b in batches {
+    let mut pending: Option<Phase<T>> = None;
+    while let Some((first, items)) = take_batch() {
         let prev = pending.take();
         let (done, next) = rayon::join(
             move || prev.map(|ph| finish_phase(lib, idx, p, ph)),
-            || regions_phase(lib, idx, p, &seqs[b.clone()], b.start, opts),
+            || regions_phase(lib, idx, p, items, first, opts),
         );
         if let Some(d) = done {
             emit_all(d);
@@ -925,4 +947,24 @@ pub fn search_with<F: Fn(usize, Vec<HitList>) + Sync>(lib: &Library, idx: &WordI
         emit_all(finish_phase(lib, idx, p, ph));
     }
     stats
+}
+
+/// rmblastn's tabular output for one sequence's hit lists, decoding only
+/// each HSP's stretch of the query.
+pub fn write_tabular(out: &mut Vec<u8>, lib: &Library, qid: &[u8], seq: &PackedSeq, hits: &[HitList]) {
+    let mut window = Vec::new();
+    for l in hits {
+        let sb = lib.db.blastna(l.oid as usize);
+        for h in &l.hsps {
+            let minus = h.context == 1;
+            let (a, b) = (h.q_off.max(0) as usize, h.q_end.max(0) as usize);
+            window.clear();
+            if minus {
+                seq.decode_minus(a..b, &mut window);
+            } else {
+                seq.decode(a..b, &mut window);
+            }
+            crate::output::format_row(out, h, qid, &window, a, seq.len() as i32, minus, lib.id(l.oid), &sb);
+        }
+    }
 }

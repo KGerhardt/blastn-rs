@@ -168,12 +168,13 @@ pub fn first_token(title: &[u8]) -> &[u8] {
     title.split(|&c| c == b' ').next().unwrap_or(&[])
 }
 
-/// One output row. `q` is the query's plus strand (blastna, `q_len`
-/// letters), `minus` whether the HSP is in the minus-strand context (its
-/// coordinates are then on the reverse complement), `s` the subject
-/// (blastna, as `NuclDb::blastna` gives it: sentinel at 0).
-pub fn format_row(out: &mut Vec<u8>, h: &TbHsp, qid: &[u8], q_ctx: &[u8], q_len: i32, minus: bool, sid: &[u8],
-                  s: &[u8]) {
+/// One output row. `q_ctx` is the HSP's query strand (blastna; `minus`:
+/// the reverse complement, where its coordinates are), or a window of it
+/// starting at strand position `q_base`; `q_len` the query's length; `s`
+/// the subject (blastna, as `NuclDb::blastna` gives it: sentinel at 0).
+#[allow(clippy::too_many_arguments)]
+pub fn format_row(out: &mut Vec<u8>, h: &TbHsp, qid: &[u8], q_ctx: &[u8], q_base: usize, q_len: i32, minus: bool,
+                  sid: &[u8], s: &[u8]) {
     let s_len = s.len() as i32 - 2;
     // aligned strings in the HSP's own (context) orientation
     let (mut qa, mut sa) = (Vec::new(), Vec::new());
@@ -182,7 +183,7 @@ pub fn format_row(out: &mut Vec<u8>, h: &TbHsp, qid: &[u8], q_ctx: &[u8], q_len:
         for _ in 0..num {
             match op {
                 OP_SUB => {
-                    qa.push(LETTER[q_ctx[qi as usize] as usize]);
+                    qa.push(LETTER[q_ctx[qi as usize - q_base] as usize]);
                     sa.push(LETTER[s[(si + 1) as usize] as usize]);
                     qi += 1;
                     si += 1;
@@ -193,7 +194,7 @@ pub fn format_row(out: &mut Vec<u8>, h: &TbHsp, qid: &[u8], q_ctx: &[u8], q_len:
                     si += 1;
                 }
                 OP_INS => {
-                    qa.push(LETTER[q_ctx[qi as usize] as usize]);
+                    qa.push(LETTER[q_ctx[qi as usize - q_base] as usize]);
                     sa.push(b'-');
                     qi += 1;
                 }

@@ -17,6 +17,7 @@
 
 use blast_rs::{
     compat,
+    packed::{FastaReader, PackedSeq},
     digest::mix,
     perf::{self, WordIndex},
     query::read_fasta,
@@ -122,6 +123,84 @@ impl Observer for Baseline {
     }
 }
 
+/// The streaming pipeline (`perf::search_with`), reading the genome as it
+/// goes (2-bit packed), writing each sequence's rows as it is emitted.
+/// PERF_REGION, PERF_SLACK, PERF_OUT, PERF_SAMPLE=<s>; PERF_EXPECT=<stock
+/// rmblastn output> and PERF_REFERENCE=1 (one whole-sequence call each)
+/// compare the output.
+fn pipeline(a: &[String], lib: &Library, idx: &WordIndex, p: &SearchParams, threads: usize) {
+    let rl = env::var("PERF_REGION").ok().map(|v| v.parse::<usize>().expect("PERF_REGION")).unwrap_or(perf::REGION);
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("thread pool");
+    let out_path = env::var("PERF_OUT").unwrap_or_else(|_| "/dev/null".into());
+    let file = std::sync::Mutex::new((std::io::BufWriter::new(std::fs::File::create(&out_path).expect("output file")), 0usize));
+    if let Some(secs) = env::var("PERF_SAMPLE").ok().map(|v| v.parse::<u64>().expect("PERF_SAMPLE")) {
+        let t0 = Instant::now();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            eprintln!("SAMPLE {:6.0} s live {} MB", t0.elapsed().as_secs_f64(), LIVE.load(std::sync::atomic::Ordering::Relaxed) >> 20);
+        });
+    }
+    let base_live = LIVE.load(std::sync::atomic::Ordering::Relaxed);
+    PEAK.store(base_live, std::sync::atomic::Ordering::Relaxed);
+    let mut opts = perf::PerfOptions { region_len: rl, ..Default::default() };
+    if let Ok(v) = env::var("PERF_SLACK") {
+        opts.release_slack = v.parse().expect("PERF_SLACK");
+    }
+    let t = Instant::now();
+    // the genome, read and packed as the pipeline asks for it
+    let reader = FastaReader::new(std::io::BufReader::new(std::fs::File::open(&a[1]).expect("open genome")))
+        .map(|r| {
+            let (title, seq) = r.expect("read genome");
+            (blast_rs::output::first_token(&title).to_vec(), seq)
+        });
+    let stats = pool.install(|| perf::search_with(lib, idx, p, reader, &opts, |i, id, seq, hits| {
+        if env::var("PERF_SAMPLE").is_ok() {
+            eprintln!("EMIT seq {i}: live {} MB", LIVE.load(std::sync::atomic::Ordering::Relaxed) >> 20);
+        }
+        let mut txt = Vec::new();
+        perf::write_tabular(&mut txt, lib, id, seq, &hits);
+        let mut f = file.lock().unwrap();
+        use std::io::Write;
+        f.0.write_all(&txt).expect("write output");
+        f.1 += txt.iter().filter(|&&c| c == b'\n').count();
+    }));
+    let (mut w, rows) = file.into_inner().unwrap();
+    use std::io::Write;
+    w.flush().expect("flush");
+    let t_pipe = t.elapsed();
+    println!("pipeline: {rows} rows on {threads} threads, regions of {rl}; {t_pipe:.2?}; live heap peak {} MB (before the pipeline {} MB); {} subjects recomputed (release slack {}); reruns {} groups / {} initial HSPs; seams {} edge groups, {} initial HSPs",
+             PEAK.load(std::sync::atomic::Ordering::Relaxed) >> 20, base_live >> 20, stats.recomputed, opts.release_slack,
+             stats.reruns, stats.rerun_inits, stats.seam_actives, stats.seam_inits);
+    let compare = |what: &str, want: &[u8]| {
+        let ours = std::fs::read(&out_path).expect("read output (needs PERF_OUT)");
+        let (x, y): (Vec<&[u8]>, Vec<&[u8]>) = (ours.split(|&c| c == b'\n').collect(), want.split(|&c| c == b'\n').collect());
+        let differ = x.iter().zip(&y).filter(|(u, v)| u != v).count();
+        println!("{what}: {} rows; {}", y.len().saturating_sub(1),
+                 if ours == want { "output BYTE-IDENTICAL".to_string() } else { format!("{differ} rows differ") });
+        if let Some((u, v)) = x.iter().zip(&y).find(|(u, v)| u != v) {
+            println!("  first difference:\n    ours  {}\n    other {}", String::from_utf8_lossy(&u[..u.len().min(160)]),
+                     String::from_utf8_lossy(&v[..v.len().min(160)]));
+        }
+    };
+    if let Ok(path) = env::var("PERF_EXPECT") {
+        compare("rmblastn", &std::fs::read(&path).expect("read expected"));
+    }
+    if env::var("PERF_REFERENCE").is_ok() {
+        let seqs = read_fasta(&a[1]).expect("read genome");
+        let titles = blast_rs::query::read_fasta_titles(&a[1]).expect("titles");
+        let ids: Vec<&[u8]> = titles.iter().map(|t| blast_rs::output::first_token(t)).collect();
+        let qs: Vec<&[u8]> = seqs.iter().map(|s| &s[..]).collect();
+        let t = Instant::now();
+        let reference: Vec<Vec<blast_rs::output::HitList>> =
+            qs.iter().map(|s| search::search_call(lib, p, &[s]).pop().unwrap()).collect();
+        let t_ref = t.elapsed();
+        let mut theirs = Vec::new();
+        search::write_tabular(&mut theirs, lib, &ids, &qs, &reference);
+        println!("reference (one whole-sequence call each, 1 thread): {t_ref:.2?}");
+        compare("reference", &theirs);
+    }
+}
+
 fn main() {
     let a: Vec<String> = env::args().collect();
     if a.len() < 4 {
@@ -137,7 +216,12 @@ fn main() {
     let idx = WordIndex::for_params(&lib.db, &p);
     let lut = p.word_size.min(12);
     let t_idx = t.elapsed();
+    if let Ok(threads) = env::var("PERF_PIPELINE") {
+        pipeline(&a, &lib, &idx, &p, threads.parse().expect("PERF_PIPELINE=<threads>"));
+        return;
+    }
     let seqs = read_fasta(&a[1]).expect("read genome");
+    let packed: Vec<PackedSeq> = seqs.iter().map(|s| PackedSeq::from_blastna(s)).collect();
     let bases: usize = seqs.iter().map(|s| s.len()).sum();
     let t = Instant::now();
     let (mut seeds, mut exts, mut saved, mut maxd, mut slots) = (0u64, 0u64, 0u64, 0usize, 0usize);
@@ -146,11 +230,9 @@ fn main() {
         [x.oid, x.minus as u32, x.q_start as u32, x.s_start as u32, x.length as u32, x.score as u32]
             .iter().fold(h, |h, &v| mix(h, v))
     };
-    // (the pipeline mode skips the plain scan)
-    let plain_scan = env::var("PERF_PIPELINE").is_err();
     match env::var("PERF_THREADS").ok().map(|v| v.parse::<usize>().expect("PERF_THREADS")) {
         None => {
-            for s in seqs.iter().filter(|_| plain_scan) {
+            for s in &packed {
                 let st = perf::scan_sequence(&lib, &idx, &p, s, |x| {
                     score_sum += x.score as i64;
                     hash = fold(hash, &x);
@@ -161,7 +243,7 @@ fn main() {
         }
         Some(threads) => {
             use rayon::prelude::*;
-            let sps: Vec<perf::StrandParams> = seqs.iter().map(|s| perf::StrandParams::new(&lib, &p, s)).collect();
+            let sps: Vec<perf::StrandParams> = packed.iter().map(|s| perf::StrandParams::new(&lib, &p, s)).collect();
             let rl = env::var("PERF_REGION").ok().map(|v| v.parse::<usize>().expect("PERF_REGION")).unwrap_or(perf::REGION);
             let regions: Vec<(usize, bool, std::ops::Range<usize>)> = seqs.iter().enumerate()
                 .flat_map(|(i, s)| [false, true].into_iter().flat_map(move |m| {
@@ -171,7 +253,7 @@ fn main() {
             let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("thread pool");
             let out: Vec<(perf::ScanStats, u64, i64)> = pool.install(|| regions.par_iter().map(|(i, m, r)| {
                 let (mut h, mut ss) = (0u64, 0i64);
-                let st = perf::scan_region(&lib, &idx, &p, &sps[*i], &seqs[*i], *m, r.clone(), |x| {
+                let st = perf::scan_region(&lib, &idx, &p, &sps[*i], &packed[*i], *m, r.clone(), |x| {
                     ss += x.score as i64;
                     h = fold(h, &x);
                 });
@@ -190,84 +272,6 @@ fn main() {
     println!("{} seqs, {bases} bases; W{} lut {lut}; library + index {t_idx:.2?}", seqs.len(), p.word_size);
     println!("seeds {seeds} ({:.2}/base), extensions {exts} ({:.2}/base), saved {saved} ({:.4}/base), score sum {score_sum}, hash {hash:016x}",
              seeds as f64 / b2, exts as f64 / b2, saved as f64 / b2);
-    if let Ok(threads) = env::var("PERF_PIPELINE") {
-        // the streaming pipeline vs one whole-sequence call per sequence
-        let threads: usize = threads.parse().expect("PERF_PIPELINE=<threads>");
-        let rl = env::var("PERF_REGION").ok().map(|v| v.parse::<usize>().expect("PERF_REGION")).unwrap_or(perf::REGION);
-        let qs: Vec<&[u8]> = seqs.iter().map(|s| &s[..]).collect();
-        let titles = blast_rs::query::read_fasta_titles(&a[1]).expect("titles");
-        let ids: Vec<&[u8]> = titles.iter().map(|t| blast_rs::output::first_token(t)).collect();
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("thread pool");
-        // each sequence's rows are written as it is emitted, not kept
-        let out_path = env::var("PERF_OUT").unwrap_or_else(|_| "/dev/null".into());
-        let file = std::sync::Mutex::new((std::io::BufWriter::new(std::fs::File::create(&out_path).expect("output file")), 0usize));
-        // PERF_SAMPLE=<seconds>: print the live heap that often
-        if let Some(secs) = env::var("PERF_SAMPLE").ok().map(|v| v.parse::<u64>().expect("PERF_SAMPLE")) {
-            let t0 = Instant::now();
-            std::thread::spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_secs(secs));
-                eprintln!("SAMPLE {:6.0} s live {} MB", t0.elapsed().as_secs_f64(), LIVE.load(std::sync::atomic::Ordering::Relaxed) >> 20);
-            });
-        }
-        let base_live = LIVE.load(std::sync::atomic::Ordering::Relaxed);
-        PEAK.store(base_live, std::sync::atomic::Ordering::Relaxed);
-        let t = Instant::now();
-        let mut opts = perf::PerfOptions { region_len: rl, ..Default::default() };
-        if let Ok(v) = env::var("PERF_SLACK") {
-            opts.release_slack = v.parse().expect("PERF_SLACK");
-        }
-        let stats = pool.install(|| perf::search_with(&lib, &idx, &p, &qs, &opts, |i, hits| {
-            if env::var("PERF_SAMPLE").is_ok() {
-                eprintln!("EMIT seq {i}: live {} MB", LIVE.load(std::sync::atomic::Ordering::Relaxed) >> 20);
-            }
-            let mut txt = Vec::new();
-            search::write_tabular(&mut txt, &lib, &ids[i..i + 1], &qs[i..i + 1], std::slice::from_ref(&hits));
-            let mut f = file.lock().unwrap();
-            use std::io::Write;
-            f.0.write_all(&txt).expect("write output");
-            f.1 += txt.iter().filter(|&&c| c == b'\n').count();
-        }));
-        let (mut w, rows) = file.into_inner().unwrap();
-        use std::io::Write;
-        w.flush().expect("flush");
-        let t_pipe = t.elapsed();
-        println!("pipeline: {rows} rows on {threads} threads, regions of {rl}; {t_pipe:.2?}; live heap peak {} MB (before the pipeline {} MB); {} subjects recomputed (release slack {}); reruns {} groups / {} initial HSPs; seams {} edge groups, {} initial HSPs",
-                 PEAK.load(std::sync::atomic::Ordering::Relaxed) >> 20, base_live >> 20, stats.recomputed, opts.release_slack,
-                 stats.reruns, stats.rerun_inits, stats.seam_actives, stats.seam_inits);
-        // PERF_EXPECT=<stock rmblastn output for the same sequences, whole>
-        // (needs PERF_OUT)
-        if let Ok(path) = env::var("PERF_EXPECT") {
-            let ours = std::fs::read(&out_path).expect("read output");
-            let want = std::fs::read(&path).expect("read expected");
-            let (a, b): (Vec<&[u8]>, Vec<&[u8]>) = (ours.split(|&c| c == b'\n').collect(), want.split(|&c| c == b'\n').collect());
-            let differ = a.iter().zip(&b).filter(|(x, y)| x != y).count();
-            println!("rmblastn: {} rows; {}", b.len().saturating_sub(1),
-                     if ours == want { "output BYTE-IDENTICAL".to_string() } else { format!("{differ} rows differ") });
-            if let Some((x, y)) = a.iter().zip(&b).find(|(x, y)| x != y) {
-                println!("  first difference:\n    ours     {}\n    rmblastn {}", String::from_utf8_lossy(&x[..x.len().min(160)]),
-                         String::from_utf8_lossy(&y[..y.len().min(160)]));
-            }
-        }
-        if env::var("PERF_REFERENCE").is_ok() {
-            let ours = std::fs::read(&out_path).expect("read output (needs PERF_OUT)");
-            let t = Instant::now();
-            let reference: Vec<Vec<blast_rs::output::HitList>> =
-                qs.iter().map(|s| search::search_call(&lib, &p, &[s]).pop().unwrap()).collect();
-            let t_ref = t.elapsed();
-            let mut theirs = Vec::new();
-            search::write_tabular(&mut theirs, &lib, &ids, &qs, &reference);
-            let (a, b): (Vec<&[u8]>, Vec<&[u8]>) = (ours.split(|&c| c == b'\n').collect(), theirs.split(|&c| c == b'\n').collect());
-            let differ = a.iter().zip(&b).filter(|(x, y)| x != y).count();
-            println!("reference (one whole-sequence call each, 1 thread): {} rows, {t_ref:.2?}; {}",
-                     b.len() - 1, if ours == theirs { "output IDENTICAL".to_string() } else { format!("{differ} rows differ") });
-            if ours != theirs {
-                if let Some((x, y)) = a.iter().zip(&b).find(|(x, y)| x != y) {
-                    println!("  first difference:\n    ours   {}\n    theirs {}", String::from_utf8_lossy(&x[..x.len().min(160)]),
-                             String::from_utf8_lossy(&y[..y.len().min(160)]));
-                }
-            }
-        }
-    }
     if env::var("PERF_STALE").is_ok() {
         // does a reused workspace change results? fresh vs after other work
         let qs: Vec<&[u8]> = seqs.iter().map(|s| &s[..]).collect();
@@ -346,17 +350,18 @@ fn main() {
             match env::var("PERF_COMPARE_REGION").ok().map(|v| v.parse::<usize>().expect("PERF_COMPARE_REGION")) {
                 // the scan cut into regions of this length
                 Some(rl) => {
-                    let sp = perf::StrandParams::new(&lib, &p, s);
+                    let ps = PackedSeq::from_blastna(s);
+                    let sp = perf::StrandParams::new(&lib, &p, &ps);
                     for m in [false, true] {
                         for a in (0..s.len()).step_by(rl) {
-                            perf::scan_region(&lib, &idx, &p, &sp, s, m, a..(a + rl).min(s.len()), |x| {
+                            perf::scan_region(&lib, &idx, &p, &sp, &ps, m, a..(a + rl).min(s.len()), |x| {
                                 ours.push((x.oid, x.minus, x.q_start, x.s_start, x.length, x.score))
                             });
                         }
                     }
                 }
                 None => {
-                    perf::scan_sequence(&lib, &idx, &p, s, |x| ours.push((x.oid, x.minus, x.q_start, x.s_start, x.length, x.score)));
+                    perf::scan_sequence(&lib, &idx, &p, &PackedSeq::from_blastna(s), |x| ours.push((x.oid, x.minus, x.q_start, x.s_start, x.length, x.score)));
                 }
             }
             let mut c = Collect::default();
