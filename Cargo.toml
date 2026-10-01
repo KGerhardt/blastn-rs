@@ -12,6 +12,7 @@ kstats = []
 
 [dependencies]
 rayon = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [profile.release]
 debug = 1

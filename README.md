@@ -1,7 +1,9 @@
 # blast-rs
 
 A Rust re-engineering of RMBlast's **`rmblastn`**, the blastn search that
-RepeatMasker runs, with output **byte-identical** to `rmblastn` 2.17.1.
+RepeatMasker runs, with output **byte-identical** to `rmblastn` 2.17.1, and
+of **`makeblastdb`** for the databases it searches, written byte-identical
+to BLAST 2.17's. Together they replace BLAST entirely for RepeatMasker.
 blastn only.
 
 - **Compatibility mode** reproduces RepeatMasker's searches exactly: each
@@ -56,16 +58,49 @@ let libs = Libraries::default();            // opened libraries, shared across c
 let rows = call(&args, matrix_dir, &query_fasta, &libs)?;  // args as rmblastn gets them
 ```
 
-As a program, a drop-in for RepeatMasker:
+A database, in process (`makeblastdb -dbtype nucl` as RepeatMasker runs it):
+
+```rust
+use blast_rs::makeblastdb::{build, BuildTime};
+let (files, _log) = build(&fasta, title, dbname, BuildTime::now())?;
+files.write(Path::new(out_prefix))?;          // .ndb .nhr .nin .njs .not .nsq .ntf .nto
+```
+
+As programs, drop-ins for RepeatMasker:
 
 ```
-cargo build --release --bin rmblastn
+cargo build --release --bin rmblastn --bin makeblastdb
 ```
 
-Put `target/release/rmblastn` in a directory together with links to RMBlast's
-other programs (`makeblastdb`, `dustmasker`, ...), and point RepeatMasker's
-`RMBLAST_DIR` at it. `rmblastn -version` reports 2.17.1+, and the matrix is
-read from `$BLASTMAT` as rmblastn does.
+Point RepeatMasker's `RMBLAST_DIR` at `target/release/` (with links to any
+other RMBlast programs your RepeatMasker configuration checks for).
+`rmblastn -version` reports 2.17.1+, and the matrix is read from `$BLASTMAT`
+as rmblastn does.
+
+## makeblastdb
+
+`makeblastdb -dbtype nucl -in <fasta> [-out <prefix>] [-title <title>]`
+writes the same eight files as BLAST 2.17 (`.ndb .nhr .nin .njs .not .nsq
+.ntf .nto`, database version 5), byte for byte, apart from the build time
+that `.nin` and `.njs` record (two makeblastdb runs differ there too;
+`BLAST_RS_BUILD_TIME=YYYY-MM-DDTHH:MM` fixes it). It follows NCBI's FASTA
+reader with makeblastdb's settings (comments, blank lines, the "plausible
+data" check, lower case, U, hyphens as gaps, invalid characters dropped,
+empty records skipped, \n, \r\n or \r line ends), its title handling
+(escape round trip, tabs, ^A, non-ASCII as `#`), and its 2-bit packing,
+where each ambiguous base becomes a base it stands for, drawn from NCBI's
+seeded `CRandom`.
+
+Checked against makeblastdb 2.17: every library RepeatMasker uses here
+(Dfam 4.0 `is.lib`, the human, mouse and zebrafish species libraries, the
+EDTA alligator library) and 300 adversarial FASTA files (random deflines with
+control, non-ASCII and escape characters, very long titles, ambiguity runs
+past 15 and 4,095 bases, hyphens at line ends, comments, CR line ends, 33,000
+records): all eight files identical, or both programs refusing the input.
+
+Not ported (refused with an error): `-parse_seqids`, protein databases, gap
+lines (`>?`), masking data, taxonomy IDs, databases of more than one volume
+(over 3 GB).
 
 ## Supported options and open items
 

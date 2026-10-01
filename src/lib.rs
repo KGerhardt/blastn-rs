@@ -7,6 +7,7 @@ pub mod compat;
 pub mod digest;
 pub mod gapped;
 pub mod gapped_simd;
+pub mod makeblastdb;
 pub mod matrix;
 pub mod output;
 pub mod packed;
