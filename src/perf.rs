@@ -726,25 +726,34 @@ pub fn search(lib: &Library, idx: &WordIndex, p: &SearchParams, seqs: &[&[u8]], 
     out.into_inner().unwrap()
 }
 
-/// `search`, handing each sequence's hit lists to `emit`, in sequence
-/// order.
-///
-/// Every region of every strand runs in parallel, with no ordering
-/// between them: it scans its seeds, groups each subject's saved
-/// extensions within one subject length, runs the groups, and merges and
-/// reruns those whose footprints overlap. A group whose footprint stays a
-/// margin `m` (subject length + `release_slack`) inside the region is
-/// final; the others hand their initial HSPs to the seams. Once all
-/// regions are done, each sequence's and subject's seam HSPs are grouped
-/// and run the same way. A seam group can only meet a region's final
-/// groups if its footprint leaves the margin around its boundary, which
-/// alignments don't do in practice; if one ever does, that subject is
-/// recomputed exactly for the whole sequence. So the results are BLAST's
-/// whatever the regions.
-pub fn search_with<F: Fn(usize, Vec<HitList>) + Sync>(lib: &Library, idx: &WordIndex, p: &SearchParams,
-                                                      seqs: &[&[u8]], opts: &PerfOptions, emit: F) -> PerfStats {
+/// One batch of sequences after its regions ran: what the finish needs.
+struct Phase<'a> {
+    /// index of the batch's first sequence
+    first: usize,
+    whole: Vec<Option<Vec<HitList>>>,
+    searches: Vec<Option<SeqSearch<'a>>>,
+    found: Vec<Vec<(u32, Vec<TbHsp>)>>,
+    seams: std::collections::BTreeMap<(usize, u32), Vec<Ran>>,
+    nears: std::collections::BTreeMap<(usize, u32), Vec<(i64, i64)>>,
+    stats: PerfStats,
+}
+
+impl PerfStats {
+    fn add(&mut self, o: &PerfStats) {
+        self.recomputed += o.recomputed;
+        self.reruns += o.reruns;
+        self.rerun_inits += o.rerun_inits;
+        self.seam_actives += o.seam_actives;
+        self.seam_inits += o.seam_inits;
+    }
+}
+
+/// A batch's regions (every region of every strand of its sequences, in
+/// parallel) and its whole-call sequences.
+fn regions_phase<'a>(lib: &Library, idx: &WordIndex, p: &SearchParams, seqs: &'a [&'a [u8]], first: usize,
+                     opts: &PerfOptions) -> Phase<'a> {
     let streamed: Vec<bool> = seqs.iter().map(|s| !needs_whole_call(idx, s.len())).collect();
-    let mut whole: Vec<Option<Vec<HitList>>> = seqs.par_iter().zip(&streamed)
+    let whole: Vec<Option<Vec<HitList>>> = seqs.par_iter().zip(&streamed)
         .map(|(s, &st)| (!st).then(|| search::search_call(lib, p, &[s]).pop().unwrap())).collect();
     let searches: Vec<Option<SeqSearch>> =
         seqs.iter().zip(&streamed).map(|(s, &st)| st.then(|| SeqSearch::new(lib, p, s))).collect();
@@ -813,6 +822,13 @@ pub fn search_with<F: Fn(usize, Vec<HitList>) + Sync>(lib: &Library, idx: &WordI
             nears.entry((i, oid)).or_default().push((a, b));
         }
     }
+    Phase { first, whole, searches, found, seams, nears, stats }
+}
+
+/// A batch's seams, exact fallback and ordering: each sequence's hit
+/// lists, in order.
+fn finish_phase(lib: &Library, idx: &WordIndex, p: &SearchParams, ph: Phase) -> (usize, Vec<Vec<HitList>>, PerfStats) {
+    let Phase { first, mut whole, searches, mut found, seams, nears, mut stats } = ph;
     // the seams: per sequence and subject, in parallel. An active seam
     // group must not meet a region's final active group (else: recompute
     // the subject exactly).
@@ -847,8 +863,66 @@ pub fn search_with<F: Fn(usize, Vec<HitList>) + Sync>(lib: &Library, idx: &WordI
         }
         stats.recomputed += 1;
     }
-    for (i, f) in found.into_iter().enumerate() {
-        emit(i, whole[i].take().unwrap_or_else(|| order_groups(f)));
+    let out = found.into_iter().enumerate().map(|(i, f)| whole[i].take().unwrap_or_else(|| order_groups(f))).collect();
+    (first, out, stats)
+}
+
+/// `search`, handing each sequence's hit lists to `emit`, in sequence
+/// order, as each batch of sequences is finished.
+///
+/// Sequences go in input order, in batches: consecutive sequences until
+/// the batch has work for four times the pool's threads (a large scaffold
+/// is a batch of its own; small contigs share one). In a batch, every
+/// region of every strand runs in parallel: it scans its seeds, groups each
+/// subject's saved extensions within one subject length, runs the groups,
+/// and merges and reruns those whose footprints overlap. Groups that saved
+/// no gapped HSP can neither affect nor be affected by any other and are
+/// dropped; an active group whose footprint stays a margin (subject length
+/// + `release_slack`) inside its region is final, the others are kept as
+/// computed for the seams. A batch's finish (its seams: overlapping edge
+/// groups merged and rerun, each checked against the final active
+/// footprints, a meeting recomputing that subject exactly; then ordering
+/// and emitting) runs alongside the next batch's regions. The results are
+/// BLAST's whatever the regions and batches; memory follows two batches.
+pub fn search_with<F: Fn(usize, Vec<HitList>) + Sync>(lib: &Library, idx: &WordIndex, p: &SearchParams,
+                                                      seqs: &[&[u8]], opts: &PerfOptions, emit: F) -> PerfStats {
+    let rl = opts.region_len.max(1);
+    let target = 4 * rayon::current_num_threads();
+    let units = |s: &[u8]| if needs_whole_call(idx, s.len()) { 1 } else { 2 * s.len().div_ceil(rl) };
+    let mut batches: Vec<std::ops::Range<usize>> = Vec::new();
+    let (mut start, mut n) = (0, 0);
+    for (i, s) in seqs.iter().enumerate() {
+        n += units(s);
+        if n >= target {
+            batches.push(start..i + 1);
+            (start, n) = (i + 1, 0);
+        }
+    }
+    if start < seqs.len() {
+        batches.push(start..seqs.len());
+    }
+    let mut stats = PerfStats::default();
+    let mut emit_all = |done: (usize, Vec<Vec<HitList>>, PerfStats)| {
+        let (first, out, st) = done;
+        for (j, h) in out.into_iter().enumerate() {
+            emit(first + j, h);
+        }
+        stats.add(&st);
+    };
+    let mut pending: Option<Phase> = None;
+    for b in batches {
+        let prev = pending.take();
+        let (done, next) = rayon::join(
+            move || prev.map(|ph| finish_phase(lib, idx, p, ph)),
+            || regions_phase(lib, idx, p, &seqs[b.clone()], b.start, opts),
+        );
+        if let Some(d) = done {
+            emit_all(d);
+        }
+        pending = Some(next);
+    }
+    if let Some(ph) = pending {
+        emit_all(finish_phase(lib, idx, p, ph));
     }
     stats
 }
