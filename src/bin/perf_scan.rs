@@ -231,8 +231,9 @@ fn main() {
         use std::io::Write;
         w.flush().expect("flush");
         let t_pipe = t.elapsed();
-        println!("pipeline: {rows} rows on {threads} threads, regions of {rl}; {t_pipe:.2?}; live heap peak {} MB (before the pipeline {} MB); {} subjects recomputed (release slack {})",
-                 PEAK.load(std::sync::atomic::Ordering::Relaxed) >> 20, base_live >> 20, stats.recomputed, opts.release_slack);
+        println!("pipeline: {rows} rows on {threads} threads, regions of {rl}; {t_pipe:.2?}; live heap peak {} MB (before the pipeline {} MB); {} subjects recomputed (release slack {}); reruns {} groups / {} initial HSPs; seams {} edge groups, {} initial HSPs",
+                 PEAK.load(std::sync::atomic::Ordering::Relaxed) >> 20, base_live >> 20, stats.recomputed, opts.release_slack,
+                 stats.reruns, stats.rerun_inits, stats.seam_actives, stats.seam_inits);
         // PERF_EXPECT=<stock rmblastn output for the same sequences, whole>
         // (needs PERF_OUT)
         if let Ok(path) = env::var("PERF_EXPECT") {

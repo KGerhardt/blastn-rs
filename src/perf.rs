@@ -535,7 +535,8 @@ fn run_groups(lib: &Library, ss: &SeqSearch, w: &mut Workspace, groups: Vec<(u32
 
 /// Merge and rerun one subject's pending groups whose footprints overlap
 /// or touch (BLAST compares ends inclusively), until none do.
-fn resolve(lib: &Library, ss: &SeqSearch, w: &mut Workspace, oid: u32, gs: &mut Vec<Ran>) {
+fn resolve(lib: &Library, ss: &SeqSearch, w: &mut Workspace, oid: u32, gs: &mut Vec<Ran>) -> (usize, usize) {
+    let (mut reruns, mut rerun_inits) = (0, 0);
     loop {
         gs.sort_by_key(|g| g.lo);
         let mut keep: Vec<Ran> = Vec::new();
@@ -566,8 +567,10 @@ fn resolve(lib: &Library, ss: &SeqSearch, w: &mut Workspace, oid: u32, gs: &mut 
         }
         *gs = keep;
         if rerun.is_empty() {
-            return;
+            return (reruns, rerun_inits);
         }
+        reruns += rerun.len();
+        rerun_inits += rerun.iter().map(|g| g.len()).sum::<usize>();
         gs.extend(run_groups(lib, ss, w, rerun.into_iter().map(|g| (oid, g)).collect()));
     }
 }
@@ -597,6 +600,14 @@ pub struct PerfStats {
     /// (sequence, subject) pairs where a group overlapped one already
     /// released, each recomputed exactly
     pub recomputed: usize,
+    /// groups merged and rerun because their footprints overlapped, and the
+    /// initial HSPs those reruns repeated
+    pub reruns: usize,
+    pub rerun_inits: usize,
+    /// active groups that reached a region edge (kept as computed, checked
+    /// at the seams), and their initial HSPs
+    pub seam_actives: usize,
+    pub seam_inits: usize,
 }
 
 /// Initial HSPs per call of the gapped engine.
@@ -629,7 +640,7 @@ fn modest_groups(oid: u32, ls: i64, mut inits: Vec<InitHsp>) -> Vec<(u32, Vec<In
 /// Run groups a few thousand initial HSPs at a time (enough to fill the
 /// lanes; per-thread work memory stays small), then merge and rerun each
 /// subject's groups whose footprints overlap until none do.
-fn run_resolved(lib: &Library, ss: &SeqSearch, groups: Vec<(u32, Vec<InitHsp>)>) -> Vec<Ran> {
+fn run_resolved(lib: &Library, ss: &SeqSearch, groups: Vec<(u32, Vec<InitHsp>)>) -> (Vec<Ran>, (usize, usize)) {
     WORKSPACE.with(|w| {
         let mut w = w.borrow_mut();
         let mut ran = Vec::new();
@@ -648,12 +659,13 @@ fn run_resolved(lib: &Library, ss: &SeqSearch, groups: Vec<(u32, Vec<InitHsp>)>)
         for g in ran {
             by_oid.entry(g.oid).or_default().push(g);
         }
-        let mut out = Vec::new();
+        let (mut out, mut rr) = (Vec::new(), (0, 0));
         for (oid, mut gs) in by_oid {
-            resolve(lib, ss, &mut w, oid, &mut gs);
+            let r = resolve(lib, ss, &mut w, oid, &mut gs);
+            rr = (rr.0 + r.0, rr.1 + r.1);
             out.extend(gs);
         }
-        out
+        (out, rr)
     })
 }
 
@@ -742,7 +754,7 @@ pub fn search_with<F: Fn(usize, Vec<HitList>) + Sync>(lib: &Library, idx: &WordI
 
     // every region in parallel: final groups' results, seam HSPs, and the
     // footprints of final active groups
-    let outs: Vec<(usize, Vec<(u32, Vec<TbHsp>)>, Vec<(u32, InitHsp)>, Vec<(u32, i64, i64)>)> =
+    let outs: Vec<(usize, Vec<(u32, Vec<TbHsp>)>, Vec<Ran>, Vec<(u32, i64, i64)>, (usize, usize, usize))> =
         regions.par_iter().map(|(i, minus, r)| {
             let ss = searches[*i].as_ref().unwrap();
             let mut by_oid: std::collections::BTreeMap<u32, Vec<InitHsp>> = Default::default();
@@ -755,7 +767,9 @@ pub fn search_with<F: Fn(usize, Vec<HitList>) + Sync>(lib: &Library, idx: &WordI
             let (lo, hi) = (at + r.start as i64, at + r.end as i64);
             let (first, last) = (r.start == 0, r.end == ss.seq.len());
             let (mut done, mut seam, mut near) = (Vec::new(), Vec::new(), Vec::new());
-            for g in run_resolved(lib, ss, groups) {
+            let (ran, rr) = run_resolved(lib, ss, groups);
+            let mut seam_actives = 0;
+            for g in ran {
                 // inert groups: no results, no effect on anything
                 if !g.active {
                     continue;
@@ -767,19 +781,27 @@ pub fn search_with<F: Fn(usize, Vec<HitList>) + Sync>(lib: &Library, idx: &WordI
                         done.push((g.oid, g.fin));
                     }
                 } else {
-                    seam.extend(g.inits.into_iter().map(|h| (g.oid, h)));
+                    // kept as computed: only rerun at the seams if it
+                    // overlaps another group there
+                    seam_actives += 1;
+                    seam.push(g);
                 }
             }
-            (*i, done, seam, near)
+            (*i, done, seam, near, (rr.0, rr.1, seam_actives))
         }).collect();
 
     let mut found: Vec<Vec<(u32, Vec<TbHsp>)>> = seqs.iter().map(|_| Vec::new()).collect();
-    let mut seams: std::collections::BTreeMap<(usize, u32), Vec<InitHsp>> = Default::default();
+    let mut seams: std::collections::BTreeMap<(usize, u32), Vec<Ran>> = Default::default();
     let mut nears: std::collections::BTreeMap<(usize, u32), Vec<(i64, i64)>> = Default::default();
-    for (i, done, seam, near) in outs {
+    let mut stats = PerfStats::default();
+    for (i, done, seam, near, (r0, r1, sa)) in outs {
+        stats.reruns += r0;
+        stats.rerun_inits += r1;
+        stats.seam_actives += sa;
+        stats.seam_inits += seam.iter().map(|g| g.inits.len()).sum::<usize>();
         found[i].extend(done);
-        for (oid, h) in seam {
-            seams.entry((i, oid)).or_default().push(h);
+        for g in seam {
+            seams.entry((i, g.oid)).or_default().push(g);
         }
         for (oid, a, b) in near {
             nears.entry((i, oid)).or_default().push((a, b));
@@ -788,31 +810,23 @@ pub fn search_with<F: Fn(usize, Vec<HitList>) + Sync>(lib: &Library, idx: &WordI
     // the seams: per sequence and subject, in parallel. An active seam
     // group must not meet a region's final active group (else: recompute
     // the subject exactly).
-    // seam groups run in parallel one by one; then per sequence and subject
-    // the (rare) overlaps between them are merged and rerun, and each active
-    // seam group is checked against the region's final active footprints
-    let seam_groups: Vec<(usize, u32, Vec<InitHsp>)> = seams.into_iter().flat_map(|((i, oid), inits)| {
-        modest_groups(oid, lib.db.len(oid as usize) as i64, inits).into_iter().map(move |(o, g)| (i, o, g))
-    }).collect();
-    let ran: Vec<(usize, Ran)> = seam_groups.into_par_iter().map(|(i, oid, g)| {
-        let ss = searches[i].as_ref().unwrap();
-        (i, WORKSPACE.with(|w| run_groups(lib, ss, &mut w.borrow_mut(), vec![(oid, g)])).pop().unwrap())
-    }).collect();
-    let mut per: std::collections::BTreeMap<(usize, u32), Vec<Ran>> = Default::default();
-    for (i, g) in ran {
-        per.entry((i, g.oid)).or_default().push(g);
-    }
+    // the seams, per sequence and subject in parallel: edge groups keep the
+    // results their regions computed; only those whose footprints overlap
+    // are merged and rerun; each is checked against the regions' final
+    // active footprints (a meeting: recompute the subject exactly)
     let empty = Vec::new();
-    let seam_out: Vec<(usize, u32, Vec<(u32, Vec<TbHsp>)>, bool)> = per.into_par_iter().map(|((i, oid), mut gs)| {
-        let ss = searches[i].as_ref().unwrap();
-        WORKSPACE.with(|w| resolve(lib, ss, &mut w.borrow_mut(), oid, &mut gs));
-        let near = nears.get(&(i, oid)).unwrap_or(&empty);
-        let ok = gs.iter().filter(|g| g.active).all(|g| !near.iter().any(|&(x, y)| g.lo <= y && x <= g.hi));
-        (i, oid, gs.into_iter().filter(|g| !g.fin.is_empty()).map(|g| (g.oid, g.fin)).collect(), ok)
-    }).collect();
-    let mut stats = PerfStats::default();
+    let seam_out: Vec<(usize, u32, Vec<(u32, Vec<TbHsp>)>, bool, (usize, usize))> =
+        seams.into_par_iter().map(|((i, oid), mut gs)| {
+            let ss = searches[i].as_ref().unwrap();
+            let rr = WORKSPACE.with(|w| resolve(lib, ss, &mut w.borrow_mut(), oid, &mut gs));
+            let near = nears.get(&(i, oid)).unwrap_or(&empty);
+            let ok = gs.iter().filter(|g| g.active).all(|g| !near.iter().any(|&(x, y)| g.lo <= y && x <= g.hi));
+            (i, oid, gs.into_iter().filter(|g| !g.fin.is_empty()).map(|g| (g.oid, g.fin)).collect(), ok, rr)
+        }).collect();
     let mut redo: Vec<(usize, u32)> = Vec::new();
-    for (i, oid, d, ok) in seam_out {
+    for (i, oid, d, ok, rr) in seam_out {
+        stats.reruns += rr.0;
+        stats.rerun_inits += rr.1;
         found[i].extend(d);
         if !ok {
             redo.push((i, oid));
