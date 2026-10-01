@@ -38,6 +38,7 @@ impl Observer for Tb {
     }
 }
 
+#[cfg(feature = "kstats")]
 fn pct<T: Copy + Ord>(v: &mut [T]) -> Vec<T> {
     v.sort_unstable();
     [0.1, 0.5, 0.9, 0.99, 1.0].iter().map(|&p| v[((v.len() - 1) as f64 * p) as usize]).collect()
@@ -66,6 +67,9 @@ fn main() {
         println!("  best score  {:?}", pct(&mut v.iter().map(|x| x.3).collect::<Vec<_>>()));
         let over = v.iter().filter(|x| x.3 > 32000).count();
         println!("  best score over 32000: {over} calls; cells per row {:.1}", cells as f64 / v.iter().map(|x| x.0 as u64).sum::<u64>() as f64);
+        let amb = &blast_rs::traceback::TB_AMB;
+        println!("  calls reaching an ambiguous query row: {}; such rows {}",
+                 amb.0.load(std::sync::atomic::Ordering::Relaxed), amb.1.load(std::sync::atomic::Ordering::Relaxed));
         v.clear();
     }
 }

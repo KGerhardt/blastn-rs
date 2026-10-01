@@ -22,8 +22,8 @@ const OP_INVALID: u8 = 8;
 const SCRIPT_GAP_IN_A: u8 = OP_DEL;
 const SCRIPT_GAP_IN_B: u8 = OP_INS;
 const SCRIPT_OP_MASK: u8 = 0x07;
-const SCRIPT_EXTEND_GAP_A: u8 = 0x10;
-const SCRIPT_EXTEND_GAP_B: u8 = 0x40;
+pub(crate) const SCRIPT_EXTEND_GAP_A: u8 = 0x10;
+pub(crate) const SCRIPT_EXTEND_GAP_B: u8 = 0x40;
 
 const MININT: i32 = i32::MIN / 2;
 
@@ -79,13 +79,13 @@ struct Cell {
 /// A preliminary edit block: runs appended one step at a time, merging a
 /// step into the last run when the operation repeats
 /// (`GapPrelimEditBlockAdd`).
-#[derive(Default)]
-struct Prelim {
-    ops: Vec<(u8, i32)>,
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Prelim {
+    pub ops: Vec<(u8, i32)>,
 }
 
 impl Prelim {
-    fn add(&mut self, op: u8) {
+    pub fn add(&mut self, op: u8) {
         match self.ops.last_mut() {
             Some(last) if last.0 == op => last.1 += 1,
             _ => self.ops.push((op, 1)),
@@ -96,6 +96,11 @@ impl Prelim {
     }
 }
 
+/// ALIGN_EX calls reaching an ambiguous A (query) row, and such rows
+/// (feature `kstats`).
+#[cfg(feature = "kstats")]
+pub static TB_AMB: (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64) =
+    (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0));
 /// Shapes of every `ALIGN_EX` call (feature `kstats`): (rows, cells, widest
 /// row, best score, A letters, B letters).
 #[cfg(feature = "kstats")]
@@ -137,13 +142,16 @@ fn align_ex(m: &[[i32; 16]; 16], m_len: i32, n_len: i32, a: impl Fn(i32) -> u8, 
     let mut first_b = 0;
     let (mut a_off, mut b_off) = (0, 0);
     #[cfg(feature = "kstats")]
-    let (mut st_rows, mut st_cells, mut st_wide) = (0u32, 0u32, 0u32);
+    let (mut st_rows, mut st_cells, mut st_wide, mut st_amb) = (0u32, 0u32, 0u32, 0u64);
     for a_index in 1..=m_len {
         #[cfg(feature = "kstats")]
         {
             st_rows += 1;
             st_cells += (b_size - first_b) as u32;
             st_wide = st_wide.max((b_size - first_b) as u32);
+            if a(a_index) >= 4 {
+                st_amb += 1;
+            }
         }
         let row_m = &m[a(a_index) as usize];
         let mut row: Vec<u8> = Vec::with_capacity((b_size - first_b) as usize + 8);
@@ -231,7 +239,11 @@ fn align_ex(m: &[[i32; 16]; 16], m_len: i32, n_len: i32, a: impl Fn(i32) -> u8, 
     }
 
     #[cfg(feature = "kstats")]
-    TB_SHAPES.lock().unwrap().push((st_rows, st_cells, st_wide, best_score, m_len, n_len));
+    {
+        TB_SHAPES.lock().unwrap().push((st_rows, st_cells, st_wide, best_score, m_len, n_len));
+        TB_AMB.0.fetch_add((st_amb > 0) as u64, std::sync::atomic::Ordering::Relaxed);
+        TB_AMB.1.fetch_add(st_amb, std::sync::atomic::Ordering::Relaxed);
+    }
     // the optimal path, from the best cell back to the corner
     let (mut ai, mut bi) = (a_off, b_off);
     let mut script = OP_SUB;
@@ -278,22 +290,65 @@ pub fn gapped_alignment(m: &[[i32; 16]; 16], q: impl Fn(i32) -> u8, q_len: i32, 
                         q_start: i32, s_start: i32, gap_open: i32, gap_extend: i32, x_dropoff: i32) -> Aligned {
     let (mut rev, mut fwd) = (Prelim::default(), Prelim::default());
     // left: A letters q_start down to 0, B columns s_start down to -1
-    let (mut score_left, pl_q, pl_s) = align_ex(m, q_start + 1, s_start + 1, |i| q(q_start + 1 - i), |j| s(s_start - j),
-                                                gap_open, gap_extend, x_dropoff, &mut rev);
+    let left = align_ex(m, q_start + 1, s_start + 1, |i| q(q_start + 1 - i), |j| s(s_start - j), gap_open, gap_extend,
+                        x_dropoff, &mut rev);
+    let right = (q_start < q_len && s_start < s_len).then(|| {
+        align_ex(m, q_len - q_start - 1, s_len - s_start - 1, |i| q(q_start + i), |j| s(s_start + j + 1), gap_open,
+                 gap_extend, x_dropoff, &mut fwd)
+    });
+    join(left, rev, right.map(|r| (r, fwd)), q_start, s_start, gap_open, gap_extend)
+}
+
+/// `gapped_alignment`'s two `ALIGN_EX` DPs as lane-engine tasks (rows A
+/// the query, `s`; columns B the subject, `q`): the context starts at
+/// query buffer index `cs + 1`, the subject is `sb` read from `shift`
+/// (`s(k) = sb[shift + k + 1]`). The right one is `None` when skipped.
+pub(crate) fn tb_tasks(q: &Query, cs: usize, q_len: i32, sb: &[u8], shift: i32, s_len: i32, q_start: i32, s_start: i32,
+                       x_dropoff: i32) -> (DpTask, Option<DpTask>) {
+    let at = |k: i32| sb.as_ptr().wrapping_add((shift + k + 1) as usize);
+    let base = cs as i32 + 1;
+    // left: a(i) = q(q_start + 1 - i), b(j) = s(s_start - j)
+    let left = DpTask { n: s_start + 1, m: q_start + 1, x: x_dropoff, q: QSrc::Bytes { p: at(s_start), step: -1 },
+                        s: qsrc(q, (base + q_start + 1) as usize, -1) };
+    // right: a(i) = q(q_start + i), b(j) = s(s_start + j + 1)
+    let right = (q_start < q_len && s_start < s_len).then(|| DpTask {
+        n: s_len - s_start - 1, m: q_len - q_start - 1, x: x_dropoff, q: QSrc::Bytes { p: at(s_start + 1), step: 1 },
+        s: qsrc(q, (base + q_start) as usize, 1),
+    });
+    (left, right)
+}
+
+/// One `ALIGN_EX` task on the literal DP (the lane engine's fallback):
+/// (best score, B letters, A letters), the walk appended to `edit`.
+///
+/// # Safety
+/// The task's sources must be valid for its rows and columns.
+pub(crate) unsafe fn align_ex_task(p: &TbParams, tk: &DpTask, edit: &mut Prelim) -> (i32, i32, i32) {
+    let (a, b) = (tk.s, tk.q);
+    let (best, al, bl) = align_ex(&p.m, tk.m, tk.n, |i| unsafe { a.at(i as isize) }, |j| unsafe { b.at(j as isize) },
+                                  p.gap_open, p.gap_extend, tk.x, edit);
+    (best, bl, al)
+}
+
+/// The rest of `gapped_alignment` once its DPs ran: `left` and `right`
+/// are (best score, A letters, B letters) with their walks.
+fn join(left: (i32, i32, i32), rev: Prelim, right: Option<((i32, i32, i32), Prelim)>, q_start: i32, s_start: i32,
+        gap_open: i32, gap_extend: i32) -> Aligned {
+    let (mut score_left, pl_q, pl_s) = left;
     let (mut qs, mut ss) = (q_start - pl_q + 1, s_start - pl_s + 1);
     let (mut score_right, mut qe, mut se) = (0, q_start - 1, s_start - 1);
-    if q_start < q_len && s_start < s_len {
-        let (r, pr_q, pr_s) = align_ex(m, q_len - q_start - 1, s_len - s_start - 1, |i| q(q_start + i),
-                                       |j| s(s_start + j + 1), gap_open, gap_extend, x_dropoff, &mut fwd);
+    let mut fwd = Prelim::default();
+    if let Some(((r, pr_q, pr_s), f)) = right {
         score_right = r;
         qe = q_start + pr_q + 1;
         se = s_start + pr_s + 1;
+        fwd = f;
     }
     // join: rev as is (its walk ran backwards over reversed sequences, so
     // it reads forwards), then fwd reversed, merging the meeting runs
-    let mut esp: EditScript = rev.ops.clone();
+    let merge = !rev.ops.is_empty() && !fwd.ops.is_empty() && fwd.last_op() == rev.last_op();
+    let mut esp: EditScript = rev.ops;
     if !fwd.ops.is_empty() {
-        let merge = !rev.ops.is_empty() && fwd.last_op() == rev.last_op();
         let mut it = fwd.ops.iter().rev();
         if merge {
             let first = it.next().unwrap();
@@ -457,6 +512,140 @@ pub fn adjust_subject_range(s_start: i32, s_len: i32, q_start: i32, q_len: i32) 
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+        fn range(&mut self, lo: i64, hi: i64) -> i64 {
+            lo + self.below((hi - lo + 1) as u64) as i64
+        }
+    }
+
+    /// The lane engine's traceback mode, every backend and width this CPU
+    /// runs, against the literal `ALIGN_EX` (score, end cell and walk) on
+    /// random matrices, gap costs and X-drops, related query/subject pairs
+    /// with ambiguity codes on both sides (query rows on one are evicted),
+    /// both directions, in batches (lanes refilled mid-flight), with some
+    /// X-drops large enough to force evictions on band width.
+    #[test]
+    fn lane_traceback_matches_align_ex() {
+        use crate::gapped_simd;
+        let mut rng = Rng(0x51ed_270b_1d3c_7a95);
+        let mut eng = Engine::default();
+        let (mut total, mut evicted, mut walked) = (0usize, 0usize, 0usize);
+        for round in 0..200 {
+            let mut m = [[0i32; 16]; 16];
+            for (i, row) in m.iter_mut().enumerate() {
+                for (j, v) in row.iter_mut().enumerate() {
+                    *v = if i == 15 || j == 15 {
+                        crate::matrix::SENTINEL_SCORE
+                    } else if i < 4 && j < 4 {
+                        if i == j { rng.range(1, 12) as i32 } else { rng.range(-20, 1) as i32 }
+                    } else {
+                        rng.range(-6, 2) as i32
+                    };
+                }
+            }
+            let gap_open = rng.range(0, 30) as i32;
+            let gap_extend = rng.range(1, 8) as i32;
+            let x_dropoff = if round % 10 == 9 { rng.range(300, 3000) } else { rng.range(1, 200) } as i32;
+            let p = TbParams { m, gap_open, gap_extend, x_dropoff, cutoff: vec![0; 2], min_diag_separation: 0,
+                               complexity: None, reward: 0, expect: 10.0, karlin: vec![None; 2],
+                               eff_searchsp: vec![0; 2] };
+            // subject: random bases, a few ambiguity codes; query: a mutated
+            // slice of it
+            let s_len = rng.range(20, 2500) as usize;
+            let subj: Vec<u8> = (0..s_len)
+                .map(|_| if rng.below(300) == 0 { rng.range(4, 14) as u8 } else { rng.below(4) as u8 })
+                .collect();
+            let (a, b) = (rng.below(s_len as u64) as usize, rng.below(s_len as u64) as usize);
+            let (a, b) = (a.min(b), a.max(b) + 1);
+            let div = rng.range(0, 25) as u64;
+            let mut qs = Vec::new();
+            for &c in &subj[a..b] {
+                match rng.below(100) {
+                    r if r < div / 3 => {}
+                    r if r < 2 * div / 3 => qs.extend([c, rng.below(4) as u8]),
+                    r if r < div => qs.push(rng.below(4) as u8),
+                    _ if rng.below(400) == 0 => qs.push(rng.range(4, 14) as u8),
+                    _ => qs.push(c.min(3)),
+                }
+            }
+            while qs.len() < 12 {
+                qs.push(rng.below(4) as u8);
+            }
+            let q = Query::from_seqs(&[qs]);
+            let mut sb = vec![15u8];
+            sb.extend(&subj);
+            sb.push(15);
+            let mut tasks = Vec::new();
+            for _ in 0..rng.range(1, 60) {
+                let c = &q.contexts[rng.below(q.contexts.len() as u64) as usize];
+                let q_start = rng.below(c.len as u64) as i32;
+                // near the matching diagonal mostly
+                let s_start = if rng.below(4) == 0 {
+                    rng.below(s_len as u64) as i32
+                } else {
+                    (a as i64 + q_start as i64 + rng.range(-5, 5)).clamp(0, s_len as i64 - 1) as i32
+                };
+                let (l, r) = tb_tasks(&q, c.start, c.len as i32, &sb, 0, s_len as i32, q_start, s_start, x_dropoff);
+                tasks.push(l);
+                tasks.extend(r);
+            }
+            let want: Vec<_> = tasks.iter().map(|t| {
+                let mut e = Prelim::default();
+                (unsafe { align_ex_task(&p, t, &mut e) }, e)
+            }).collect();
+            let gp = GappedParams::new(&p.m, gap_open, gap_extend, x_dropoff, 0, 0);
+            type Run<'a> = Box<dyn Fn(&mut Engine, &mut [(i32, i32, i32)], &mut [Prelim]) + 'a>;
+            let fb = |tk: &DpTask, ed: Option<&mut Prelim>| unsafe { align_ex_task(&p, tk, ed.unwrap()) };
+            let mut backends: Vec<(&str, Run)> = Vec::new();
+            backends.push(("dispatch", Box::new(|e, o, ed| gapped_simd::run_tb(e, &gp, &tasks, o, ed, &mut { fb }))));
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                use gapped_simd::x86;
+                if std::is_x86_feature_detected!("sse4.1") {
+                    backends.push(("sse4.1", Box::new(|e, o, ed| x86::tb_sse41(e, &gp, &tasks, o, ed, &mut { fb }))));
+                    backends.push(("sse4.1 i16", Box::new(|e, o, ed| x86::tb_sse41_16(e, &gp, &tasks, o, ed, &mut { fb }))));
+                }
+                if std::is_x86_feature_detected!("avx2") {
+                    backends.push(("avx2", Box::new(|e, o, ed| x86::tb_avx2(e, &gp, &tasks, o, ed, &mut { fb }))));
+                    backends.push(("avx2 i16", Box::new(|e, o, ed| x86::tb_avx2_16(e, &gp, &tasks, o, ed, &mut { fb }))));
+                }
+                if std::is_x86_feature_detected!("avx512f") {
+                    backends.push(("avx512", Box::new(|e, o, ed| x86::tb_avx512(e, &gp, &tasks, o, ed, &mut { fb }))));
+                }
+                if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw") {
+                    backends.push(("avx512 i16", Box::new(|e, o, ed| x86::tb_avx512_16(e, &gp, &tasks, o, ed, &mut { fb }))));
+                }
+            }
+            for (name, f) in &backends {
+                let mut got = vec![(0, 0, 0); tasks.len()];
+                let mut ed = vec![Prelim::default(); tasks.len()];
+                let before = eng.counts.3;
+                f(&mut eng, &mut got, &mut ed);
+                evicted += (eng.counts.3 - before) as usize;
+                walked += ed.iter().map(|e| e.ops.len()).sum::<usize>();
+                for (k, ((g, e), (w, we))) in got.iter().zip(&ed).zip(&want).enumerate() {
+                    assert!(g == w && e == we, "{name}: round {round} task {k} of {} {:?}: got {g:?} {:?}, want {w:?} {:?}",
+                            tasks.len(), tasks[k], e.ops, we.ops);
+                }
+            }
+            total += tasks.len() * backends.len();
+        }
+        let ev = if gapped_simd::COUNTING { format!("{evicted} evicted to scalar") } else { "evictions: --features kstats".into() };
+        eprintln!("{total} traceback DPs identical over every backend here ({walked} edit runs); {ev}");
+    }
+
     /// BLAST's value for 20p53g.matrix (the EP line of the median EDTA
     /// call's digest).
     #[test]
@@ -473,7 +662,8 @@ mod tests {
 
 // ---- one HSP list (Blast_TracebackFromHSPList, blastn) ----
 
-use crate::gapped::{Hsp, Tree};
+use crate::gapped::{qsrc, DpTask, GappedParams, Hsp, QSrc, Tree};
+use crate::gapped_simd::Engine;
 use crate::query::Query;
 
 /// Karlin-Altschul block of a context (`Blast_KarlinBlk`, gapped).
@@ -873,11 +1063,109 @@ fn reevaluate_with_ambiguities(h: &mut TbHsp, q: &impl Fn(i32) -> u8, q_len: i32
     false
 }
 
+/// An HSP ready for its traceback DP: its gapped start (moved as
+/// `traceback_list` moves it) and the subject range the DP sees.
+#[derive(Clone, Debug)]
+struct Planned {
+    h: TbHsp,
+    q_start: i32,
+    s_start: i32,
+    /// the subject as the DP sees it: `s_len` letters from `shift`
+    s_len: i32,
+    shift: i32,
+}
+
+/// Each HSP's start for `traceback_list` (`None`: no start, so it is
+/// dropped). It depends on the HSP alone, so every DP can run before the
+/// list is replayed in order.
+fn plan(q: &Query, sb: &[u8], list: &[Hsp], m: &[[i32; 16]; 16]) -> Vec<Option<Planned>> {
+    let s_len = sb.len() as i32 - 2;
+    let sub = |k: i32| sb[(k + 1) as usize];
+    list.iter()
+        .map(|hp| {
+            let mut h = TbHsp::from_prelim(hp);
+            let (cs, clen) = (q.contexts[h.context as usize].start as i32, q.contexts[h.context as usize].len as i32);
+            let coder = q.coder((cs + 1 + h.q_off) as usize);
+            let qc = |k: i32| coder.get((cs + 1 + k) as usize);
+            if h.q_gs == 0 && h.s_gs == 0 {
+                // no start from the preliminary stage: BLAST's generic ungapped
+                // start finder; an HSP it finds none for is dropped (no attempt)
+                (h.q_gs, h.s_gs) = offsets_for_gapped(m, &qc, &sub, &h)?;
+            } else {
+                (h.q_gs, h.s_gs) = start_for_gapped(&qc, &sub, h.q_off, h.q_end, h.s_off, h.s_end, h.q_gs, h.s_gs);
+            }
+            let q_start = h.q_gs;
+            let (s_start, s_len_adj, shift) = adjust_subject_range(h.s_gs, s_len, q_start, clen);
+            h.s_gs = s_start;
+            Some(Planned { h, q_start, s_start, s_len: s_len_adj, shift })
+        })
+        .collect()
+}
+
 /// `Blast_TracebackFromHSPList` and `s_HSPListPostTracebackUpdate` for one
 /// (query, subject) HSP list, sorted by score. `sb` is the subject as
 /// `NuclDb::blastna` gives it (sentinel at 0). Returns the final list and
 /// every attempt, in order.
 pub fn traceback_list(p: &TbParams, q: &Query, sb: &[u8], list: &[Hsp]) -> (Vec<TbHsp>, Vec<TbTry>) {
+    let plans = plan(q, sb, list, &p.m);
+    traceback_list_with(p, q, sb, list, plans, |_, pl| {
+        let (cs, clen) = (q.contexts[pl.h.context as usize].start as i32, q.contexts[pl.h.context as usize].len as i32);
+        let coder = q.coder((cs + 1 + pl.h.q_off) as usize);
+        let qc = |k: i32| coder.get((cs + 1 + k) as usize);
+        let sadj = |k: i32| sb[(pl.shift + k + 1) as usize];
+        gapped_alignment(&p.m, &qc, clen, &sadj, pl.s_len, pl.q_start, pl.s_start, p.gap_open, p.gap_extend,
+                         p.x_dropoff)
+    })
+}
+
+/// `traceback_list` for many lists at once: every planned DP (contained
+/// HSPs' too, about 8% of them, which the replay then skips) runs in the
+/// lane engine, then each list is replayed in order on the results.
+pub fn traceback_lists(eng: &mut Engine, p: &TbParams, q: &Query, jobs: &[(&[u8], &[Hsp])])
+                       -> Vec<(Vec<TbHsp>, Vec<TbTry>)> {
+    let plans: Vec<Vec<Option<Planned>>> = jobs.iter().map(|(sb, list)| plan(q, sb, list, &p.m)).collect();
+    let mut tasks = Vec::new();
+    // per planned HSP: its left task and whether a right one follows
+    let mut at: Vec<Vec<(usize, bool)>> = Vec::with_capacity(jobs.len());
+    for ((sb, _), pls) in jobs.iter().zip(&plans) {
+        at.push(pls.iter().map(|pl| {
+            let Some(pl) = pl else { return (usize::MAX, false) };
+            let c = &q.contexts[pl.h.context as usize];
+            let (l, r) = tb_tasks(q, c.start, c.len as i32, sb, pl.shift, pl.s_len, pl.q_start, pl.s_start,
+                                  p.x_dropoff);
+            let k = tasks.len();
+            tasks.push(l);
+            tasks.extend(r);
+            (k, r.is_some())
+        }).collect());
+    }
+    let gp = GappedParams::new(&p.m, p.gap_open, p.gap_extend, p.x_dropoff, 0, 0);
+    let mut out = vec![(0, 0, 0); tasks.len()];
+    let mut edits = vec![Prelim::default(); tasks.len()];
+    // SAFETY: the tasks read the query and the jobs' subjects, alive here
+    crate::gapped_simd::run_tb(eng, &gp, &tasks, &mut out, &mut edits,
+                               &mut |tk, ed| unsafe { align_ex_task(p, tk, ed.expect("traceback edit")) });
+    let res = |k: usize| (out[k].0, out[k].2, out[k].1);
+    jobs.iter().zip(plans).zip(&at).map(|(((sb, list), pls), ks)| {
+        let mut ks = ks.iter();
+        let mut edits_of = |k: usize| std::mem::take(&mut edits[k]);
+        let mut done: Vec<Option<Aligned>> = Vec::with_capacity(list.len());
+        for pl in &pls {
+            let &(k, right) = ks.next().unwrap();
+            done.push(pl.as_ref().map(|pl| {
+                let rev = edits_of(k);
+                let r = right.then(|| (res(k + 1), edits_of(k + 1)));
+                join(res(k), rev, r, pl.q_start, pl.s_start, p.gap_open, p.gap_extend)
+            }));
+        }
+        traceback_list_with(p, q, sb, list, pls, |i, _| done[i].take().unwrap())
+    }).collect()
+}
+
+/// `traceback_list`'s replay, the alignment of planned HSP `i` from
+/// `align(i, plan)` (asked at most once per HSP).
+fn traceback_list_with(p: &TbParams, q: &Query, sb: &[u8], list: &[Hsp], mut plans: Vec<Option<Planned>>,
+                       mut align: impl FnMut(usize, &Planned) -> Aligned) -> (Vec<TbHsp>, Vec<TbTry>) {
     let s_len = sb.len() as i32 - 2;
     let sub = |k: i32| sb[(k + 1) as usize];
     let qlen_all = q.blast_len() as i32;
@@ -887,28 +1175,18 @@ pub fn traceback_list(p: &TbParams, q: &Query, sb: &[u8], list: &[Hsp]) -> (Vec<
     let mut tries = Vec::new();
     let ctx = |h: &TbHsp| (q.contexts[h.context as usize].start as i32, q.contexts[h.context as usize].len as i32);
     for index in 0..hsps.len() {
-        let mut h = hsps[index].take().unwrap();
-        let (cs, clen) = ctx(&h);
-        let coder = q.coder((cs + 1 + h.q_off) as usize);
-        let qc = |k: i32| coder.get((cs + 1 + k) as usize);
-        if tree.contains(&mirror, &h.coords(), cs, p.min_diag_separation) {
+        let h0 = hsps[index].take().unwrap();
+        let (cs, _) = ctx(&h0);
+        if tree.contains(&mirror, &h0.coords(), cs, p.min_diag_separation) {
             tries.push(TbTry { index: index as i32, done: None });
             continue;
         }
-        if h.q_gs == 0 && h.s_gs == 0 {
-            // no start from the preliminary stage: BLAST's generic ungapped
-            // start finder; an HSP it finds none for is dropped (no attempt)
-            let Some(st) = offsets_for_gapped(&p.m, &qc, &sub, &h) else { continue };
-            (h.q_gs, h.s_gs) = st;
-        } else {
-            (h.q_gs, h.s_gs) = start_for_gapped(&qc, &sub, h.q_off, h.q_end, h.s_off, h.s_end, h.q_gs, h.s_gs);
-        }
-        let q_start = h.q_gs;
-        let (s_start, s_len_adj, shift) = adjust_subject_range(h.s_gs, s_len, q_start, clen);
-        h.s_gs = s_start;
+        let Some(pl) = plans[index].take() else { continue };
+        let a = align(index, &pl);
+        let Planned { mut h, q_start, s_start, shift, .. } = pl;
+        let coder = q.coder((cs + 1 + h.q_off) as usize);
+        let qc = |k: i32| coder.get((cs + 1 + k) as usize);
         let sadj = |k: i32| sb[(shift + k + 1) as usize];
-        let a = gapped_alignment(&p.m, &qc, clen, &sadj, s_len_adj, q_start, s_start, p.gap_open, p.gap_extend,
-                                 p.x_dropoff);
         let raw = a.score;
         let mut score = raw;
         let mut kept = true;

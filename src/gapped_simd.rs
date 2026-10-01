@@ -42,22 +42,30 @@
 //!   carried gap, so nothing but a max with live values ever reads it;
 //! - the sentinel column's score (-2^30 in BLAST) only reaches column n + 1,
 //!   which no DP computes.
+//!
+//! Traceback. The same engine runs traceback's `ALIGN_EX` DPs (rows the
+//! query, columns the subject; `run_tb`): the recurrence is the same, and
+//! each cell also yields `ALIGN_EX`'s script byte, stored per sweep as a
+//! block of bytes interleaved `[i][lane]` with each lane's row position in
+//! it. A finished lane walks back from its best cell over its bytes; blocks
+//! no active lane can still read are released. A row on an ambiguity code
+//! (the planes cover A/C/G/T rows only) evicts its DP to the scalar code.
 
 use crate::gapped::{DpTask, GappedParams, Workspace};
+use crate::traceback::{OP_DEL, OP_INS, OP_SUB, Prelim, SCRIPT_EXTEND_GAP_A, SCRIPT_EXTEND_GAP_B};
 
 const MININT: i32 = i32::MIN / 2;
 /// "no position" (best_i before a row's first improvement); positions stay
 /// far from it (see REBASE)
 const NO_POS: i32 = -32768;
-/// cells per lane: a ring over i (a power of two)
+/// cells per lane: a ring over i (a power of two; twice this for
+/// traceback, whose X-drop is larger). Stream positions are a ring over p
+/// twice as long, and a lane's band (its cells and the one past its end)
+/// may be up to half the ring less 8 wide, so the union of the lanes'
+/// bands stays below the ring size.
 const W: usize = 256;
-/// the widest band a lane may have (its cells and the one past its end);
-/// the union of the lanes' bands then stays below W
-const MAX_BAND: i32 = W as i32 / 2 - 8;
 /// a lane is re-centred when its band centre strays this far from the group's
 const RECENTER: i32 = 8;
-/// stream positions: a ring over p (a power of two, at least W)
-const S: usize = 2 * W;
 /// subject-base stream: a ring over sweeps (a power of two)
 const SR: usize = 32;
 /// query columns and subject rows streamed ahead, per top-up
@@ -65,19 +73,10 @@ const AHEAD: i32 = 16;
 /// positions are shifted back once the group centre is this far from 0
 const REBASE: i32 = 4096;
 
-/// ring positions
-#[inline(always)]
-fn ri(i: i32) -> usize {
-    (i as u32 as usize) & (W - 1)
-}
-#[inline(always)]
-fn rp(p: i32) -> usize {
-    (p as u32 as usize) & (S - 1)
-}
-
 /// A cell / stream element: i32, or i16 (values clamped into range).
 pub trait Elem: Copy + Default {
     fn from_i32(v: i32) -> Self;
+    fn to_i32(self) -> i32;
     /// the engine's (cells best, cells gap, score stream, subject stream)
     fn bufs(e: &mut Engine) -> (&mut Vec<Self>, &mut Vec<Self>, &mut Vec<Self>, &mut Vec<Self>);
 }
@@ -86,6 +85,10 @@ impl Elem for i32 {
     #[inline(always)]
     fn from_i32(v: i32) -> Self {
         v
+    }
+    #[inline(always)]
+    fn to_i32(self) -> i32 {
+        self
     }
     fn bufs(e: &mut Engine) -> (&mut Vec<i32>, &mut Vec<i32>, &mut Vec<i32>, &mut Vec<i32>) {
         (&mut e.b32, &mut e.g32, &mut e.st32, &mut e.sb32)
@@ -96,6 +99,10 @@ impl Elem for i16 {
     #[inline(always)]
     fn from_i32(v: i32) -> Self {
         v.clamp(i16::MIN as i32, i16::MAX as i32) as i16
+    }
+    #[inline(always)]
+    fn to_i32(self) -> i32 {
+        self as i32
     }
     fn bufs(e: &mut Engine) -> (&mut Vec<i16>, &mut Vec<i16>, &mut Vec<i16>, &mut Vec<i16>) {
         (&mut e.b16, &mut e.g16, &mut e.st16, &mut e.sb16)
@@ -133,6 +140,10 @@ pub trait Lanes: Copy {
     unsafe fn inc_mask(self, m: Self::M) -> Self;
     /// (self & bits) != 0, per lane
     unsafe fn and_bits(self, bits: i32) -> Self::M;
+    /// m ? v : 0, per lane
+    unsafe fn sel(m: Self::M, v: Self) -> Self;
+    /// the lanes as bytes (values in 0..=127), N bytes at `p`
+    unsafe fn store_bytes(self, p: *mut u8);
 }
 
 /// i32 lanes with what the row ends need as well.
@@ -169,6 +180,8 @@ impl<V: RowLanes> Lanes for Double<V> {
     #[inline(always)] unsafe fn blend(m: Self::M, a: Self, b: Self) -> Self { unsafe { Double(V::blend(m.0, a.0, b.0), V::blend(m.1, a.1, b.1)) } }
     #[inline(always)] unsafe fn inc_mask(self, m: Self::M) -> Self { unsafe { Double(self.0.inc_mask(m.0), self.1.inc_mask(m.1)) } }
     #[inline(always)] unsafe fn and_bits(self, bits: i32) -> Self::M { unsafe { (self.0.and_bits(bits), self.1.and_bits(bits)) } }
+    #[inline(always)] unsafe fn sel(m: Self::M, v: Self) -> Self { unsafe { Double(V::sel(m.0, v.0), V::sel(m.1, v.1)) } }
+    #[inline(always)] unsafe fn store_bytes(self, p: *mut u8) { unsafe { self.0.store_bytes(p); self.1.store_bytes(p.add(V::N)) } }
 }
 
 impl<V: RowLanes> RowLanes for Double<V> {
@@ -200,6 +213,11 @@ pub struct Engine {
     g16: Vec<i16>,
     st16: Vec<i16>,
     sb16: Vec<i16>,
+    /// traceback mode: script bytes per sweep, interleaved [i][lane]
+    /// (the first `tr_dropped` released), and per lane the global index
+    /// of each row's column 0 (cell (a, b) at `rows[a - 1] + b * lanes`)
+    tr: Vec<u8>,
+    tr_rows: Vec<Vec<i64>>,
     /// counters: (vector steps, sweeps, re-centrings, evictions); kept only
     /// with the `kstats` feature (zero otherwise)
     pub counts: (u64, u64, u64, u64),
@@ -215,6 +233,26 @@ pub fn fits_i16(gp: &GappedParams) -> bool {
 /// The largest match score a cell can gain (at least 0).
 fn maxpos(gp: &GappedParams) -> i32 {
     gp.dp[..4].iter().flat_map(|r| r[..15].iter()).copied().max().unwrap_or(0).max(0)
+}
+
+/// Per backend: the gapped stage's entry (`run_*`, evictions on the
+/// literal DP) and traceback's (`tb_*`, script bytes recorded and walked
+/// back into `edits`, evictions on `fallback`).
+macro_rules! backends {
+    ($($feat:literal: $run:ident, $tb:ident = $r:ty, $k:ty;)*) => {$(
+        #[target_feature(enable = $feat)]
+        pub unsafe fn $run(eng: &mut Engine, ws: &mut Workspace, gp: &GappedParams, tasks: &[DpTask],
+                           out: &mut [(i32, i32, i32)]) {
+            unsafe { run_lanes::<$r, $k, false>(eng, gp, tasks, out, &mut [], &mut |tk, _| tk.run_ref(ws, gp)) }
+        }
+
+        #[target_feature(enable = $feat)]
+        pub unsafe fn $tb(eng: &mut Engine, gp: &GappedParams, tasks: &[DpTask], out: &mut [(i32, i32, i32)],
+                          edits: &mut [Prelim],
+                          fallback: &mut impl FnMut(&DpTask, Option<&mut Prelim>) -> (i32, i32, i32)) {
+            unsafe { run_lanes::<$r, $k, true>(eng, gp, tasks, out, edits, fallback) }
+        }
+    )*};
 }
 
 /// Run `tasks`, writing `(best score, b letters, a letters)` for each into
@@ -246,6 +284,45 @@ pub fn run(eng: &mut Engine, ws: &mut Workspace, gp: &GappedParams, tasks: &[DpT
         for (t, o) in tasks.iter().zip(out.iter_mut()) {
             *o = t.run_ref(ws, gp);
         }
+    }
+}
+
+/// Traceback's DPs (`ALIGN_EX`): as `run`, with `gp.dp` read as `m[a][b]`
+/// (A the rows, `tasks[k].s`; B the columns, `tasks[k].q`), and each DP's
+/// walk from its best cell back to the corner appended to `edits[k]`
+/// (empty on entry). A DP the lanes can't take or finish (a row on an
+/// ambiguity code, a band too wide, a score too large for i16) runs on
+/// `fallback`, which must do both.
+pub fn run_tb(eng: &mut Engine, gp: &GappedParams, tasks: &[DpTask], out: &mut [(i32, i32, i32)], edits: &mut [Prelim],
+              fallback: &mut impl FnMut(&DpTask, Option<&mut Prelim>) -> (i32, i32, i32)) {
+    assert!(tasks.len() == out.len() && tasks.len() == edits.len());
+    let narrow = fits_i16(gp);
+    // SAFETY: as in `run`
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw") {
+                return if narrow { x86::tb_avx512_16(eng, gp, tasks, out, edits, fallback) }
+                       else { x86::tb_avx512(eng, gp, tasks, out, edits, fallback) };
+            }
+            if std::is_x86_feature_detected!("avx2") {
+                return if narrow { x86::tb_avx2_16(eng, gp, tasks, out, edits, fallback) }
+                       else { x86::tb_avx2(eng, gp, tasks, out, edits, fallback) };
+            }
+            if std::is_x86_feature_detected!("sse4.1") {
+                return if narrow { x86::tb_sse41_16(eng, gp, tasks, out, edits, fallback) }
+                       else { x86::tb_sse41(eng, gp, tasks, out, edits, fallback) };
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            return if narrow { neon::tb_neon_16(eng, gp, tasks, out, edits, fallback) }
+                   else { neon::tb_neon(eng, gp, tasks, out, edits, fallback) };
+        }
+    }
+    #[allow(unreachable_code)]
+    for ((t, o), ed) in tasks.iter().zip(out.iter_mut()).zip(edits.iter_mut()) {
+        *o = fallback(t, Some(ed));
     }
 }
 
@@ -287,13 +364,29 @@ fn each_bit(mut bits: u32, mut f: impl FnMut(usize)) {
 /// The engine: per-cell loop on `K` lanes, row ends on `R` (i32) lanes, as
 /// many of each.
 #[inline(always)]
-unsafe fn run_lanes<R: RowLanes, K: Lanes>(eng: &mut Engine, ws: &mut Workspace, gp: &GappedParams,
-                                           tasks: &[DpTask], out: &mut [(i32, i32, i32)]) {
+unsafe fn run_lanes<R: RowLanes, K: Lanes, const TB: bool>(
+    eng: &mut Engine, gp: &GappedParams, tasks: &[DpTask], out: &mut [(i32, i32, i32)], edits: &mut [Prelim],
+    fallback: &mut impl FnMut(&DpTask, Option<&mut Prelim>) -> (i32, i32, i32)) {
     // SAFETY: cell and stream indexes are ring positions (masked to the
     // buffer sizes); task pointers are valid by DpTask's contract
     unsafe {
     assert_eq!(R::N, K::N);
+    assert!(!TB || edits.len() == tasks.len());
     let n_l = K::N;
+    // ring sizes: traceback's bands are wider (its X-drop is larger)
+    let wsz = if TB { 2 * W } else { W };
+    let ssz = 2 * wsz;
+    let max_band = wsz as i32 / 2 - 8;
+    let ri = |i: i32| (i as u32 as usize) & (wsz - 1);
+    let rp = |p: i32| (p as u32 as usize) & (ssz - 1);
+    let mut tr = std::mem::take(&mut eng.tr);
+    let mut tr_rows = std::mem::take(&mut eng.tr_rows);
+    tr.clear();
+    tr_rows.resize_with(n_l, Vec::new);
+    tr_rows.iter_mut().for_each(Vec::clear);
+    let mut tr_dropped = 0i64;
+    let mut tr_start = vec![0i64; n_l];
+    let mut amb_a = vec![0i32; n_l];
     let full = if n_l == 32 { u32::MAX } else { (1u32 << n_l) - 1 };
     let (ge, goe) = (gp.gap_extend, gp.gap_open + gp.gap_extend);
     // i16 loop: which DPs may enter, and when a best score must leave
@@ -304,11 +397,11 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes>(eng: &mut Engine, ws: &mut Workspace,
     {
         let (b, g, st, sb) = K::E::bufs(eng);
         b.clear();
-        b.resize(W * n_l, e(MININT));
+        b.resize(wsz * n_l, e(MININT));
         g.clear();
-        g.resize(W * n_l, e(MININT));
+        g.resize(wsz * n_l, e(MININT));
         st.clear();
-        st.resize(S * 4 * n_l, e(0));
+        st.resize(ssz * 4 * n_l, e(0));
         sb.clear();
         sb.resize(SR * n_l, e(0));
     }
@@ -317,7 +410,7 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes>(eng: &mut Engine, ws: &mut Workspace,
     let dp = &gp.dp;
     let idle = Lane { task: 0, active: false, c: 0, k: 0,
                       tk: DpTask { n: 0, m: 0, x: 0, q: crate::gapped::QSrc::Bytes { p: std::ptr::null(), step: 0 },
-                                   s: std::ptr::null(), s_step: 0 } };
+                                   s: crate::gapped::QSrc::Bytes { p: std::ptr::null(), step: 0 } } };
     let mut lanes = vec![idle; n_l];
     // Per-lane arrays (vectors in the sweep and row end): the row's band
     // [lo, hi) in i ((MAX, MIN) when idle), X-drop, best, row a, off = a - c
@@ -351,7 +444,7 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes>(eng: &mut Engine, ws: &mut Workspace,
     // computed at sweep `ta`
     let fill_rows = |tk: &DpTask, li: usize, a: i32, ta: i32, from: i32, to: i32| {
         for r in from..to {
-            *sr.add(((ta + r - a) as usize & (SR - 1)) * n_l + li) = e(*tk.s.offset(r as isize * tk.s_step) as i32);
+            *sr.add(((ta + r - a) as usize & (SR - 1)) * n_l + li) = e(tk.s.at(r as isize) as i32);
         }
     };
 
@@ -380,8 +473,8 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes>(eng: &mut Engine, ws: &mut Workspace,
                         sc -= ge;
                         b_size += 1;
                     }
-                    if b_size + 1 > MAX_BAND || x > x_lim {
-                        out[ti] = tk.run_ref(ws, gp);
+                    if b_size + 1 > max_band || x > x_lim {
+                        out[ti] = fallback(&tk, edits.get_mut(ti));
                         if COUNTING { evictions += 1; }
                         continue;
                     }
@@ -414,11 +507,25 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes>(eng: &mut Engine, ws: &mut Workspace,
         if act_bits == 0 {
             break;
         }
+        // traceback: release script blocks no active lane can read
+        if TB {
+            let mut lo = tr_dropped + tr.len() as i64;
+            each_bit(act_bits, |li| {
+                if !tr_rows[li].is_empty() {
+                    lo = lo.min(tr_start[li]);
+                }
+            });
+            let k = (lo - tr_dropped) as usize;
+            if k >= 1 << 16 && 2 * k >= tr.len() {
+                tr.drain(..k);
+                tr_dropped = lo;
+            }
+        }
 
         // keep positions small: shift everything by a multiple of the ring
         // sizes (no ring slot changes)
         if g.abs() > REBASE {
-            let d = g.div_euclid(S as i32) * S as i32;
+            let d = g.div_euclid(ssz as i32) * ssz as i32;
             each_bit(act_bits, |li| {
                 lo_a[li] -= d;
                 hi_a[li] -= d;
@@ -436,6 +543,24 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes>(eng: &mut Engine, ws: &mut Workspace,
             imin = imin.min(lo_a[li]);
             imax = imax.max(hi_a[li]);
         }
+        // traceback: this sweep's block of script bytes ([imin, imax) for
+        // now), each active lane's row in it, and rows on an ambiguity code
+        // (their lanes are evicted at the row end)
+        let blk = tr.len();
+        let mut tp = std::ptr::null_mut::<u8>();
+        if TB {
+            tr.resize(blk + (imax - imin) as usize * n_l, 0);
+            tp = tr.as_mut_ptr().add(blk);
+            let slot = (t as usize & (SR - 1)) * n_l;
+            each_bit(act_bits, |li| {
+                let g0 = tr_dropped + blk as i64;
+                if tr_rows[li].is_empty() {
+                    tr_start[li] = g0;
+                }
+                tr_rows[li].push(g0 + li as i64 - (off_a[li] as i64 + imin as i64) * n_l as i64);
+                amb_a[li] = if (*sr.add(slot + li)).to_i32() >= 4 { -1 } else { 0 };
+            });
+        }
         let lo_v = K::from_i32s(lo_a.as_ptr());
         let hi_v = K::from_i32s(hi_a.as_ptr());
         let x_v = K::from_i32s(x_a.as_ptr());
@@ -444,6 +569,8 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes>(eng: &mut Engine, ws: &mut Workspace,
         let bit0 = s_v.and_bits(1);
         let bit1 = s_v.and_bits(2);
         let (ge_v, goe_v, minint, one) = (K::splat(ge), K::splat(goe), K::splat(MININT), K::splat(1));
+        let (k3, k_ea, k_eb) = (K::splat(OP_SUB as i32), K::splat(SCRIPT_EXTEND_GAP_A as i32),
+                                K::splat(SCRIPT_EXTEND_GAP_B as i32));
         let mut best = K::from_i32s(best_a.as_ptr());
         let mut score = minint;
         let mut grow = minint;
@@ -471,8 +598,23 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes>(eng: &mut Engine, ws: &mut Workspace,
             best_i = K::blend(newbest, best_i, iv);
             last = K::blend(pass, last, iv);
             let open = cell_sc.sub(goe_v);
-            grow = K::blend(pass, grow, grow.sub(ge_v).max(open));
-            let gc2 = cg.sub(ge_v).max(open);
+            let (grm, cgm) = (grow.sub(ge_v), cg.sub(ge_v));
+            if TB {
+                // the cell's script byte (ALIGN_EX): its move (ties to
+                // substitution, then gap in B, then gap in A: 3, 6, 0) and,
+                // on a passing cell, which gaps it hands on extend rather
+                // than open. Exact in i16 too: the walk reads only passing
+                // cells, whose max is live, and comparisons with a live value
+                // agree in both widths
+                let to_b = cg.gt(score);
+                let to_a = grow.gt(score.max(cg));
+                K::sel(K::andnot(act, to_a), k3.add(K::sel(to_b, k3)))
+                    .add(K::sel(K::andnot(pass, open.gt(cgm)), k_eb))
+                    .add(K::sel(K::andnot(pass, open.gt(grm)), k_ea))
+                    .store_bytes(tp.add((i - imin) as usize * n_l));
+            }
+            grow = K::blend(pass, grow, grm.max(open));
+            let gc2 = cgm.max(open);
             // Cells: a passing cell gets its score and gap; a failing one
             // MININT and its column's previous gap (BLAST keeps best_gap;
             // the column moved, so it comes from i + 1). A first-cell
@@ -512,13 +654,15 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes>(eng: &mut Engine, ws: &mut Workspace,
         R::blend(improved, R::load(aoff_a.as_ptr()), a_v).store(aoff_a.as_mut_ptr());
         R::blend(improved, R::load(boff_a.as_ptr()), best_i.add(off_v)).store(boff_a.as_mut_ptr());
         let done0 = R::and(act, locur.eq(hi_v));
-        let live = R::andnot(act, done0);
+        // a row on an ambiguity code (traceback): its lane is evicted
+        let amb = R::and(act, zero.gt(if TB { R::load(amb_a.as_ptr()) } else { zero }));
+        let live = if TB { R::andnot(act, R::or(done0, amb)) } else { R::andnot(act, done0) };
         let shrink = R::and(live, hi_v.sub(one).gt(last));
         let mut hi = R::blend(shrink, hi_v, last.add(one));
         // extend while the gap row stays within the X-drop
         let ext0 = R::andnot(live, shrink);
         let lim = best.sub(x_v);
-        let maxb = R::splat(MAX_BAND);
+        let maxb = R::splat(max_band);
         let mut gr = R::load(grow_a.as_ptr());
         let mut ext = ext0;
         loop {
@@ -539,8 +683,11 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes>(eng: &mut Engine, ws: &mut Workspace,
         }
         // stopped by the band limit rather than the X-drop, or a best score
         // too large for i16 cells: finish in scalar
-        let evict0 = R::or(R::and(ext0, R::and(gr.ge(lim), nlim_v.ge(hi))),
-                           R::and(live, best.gt(R::splat(best_lim))));
+        let mut evict0 = R::or(R::and(ext0, R::and(gr.ge(lim), nlim_v.ge(hi))),
+                               R::and(live, best.gt(R::splat(best_lim))));
+        if TB {
+            evict0 = R::or(evict0, amb);
+        }
         let adv = R::andnot(live, evict0);
         let app = R::and(adv, nlim_v.ge(hi));
         hi.store(t1.as_mut_ptr());
@@ -549,6 +696,15 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes>(eng: &mut Engine, ws: &mut Workspace,
             *mg.add(cell(t1[li], li)) = e(MININT);
         });
         hi = R::blend(app, hi, hi.add(one));
+        if TB {
+            // the block also covers the cells the row ends appended (their
+            // script, gap in A, is 0)
+            hi.store(t1.as_mut_ptr());
+            let top = t1.iter().copied().max().unwrap().max(imax);
+            if top > imax {
+                tr.resize(blk + (top - imin) as usize * n_l, 0);
+            }
+        }
         // the next row: a + 1, one position left
         a_v = R::blend(adv, a_v, a_v.add(one));
         ml_v = R::blend(adv, ml_v, ml_v.sub(one));
@@ -583,10 +739,17 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes>(eng: &mut Engine, ws: &mut Workspace,
             let l = &mut lanes[li];
             out[l.task] = if ev_bits >> li & 1 != 0 {
                 if COUNTING { evictions += 1; }
-                l.tk.run_ref(ws, gp)
+                fallback(&l.tk, edits.get_mut(l.task))
             } else {
+                if TB {
+                    walk(&tr, tr_dropped, &tr_rows[li], n_l, aoff_a[li], boff_a[li], &mut edits[l.task]);
+                }
                 (best_a[li], boff_a[li], aoff_a[li])
             };
+            if TB {
+                tr_rows[li].clear();
+                amb_a[li] = 0;
+            }
             l.active = false;
             act_a[li] = 0;
         });
@@ -635,6 +798,32 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes>(eng: &mut Engine, ws: &mut Workspace,
     if COUNTING {
         eng.counts = (eng.counts.0 + steps, eng.counts.1 + sweeps, eng.counts.2 + recenters, eng.counts.3 + evictions);
     }
+    eng.tr = tr;
+    eng.tr_rows = tr_rows;
+    }
+}
+
+/// `ALIGN_EX`'s walk from the best cell (row `a`, column `b`) back to the
+/// corner over one lane's script bytes (row 0's are all gap in A).
+fn walk(tr: &[u8], dropped: i64, rows: &[i64], n_l: usize, a: i32, b: i32, edit: &mut Prelim) {
+    let (mut ai, mut bi) = (a, b);
+    let mut script = OP_SUB;
+    while ai > 0 || bi > 0 {
+        let next = if ai == 0 { 0 } else { tr[(rows[ai as usize - 1] + bi as i64 * n_l as i64 - dropped) as usize] };
+        script = match script {
+            OP_DEL => if next & SCRIPT_EXTEND_GAP_A != 0 { OP_DEL } else { next & 7 },
+            OP_INS => if next & SCRIPT_EXTEND_GAP_B != 0 { OP_INS } else { next & 7 },
+            _ => next & 7,
+        };
+        match script {
+            OP_DEL => bi -= 1,
+            OP_INS => ai -= 1,
+            _ => {
+                ai -= 1;
+                bi -= 1;
+            }
+        }
+        edit.add(script);
     }
 }
 
@@ -698,6 +887,8 @@ pub mod x86 {
         #[inline(always)] unsafe fn blend(m: __m128i, a: Self, b: Self) -> Self { unsafe { Sse41(_mm_blendv_epi8(a.0, b.0, m)) } }
         #[inline(always)] unsafe fn inc_mask(self, m: __m128i) -> Self { unsafe { Sse41(_mm_sub_epi32(self.0, m)) } }
         #[inline(always)] unsafe fn and_bits(self, bits: i32) -> __m128i { unsafe { let b = _mm_set1_epi32(bits); _mm_cmpeq_epi32(_mm_and_si128(self.0, b), b) } }
+        #[inline(always)] unsafe fn sel(m: __m128i, v: Self) -> Self { unsafe { Sse41(_mm_and_si128(m, v.0)) } }
+        #[inline(always)] unsafe fn store_bytes(self, p: *mut u8) { unsafe { let w = _mm_packs_epi32(self.0, self.0); (p as *mut i32).write_unaligned(_mm_cvtsi128_si32(_mm_packus_epi16(w, w))) } }
     }
     impl RowLanes for Sse41 {
         #[inline(always)] unsafe fn or(a: __m128i, b: __m128i) -> __m128i { unsafe { _mm_or_si128(a, b) } }
@@ -725,6 +916,8 @@ pub mod x86 {
         #[inline(always)] unsafe fn blend(m: __m256i, a: Self, b: Self) -> Self { unsafe { Avx2(_mm256_blendv_epi8(a.0, b.0, m)) } }
         #[inline(always)] unsafe fn inc_mask(self, m: __m256i) -> Self { unsafe { Avx2(_mm256_sub_epi32(self.0, m)) } }
         #[inline(always)] unsafe fn and_bits(self, bits: i32) -> __m256i { unsafe { let b = _mm256_set1_epi32(bits); _mm256_cmpeq_epi32(_mm256_and_si256(self.0, b), b) } }
+        #[inline(always)] unsafe fn sel(m: __m256i, v: Self) -> Self { unsafe { Avx2(_mm256_and_si256(m, v.0)) } }
+        #[inline(always)] unsafe fn store_bytes(self, p: *mut u8) { unsafe { let w = _mm_packs_epi32(_mm256_castsi256_si128(self.0), _mm256_extracti128_si256::<1>(self.0)); _mm_storel_epi64(p as *mut __m128i, _mm_packus_epi16(w, w)) } }
     }
     impl RowLanes for Avx2 {
         #[inline(always)] unsafe fn or(a: __m256i, b: __m256i) -> __m256i { unsafe { _mm256_or_si256(a, b) } }
@@ -752,6 +945,8 @@ pub mod x86 {
         #[inline(always)] unsafe fn blend(m: __mmask16, a: Self, b: Self) -> Self { unsafe { Avx512(_mm512_mask_blend_epi32(m, a.0, b.0)) } }
         #[inline(always)] unsafe fn inc_mask(self, m: __mmask16) -> Self { unsafe { Avx512(_mm512_mask_add_epi32(self.0, m, self.0, _mm512_set1_epi32(1))) } }
         #[inline(always)] unsafe fn and_bits(self, bits: i32) -> __mmask16 { unsafe { _mm512_test_epi32_mask(self.0, _mm512_set1_epi32(bits)) } }
+        #[inline(always)] unsafe fn sel(m: __mmask16, v: Self) -> Self { unsafe { Avx512(_mm512_maskz_mov_epi32(m, v.0)) } }
+        #[inline(always)] unsafe fn store_bytes(self, p: *mut u8) { unsafe { _mm_storeu_si128(p as *mut __m128i, _mm512_cvtepi32_epi8(self.0)) } }
     }
     impl RowLanes for Avx512 {
         #[inline(always)] unsafe fn or(a: __mmask16, b: __mmask16) -> __mmask16 { a | b }
@@ -778,6 +973,8 @@ pub mod x86 {
         #[inline(always)] unsafe fn blend(m: __m128i, a: Self, b: Self) -> Self { unsafe { Sse41W(_mm_blendv_epi8(a.0, b.0, m)) } }
         #[inline(always)] unsafe fn inc_mask(self, m: __m128i) -> Self { unsafe { Sse41W(_mm_sub_epi16(self.0, m)) } }
         #[inline(always)] unsafe fn and_bits(self, bits: i32) -> __m128i { unsafe { let b = _mm_set1_epi16(bits as i16); _mm_cmpeq_epi16(_mm_and_si128(self.0, b), b) } }
+        #[inline(always)] unsafe fn sel(m: __m128i, v: Self) -> Self { unsafe { Sse41W(_mm_and_si128(m, v.0)) } }
+        #[inline(always)] unsafe fn store_bytes(self, p: *mut u8) { unsafe { _mm_storel_epi64(p as *mut __m128i, _mm_packus_epi16(self.0, self.0)) } }
     }
 
     impl Lanes for Avx2W {
@@ -799,6 +996,8 @@ pub mod x86 {
         #[inline(always)] unsafe fn blend(m: __m256i, a: Self, b: Self) -> Self { unsafe { Avx2W(_mm256_blendv_epi8(a.0, b.0, m)) } }
         #[inline(always)] unsafe fn inc_mask(self, m: __m256i) -> Self { unsafe { Avx2W(_mm256_sub_epi16(self.0, m)) } }
         #[inline(always)] unsafe fn and_bits(self, bits: i32) -> __m256i { unsafe { let b = _mm256_set1_epi16(bits as i16); _mm256_cmpeq_epi16(_mm256_and_si256(self.0, b), b) } }
+        #[inline(always)] unsafe fn sel(m: __m256i, v: Self) -> Self { unsafe { Avx2W(_mm256_and_si256(m, v.0)) } }
+        #[inline(always)] unsafe fn store_bytes(self, p: *mut u8) { unsafe { _mm_storeu_si128(p as *mut __m128i, _mm_packus_epi16(_mm256_castsi256_si128(self.0), _mm256_extracti128_si256::<1>(self.0))) } }
     }
 
     impl Lanes for Avx512W {
@@ -820,42 +1019,17 @@ pub mod x86 {
         #[inline(always)] unsafe fn blend(m: __mmask32, a: Self, b: Self) -> Self { unsafe { Avx512W(_mm512_mask_blend_epi16(m, a.0, b.0)) } }
         #[inline(always)] unsafe fn inc_mask(self, m: __mmask32) -> Self { unsafe { Avx512W(_mm512_mask_add_epi16(self.0, m, self.0, _mm512_set1_epi16(1))) } }
         #[inline(always)] unsafe fn and_bits(self, bits: i32) -> __mmask32 { unsafe { _mm512_test_epi16_mask(self.0, _mm512_set1_epi16(bits as i16)) } }
+        #[inline(always)] unsafe fn sel(m: __mmask32, v: Self) -> Self { unsafe { Avx512W(_mm512_maskz_mov_epi16(m, v.0)) } }
+        #[inline(always)] unsafe fn store_bytes(self, p: *mut u8) { unsafe { _mm256_storeu_si256(p as *mut __m256i, _mm512_cvtepi16_epi8(self.0)) } }
     }
 
-    #[target_feature(enable = "sse4.1")]
-    pub unsafe fn run_sse41(eng: &mut Engine, ws: &mut Workspace, gp: &GappedParams, tasks: &[DpTask],
-                            out: &mut [(i32, i32, i32)]) {
-        unsafe { run_lanes::<Sse41, Sse41>(eng, ws, gp, tasks, out) }
-    }
-
-    #[target_feature(enable = "sse4.1")]
-    pub unsafe fn run_sse41_16(eng: &mut Engine, ws: &mut Workspace, gp: &GappedParams, tasks: &[DpTask],
-                               out: &mut [(i32, i32, i32)]) {
-        unsafe { run_lanes::<Double<Sse41>, Sse41W>(eng, ws, gp, tasks, out) }
-    }
-
-    #[target_feature(enable = "avx2")]
-    pub unsafe fn run_avx2(eng: &mut Engine, ws: &mut Workspace, gp: &GappedParams, tasks: &[DpTask],
-                           out: &mut [(i32, i32, i32)]) {
-        unsafe { run_lanes::<Avx2, Avx2>(eng, ws, gp, tasks, out) }
-    }
-
-    #[target_feature(enable = "avx2")]
-    pub unsafe fn run_avx2_16(eng: &mut Engine, ws: &mut Workspace, gp: &GappedParams, tasks: &[DpTask],
-                              out: &mut [(i32, i32, i32)]) {
-        unsafe { run_lanes::<Double<Avx2>, Avx2W>(eng, ws, gp, tasks, out) }
-    }
-
-    #[target_feature(enable = "avx512f")]
-    pub unsafe fn run_avx512(eng: &mut Engine, ws: &mut Workspace, gp: &GappedParams, tasks: &[DpTask],
-                             out: &mut [(i32, i32, i32)]) {
-        unsafe { run_lanes::<Avx512, Avx512>(eng, ws, gp, tasks, out) }
-    }
-
-    #[target_feature(enable = "avx512f,avx512bw")]
-    pub unsafe fn run_avx512_16(eng: &mut Engine, ws: &mut Workspace, gp: &GappedParams, tasks: &[DpTask],
-                                out: &mut [(i32, i32, i32)]) {
-        unsafe { run_lanes::<Double<Avx512>, Avx512W>(eng, ws, gp, tasks, out) }
+    backends! {
+        "sse4.1": run_sse41, tb_sse41 = Sse41, Sse41;
+        "sse4.1": run_sse41_16, tb_sse41_16 = Double<Sse41>, Sse41W;
+        "avx2": run_avx2, tb_avx2 = Avx2, Avx2;
+        "avx2": run_avx2_16, tb_avx2_16 = Double<Avx2>, Avx2W;
+        "avx512f": run_avx512, tb_avx512 = Avx512, Avx512;
+        "avx512f,avx512bw": run_avx512_16, tb_avx512_16 = Double<Avx512>, Avx512W;
     }
 }
 
@@ -891,6 +1065,8 @@ pub mod neon {
         #[inline(always)] unsafe fn blend(m: uint32x4_t, a: Self, b: Self) -> Self { unsafe { Neon(vbslq_s32(m, b.0, a.0)) } }
         #[inline(always)] unsafe fn inc_mask(self, m: uint32x4_t) -> Self { unsafe { Neon(vsubq_s32(self.0, vreinterpretq_s32_u32(m))) } }
         #[inline(always)] unsafe fn and_bits(self, bits: i32) -> uint32x4_t { unsafe { vtstq_s32(self.0, vdupq_n_s32(bits)) } }
+        #[inline(always)] unsafe fn sel(m: uint32x4_t, v: Self) -> Self { unsafe { Neon(vandq_s32(vreinterpretq_s32_u32(m), v.0)) } }
+        #[inline(always)] unsafe fn store_bytes(self, p: *mut u8) { unsafe { let h = vmovn_s32(self.0); vst1_lane_u32::<0>(p as *mut u32, vreinterpret_u32_s8(vmovn_s16(vcombine_s16(h, h)))) } }
     }
     impl RowLanes for Neon {
         #[inline(always)] unsafe fn or(a: uint32x4_t, b: uint32x4_t) -> uint32x4_t { unsafe { vorrq_u32(a, b) } }
@@ -927,17 +1103,12 @@ pub mod neon {
         #[inline(always)] unsafe fn blend(m: uint16x8_t, a: Self, b: Self) -> Self { unsafe { NeonW(vbslq_s16(m, b.0, a.0)) } }
         #[inline(always)] unsafe fn inc_mask(self, m: uint16x8_t) -> Self { unsafe { NeonW(vsubq_s16(self.0, vreinterpretq_s16_u16(m))) } }
         #[inline(always)] unsafe fn and_bits(self, bits: i32) -> uint16x8_t { unsafe { vtstq_s16(self.0, vdupq_n_s16(bits as i16)) } }
+        #[inline(always)] unsafe fn sel(m: uint16x8_t, v: Self) -> Self { unsafe { NeonW(vandq_s16(vreinterpretq_s16_u16(m), v.0)) } }
+        #[inline(always)] unsafe fn store_bytes(self, p: *mut u8) { unsafe { vst1_s8(p as *mut i8, vmovn_s16(self.0)) } }
     }
 
-    #[target_feature(enable = "neon")]
-    pub unsafe fn run_neon(eng: &mut Engine, ws: &mut Workspace, gp: &GappedParams, tasks: &[DpTask],
-                           out: &mut [(i32, i32, i32)]) {
-        unsafe { run_lanes::<Neon, Neon>(eng, ws, gp, tasks, out) }
-    }
-
-    #[target_feature(enable = "neon")]
-    pub unsafe fn run_neon_16(eng: &mut Engine, ws: &mut Workspace, gp: &GappedParams, tasks: &[DpTask],
-                              out: &mut [(i32, i32, i32)]) {
-        unsafe { run_lanes::<Double<Neon>, NeonW>(eng, ws, gp, tasks, out) }
+    backends! {
+        "neon": run_neon, tb_neon = Neon, Neon;
+        "neon": run_neon_16, tb_neon_16 = Double<Neon>, NeonW;
     }
 }

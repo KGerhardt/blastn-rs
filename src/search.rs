@@ -317,24 +317,41 @@ pub fn search_call_with<O: Observer>(lib: &Library, p: &SearchParams, seqs: &[&[
         }
         drop(subjects);
 
-        // purge, then traceback per (query, subject) list
+        // purge, then traceback per (query, subject) list: on the lane
+        // engine, every list's DPs at once, then each list replayed
+        let mut subjects: Vec<(u32, Vec<u8>, Vec<(u32, Vec<Hsp>)>)> = Vec::new();
         for (oid, (_, mut list)) in oids.iter().zip(results) {
             gapped::finish_prelim(&mut list, gp.cutoff[0]);
             obs.prelim(*oid, &list);
             if list.is_empty() {
                 continue;
             }
-            let sb = db.blastna(*oid as usize);
             let mut queries: BTreeMap<u32, Vec<Hsp>> = BTreeMap::new();
             for h in &list {
                 queries.entry(h.context as u32 / 2).or_default().push(*h);
             }
-            for (qi, ql) in &queries {
-                let (fin, tries) = if p.gapped_engine == GappedEngine::Grouped {
-                    (traceback::traceback_list_grouped(&tp, &q, &sb, ql), Vec::new())
-                } else {
-                    traceback::traceback_list(&tp, &q, &sb, ql)
-                };
+            subjects.push((*oid, db.blastna(*oid as usize), queries.into_iter().collect()));
+        }
+        let traced: Vec<(Vec<TbHsp>, Vec<TbTry>)> = match p.gapped_engine {
+            GappedEngine::Lanes => {
+                let jobs: Vec<(&[u8], &[Hsp])> = subjects.iter()
+                    .flat_map(|(_, sb, qs)| qs.iter().map(move |(_, ql)| (&sb[..], &ql[..])))
+                    .collect();
+                traceback::traceback_lists(&mut w.lanes, &tp, &q, &jobs)
+            }
+            GappedEngine::Scalar => subjects.iter()
+                .flat_map(|(_, sb, qs)| qs.iter().map(move |(_, ql)| (sb, ql)))
+                .map(|(sb, ql)| traceback::traceback_list(&tp, &q, sb, ql))
+                .collect(),
+            GappedEngine::Grouped => subjects.iter()
+                .flat_map(|(_, sb, qs)| qs.iter().map(move |(_, ql)| (sb, ql)))
+                .map(|(sb, ql)| (traceback::traceback_list_grouped(&tp, &q, sb, ql), Vec::new()))
+                .collect(),
+        };
+        let mut traced = traced.into_iter();
+        for (oid, _, qs) in &subjects {
+            for (qi, _) in qs {
+                let (fin, tries) = traced.next().unwrap();
                 obs.traced(*oid, *qi, &tries, &fin);
                 out[first + *qi as usize].push(HitList { oid: *oid, hsps: fin });
             }

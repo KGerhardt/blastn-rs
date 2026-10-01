@@ -521,32 +521,45 @@ fn run_groups(lib: &Library, ss: &SeqSearch, w: &mut Workspace, groups: Vec<(u32
         groups.into_iter().map(|(o, v)| (db.bases(o as usize), v)).collect();
     let results = gapped::run_subjects_simd(&mut w.lanes, &mut w.dp, &ss.gp, &ss.q, &mut subjects);
     let ctx = |c: i32| ss.q.contexts[c as usize].start as i64;
-    let mut out = Vec::new();
-    // groups come per subject: the subject with true ambiguity codes is
-    // built once for consecutive groups of it
-    let mut sb_cache: Option<(u32, Vec<u8>)> = None;
+    // purged lists, then every list's traceback DPs at once on the lane
+    // engine; groups come per subject, so the subject with true ambiguity
+    // codes is built once for consecutive groups of it
+    let mut sbs: Vec<(u32, Vec<u8>)> = Vec::new();
+    let mut pending = Vec::with_capacity(kept.len());
     for ((oid, inits), (_, hsps)) in kept.into_iter().zip(results) {
         let (mut lo, mut hi) = (i64::MAX, i64::MIN);
-        let mut cover = |a: i64, b: i64| {
-            lo = lo.min(a);
-            hi = hi.max(b);
-        };
         for h in &inits {
-            cover(h.q_start as i64, (h.q_start + h.length) as i64);
+            (lo, hi) = (lo.min(h.q_start as i64), hi.max((h.q_start + h.length) as i64));
         }
         for h in &hsps {
-            cover(ctx(h.context) + h.q_off as i64, ctx(h.context) + h.q_end as i64);
+            (lo, hi) = (lo.min(ctx(h.context) + h.q_off as i64), hi.max(ctx(h.context) + h.q_end as i64));
         }
         let active = !hsps.is_empty();
         let mut list = hsps;
         gapped::finish_prelim(&mut list, ss.gp.cutoff[0]);
+        let mut sbi = usize::MAX;
+        if !list.is_empty() {
+            if sbs.last().is_none_or(|c| c.0 != oid) {
+                sbs.push((oid, db.blastna(oid as usize)));
+            }
+            sbi = sbs.len() - 1;
+        }
+        pending.push((oid, inits, list, sbi, lo, hi, active));
+    }
+    let jobs: Vec<(&[u8], &[gapped::Hsp])> = pending.iter()
+        .filter(|g| !g.2.is_empty())
+        .map(|g| (&sbs[g.3].1[..], &g.2[..]))
+        .collect();
+    let mut traced = traceback::traceback_lists(&mut w.lanes, &ss.tp, &ss.q, &jobs).into_iter();
+    let mut out = Vec::with_capacity(pending.len());
+    for (oid, inits, list, _, mut lo, mut hi, active) in pending {
         let mut fin = Vec::new();
         if !list.is_empty() {
-            if sb_cache.as_ref().is_none_or(|c| c.0 != oid) {
-                sb_cache = Some((oid, db.blastna(oid as usize)));
-            }
-            let sb = &sb_cache.as_ref().unwrap().1;
-            let (f, tries) = traceback::traceback_list(&ss.tp, &ss.q, sb, &list);
+            let (f, tries) = traced.next().unwrap();
+            let mut cover = |a: i64, b: i64| {
+                lo = lo.min(a);
+                hi = hi.max(b);
+            };
             for t in &tries {
                 if let Some(d) = t.done.as_ref().filter(|d| d.kept) {
                     let c = ctx(list[t.index as usize].context);

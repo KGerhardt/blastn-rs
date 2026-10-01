@@ -274,8 +274,9 @@ fn align<const STATS: bool>(ws: &mut Workspace, dp: &[[i32; 16]; 16], n: i32, m:
     (best_score, b_off, a_off)
 }
 
-/// Where a DP reads its query (B): bytes, or a packed query decoded on
-/// the fly (`Query::code` layout).
+/// Where a DP reads a sequence (the gapped stage's query, B; traceback's
+/// query, A, and subject, B): bytes, or a packed query decoded on the fly
+/// (`Query::code` layout).
 #[derive(Clone, Copy, Debug)]
 pub enum QSrc {
     /// `b(i) = *p.offset(i * step)`
@@ -329,7 +330,7 @@ fn packed_code(seq: &crate::packed::PackedSeq, p: isize) -> u8 {
 
 /// The query source of a DP starting at buffer index `start` and stepping
 /// by `step` (+1 right, -1 left).
-fn qsrc(q: &Query, start: usize, step: isize) -> QSrc {
+pub(crate) fn qsrc(q: &Query, start: usize, step: isize) -> QSrc {
     match &q.packed {
         None => QSrc::Bytes { p: q.buf.as_ptr().wrapping_add(start), step },
         Some(seq) => {
@@ -353,7 +354,7 @@ fn qsrc(q: &Query, start: usize, step: isize) -> QSrc {
 
 /// One X-drop DP (one half of a gapped extension) as data: B (query) is
 /// read as `b(i) = q.at(i)` for i in 0..=n, A (subject) as
-/// `a(j) = *s.offset(j * s_step)` for j in 1..=m; `x` is the X-drop before
+/// `a(j) = s.at(j)` for j in 1..=m; `x` is the X-drop before
 /// the gap_open + gap_extend floor.
 #[derive(Clone, Copy, Debug)]
 pub struct DpTask {
@@ -361,8 +362,7 @@ pub struct DpTask {
     pub m: i32,
     pub x: i32,
     pub q: QSrc,
-    pub s: *const u8,
-    pub s_step: isize,
+    pub s: QSrc,
 }
 
 impl DpTask {
@@ -385,10 +385,11 @@ impl DpTask {
         let sp = sb.as_ptr();
         // SAFETY (of the sources' later use): by the assert, b(i) stays in
         // the query for i in 0..=n and a(j) in sb for j in 1..=m
-        let left = DpTask { n: ql, m: sl, x, q: qsrc(q, lb - 1, -1), s: sp.wrapping_add(sl as usize), s_step: -1 };
+        let left = DpTask { n: ql, m: sl, x, q: qsrc(q, lb - 1, -1),
+                            s: QSrc::Bytes { p: sp.wrapping_add(sl as usize), step: -1 } };
         let right = (ql < q_len && sl < s_len).then(|| DpTask {
             n: q_len - ql, m: s_len - sl, x, q: qsrc(q, lb, 1),
-            s: sp.wrapping_add(sl as usize).wrapping_sub(1), s_step: 1,
+            s: QSrc::Bytes { p: sp.wrapping_add(sl as usize).wrapping_sub(1), step: 1 },
         });
         (left, right, ql, sl)
     }
@@ -398,9 +399,9 @@ impl DpTask {
     /// # Safety
     /// The task's pointers must be valid as described on `DpTask`.
     pub unsafe fn run_ref(&self, ws: &mut Workspace, gp: &GappedParams) -> (i32, i32, i32) {
-        let (q, s, ss) = (self.q, self.s, self.s_step);
+        let (q, s) = (self.q, self.s);
         align::<false>(ws, &gp.dp, self.n, self.m, |i| unsafe { q.at(i as isize) },
-                       |j| unsafe { *s.offset(j as isize * ss) }, gp.gap_open, gp.gap_extend, self.x)
+                       |j| unsafe { s.at(j as isize) }, gp.gap_open, gp.gap_extend, self.x)
     }
 }
 
