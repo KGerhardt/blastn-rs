@@ -16,7 +16,10 @@ struct Run {
 }
 
 /// A sequence: 2-bit A/C/G/T (0..=3, 4 per byte, base i in bits
-/// `2 * (i % 4)` of byte `i / 4`), ambiguous positions overridden by runs.
+/// `6 - 2 * (i % 4)` of byte `i / 4`: the first base in the high bits, as
+/// in a BLAST database's `.nsq`), ambiguous positions overridden by runs.
+/// At an ambiguous position the 2-bit value is a placeholder (0 here; in a
+/// BLAST database, makeblastdb's substitute base, which BLAST seeds on).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PackedSeq {
     len: usize,
@@ -40,7 +43,7 @@ impl PackedSeq {
                 self.bits.push(0);
             }
             if c < 4 {
-                *self.bits.last_mut().unwrap() |= c << (2 * (i % 4));
+                *self.bits.last_mut().unwrap() |= c << (6 - 2 * (i % 4));
             } else {
                 match self.runs.last_mut() {
                     Some(r) if r.code == c && r.start + r.len as u64 == i as u64 && r.len < u32::MAX => r.len += 1,
@@ -87,7 +90,7 @@ impl PackedSeq {
 
     #[inline]
     fn base2(&self, i: usize) -> u8 {
-        (self.bits[i / 4] >> (2 * (i % 4))) & 3
+        (self.bits[i / 4] >> (6 - 2 * (i % 4))) & 3
     }
 
     /// Plus-strand blastna codes of positions `range`, appended to `out`.
