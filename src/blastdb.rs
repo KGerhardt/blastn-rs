@@ -131,10 +131,12 @@ impl NuclDb {
                     amb_off: amb[..n].to_vec(), amb_end: seq[1..=n].to_vec(), nhr, hdr })
     }
 
+    #[inline]
     pub fn num_seqs(&self) -> usize {
         self.len.len()
     }
 
+    #[inline]
     pub fn len(&self, oid: usize) -> usize {
         self.len[oid] as usize
     }
@@ -142,17 +144,20 @@ impl NuclDb {
     /// The sequence packed four bases per byte, first base in the high bits
     /// (BLAST's ncbi2na, as `subject->sequence` sees it), through the final
     /// byte, whose low two bits hold the number of bases in it.
+    #[inline]
     pub fn packed(&self, oid: usize) -> &[u8] {
         &self.nsq[self.seq_off[oid] as usize..self.seq_end[oid] as usize]
     }
 
     /// The sequence unpacked, one 2-bit code per byte.
+    #[inline]
     pub fn bases(&self, oid: usize) -> &[u8] {
         &self.bases[self.bases_at[oid]..self.bases_at[oid] + self.len(oid)]
     }
 
     /// The whole unpacked buffer and the index of `oid`'s first base in it;
     /// `PAD` bytes before and after every sequence are readable.
+    #[inline]
     pub fn bases_padded(&self, oid: usize) -> (&[u8], usize) {
         (&self.bases, self.bases_at[oid])
     }

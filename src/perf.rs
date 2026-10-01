@@ -90,10 +90,15 @@ impl WordIndex {
         let words = |f: &mut dyn FnMut(usize, u32)| {
             for oid in 0..n {
                 let mut code = 0u64;
+                // positions p + 1 - lut that are multiples of step
+                let mut phase = 0;
                 for (p, &b) in db.bases(oid).iter().enumerate() {
                     code = ((code << 2) | b as u64) & mask;
-                    if p + 1 >= lut && (p + 1 - lut) % step == 0 {
-                        f(code as usize, starts[oid] + (p + 1 - lut) as u32);
+                    if p + 1 >= lut {
+                        if phase == 0 {
+                            f(code as usize, starts[oid] + (p + 1 - lut) as u32);
+                        }
+                        phase = if phase + 1 == step { 0 } else { phase + 1 };
                     }
                 }
             }
@@ -354,17 +359,26 @@ pub fn scan_region_for(lib: &Library, idx: &WordIndex, p: &SearchParams, sp: &St
         let prof = simd.is_none().then(|| Profile::new(&q, m));
 
         let mut g = w0;
+        // the lut-mer at g, rolled along: its code, and how many
+        // unambiguous bases end at its last position (a word needs lut)
+        let (mut code, mut run) = (0u64, 0usize);
+        for &b in &win[g - b0..(g - b0 + lut - 1).min(win.len())] {
+            code = (code << 2) | (b & 3) as u64;
+            run = if b < 4 { run + 1 } else { 0 };
+        }
         while g < w1 && g + lut <= len {
             // entries ending here or before can't matter to seeds from this
             // position on (they start at g - ext or later)
             let now = g.saturating_sub(ext);
             let at = g - b0;
-            // the lut-mer at g (none if it holds an ambiguity code)
-            let word = win[at..at + lut].iter().try_fold(0u64, |c, &b| (b < 4).then_some((c << 2) | b as u64));
-            let Some(code) = word.map(|c| (c & mask) as usize) else {
+            let b = win[at + lut - 1];
+            code = ((code << 2) | (b & 3) as u64) & mask;
+            run = if b < 4 { run + 1 } else { 0 };
+            if run < lut {
                 g += 1;
                 continue;
-            };
+            }
+            let code = code as usize;
             for &e in &idx.entries[idx.offsets[code] as usize..idx.offsets[code + 1] as usize] {
                 if let Some(o) = only {
                     if e < idx.starts[o as usize] || e >= idx.starts[o as usize + 1] {

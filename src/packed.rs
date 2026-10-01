@@ -7,6 +7,17 @@
 use crate::query::{BLASTNA_COMPLEMENT, encode};
 use std::io::{self, BufRead};
 
+/// A packed byte's four bases, first base first.
+const UNPACK: [[u8; 4]; 256] = {
+    let mut t = [[0u8; 4]; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = [(i >> 6) as u8 & 3, (i >> 4) as u8 & 3, (i >> 2) as u8 & 3, i as u8 & 3];
+        i += 1;
+    }
+    t
+};
+
 /// A run of one ambiguity code (blastna 4..=15).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Run {
@@ -70,9 +81,19 @@ impl PackedSeq {
     /// How many of each blastna code the sequence holds.
     pub fn counts(&self) -> [u64; 16] {
         let mut n = [0u64; 16];
-        // 2-bit codes by table over whole bytes, then the tail
+        // whole bytes 8 at a time by popcount (hi and lo bit of each base),
+        // then the tail
         let full = self.len / 4;
-        for &b in &self.bits[..full] {
+        let (words, rest) = self.bits[..full].split_at(full / 8 * 8);
+        for c in words.chunks_exact(8) {
+            let x = u64::from_le_bytes(c.try_into().unwrap());
+            let (hi, lo) = ((x >> 1) & 0x5555_5555_5555_5555, x & 0x5555_5555_5555_5555);
+            n[3] += (hi & lo).count_ones() as u64;
+            n[2] += (hi & !lo & 0x5555_5555_5555_5555).count_ones() as u64;
+            n[1] += (!hi & lo & 0x5555_5555_5555_5555).count_ones() as u64;
+            n[0] += 32 - (hi | lo).count_ones() as u64;
+        }
+        for &b in rest {
             for k in 0..4 {
                 n[((b >> (2 * k)) & 3) as usize] += 1;
             }
@@ -100,7 +121,17 @@ impl PackedSeq {
             return;
         }
         let at = out.len();
-        out.extend((a..b).map(|i| self.base2(i)));
+        // byte by byte through a table (4 bases each), partial ends base by base
+        let (fa, fb) = (a.div_ceil(4), b / 4);
+        if fa >= fb {
+            out.extend((a..b).map(|i| self.base2(i)));
+        } else {
+            out.extend((a..fa * 4).map(|i| self.base2(i)));
+            for &byte in &self.bits[fa..fb] {
+                out.extend_from_slice(&UNPACK[byte as usize]);
+            }
+            out.extend((fb * 4..b).map(|i| self.base2(i)));
+        }
         // runs overlapping [a, b)
         let first = self.runs.partition_point(|r| r.start + r.len as u64 <= a as u64);
         for r in &self.runs[first..] {
@@ -222,6 +253,31 @@ mod tests {
                 p.decode_minus(a..b, &mut m);
                 assert_eq!(m, rc[a..b]);
             }
+        }
+    }
+
+    #[test]
+    fn long_random() {
+        // a few thousand bases with scattered ambiguity runs: counts (popcount
+        // path) and windows (table path) against the plain codes
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut codes = Vec::new();
+        for _ in 0..5003 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            codes.push(if x % 50 == 0 { 4 + (x >> 8) as u8 % 12 } else { (x >> 20) as u8 & 3 });
+        }
+        let p = PackedSeq::from_blastna(&codes);
+        let mut n = [0u64; 16];
+        for &c in &codes {
+            n[c as usize] += 1;
+        }
+        assert_eq!(p.counts(), n);
+        for (a, b) in [(0, 5003), (1, 4999), (3, 9), (4, 8), (7, 4001), (2500, 2503)] {
+            let mut w = Vec::new();
+            p.decode(a..b, &mut w);
+            assert_eq!(w, codes[a..b]);
         }
     }
 
