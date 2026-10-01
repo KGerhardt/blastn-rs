@@ -96,6 +96,11 @@ impl Prelim {
     }
 }
 
+/// Shapes of every `ALIGN_EX` call (feature `kstats`): (rows, cells, widest
+/// row, best score, A letters, B letters).
+#[cfg(feature = "kstats")]
+pub static TB_SHAPES: std::sync::Mutex<Vec<(u32, u32, u32, i32, i32, i32)>> = std::sync::Mutex::new(Vec::new());
+
 /// `ALIGN_EX`: X-drop DP with traceback from a corner, `m_len` letters of A
 /// (`a(i)`, i in 1..=m_len) against `n_len` of B (`b(j)` for the column
 /// entered at j, j in 0..=n_len). Returns (best score, A letters, B
@@ -131,7 +136,15 @@ fn align_ex(m: &[[i32; 16]; 16], m_len: i32, n_len: i32, a: impl Fn(i32) -> u8, 
     let mut best_score = 0;
     let mut first_b = 0;
     let (mut a_off, mut b_off) = (0, 0);
+    #[cfg(feature = "kstats")]
+    let (mut st_rows, mut st_cells, mut st_wide) = (0u32, 0u32, 0u32);
     for a_index in 1..=m_len {
+        #[cfg(feature = "kstats")]
+        {
+            st_rows += 1;
+            st_cells += (b_size - first_b) as u32;
+            st_wide = st_wide.max((b_size - first_b) as u32);
+        }
         let row_m = &m[a(a_index) as usize];
         let mut row: Vec<u8> = Vec::with_capacity((b_size - first_b) as usize + 8);
         let orig_first = first_b;
@@ -217,6 +230,8 @@ fn align_ex(m: &[[i32; 16]; 16], m_len: i32, n_len: i32, a: impl Fn(i32) -> u8, 
         }
     }
 
+    #[cfg(feature = "kstats")]
+    TB_SHAPES.lock().unwrap().push((st_rows, st_cells, st_wide, best_score, m_len, n_len));
     // the optimal path, from the best cell back to the corner
     let (mut ai, mut bi) = (a_off, b_off);
     let mut script = OP_SUB;
