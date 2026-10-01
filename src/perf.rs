@@ -498,6 +498,9 @@ fn run_groups(lib: &Library, ss: &SeqSearch, w: &mut Workspace, groups: Vec<(u32
     let results = gapped::run_subjects_simd(&mut w.lanes, &mut w.dp, &ss.gp, &ss.q, &mut subjects);
     let ctx = |c: i32| ss.q.contexts[c as usize].start as i64;
     let mut out = Vec::new();
+    // groups come per subject: the subject with true ambiguity codes is
+    // built once for consecutive groups of it
+    let mut sb_cache: Option<(u32, Vec<u8>)> = None;
     for ((oid, inits), (_, hsps)) in kept.into_iter().zip(results) {
         let (mut lo, mut hi) = (i64::MAX, i64::MIN);
         let mut cover = |a: i64, b: i64| {
@@ -515,8 +518,11 @@ fn run_groups(lib: &Library, ss: &SeqSearch, w: &mut Workspace, groups: Vec<(u32
         gapped::finish_prelim(&mut list, ss.gp.cutoff[0]);
         let mut fin = Vec::new();
         if !list.is_empty() {
-            let sb = db.blastna(oid as usize);
-            let (f, tries) = traceback::traceback_list(&ss.tp, &ss.q, &sb, &list);
+            if sb_cache.as_ref().is_none_or(|c| c.0 != oid) {
+                sb_cache = Some((oid, db.blastna(oid as usize)));
+            }
+            let sb = &sb_cache.as_ref().unwrap().1;
+            let (f, tries) = traceback::traceback_list(&ss.tp, &ss.q, sb, &list);
             for t in &tries {
                 if let Some(d) = t.done.as_ref().filter(|d| d.kept) {
                     let c = ctx(list[t.index as usize].context);
