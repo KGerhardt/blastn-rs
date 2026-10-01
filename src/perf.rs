@@ -788,13 +788,27 @@ pub fn search_with<F: Fn(usize, Vec<HitList>) + Sync>(lib: &Library, idx: &WordI
     // the seams: per sequence and subject, in parallel. An active seam
     // group must not meet a region's final active group (else: recompute
     // the subject exactly).
-    let empty = Vec::new();
-    let seam_out: Vec<(usize, u32, Vec<(u32, Vec<TbHsp>)>, bool)> = seams.into_par_iter().map(|((i, oid), inits)| {
+    // seam groups run in parallel one by one; then per sequence and subject
+    // the (rare) overlaps between them are merged and rerun, and each active
+    // seam group is checked against the region's final active footprints
+    let seam_groups: Vec<(usize, u32, Vec<InitHsp>)> = seams.into_iter().flat_map(|((i, oid), inits)| {
+        modest_groups(oid, lib.db.len(oid as usize) as i64, inits).into_iter().map(move |(o, g)| (i, o, g))
+    }).collect();
+    let ran: Vec<(usize, Ran)> = seam_groups.into_par_iter().map(|(i, oid, g)| {
         let ss = searches[i].as_ref().unwrap();
+        (i, WORKSPACE.with(|w| run_groups(lib, ss, &mut w.borrow_mut(), vec![(oid, g)])).pop().unwrap())
+    }).collect();
+    let mut per: std::collections::BTreeMap<(usize, u32), Vec<Ran>> = Default::default();
+    for (i, g) in ran {
+        per.entry((i, g.oid)).or_default().push(g);
+    }
+    let empty = Vec::new();
+    let seam_out: Vec<(usize, u32, Vec<(u32, Vec<TbHsp>)>, bool)> = per.into_par_iter().map(|((i, oid), mut gs)| {
+        let ss = searches[i].as_ref().unwrap();
+        WORKSPACE.with(|w| resolve(lib, ss, &mut w.borrow_mut(), oid, &mut gs));
         let near = nears.get(&(i, oid)).unwrap_or(&empty);
-        let ran = run_resolved(lib, ss, modest_groups(oid, lib.db.len(oid as usize) as i64, inits));
-        let ok = ran.iter().filter(|g| g.active).all(|g| !near.iter().any(|&(x, y)| g.lo <= y && x <= g.hi));
-        (i, oid, ran.into_iter().filter(|g| !g.fin.is_empty()).map(|g| (g.oid, g.fin)).collect(), ok)
+        let ok = gs.iter().filter(|g| g.active).all(|g| !near.iter().any(|&(x, y)| g.lo <= y && x <= g.hi));
+        (i, oid, gs.into_iter().filter(|g| !g.fin.is_empty()).map(|g| (g.oid, g.fin)).collect(), ok)
     }).collect();
     let mut stats = PerfStats::default();
     let mut redo: Vec<(usize, u32)> = Vec::new();
