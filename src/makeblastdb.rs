@@ -178,6 +178,8 @@ enum Read {
     Record(Record),
     /// no sequence data: skipped, as makeblastdb skips it
     Empty,
+    /// gaps and no residues: makeblastdb fails on it
+    GapsOnly,
 }
 
 /// `CFastaReader::CheckDataLine`: a record's data lines before its first
@@ -350,7 +352,7 @@ impl<'a> Reader<'a> {
             return Ok(Some(Read::Empty));
         }
         if seq.is_empty() {
-            return Err("a sequence of gaps alone is not supported (makeblastdb fails on it)".into());
+            return Ok(Some(Read::GapsOnly));
         }
         let total: usize = gaps.iter().map(|g| g.1).sum();
         let mut out = Vec::with_capacity(seq.len() + total);
@@ -670,9 +672,13 @@ pub fn build(fasta: &[u8], title: &str, dbname: &str, time: BuildTime) -> Result
     let mut rec = 0;
     while let Some(r) = reader.next()? {
         rec += 1;
-        let Read::Record(r) = r else {
-            log.skipped.push(rec);
-            continue;
+        let r = match r {
+            Read::Record(r) => r,
+            Read::Empty => {
+                log.skipped.push(rec);
+                continue;
+            }
+            Read::GapsOnly => return Err(format!("Unable to process sequence for entry [{rec}].")),
         };
         if r.seq.len() > 0x7fff_ffff {
             return Err("Sequences longer than 2,147,483,647 bases are not supported".into());
