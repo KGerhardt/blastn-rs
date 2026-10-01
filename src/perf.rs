@@ -480,6 +480,11 @@ struct Ran {
     fin: Vec<TbHsp>,
     lo: i64,
     hi: i64,
+    /// whether the gapped stage saved any HSP: a group that saved none
+    /// puts nothing in any tree, and whether a DP result is saved depends
+    /// only on its own score, so it can neither affect another group nor
+    /// be affected (at most its initial HSPs would be skipped)
+    active: bool,
 }
 
 /// The gapped stage, the purge and traceback for groups (each one
@@ -505,6 +510,7 @@ fn run_groups(lib: &Library, ss: &SeqSearch, w: &mut Workspace, groups: Vec<(u32
         for h in &hsps {
             cover(ctx(h.context) + h.q_off as i64, ctx(h.context) + h.q_end as i64);
         }
+        let active = !hsps.is_empty();
         let mut list = hsps;
         gapped::finish_prelim(&mut list, ss.gp.cutoff[0]);
         let mut fin = Vec::new();
@@ -522,7 +528,7 @@ fn run_groups(lib: &Library, ss: &SeqSearch, w: &mut Workspace, groups: Vec<(u32
             }
             fin = f;
         }
-        out.push(Ran { oid, inits, fin, lo, hi });
+        out.push(Ran { oid, inits, fin, lo, hi, active });
     }
     out
 }
@@ -599,214 +605,79 @@ const ENGINE_BATCH: usize = 4096;
 /// A region of a chain: (sequence, minus strand, strand positions).
 type Region = (usize, bool, std::ops::Range<usize>);
 
-/// The scheduler's shared state.
-struct Sched {
-    /// regions handed out so far, and the next one to walk
-    next_spawn: usize,
-    next_walk: usize,
-    /// finished regions not yet walked
-    done: std::collections::BTreeMap<usize, Vec<Ran>>,
-    /// groups of the chain being walked that later ones might still overlap
-    pending: std::collections::BTreeMap<u32, Vec<Ran>>,
-    /// per sequence, released groups' final HSPs
-    found: Vec<Vec<(u32, Vec<TbHsp>)>>,
-    /// per sequence, whether its minus strand's chain has been walked to the end
-    complete: Vec<bool>,
-    /// the next sequence to emit
-    next_emit: usize,
-    /// results of sequences searched as one whole call
-    whole: Vec<Option<Vec<HitList>>>,
-    /// footprints of released groups of the chain being walked, within the
-    /// worst-case reach of the scan
-    released: std::collections::BTreeMap<u32, Vec<(i64, i64)>>,
-    /// (sequence, subject) pairs to recompute exactly before emitting
-    violated: std::collections::BTreeSet<(usize, u32)>,
-    stats: PerfStats,
-}
-
 thread_local! {
     static WORKSPACE: std::cell::RefCell<Workspace> = std::cell::RefCell::new(Workspace::default());
 }
 
-/// Everything the region tasks share.
-struct Ctx<'a, F> {
-    lib: &'a Library,
-    idx: &'a WordIndex,
-    p: &'a SearchParams,
-    seqs: &'a [&'a [u8]],
-    searches: Vec<Option<SeqSearch<'a>>>,
-    regions: Vec<Region>,
-    window: usize,
-    slack: i64,
-    sched: std::sync::Mutex<Sched>,
-    emit: F,
+/// Group one subject's initial HSPs optimistically: those within one
+/// subject length of each other.
+fn modest_groups(oid: u32, ls: i64, mut inits: Vec<InitHsp>) -> Vec<(u32, Vec<InitHsp>)> {
+    inits.sort_by_key(|h| h.q_start);
+    let mut out: Vec<(u32, Vec<InitHsp>)> = Vec::new();
+    let mut hi = i64::MIN;
+    for h in inits {
+        let (a, b) = (h.q_start as i64 - ls, (h.q_start + h.length) as i64 + ls);
+        match out.last_mut() {
+            Some((_, g)) if a <= hi => g.push(h),
+            _ => out.push((oid, vec![h])),
+        }
+        hi = hi.max(b);
+    }
+    out
 }
 
-impl<'a, F: Fn(usize, Vec<HitList>) + Sync> Ctx<'a, F> {
-    /// Scan a region, group its saved extensions per subject
-    /// optimistically (initial HSPs within one subject length), run every
-    /// group.
-    fn process(&self, k: usize) -> Vec<Ran> {
-        let (i, minus, r) = &self.regions[k];
-        let ss = self.searches[*i].as_ref().unwrap();
-        let mut by_oid: std::collections::BTreeMap<u32, Vec<InitHsp>> = Default::default();
-        scan_region(self.lib, self.idx, self.p, &ss.sp, ss.seq, *minus, r.clone(), |x| {
-            by_oid.entry(x.oid).or_default().push(ss.init(&x));
-        });
-        let groups: Vec<(u32, Vec<InitHsp>)> = by_oid.into_iter().flat_map(|(oid, mut inits)| {
-            let ls = self.lib.db.len(oid as usize) as i64;
-            inits.sort_by_key(|h| h.q_start);
-            let mut out: Vec<(u32, Vec<InitHsp>)> = Vec::new();
-            let mut hi = i64::MIN;
-            for h in inits {
-                let (a, b) = (h.q_start as i64 - ls, (h.q_start + h.length) as i64 + ls);
-                match out.last_mut() {
-                    Some((_, g)) if a <= hi => g.push(h),
-                    _ => out.push((oid, vec![h])),
-                }
-                hi = hi.max(b);
-            }
-            out
-        }).collect();
-        // groups go to the engine a few thousand initial HSPs at a time:
-        // enough to fill the lanes, and per-thread work memory stays small
-        let mut out = Vec::new();
+/// Run groups a few thousand initial HSPs at a time (enough to fill the
+/// lanes; per-thread work memory stays small), then merge and rerun each
+/// subject's groups whose footprints overlap until none do.
+fn run_resolved(lib: &Library, ss: &SeqSearch, groups: Vec<(u32, Vec<InitHsp>)>) -> Vec<Ran> {
+    WORKSPACE.with(|w| {
+        let mut w = w.borrow_mut();
+        let mut ran = Vec::new();
         let mut batch: Vec<(u32, Vec<InitHsp>)> = Vec::new();
         let mut n = 0;
-        WORKSPACE.with(|w| {
-            let mut w = w.borrow_mut();
-            for g in groups {
-                n += g.1.len();
-                batch.push(g);
-                if n >= ENGINE_BATCH {
-                    out.extend(run_groups(self.lib, ss, &mut w, std::mem::take(&mut batch)));
-                    n = 0;
-                }
+        for g in groups {
+            n += g.1.len();
+            batch.push(g);
+            if n >= ENGINE_BATCH {
+                ran.extend(run_groups(lib, ss, &mut w, std::mem::take(&mut batch)));
+                n = 0;
             }
-            out.extend(run_groups(self.lib, ss, &mut w, batch));
-        });
-        out
-    }
-
-    /// Walk region k (the next in chain order): merge and rerun
-    /// overlapping groups, release those no later initial HSP can reach
-    /// (the worst-case reach behind the scan), and emit finished sequences.
-    fn walk(&self, st: &mut Sched, k: usize, ran: Vec<Ran>) {
-        let (i, minus, r) = &self.regions[k];
-        let ss = self.searches[*i].as_ref().unwrap();
+        }
+        ran.extend(run_groups(lib, ss, &mut w, batch));
+        let mut by_oid: std::collections::BTreeMap<u32, Vec<Ran>> = Default::default();
         for g in ran {
-            st.pending.entry(g.oid).or_default().push(g);
+            by_oid.entry(g.oid).or_default().push(g);
         }
-        let at = if *minus { ss.seq.len() as i64 + 1 } else { 0 };
-        let last = r.end == ss.seq.len();
-        let mut pending = std::mem::take(&mut st.pending);
-        let mut released = std::mem::take(&mut st.released);
-        WORKSPACE.with(|w| {
-            let mut w = w.borrow_mut();
-            for (oid, gs) in pending.iter_mut() {
-                resolve(self.lib, ss, &mut w, *oid, gs);
-                let ls = self.lib.db.len(*oid as usize) as i64;
-                let rel = released.entry(*oid).or_default();
-                // a group reaching a released one: that one's result may not
-                // be BLAST's; recompute the subject at the sequence's end
-                if gs.iter().any(|g| rel.iter().any(|&(lo, hi)| g.lo <= hi && lo <= g.hi)) {
-                    st.violated.insert((*i, *oid));
-                }
-                let bound = at + r.end as i64 - ls - (ls + self.slack);
-                gs.retain_mut(|g| {
-                    if last || g.hi + 1 < bound {
-                        rel.push((g.lo, g.hi));
-                        if !g.fin.is_empty() {
-                            st.found[*i].push((*oid, std::mem::take(&mut g.fin)));
-                        }
-                        false
-                    } else {
-                        true
-                    }
-                });
-                // beyond the worst-case reach nothing can overlap
-                let floor = at + r.end as i64 - ls - group_reach(ss, ls as usize);
-                rel.retain(|&(_, hi)| hi + 1 >= floor);
-            }
-        });
-        pending.retain(|_, gs| !gs.is_empty());
-        released.retain(|_, v| !v.is_empty());
-        st.pending = pending;
-        st.released = if last { Default::default() } else { released };
-        if last && *minus {
-            // recompute violated subjects exactly, then the sequence is done
-            let redo: Vec<u32> = st.violated.iter().filter(|v| v.0 == *i).map(|v| v.1).collect();
-            for oid in redo {
-                st.violated.remove(&(*i, oid));
-                st.found[*i].retain(|g| g.0 != oid);
-                let fin = self.recompute(*i, oid);
-                if !fin.is_empty() {
-                    st.found[*i].push((oid, fin));
-                }
-                st.stats.recomputed += 1;
-            }
-            st.complete[*i] = true;
+        let mut out = Vec::new();
+        for (oid, mut gs) in by_oid {
+            resolve(lib, ss, &mut w, oid, &mut gs);
+            out.extend(gs);
         }
-        // emit sequences in order as they complete
-        while st.next_emit < self.seqs.len() {
-            let e = st.next_emit;
-            let hits = match st.whole[e].take() {
-                Some(h) => h,
-                None if st.complete[e] => order_groups(std::mem::take(&mut st.found[e])),
-                None => break,
-            };
-            (self.emit)(e, hits);
-            st.next_emit += 1;
-        }
+        out
+    })
+}
+
+/// One subject's results for a whole sequence, exactly and without
+/// assumptions: both strands scanned for that subject alone, its initial
+/// HSPs grouped with the worst-case reach, every group run.
+fn recompute(lib: &Library, idx: &WordIndex, p: &SearchParams, ss: &SeqSearch, oid: u32) -> Vec<TbHsp> {
+    let reach = group_reach(ss, lib.db.len(oid as usize));
+    let mut inits = Vec::new();
+    for minus in [false, true] {
+        scan_region_for(lib, idx, p, &ss.sp, ss.seq, minus, 0..ss.seq.len(), Some(oid), |x| inits.push(ss.init(&x)));
     }
-
-    /// One subject's results for a whole sequence, exactly and without
-    /// assumptions: both strands scanned for that subject alone, its
-    /// initial HSPs grouped with the worst-case reach, every group run.
-    fn recompute(&self, i: usize, oid: u32) -> Vec<TbHsp> {
-        let ss = self.searches[i].as_ref().unwrap();
-        let reach = group_reach(ss, self.lib.db.len(oid as usize));
-        let mut inits = Vec::new();
-        for minus in [false, true] {
-            scan_region_for(self.lib, self.idx, self.p, &ss.sp, ss.seq, minus, 0..ss.seq.len(), Some(oid), |x| {
-                inits.push(ss.init(&x));
-            });
+    inits.sort_by_key(|h| h.q_start);
+    let mut groups: Vec<(u32, Vec<InitHsp>)> = Vec::new();
+    let mut hi = i64::MIN;
+    for h in inits {
+        let (a, b) = (h.q_start as i64 - reach, (h.q_start + h.length) as i64 + reach);
+        match groups.last_mut() {
+            Some((_, g)) if a <= hi => g.push(h),
+            _ => groups.push((oid, vec![h])),
         }
-        inits.sort_by_key(|h| h.q_start);
-        let mut groups: Vec<(u32, Vec<InitHsp>)> = Vec::new();
-        let mut hi = i64::MIN;
-        for h in inits {
-            let (a, b) = (h.q_start as i64 - reach, (h.q_start + h.length) as i64 + reach);
-            match groups.last_mut() {
-                Some((_, g)) if a <= hi => g.push(h),
-                _ => groups.push((oid, vec![h])),
-            }
-            hi = hi.max(b);
-        }
-        WORKSPACE.with(|w| run_groups(self.lib, ss, &mut w.borrow_mut(), groups))
-            .into_iter().flat_map(|g| g.fin).collect()
+        hi = hi.max(b);
     }
-
-    /// Run region k, then walk every region now next in order, and hand
-    /// out new regions to keep the window full.
-    fn run<'s>(&'s self, scope: &rayon::Scope<'s>, k: usize) {
-        let ran = self.process(k);
-        let mut st = self.sched.lock().unwrap();
-        st.done.insert(k, ran);
-        loop {
-            let nw = st.next_walk;
-            let Some(ran) = st.done.remove(&nw) else { break };
-            self.walk(&mut st, nw, ran);
-            st.next_walk += 1;
-
-
-        }
-        while st.next_spawn < self.regions.len() && st.next_spawn < st.next_walk + self.window {
-            let j = st.next_spawn;
-            st.next_spawn += 1;
-            scope.spawn(move |s| self.run(s, j));
-        }
-    }
+    WORKSPACE.with(|w| run_groups(lib, ss, &mut w.borrow_mut(), groups)).into_iter().flat_map(|g| g.fin).collect()
 }
 
 /// Each subject's groups merged in BLAST's score order, then the subjects
@@ -837,69 +708,113 @@ pub fn search(lib: &Library, idx: &WordIndex, p: &SearchParams, seqs: &[&[u8]], 
     out.into_inner().unwrap()
 }
 
-/// `search`, handing each sequence's hit lists to `emit` as soon as it is
-/// finished, in sequence order, instead of keeping them all.
+/// `search`, handing each sequence's hit lists to `emit`, in sequence
+/// order.
 ///
-/// Each strand of each sequence is a chain of regions (`region_len`),
-/// handed out in chain order to the pool as threads free up, at most
-/// twice the pool's threads ahead of the oldest region not yet walked. A
-/// region scans its seeds, groups each subject's saved extensions
-/// optimistically (within one subject length) and runs every group. The
-/// regions are walked in order by whichever thread finishes the next one:
-/// groups of one subject whose footprints (`Ran`) overlap are merged and
-/// rerun until none do. A group is released once the scan is a subject
-/// length plus `release_slack` past it, as far back as alignments reach in
-/// practice; released footprints are kept (within the worst-case reach,
-/// `group_reach`), and should a later group ever overlap one, that subject
-/// is recomputed exactly for the whole sequence before it is emitted. The
-/// final groups are those of the whole sequence with footprints apart,
-/// whatever the regions, so the results are BLAST's.
+/// Every region of every strand runs in parallel, with no ordering
+/// between them: it scans its seeds, groups each subject's saved
+/// extensions within one subject length, runs the groups, and merges and
+/// reruns those whose footprints overlap. A group whose footprint stays a
+/// margin `m` (subject length + `release_slack`) inside the region is
+/// final; the others hand their initial HSPs to the seams. Once all
+/// regions are done, each sequence's and subject's seam HSPs are grouped
+/// and run the same way. A seam group can only meet a region's final
+/// groups if its footprint leaves the margin around its boundary, which
+/// alignments don't do in practice; if one ever does, that subject is
+/// recomputed exactly for the whole sequence. So the results are BLAST's
+/// whatever the regions.
 pub fn search_with<F: Fn(usize, Vec<HitList>) + Sync>(lib: &Library, idx: &WordIndex, p: &SearchParams,
                                                       seqs: &[&[u8]], opts: &PerfOptions, emit: F) -> PerfStats {
-    let region_len = opts.region_len;
-    // sequences short enough for BLAST's diagonal keys to join their
-    // strands run as one whole call, first
     let streamed: Vec<bool> = seqs.iter().map(|s| !needs_whole_call(idx, s.len())).collect();
-    let whole: Vec<Option<Vec<HitList>>> = seqs.par_iter().zip(&streamed)
+    let mut whole: Vec<Option<Vec<HitList>>> = seqs.par_iter().zip(&streamed)
         .map(|(s, &st)| (!st).then(|| search::search_call(lib, p, &[s]).pop().unwrap())).collect();
-    let region_len = region_len.max(1);
+    let searches: Vec<Option<SeqSearch>> =
+        seqs.iter().zip(&streamed).map(|(s, &st)| st.then(|| SeqSearch::new(lib, p, s))).collect();
+    let rl = opts.region_len.max(1);
     let regions: Vec<Region> = seqs.iter().enumerate()
         .filter(|(i, _)| streamed[*i])
         .flat_map(|(i, s)| [false, true].into_iter().flat_map(move |m| {
-            (0..s.len()).step_by(region_len).map(move |a| (i, m, a..(a + region_len).min(s.len())))
+            (0..s.len()).step_by(rl).map(move |a| (i, m, a..(a + rl).min(s.len())))
         }))
         .collect();
-    let ctx = Ctx {
-        lib, idx, p, seqs,
-        searches: seqs.iter().zip(&streamed).map(|(s, &st)| st.then(|| SeqSearch::new(lib, p, s))).collect(),
-        window: 2 * rayon::current_num_threads(),
-        slack: opts.release_slack,
-        sched: std::sync::Mutex::new(Sched {
-            next_spawn: 0, next_walk: 0, done: Default::default(), pending: Default::default(),
-            found: seqs.iter().map(|_| Vec::new()).collect(), complete: vec![false; seqs.len()], next_emit: 0,
-            whole, released: Default::default(), violated: Default::default(), stats: PerfStats::default(),
-        }),
-        regions, emit,
-    };
-    let ctx = &ctx;
-    rayon::scope(|s| {
-        let mut st = ctx.sched.lock().unwrap();
-        // nothing to stream: emit what is ready
-        if ctx.regions.is_empty() {
-            while st.next_emit < seqs.len() {
-                let e = st.next_emit;
-                let h = st.whole[e].take().unwrap_or_default();
-                (ctx.emit)(e, h);
-                st.next_emit += 1;
+    // (never negative: interior groups of neighbouring regions must stay apart)
+    let margin = |oid: u32| (lib.db.len(oid as usize) as i64 + opts.release_slack).max(0);
+
+    // every region in parallel: final groups' results, seam HSPs, and the
+    // footprints of final active groups
+    let outs: Vec<(usize, Vec<(u32, Vec<TbHsp>)>, Vec<(u32, InitHsp)>, Vec<(u32, i64, i64)>)> =
+        regions.par_iter().map(|(i, minus, r)| {
+            let ss = searches[*i].as_ref().unwrap();
+            let mut by_oid: std::collections::BTreeMap<u32, Vec<InitHsp>> = Default::default();
+            scan_region(lib, idx, p, &ss.sp, ss.seq, *minus, r.clone(), |x| {
+                by_oid.entry(x.oid).or_default().push(ss.init(&x));
+            });
+            let groups: Vec<(u32, Vec<InitHsp>)> = by_oid.into_iter()
+                .flat_map(|(oid, inits)| modest_groups(oid, lib.db.len(oid as usize) as i64, inits)).collect();
+            let at = if *minus { ss.seq.len() as i64 + 1 } else { 0 };
+            let (lo, hi) = (at + r.start as i64, at + r.end as i64);
+            let (first, last) = (r.start == 0, r.end == ss.seq.len());
+            let (mut done, mut seam, mut near) = (Vec::new(), Vec::new(), Vec::new());
+            for g in run_resolved(lib, ss, groups) {
+                // inert groups: no results, no effect on anything
+                if !g.active {
+                    continue;
+                }
+                let m = margin(g.oid);
+                if (first || g.lo > lo + m) && (last || g.hi < hi - m) {
+                    near.push((g.oid, g.lo, g.hi));
+                    if !g.fin.is_empty() {
+                        done.push((g.oid, g.fin));
+                    }
+                } else {
+                    seam.extend(g.inits.into_iter().map(|h| (g.oid, h)));
+                }
             }
-            return;
+            (*i, done, seam, near)
+        }).collect();
+
+    let mut found: Vec<Vec<(u32, Vec<TbHsp>)>> = seqs.iter().map(|_| Vec::new()).collect();
+    let mut seams: std::collections::BTreeMap<(usize, u32), Vec<InitHsp>> = Default::default();
+    let mut nears: std::collections::BTreeMap<(usize, u32), Vec<(i64, i64)>> = Default::default();
+    for (i, done, seam, near) in outs {
+        found[i].extend(done);
+        for (oid, h) in seam {
+            seams.entry((i, oid)).or_default().push(h);
         }
-        while st.next_spawn < ctx.regions.len() && st.next_spawn < ctx.window {
-            let j = st.next_spawn;
-            st.next_spawn += 1;
-            s.spawn(move |s| ctx.run(s, j));
+        for (oid, a, b) in near {
+            nears.entry((i, oid)).or_default().push((a, b));
         }
-    });
-    let stats = ctx.sched.lock().unwrap().stats;
+    }
+    // the seams: per sequence and subject, in parallel. An active seam
+    // group must not meet a region's final active group (else: recompute
+    // the subject exactly).
+    let empty = Vec::new();
+    let seam_out: Vec<(usize, u32, Vec<(u32, Vec<TbHsp>)>, bool)> = seams.into_par_iter().map(|((i, oid), inits)| {
+        let ss = searches[i].as_ref().unwrap();
+        let near = nears.get(&(i, oid)).unwrap_or(&empty);
+        let ran = run_resolved(lib, ss, modest_groups(oid, lib.db.len(oid as usize) as i64, inits));
+        let ok = ran.iter().filter(|g| g.active).all(|g| !near.iter().any(|&(x, y)| g.lo <= y && x <= g.hi));
+        (i, oid, ran.into_iter().filter(|g| !g.fin.is_empty()).map(|g| (g.oid, g.fin)).collect(), ok)
+    }).collect();
+    let mut stats = PerfStats::default();
+    let mut redo: Vec<(usize, u32)> = Vec::new();
+    for (i, oid, d, ok) in seam_out {
+        found[i].extend(d);
+        if !ok {
+            redo.push((i, oid));
+        }
+    }
+    let redone: Vec<(usize, u32, Vec<TbHsp>)> = redo.into_par_iter()
+        .map(|(i, oid)| (i, oid, recompute(lib, idx, p, searches[i].as_ref().unwrap(), oid))).collect();
+    for (i, oid, fin) in redone {
+        found[i].retain(|g| g.0 != oid);
+        if !fin.is_empty() {
+            found[i].push((oid, fin));
+        }
+        stats.recomputed += 1;
+    }
+    for (i, f) in found.into_iter().enumerate() {
+        emit(i, whole[i].take().unwrap_or_else(|| order_groups(f)));
+    }
     stats
 }
