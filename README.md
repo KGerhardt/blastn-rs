@@ -93,10 +93,11 @@ seeded `CRandom`.
 
 Checked against makeblastdb 2.17: every library RepeatMasker uses here
 (Dfam 4.0 `is.lib`, the human, mouse and zebrafish species libraries, the
-EDTA alligator library) and 300 adversarial FASTA files (random deflines with
-control, non-ASCII and escape characters, very long titles, ambiguity runs
-past 15 and 4,095 bases, hyphens at line ends, comments, CR line ends, 33,000
-records): all eight files identical, or both programs refusing the input.
+EDTA alligator library) and 500 adversarial FASTA files (random deflines
+with control, non-ASCII and escape characters, very long titles, ambiguity
+runs past 15 and 4,095 bases, hyphens at line ends, comments, CR line ends,
+33,000 records): 389 with all eight files identical, the other 111 refused by
+both programs with the same error.
 
 Not ported (refused with an error): `-parse_seqids`, protein databases, gap
 lines (`>?`), masking data, taxonomy IDs, databases of more than one volume
