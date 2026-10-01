@@ -26,6 +26,42 @@ use blast_rs::{
 };
 use std::{env, process::exit, time::{Duration, Instant}};
 
+/// Counts live heap bytes and their peak (to tell live memory from what
+/// the allocator keeps).
+struct Counting;
+static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+unsafe impl std::alloc::GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        let p = unsafe { std::alloc::System.alloc(l) };
+        if !p.is_null() {
+            let now = LIVE.fetch_add(l.size(), std::sync::atomic::Ordering::Relaxed) + l.size();
+            PEAK.fetch_max(now, std::sync::atomic::Ordering::Relaxed);
+        }
+        p
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+        unsafe { std::alloc::System.dealloc(p, l) };
+        LIVE.fetch_sub(l.size(), std::sync::atomic::Ordering::Relaxed);
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, new: usize) -> *mut u8 {
+        let q = unsafe { std::alloc::System.realloc(p, l, new) };
+        if !q.is_null() {
+            if new > l.size() {
+                let now = LIVE.fetch_add(new - l.size(), std::sync::atomic::Ordering::Relaxed) + new - l.size();
+                PEAK.fetch_max(now, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                LIVE.fetch_sub(l.size() - new, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        q
+    }
+}
+
+#[global_allocator]
+static ALLOC: Counting = Counting;
+
 /// Hash of every subject's gapped-stage results, and the subject count.
 #[derive(Default)]
 struct GappedHash(u64, usize);
@@ -165,8 +201,25 @@ fn main() {
         // each sequence's rows are written as it is emitted, not kept
         let out_path = env::var("PERF_OUT").unwrap_or_else(|_| "/dev/null".into());
         let file = std::sync::Mutex::new((std::io::BufWriter::new(std::fs::File::create(&out_path).expect("output file")), 0usize));
+        // PERF_SAMPLE=<seconds>: print the live heap that often
+        if let Some(secs) = env::var("PERF_SAMPLE").ok().map(|v| v.parse::<u64>().expect("PERF_SAMPLE")) {
+            let t0 = Instant::now();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(secs));
+                eprintln!("SAMPLE {:6.0} s live {} MB", t0.elapsed().as_secs_f64(), LIVE.load(std::sync::atomic::Ordering::Relaxed) >> 20);
+            });
+        }
+        let base_live = LIVE.load(std::sync::atomic::Ordering::Relaxed);
+        PEAK.store(base_live, std::sync::atomic::Ordering::Relaxed);
         let t = Instant::now();
-        pool.install(|| perf::search_with(&lib, &idx, &p, &qs, rl, |i, hits| {
+        let mut opts = perf::PerfOptions { region_len: rl, ..Default::default() };
+        if let Ok(v) = env::var("PERF_SLACK") {
+            opts.release_slack = v.parse().expect("PERF_SLACK");
+        }
+        let stats = pool.install(|| perf::search_with(&lib, &idx, &p, &qs, &opts, |i, hits| {
+            if env::var("PERF_SAMPLE").is_ok() {
+                eprintln!("EMIT seq {i}: live {} MB", LIVE.load(std::sync::atomic::Ordering::Relaxed) >> 20);
+            }
             let mut txt = Vec::new();
             search::write_tabular(&mut txt, &lib, &ids[i..i + 1], &qs[i..i + 1], std::slice::from_ref(&hits));
             let mut f = file.lock().unwrap();
@@ -178,7 +231,8 @@ fn main() {
         use std::io::Write;
         w.flush().expect("flush");
         let t_pipe = t.elapsed();
-        println!("pipeline: {rows} rows on {threads} threads, regions of {rl}; {t_pipe:.2?}");
+        println!("pipeline: {rows} rows on {threads} threads, regions of {rl}; {t_pipe:.2?}; live heap peak {} MB (before the pipeline {} MB); {} subjects recomputed (release slack {})",
+                 PEAK.load(std::sync::atomic::Ordering::Relaxed) >> 20, base_live >> 20, stats.recomputed, opts.release_slack);
         // PERF_EXPECT=<stock rmblastn output for the same sequences, whole>
         // (needs PERF_OUT)
         if let Ok(path) = env::var("PERF_EXPECT") {
