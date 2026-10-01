@@ -14,6 +14,7 @@ pub mod params;
 pub mod perf;
 pub mod query;
 pub mod rmblast_ka;
+pub mod rmblastn;
 pub mod search;
 pub mod seed;
 pub mod traceback;

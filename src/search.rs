@@ -106,8 +106,9 @@ pub struct SearchParams {
 impl SearchParams {
     /// From rmblastn's arguments (the options RepeatMasker passes), with
     /// `-matrix` read from `matrix_dir` (BLASTMAT). Input/output and
-    /// threading options (`-db`, `-query`, `-outfmt`, `-num_threads`,
-    /// `-num_alignments`) are accepted and ignored; options that would
+    /// threading options (`-db`, `-query`, `-out`, `-outfmt`, `-num_threads`,
+    /// `-mt_mode`, `-num_alignments`) are accepted and ignored here (the
+    /// `rmblastn` binary checks the ones that matter); options that would
     /// change the search in ways not ported are refused.
     pub fn from_rmblastn_args<S: AsRef<str>>(args: &[S], matrix_dir: impl AsRef<Path>) -> Result<Self, String> {
         let mut vals: BTreeMap<&str, &str> = BTreeMap::new();
@@ -123,7 +124,7 @@ impl SearchParams {
                 "-complexity_adjust" if inline.is_none() => complexity = true,
                 "-matrix" | "-gapopen" | "-gapextend" | "-word_size" | "-xdrop_ungap" | "-xdrop_gap"
                 | "-xdrop_gap_final" | "-min_raw_gapped_score" | "-evalue" | "-dust" | "-mask_level" | "-db"
-                | "-query" | "-outfmt" | "-num_threads" | "-num_alignments" => {
+                | "-query" | "-out" | "-outfmt" | "-num_threads" | "-mt_mode" | "-num_alignments" => {
                     let v = match inline {
                         Some(v) => v,
                         None => {

@@ -66,26 +66,28 @@ pub fn encode(c: u8) -> u8 {
 
 /// Each sequence of a FASTA file, in blastna.
 pub fn read_fasta(path: impl AsRef<Path>) -> io::Result<Vec<Vec<u8>>> {
-    let text = fs::read(path)?;
-    let mut seqs: Vec<Vec<u8>> = Vec::new();
+    Ok(parse_fasta(&fs::read(path)?).1)
+}
+
+/// Each sequence's title: its FASTA defline without the `>`.
+pub fn read_fasta_titles(path: impl AsRef<Path>) -> io::Result<Vec<Vec<u8>>> {
+    Ok(parse_fasta(&fs::read(path)?).0)
+}
+
+/// FASTA text's (titles, sequences): each title its defline without the
+/// `>`, each sequence in blastna.
+pub fn parse_fasta(text: &[u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    let (mut titles, mut seqs): (Vec<Vec<u8>>, Vec<Vec<u8>>) = (Vec::new(), Vec::new());
     for line in text.split(|&b| b == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.first() == Some(&b'>') {
+            titles.push(line[1..].to_vec());
             seqs.push(Vec::new());
         } else if let Some(s) = seqs.last_mut() {
             s.extend(line.iter().filter(|b| !b.is_ascii_whitespace()).map(|&b| encode(b)));
         }
     }
-    Ok(seqs)
-}
-
-/// Each sequence's title: its FASTA defline without the `>`.
-pub fn read_fasta_titles(path: impl AsRef<Path>) -> io::Result<Vec<Vec<u8>>> {
-    let text = fs::read(path)?;
-    Ok(text.split(|&b| b == b'\n')
-        .filter(|l| l.first() == Some(&b'>'))
-        .map(|l| l[1..].strip_suffix(b"\r").unwrap_or(&l[1..]).to_vec())
-        .collect())
+    (titles, seqs)
 }
 
 impl Query {
