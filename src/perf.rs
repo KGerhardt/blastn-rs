@@ -799,6 +799,7 @@ impl<'a, F: Fn(usize, Vec<HitList>) + Sync> Ctx<'a, F> {
             self.walk(&mut st, nw, ran);
             st.next_walk += 1;
 
+
         }
         while st.next_spawn < self.regions.len() && st.next_spawn < st.next_walk + self.window {
             let j = st.next_spawn;

@@ -135,6 +135,16 @@ pub struct DpStats {
     pub bands: Vec<(i32, i32)>,
 }
 
+/// The DP row buffer's first size (cells).
+const CELLS_INIT: usize = 4096;
+
+/// Grow the row buffer to hold index `k` (doubling, at most `cap`).
+#[cold]
+fn grow_cells(cells: &mut Vec<Cell>, k: usize, cap: usize) {
+    let len = (cells.len() * 2).max(k + 1).min(cap);
+    cells.resize(len, Cell::default());
+}
+
 /// `s_BlastAlignPackedNucl`, ported literally: X-drop DP from a corner, `n` letters of B
 /// (query, `b(i)` for i in 0..=n, n being a sentinel) and `m` of A (subject,
 /// `a(j)` for j in 1..=m). Returns (best score, b letters, a letters).
@@ -146,11 +156,14 @@ fn align<const STATS: bool>(ws: &mut Workspace, dp: &[[i32; 16]; 16], n: i32, m:
     if n <= 0 || m <= 0 {
         return (0, 0, 0);
     }
-    if ws.cells.len() < n as usize + 2 {
-        ws.cells.resize(n as usize + 2, Cell::default());
+    // the row buffer grows with the band, not to the whole query (a
+    // whole-sequence query can be tens of Mb long)
+    let cap = n as usize + 2;
+    if ws.cells.len() < cap.min(CELLS_INIT) {
+        ws.cells.resize(cap.min(CELLS_INIT), Cell::default());
     }
     let (mut rows, mut cells, mut widest) = (0u32, 0u32, 0u32);
-    let sa = &mut ws.cells[..];
+    let mut sa = &mut ws.cells[..];
     let (mut a_off, mut b_off) = (0, 0);
     let mut score = -goe;
     sa[0] = Cell { best: 0, best_gap: -goe };
@@ -158,6 +171,10 @@ fn align<const STATS: bool>(ws: &mut Workspace, dp: &[[i32; 16]; 16], n: i32, m:
     while i <= n {
         if score < -x {
             break;
+        }
+        if i as usize >= sa.len() {
+            grow_cells(&mut ws.cells, i as usize, cap);
+            sa = &mut ws.cells[..];
         }
         sa[i as usize] = Cell { best: score, best_gap: score - goe };
         score -= gap_extend;
@@ -213,12 +230,20 @@ fn align<const STATS: bool>(ws: &mut Workspace, dp: &[[i32; 16]; 16], n: i32, m:
             b_size = last_b + 1;
         } else {
             while score_gap_row >= best_score - x && b_size <= n {
+                if b_size as usize >= sa.len() {
+                    grow_cells(&mut ws.cells, b_size as usize, cap);
+                    sa = &mut ws.cells[..];
+                }
                 sa[b_size as usize] = Cell { best: score_gap_row, best_gap: score_gap_row - goe };
                 score_gap_row -= gap_extend;
                 b_size += 1;
             }
         }
         if b_size <= n {
+            if b_size as usize >= sa.len() {
+                grow_cells(&mut ws.cells, b_size as usize, cap);
+                sa = &mut ws.cells[..];
+            }
             sa[b_size as usize] = Cell { best: MININT, best_gap: MININT };
             b_size += 1;
         }
@@ -417,11 +442,14 @@ unsafe fn align_asm<const STATS: bool, const REV: bool>(ws: &mut Workspace, dp: 
     if n <= 0 || m <= 0 {
         return (0, 0, 0);
     }
-    if ws.cells.len() < n as usize + 2 {
-        ws.cells.resize(n as usize + 2, Cell::default());
+    // the row buffer grows with the band, not to the whole query (a
+    // whole-sequence query can be tens of Mb long)
+    let cap = n as usize + 2;
+    if ws.cells.len() < cap.min(CELLS_INIT) {
+        ws.cells.resize(cap.min(CELLS_INIT), Cell::default());
     }
     let (mut rows, mut cells, mut widest) = (0u32, 0u32, 0u32);
-    let sa = &mut ws.cells[..];
+    let mut sa = &mut ws.cells[..];
     let (mut a_off, mut b_off) = (0, 0);
     let mut score = -goe;
     sa[0] = Cell { best: 0, best_gap: -goe };
@@ -429,6 +457,10 @@ unsafe fn align_asm<const STATS: bool, const REV: bool>(ws: &mut Workspace, dp: 
     while i <= n {
         if score < -x {
             break;
+        }
+        if i as usize >= sa.len() {
+            grow_cells(&mut ws.cells, i as usize, cap);
+            sa = &mut ws.cells[..];
         }
         sa[i as usize] = Cell { best: score, best_gap: score - goe };
         score -= gap_extend;
@@ -472,12 +504,20 @@ unsafe fn align_asm<const STATS: bool, const REV: bool>(ws: &mut Workspace, dp: 
             b_size = last_b + 1;
         } else {
             while score_gap_row >= best_score - x && b_size <= n {
+                if b_size as usize >= sa.len() {
+                    grow_cells(&mut ws.cells, b_size as usize, cap);
+                    sa = &mut ws.cells[..];
+                }
                 sa[b_size as usize] = Cell { best: score_gap_row, best_gap: score_gap_row - goe };
                 score_gap_row -= gap_extend;
                 b_size += 1;
             }
         }
         if b_size <= n {
+            if b_size as usize >= sa.len() {
+                grow_cells(&mut ws.cells, b_size as usize, cap);
+                sa = &mut ws.cells[..];
+            }
             sa[b_size as usize] = Cell { best: MININT, best_gap: MININT };
             b_size += 1;
         }
