@@ -874,7 +874,8 @@ pub fn traceback_list(p: &TbParams, q: &Query, sb: &[u8], list: &[Hsp]) -> (Vec<
     for index in 0..hsps.len() {
         let mut h = hsps[index].take().unwrap();
         let (cs, clen) = ctx(&h);
-        let qc = |k: i32| q.buf[(cs + 1 + k) as usize];
+        let coder = q.coder((cs + 1 + h.q_off) as usize);
+        let qc = |k: i32| coder.get((cs + 1 + k) as usize);
         if tree.contains(&mirror, &h.coords(), cs, p.min_diag_separation) {
             tries.push(TbTry { index: index as i32, done: None });
             continue;
@@ -925,7 +926,8 @@ pub fn traceback_list(p: &TbParams, q: &Query, sb: &[u8], list: &[Hsp]) -> (Vec<
     for slot in hsps[extra_start..].iter_mut() {
         let Some(h) = slot.as_mut() else { continue };
         let (cs, clen) = ctx(h);
-        let qc = |k: i32| q.buf[(cs + 1 + k) as usize];
+        let coder = q.coder((cs + 1 + h.q_off) as usize);
+        let qc = |k: i32| coder.get((cs + 1 + k) as usize);
         let mut delete = reevaluate_with_ambiguities(h, &qc, clen, &sub, s_len, p);
         if !delete {
             h.num_ident = identities(h, &qc, &sub);

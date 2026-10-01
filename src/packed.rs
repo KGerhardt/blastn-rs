@@ -159,6 +159,39 @@ impl PackedSeq {
         }
     }
 
+    /// The plus-strand blastna code at position `i` (< len).
+    #[inline]
+    pub fn code(&self, i: usize) -> u8 {
+        let b = self.base2(i);
+        if self.runs.is_empty() {
+            return b;
+        }
+        let k = self.runs.partition_point(|r| r.start + r.len as u64 <= i as u64);
+        match self.runs.get(k) {
+            Some(r) if r.start <= i as u64 => r.code,
+            _ => b,
+        }
+    }
+
+    /// The 2-bit code at plus position `i` (< len), ambiguity ignored.
+    #[inline]
+    pub fn base2_at(&self, i: usize) -> u8 {
+        self.base2(i)
+    }
+
+    /// The largest stretch [lo, hi) around plus position `i` that holds no
+    /// ambiguity run (within 0..len).
+    pub fn clean_around(&self, i: usize) -> (usize, usize) {
+        let k = self.runs.partition_point(|r| r.start + r.len as u64 <= i as u64);
+        let lo = if k == 0 { 0 } else { (self.runs[k - 1].start + self.runs[k - 1].len as u64) as usize };
+        let hi = match self.runs.get(k) {
+            Some(r) if r.start <= i as u64 => i, // i itself is ambiguous: empty
+            Some(r) => r.start as usize,
+            None => self.len,
+        };
+        (lo.min(i), hi)
+    }
+
     /// The whole plus strand as blastna.
     pub fn to_blastna(&self) -> Vec<u8> {
         let mut v = Vec::with_capacity(self.len);

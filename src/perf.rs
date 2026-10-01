@@ -449,6 +449,7 @@ use crate::{
     traceback::{self, TbHsp, TbParams},
 };
 use rayon::prelude::*;
+use std::sync::Arc;
 
 /// Everything one sequence's search needs besides its bases.
 struct SeqSearch {
@@ -462,8 +463,9 @@ struct SeqSearch {
 }
 
 impl SeqSearch {
-    fn new(lib: &Library, p: &SearchParams, seq: &PackedSeq) -> Self {
-        let q = Query::from_seqs(&[seq.to_blastna()]);
+    fn new(lib: &Library, p: &SearchParams, seq: &Arc<PackedSeq>) -> Self {
+        // the query reads the packed sequence itself (no byte copy)
+        let q = Query::from_packed(seq.clone());
         let sc = p.scoring();
         let cp = params::derive(&sc, &q, lib.avg_len());
         let gp = GappedParams::new(&p.matrix().m, p.gap_open, p.gap_extend, p.xdrop_gap, p.min_raw_gapped_score, 2);
@@ -755,7 +757,7 @@ struct Phase<T> {
     /// index of the batch's first sequence
     first: usize,
     /// the batch's sequences, with the caller's payloads
-    items: Vec<(T, PackedSeq)>,
+    items: Vec<(T, Arc<PackedSeq>)>,
     whole: Vec<Option<Vec<HitList>>>,
     searches: Vec<Option<SeqSearch>>,
     found: Vec<Vec<(u32, Vec<TbHsp>)>>,
@@ -776,7 +778,7 @@ impl PerfStats {
 
 /// A batch's regions (every region of every strand of its sequences, in
 /// parallel) and its whole-call sequences.
-fn regions_phase<T: Send + Sync>(lib: &Library, idx: &WordIndex, p: &SearchParams, items: Vec<(T, PackedSeq)>,
+fn regions_phase<T: Send + Sync>(lib: &Library, idx: &WordIndex, p: &SearchParams, items: Vec<(T, Arc<PackedSeq>)>,
                                  first: usize, opts: &PerfOptions) -> Phase<T> {
     let streamed: Vec<bool> = items.iter().map(|(_, s)| !needs_whole_call(idx, s.len())).collect();
     let whole: Vec<Option<Vec<HitList>>> = items.par_iter().zip(&streamed)
@@ -856,7 +858,7 @@ fn regions_phase<T: Send + Sync>(lib: &Library, idx: &WordIndex, p: &SearchParam
 /// lists, in order.
 #[allow(clippy::type_complexity)]
 fn finish_phase<T: Send + Sync>(lib: &Library, idx: &WordIndex, p: &SearchParams, ph: Phase<T>)
-                                -> (usize, Vec<(T, PackedSeq, Vec<HitList>)>, PerfStats) {
+                                -> (usize, Vec<(T, Arc<PackedSeq>, Vec<HitList>)>, PerfStats) {
     let Phase { first, items, mut whole, searches, mut found, seams, nears, mut stats } = ph;
     // the seams: per sequence and subject, in parallel. An active seam
     // group must not meet a region's final active group (else: recompute
@@ -930,15 +932,15 @@ where
     let mut take_batch = || {
         let (first, mut items, mut n) = (next_index, Vec::new(), 0);
         while n < target {
-            let Some(it) = input.next() else { break };
-            n += units(&it.1);
-            items.push(it);
+            let Some((t, seq)) = input.next() else { break };
+            n += units(&seq);
+            items.push((t, Arc::new(seq)));
         }
         next_index += items.len();
         (!items.is_empty()).then_some((first, items))
     };
     let mut stats = PerfStats::default();
-    let mut emit_all = |done: (usize, Vec<(T, PackedSeq, Vec<HitList>)>, PerfStats)| {
+    let mut emit_all = |done: (usize, Vec<(T, Arc<PackedSeq>, Vec<HitList>)>, PerfStats)| {
         let (first, out, st) = done;
         for (j, (t, seq, h)) in out.into_iter().enumerate() {
             emit(first + j, &t, &seq, h);

@@ -316,7 +316,8 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes>(eng: &mut Engine, ws: &mut Workspace,
     let (mb, mg, st, sr) = (b.as_mut_ptr(), g.as_mut_ptr(), st.as_mut_ptr(), sb.as_mut_ptr());
     let dp = &gp.dp;
     let idle = Lane { task: 0, active: false, c: 0, k: 0,
-                      tk: DpTask { n: 0, m: 0, x: 0, q: std::ptr::null(), q_step: 0, s: std::ptr::null(), s_step: 0 } };
+                      tk: DpTask { n: 0, m: 0, x: 0, q: crate::gapped::QSrc::Bytes { p: std::ptr::null(), step: 0 },
+                                   s: std::ptr::null(), s_step: 0 } };
     let mut lanes = vec![idle; n_l];
     // Per-lane arrays (vectors in the sweep and row end): the row's band
     // [lo, hi) in i ((MAX, MIN) when idle), X-drop, best, row a, off = a - c
@@ -338,7 +339,7 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes>(eng: &mut Engine, ws: &mut Workspace,
     // query columns [from, to) of lane li into the score stream
     let fill = |tk: &DpTask, k: i32, li: usize, from: i32, to: i32| {
         for b in from..to {
-            let code = *tk.q.offset(b as isize * tk.q_step) as usize;
+            let code = tk.q.at(b as isize) as usize;
             let p = rp(b + k) * 4 * n_l + li;
             *st.add(p) = e(dp[0][code]);
             *st.add(p + n_l) = e(dp[1][code]);

@@ -102,7 +102,22 @@ pub fn derive(sc: &Scoring, q: &Query, avg_subject_len: i64) -> ContextParams {
     let cutoff_max = sc.min_raw_gapped_score / 2;
     let (mut valid, mut x_dropoff, mut cutoff) = (Vec::new(), Vec::new(), Vec::new());
     for c in &q.contexts {
-        let counts = residue_counts(&q.buf[c.start + 1..c.start + 1 + c.len]);
+        let counts = match &q.packed {
+            None => residue_counts(&q.buf[c.start + 1..c.start + 1 + c.len]),
+            // a packed query: the plus strand's counts, complemented for minus
+            Some(seq) => {
+                let plus = seq.counts();
+                if c.start == 0 {
+                    plus
+                } else {
+                    let mut m = [0u64; 16];
+                    for (code, &n) in plus.iter().enumerate() {
+                        m[crate::query::BLASTNA_COMPLEMENT[code] as usize] += n;
+                    }
+                    m
+                }
+            }
+        };
         let (ok, x, cut) = context_params(sc, ka, cutoff_max, &counts, c.len as i64, avg_subject_len);
         valid.push(ok);
         x_dropoff.push(x);

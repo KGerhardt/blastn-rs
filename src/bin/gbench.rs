@@ -67,6 +67,18 @@ fn main() {
     if reps == 1 {
         return;
     }
+    // GBENCH_GAIN: rows that provably can't hold a new best (reference DP)
+    if std::env::var("GBENCH_GAIN").is_ok() {
+        let mut w2 = gapped::Workspace::default();
+        for (oid, inits) in &by_oid {
+            let mut v = inits.clone();
+            gapped::run_subject_ref::<true>(&mut w2, &gp, &q, db.bases(*oid as usize), &mut v);
+        }
+        let st = &w2.stats;
+        println!("rows {}; no new best possible in {} ({:.1}%)", st.rows, st.no_gain_rows,
+                 100.0 * st.no_gain_rows as f64 / st.rows.max(1) as f64);
+        return;
+    }
     // shape: every DP with counters, plus the scores of each extension
     let mut scores = Vec::new();
     for (oid, inits) in &by_oid {

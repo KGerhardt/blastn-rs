@@ -133,6 +133,11 @@ pub struct DpStats {
     /// every row's band in diagonal coordinates, (first_b - a, b_size - a),
     /// runs in order (`runs[k].0` rows each; `align_asm` only)
     pub bands: Vec<(i32, i32)>,
+    /// rows computed, and rows that could not hold a new best (the previous
+    /// row's maximum plus the largest match score is at most the best so
+    /// far); `align` only
+    pub rows: u64,
+    pub no_gain_rows: u64,
 }
 
 /// The DP row buffer's first size (cells).
@@ -183,7 +188,16 @@ fn align<const STATS: bool>(ws: &mut Workspace, dp: &[[i32; 16]; 16], n: i32, m:
     let mut b_size = i;
     let mut best_score = 0;
     let mut first_b = 0;
+    let maxpos = if STATS { dp[..4].iter().flat_map(|r| r[..4].iter()).copied().max().unwrap_or(0).max(0) } else { 0 };
+    let mut prev_rmax = 0i32;
     for a_index in 1..=m {
+        let mut rmax = MININT;
+        if STATS {
+            ws.stats.rows += 1;
+            if prev_rmax + maxpos <= best_score {
+                ws.stats.no_gain_rows += 1;
+            }
+        }
         let row = &dp[a(a_index) as usize];
         let mut score = MININT;
         let mut score_gap_row = MININT;
@@ -211,6 +225,9 @@ fn align<const STATS: bool>(ws: &mut Workspace, dp: &[[i32; 16]; 16], n: i32, m:
                 }
             } else {
                 last_b = b_index;
+                if STATS {
+                    rmax = rmax.max(score);
+                }
                 if score > best_score {
                     best_score = score;
                     a_off = a_index;
@@ -222,6 +239,9 @@ fn align<const STATS: bool>(ws: &mut Workspace, dp: &[[i32; 16]; 16], n: i32, m:
                 score_gap_row = (score - goe).max(score_gap_row);
             }
             score = next_score;
+        }
+        if STATS {
+            prev_rmax = rmax;
         }
         if first_b == b_size {
             break;
@@ -254,8 +274,85 @@ fn align<const STATS: bool>(ws: &mut Workspace, dp: &[[i32; 16]; 16], n: i32, m:
     (best_score, b_off, a_off)
 }
 
+/// Where a DP reads its query (B): bytes, or a packed query decoded on
+/// the fly (`Query::code` layout).
+#[derive(Clone, Copy, Debug)]
+pub enum QSrc {
+    /// `b(i) = *p.offset(i * step)`
+    Bytes { p: *const u8, step: isize },
+    /// `b(i) = query.code(origin + i * step)`; buffer indexes in
+    /// [clean_lo, clean_hi) hold no ambiguity code (decoded from the 2-bit
+    /// data alone); `len` is the sequence's length
+    Packed { seq: *const crate::packed::PackedSeq, len: isize, origin: isize, step: isize, clean_lo: isize, clean_hi: isize },
+}
+
+impl QSrc {
+    /// The query code `b(i)`.
+    ///
+    /// # Safety
+    /// The source must be valid as built by `DpTask::pair`.
+    #[inline(always)]
+    pub unsafe fn at(&self, i: isize) -> u8 {
+        unsafe {
+            match *self {
+                QSrc::Bytes { p, step } => *p.offset(i * step),
+                QSrc::Packed { seq, len, origin, step, clean_lo, clean_hi } => {
+                    let p = origin + i * step;
+                    if p >= clean_lo && p < clean_hi {
+                        // plus context at 1..=len, minus at len+2..=2len+1
+                        if p <= len {
+                            (*seq).base2_at((p - 1) as usize)
+                        } else {
+                            3 - (*seq).base2_at((len - 1 - (p - len - 2)) as usize)
+                        }
+                    } else {
+                        packed_code(&*seq, p)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `Query::code` for a packed sequence (sentinels, runs).
+#[cold]
+fn packed_code(seq: &crate::packed::PackedSeq, p: isize) -> u8 {
+    let len = seq.len() as isize;
+    if p <= 0 || p == len + 1 || p >= 2 * len + 2 {
+        crate::query::SENTINEL
+    } else if p <= len {
+        seq.code((p - 1) as usize)
+    } else {
+        crate::query::BLASTNA_COMPLEMENT[seq.code((len - 1 - (p - len - 2)) as usize) as usize]
+    }
+}
+
+/// The query source of a DP starting at buffer index `start` and stepping
+/// by `step` (+1 right, -1 left).
+fn qsrc(q: &Query, start: usize, step: isize) -> QSrc {
+    match &q.packed {
+        None => QSrc::Bytes { p: q.buf.as_ptr().wrapping_add(start), step },
+        Some(seq) => {
+            let len = seq.len() as isize;
+            let p = start as isize;
+            // the clean stretch around the start, in buffer indexes
+            let (clean_lo, clean_hi) = if p >= 1 && p <= len {
+                let (lo, hi) = seq.clean_around((p - 1) as usize);
+                (lo as isize + 1, hi as isize + 1)
+            } else if p >= len + 2 && p <= 2 * len + 1 {
+                let (lo, hi) = seq.clean_around((len - 1 - (p - len - 2)) as usize);
+                // plus [lo, hi) is minus [len - hi, len - lo)
+                (len + 2 + len - hi as isize, len + 2 + len - lo as isize)
+            } else {
+                (0, 0)
+            };
+            QSrc::Packed { seq: &**seq, len, origin: p, step, clean_lo, clean_hi }
+        }
+    }
+}
+
 /// One X-drop DP (one half of a gapped extension) as data: B (query) is
-/// read as `b(i) = *q.offset(i * q_step)` for i in 0..=n, A (subject) as
+/// read as `b(i) = q.at(i)` for i in 0..=n, A (subject) as
 /// `a(j) = *s.offset(j * s_step)` for j in 1..=m; `x` is the X-drop before
 /// the gap_open + gap_extend floor.
 #[derive(Clone, Copy, Debug)]
@@ -263,8 +360,7 @@ pub struct DpTask {
     pub n: i32,
     pub m: i32,
     pub x: i32,
-    pub q: *const u8,
-    pub q_step: isize,
+    pub q: QSrc,
     pub s: *const u8,
     pub s_step: isize,
 }
@@ -283,15 +379,15 @@ impl DpTask {
             sl -= 4;
         }
         let base = ctx_start + 1;
-        assert!(base + q_len as usize + 1 <= q.buf.len() && (0..=s_len).contains(&sl) && (0..=q_len).contains(&ql));
+        assert!((q.packed.is_some() || base + q_len as usize + 1 <= q.buf.len())
+                && (0..=s_len).contains(&sl) && (0..=q_len).contains(&ql));
         let lb = base + ql as usize;
-        let qp = q.buf.as_ptr();
         let sp = sb.as_ptr();
-        // SAFETY (of the pointers' later use): by the assert, b(i) stays in
-        // q.buf for i in 0..=n and a(j) in sb for j in 1..=m
-        let left = DpTask { n: ql, m: sl, x, q: qp.wrapping_add(lb - 1), q_step: -1, s: sp.wrapping_add(sl as usize), s_step: -1 };
+        // SAFETY (of the sources' later use): by the assert, b(i) stays in
+        // the query for i in 0..=n and a(j) in sb for j in 1..=m
+        let left = DpTask { n: ql, m: sl, x, q: qsrc(q, lb - 1, -1), s: sp.wrapping_add(sl as usize), s_step: -1 };
         let right = (ql < q_len && sl < s_len).then(|| DpTask {
-            n: q_len - ql, m: s_len - sl, x, q: qp.wrapping_add(lb), q_step: 1,
+            n: q_len - ql, m: s_len - sl, x, q: qsrc(q, lb, 1),
             s: sp.wrapping_add(sl as usize).wrapping_sub(1), s_step: 1,
         });
         (left, right, ql, sl)
@@ -302,8 +398,8 @@ impl DpTask {
     /// # Safety
     /// The task's pointers must be valid as described on `DpTask`.
     pub unsafe fn run_ref(&self, ws: &mut Workspace, gp: &GappedParams) -> (i32, i32, i32) {
-        let (q, qs, s, ss) = (self.q, self.q_step, self.s, self.s_step);
-        align::<false>(ws, &gp.dp, self.n, self.m, |i| unsafe { *q.offset(i as isize * qs) },
+        let (q, s, ss) = (self.q, self.s, self.s_step);
+        align::<false>(ws, &gp.dp, self.n, self.m, |i| unsafe { q.at(i as isize) },
                        |j| unsafe { *s.offset(j as isize * ss) }, gp.gap_open, gp.gap_extend, self.x)
     }
 }
@@ -325,15 +421,15 @@ pub fn dyn_prog_ref<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, q:
     // B[k] of the context is q.buf[ctx_start + 1 + k]; k = -1 and k = q_len
     // are the sentinels around it
     let base = ctx_start as i32 + 1;
-    let buf = &q.buf;
+    let coder = q.coder((base + ql) as usize);
     let (left, qb, sbl) = align::<STATS>(ws, &gp.dp, ql, sl,
-                                |i| buf[(base + ql - 1 - i) as usize],
+                                |i| coder.get((base + ql - 1 - i) as usize),
                                 |j| sb[(sl - j) as usize],
                                 gp.gap_open, gp.gap_extend, x);
     let (q_start, s_start) = (ql - qb, sl - sbl);
     let (right, q_stop, s_stop) = if ql < q_len && sl < s_len {
         let (r, qf, sf) = align::<STATS>(ws, &gp.dp, q_len - ql, s_len - sl,
-                                |i| buf[(base + ql + i) as usize],
+                                |i| coder.get((base + ql + i) as usize),
                                 |j| sb[(sl + j - 1) as usize],
                                 gp.gap_open, gp.gap_extend, x);
         (r, ql + qf, sl + sf)
@@ -536,6 +632,10 @@ pub fn dyn_prog<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, q: &Qu
     return dyn_prog_ref::<STATS>(ws, gp, q, ctx_start, q_len, sb, q_off, s_off, ungapped_score);
     #[cfg(target_arch = "x86_64")]
     {
+        // the assembly loop reads query bytes; a packed query decodes per base
+        if q.packed.is_some() {
+            return dyn_prog_ref::<STATS>(ws, gp, q, ctx_start, q_len, sb, q_off, s_off, ungapped_score);
+        }
         let x = gp.x_dropoff.min(ungapped_score);
         let s_len = sb.len() as i32;
         let adj = 4 - s_off % 4;
@@ -1095,6 +1195,15 @@ pub fn run_subject_grouped(ws: &mut Workspace, gp: &GappedParams, q: &Query, sb:
     tries.sort_by_key(|t| t.index);
     kept.sort_by_key(|k| k.0);
     (tries, kept.into_iter().map(|k| k.1).collect())
+}
+
+/// `run_subject` on the reference DP (`dyn_prog_ref`), for measurements.
+pub fn run_subject_ref<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, q: &Query, sb: &[u8],
+                                          inits: &mut [InitHsp]) -> (Vec<Try>, Vec<Hsp>) {
+    inits.sort_by(compare_init);
+    replay(gp, q, sb.len(), inits, |_, st| {
+        dyn_prog_ref::<STATS>(ws, gp, q, st.cs as usize, st.clen, sb, st.q_off, st.s_off, st.tmp.score)
+    })
 }
 
 /// The gapped stage for many subjects at once, with every initial HSP's DPs
