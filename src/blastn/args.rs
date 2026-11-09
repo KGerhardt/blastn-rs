@@ -46,6 +46,7 @@ pub enum Constraint {
     StrSet(&'static [&'static str]),
 }
 
+#[derive(Clone, Copy)]
 pub struct Desc {
     pub name: &'static str,
     /// `None` for a flag
@@ -89,8 +90,9 @@ const DBFILTERS: &[&str] = &[
     "negative_taxidlist",
 ];
 
-/// Every option of stock `blastn` 2.17.0, in `-help` order, plus blast-rs's
-/// own (`-matrix`, `-clean-input`).
+/// Every option of stock `blastn` 2.17.0, in `-help` order, plus
+/// RMBlast's matrix options (blast-rs offers custom matrices and
+/// `-task rmblastn` in blastn mode) and blast-rs's own `-clean-input`.
 pub const OPTIONS: &[Desc] = &[
     flag("h"),
     flag("help"),
@@ -199,10 +201,46 @@ pub const OPTIONS: &[Desc] = &[
         "gilist", "seqidlist", "taxids", "taxidlist", "negative_gilist", "negative_seqidlist", "negative_taxids",
         "negative_taxidlist", "subject_loc", "window_masker_db", "num_threads",
     ]),
-    // blast-rs's own
+    // RMBlast's (CRMBlastNArg); in blastn mode without defaults
     key("matrix", T::Str),
+    flag("complexity_adjust"),
+    key("mask_level", T::Int).c(C::IntLe(101)),
+    key("mask_level_algo", T::Str).c(C::StrSet(&["cross_subject", "per_subject"])),
+    key("matrix_lambda", T::Real),
+    key("matrix_k", T::Real),
+    key("matrix_alpha", T::Real),
+    key("matrix_beta", T::Real),
+    // blast-rs's own
     flag("clean-input"),
 ];
+
+/// RMBlast 2.17.1's `rmblastn` options: blastn's, with task `rmblastn` by
+/// default (and `vecscreen` allowed), RMBlast's matrix options with their
+/// defaults (`CRMBlastNArg`: `-matrix ""`, `-mask_level -1`,
+/// `-mask_level_algo cross_subject`), `-sum_stats`, and no
+/// `-off_diagonal_range`.
+pub fn rmblastn_options() -> &'static [Desc] {
+    static T: std::sync::OnceLock<Vec<Desc>> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let mut v: Vec<Desc> = OPTIONS
+            .iter()
+            .filter(|d| d.name != "off_diagonal_range")
+            .map(|d| match d.name {
+                "task" => key("task", T::Str).dflt("rmblastn").c(C::StrSet(&[
+                    "blastn", "blastn-short", "dc-megablast", "megablast", "rmblastn", "vecscreen",
+                ])),
+                "matrix" => key("matrix", T::Str).dflt(""),
+                "mask_level" => key("mask_level", T::Int).dflt("-1").c(C::IntLe(101)),
+                "mask_level_algo" => key("mask_level_algo", T::Str)
+                    .dflt("cross_subject")
+                    .c(C::StrSet(&["cross_subject", "per_subject"])),
+                _ => *d,
+            })
+            .collect();
+        v.push(key("sum_stats", T::Bool));
+        v
+    })
+}
 
 /// Database-restricting options blast-rs has not ported.
 pub const DB_FILTER_OPTIONS: &[&str] = DBFILTERS;
@@ -214,6 +252,7 @@ pub struct ArgError(pub String);
 /// flag), plus defaults for the options that have one.
 pub struct Args {
     given: BTreeMap<&'static str, String>,
+    table: &'static [Desc],
 }
 
 impl Args {
@@ -221,12 +260,16 @@ impl Args {
     pub fn given(&self, name: &str) -> bool {
         self.given.contains_key(name)
     }
+    /// Whether this program has option `name` (`args.Exist`).
+    pub fn exists(&self, name: &str) -> bool {
+        desc_in(self.table, name).is_some()
+    }
     /// The value of `name`: given, else its default.
     pub fn get(&self, name: &str) -> Option<&str> {
         if let Some(v) = self.given.get(name) {
             return Some(v);
         }
-        desc(name).and_then(|d| d.default)
+        desc_in(self.table, name).and_then(|d| d.default)
     }
     pub fn flag(&self, name: &str) -> bool {
         self.given(name)
@@ -248,8 +291,8 @@ impl Args {
     }
 }
 
-pub fn desc(name: &str) -> Option<&'static Desc> {
-    OPTIONS.iter().find(|d| d.name == name)
+pub fn desc_in(table: &'static [Desc], name: &str) -> Option<&'static Desc> {
+    table.iter().find(|d| d.name == name)
 }
 
 /// `NStr::StringToInt8` as CArgs calls it: sign, then decimal or 0x-hex.
@@ -428,8 +471,14 @@ fn check_value(d: &Desc, v: &str) -> Result<(), ArgError> {
     Ok(())
 }
 
-/// Parse a command line (without the program name).
+/// Parse a blastn command line (without the program name).
 pub fn parse<S: AsRef<str>>(argv: &[S]) -> Result<Args, ArgError> {
+    parse_with(OPTIONS, argv)
+}
+
+/// Parse a command line against an option table ([`OPTIONS`] for blastn,
+/// [`rmblastn_options`] for rmblastn).
+pub fn parse_with<S: AsRef<str>>(table: &'static [Desc], argv: &[S]) -> Result<Args, ArgError> {
     let mut given: BTreeMap<&'static str, String> = BTreeMap::new();
     let mut i = 0;
     while i < argv.len() {
@@ -441,7 +490,7 @@ pub fn parse<S: AsRef<str>>(argv: &[S]) -> Result<Args, ArgError> {
             Some((n, v)) => (n, Some(v)),
             None => (body, None),
         };
-        let d = desc(name).ok_or_else(|| ArgError(format!("Unknown argument: \"{name}\"")))?;
+        let d = desc_in(table, name).ok_or_else(|| ArgError(format!("Unknown argument: \"{name}\"")))?;
         if given.contains_key(d.name) {
             return Err(ArgError(format!("Argument \"{}\" specified more than once", d.name)));
         }
@@ -468,7 +517,7 @@ pub fn parse<S: AsRef<str>>(argv: &[S]) -> Result<Args, ArgError> {
         i += 1;
     }
     for &n in given.keys() {
-        let d = desc(n).unwrap();
+        let d = desc_in(table, n).unwrap();
         if let Some(x) = d.excludes.iter().find(|x| given.contains_key(**x)) {
             return Err(ArgError(format!("Incompatible with other arguments: \"{n}\" and \"{x}\"")));
         }
@@ -476,7 +525,7 @@ pub fn parse<S: AsRef<str>>(argv: &[S]) -> Result<Args, ArgError> {
             return Err(ArgError(format!("Argument \"{n}\" requires \"{x}\"")));
         }
     }
-    Ok(Args { given })
+    Ok(Args { given, table })
 }
 
 #[cfg(test)]

@@ -8,7 +8,8 @@
 #   frontend.sh                        run "fb" (blastn.digest) and "fo"
 #                                      (blast-rs), then compare
 #
-# Environment: CORPUS (default ~/rmfast-work/blastn-corpus), OUT (default
+# Environment: CASES (default frontend.tsv; rmblastn_cases.tsv for the
+# rmblastn program), CORPUS (default ~/rmfast-work/blastn-corpus), OUT (default
 # ~/rmfast-work/blastn-conformance), JOBS (default 8), FILTER (regex on the
 # case line). The instrumented BLAST writes its O lines through RMB_DIGEST,
 # blast-rs through BLAST_RS_DIGEST; both are set per case.
@@ -17,7 +18,10 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 export CORPUS=${CORPUS:-$HOME/rmfast-work/blastn-corpus}
 OUT=${OUT:-$HOME/rmfast-work/blastn-conformance}
 JOBS=${JOBS:-8}
-CASES=$HERE/frontend.tsv
+CASES=${CASES:-$HERE/frontend.tsv}
+# blastn -task rmblastn follows RMBlast's rmblastn program (BLAST's blastn
+# has no -matrix and dies on its 0/0 scores): a deliberate departure
+if [[ $(basename "$CASES") == frontend.tsv ]]; then export DEPARTURES=${DEPARTURES:--task rmblastn}; fi
 DIGEST_BLAST=$HOME/rmfast-work/tools/rmblast-src/blastn.digest
 OURS=${OURS:-$HOME/rmfast-work/build/blast_rs-target/release/blastn}
 

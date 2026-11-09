@@ -16,10 +16,14 @@ no-statistics); not-ported (outside blast-rs's scope); MISMATCH (verdict
 or options differ). Exit status 1 on any MISMATCH.
 """
 import os
+import re
 import sys
 
 matrix, bdir, odir = sys.argv[1:4]
 sdir = sys.argv[4] if len(sys.argv) > 4 else None
+# cases blast-rs handles differently on purpose (docs/blastn_plan.md,
+# "Deliberate departures"), as a regex on the case line
+departure_re = re.compile(os.environ['DEPARTURES']) if os.environ.get('DEPARTURES') else None
 
 
 def last_o(path):
@@ -64,16 +68,19 @@ for line in open(matrix):
                 _, ov, omsg = (l.rstrip('\n').split('\t', 2) + [''])[:3]
     ovn = {'arg': 'arg/input', 'input': 'arg/input'}.get(ov, ov)
     why = []
+    # a listed departure resolves options differently, so its O line is
+    # not compared; a no-statistics refusal resolves them as BLAST does
+    listed = bool(departure_re and departure_re.search(line))
     if ov == 'not-ported':
         kind = 'not-ported'
-    elif ov == 'no-statistics':
+    elif ov == 'no-statistics' or listed:
         kind = 'departure'
     elif ovn != bv:
         kind = 'MISMATCH'
         why.append(f'verdict blast={bv} ours={ov} ({omsg[:100]})')
     else:
         kind = 'match'
-    if kind != 'not-ported' or oo:
+    if not listed and (kind != 'not-ported' or oo):
         if (bo is None) != (oo is None):
             kind = 'MISMATCH'
             why.append(f'O line: blast={"yes" if bo else "no"} ours={"yes" if oo else "no"}')

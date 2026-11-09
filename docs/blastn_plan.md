@@ -255,10 +255,28 @@ every task, rather than task by task.
      `-lcase_masking` stay in the C++ layer and never reach the core
      structs; megablast with `-db` looks for a megablast index unless
      `-use_index false` (blast-rs ignores indices).
-   - **Still open:** rmblastn as a preset of the same options struct. The
-     rmblastn path keeps its own parser until the engine consumes
-     `CoreOptions` (M3/M4), so its verified 670-call path is not touched
-     now.
+   - **rmblastn in the same front end** (2026-11-09). `Program::Rmblastn`
+     uses RMBlast 2.17.1's `rmblastn` option table (default task
+     `rmblastn`, `-matrix ""`, `-mask_level -1`, `-mask_level_algo
+     cross_subject`, `-matrix_lambda/_k/_alpha/_beta`, `-sum_stats`, no
+     `-off_diagonal_range`) and `CRMBlastNArg`'s rules: a `-matrix` resets
+     gap costs that were not given to 0 / 0 (RMBlast's matrices have no
+     preferred row); without `-min_raw_gapped_score`, a given
+     `-xdrop_ungap` is an argument error (RMBlast reads the real value as an
+     integer); SAM output is refused. The task preset is blastn's defaults
+     with reward / penalty 0 / 0. The `rmblastn` binary resolves its command
+     line here first (same verdicts and exit codes as RMBlast), then searches
+     as before; the search parameters still come from its own parser until
+     the engine takes `CoreOptions` (M3/M4).
+   - **blastn `-task rmblastn`** follows the rmblastn program (its defaults
+     and matrix options), so blastn-mode runs can be compared with RMBlast.
+     A deliberate departure: BLAST's blastn has no `-matrix` and dies on the
+     task's 0 / 0 scores. `-task vecscreen` is refused.
+   - **rmblastn gate:** `CASES=rmblastn_cases.tsv frontend.sh` against
+     `rmblastn.digest` (relinked with `instrument_options.py`):
+     `gen_rmblastn_cases.py` takes every distinct argument set RepeatMasker
+     passed in the captured runs (101) plus 28 hand-written cases. Result:
+     128 match, 1 not-ported (`vecscreen`).
 
 ### M1. Database layer
 

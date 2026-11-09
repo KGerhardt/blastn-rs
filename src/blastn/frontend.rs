@@ -82,6 +82,9 @@ pub enum Task {
     DcMegablast,
     Blastn,
     BlastnShort,
+    /// RMBlast's: blastn with matrix scoring (reward/penalty 0/0 signal a
+    /// matrix), complexity adjustment and mask level
+    Rmblastn,
 }
 
 impl Task {
@@ -91,9 +94,24 @@ impl Task {
             Task::DcMegablast => "dc-megablast",
             Task::Blastn => "blastn",
             Task::BlastnShort => "blastn-short",
+            Task::Rmblastn => "rmblastn",
         }
     }
 }
+
+/// Which program's command line: NCBI's `blastn` or RMBlast's `rmblastn`
+/// (`CRMBlastnAppArgs`: default task rmblastn, RMBlast's matrix options
+/// with defaults, `-sum_stats`, no `-off_diagonal_range`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Program {
+    Blastn,
+    Rmblastn,
+}
+
+/// BLAST's built-in protein matrices (`BlastLoadMatrixValues`): as a
+/// `-matrix` they would set protein gap costs; blast-rs refuses them.
+const PROTEIN_MATRICES: &[&str] =
+    &["BLOSUM45", "BLOSUM50", "BLOSUM62", "BLOSUM62_20", "BLOSUM80", "BLOSUM90", "PAM30", "PAM70", "PAM250", "IDENTITY", "TESTMATRIX"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Strand {
@@ -177,8 +195,13 @@ pub fn task_defaults(task: Task) -> CoreOptions {
         reward: 1,
         penalty: -2,
         gapped_calculation: true,
+        complexity_adjusted_scoring: false,
         gap_open: 0,
         gap_extend: 0,
+        matrix_lambda: 0.0,
+        matrix_k: 0.0,
+        matrix_alpha: 0.0,
+        matrix_beta: 0.0,
         lut_type: MB_LOOKUP,
         word_size: 28,
         mb_template_length: 0,
@@ -193,6 +216,8 @@ pub fn task_defaults(task: Task) -> CoreOptions {
         hitlist_size: 500,
         culling_limit: 0,
         mask_level: 101,
+        per_subject_masklevel: false,
+        do_sum_stats: false,
         min_diag_separation: 6,
         query_cov_hsp_perc: 0.0,
         max_hsps_per_subject: 0,
@@ -224,7 +249,7 @@ pub fn task_defaults(task: Task) -> CoreOptions {
             o.gap_open = 5;
             o.gap_extend = 2;
         }
-        Task::Blastn | Task::BlastnShort => {
+        Task::Blastn | Task::BlastnShort | Task::Rmblastn => {
             // SetTraditionalBlastnDefaults
             o.lut_type = NA_LOOKUP;
             o.word_size = 11;
@@ -247,6 +272,10 @@ pub fn task_defaults(task: Task) -> CoreOptions {
                 o.dust = None;
                 o.mask_at_hash = false;
                 o.wmask_struct = true;
+            }
+            if task == Task::Rmblastn {
+                o.reward = 0;
+                o.penalty = 0;
             }
         }
     }
@@ -445,7 +474,16 @@ fn validate(o: &CoreOptions) -> Result<(), String> {
 
 /// Resolve a blastn command line (without the program name).
 pub fn resolve<S: AsRef<str>>(argv: &[S]) -> Result<Resolved, Refusal> {
-    let a: Args = args::parse(argv).map_err(|e| refuse(Class::Arg, e.0))?;
+    resolve_program(Program::Blastn, argv)
+}
+
+/// Resolve a command line of `program` (without the program name).
+pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Resolved, Refusal> {
+    let table = match program {
+        Program::Blastn => args::OPTIONS,
+        Program::Rmblastn => args::rmblastn_options(),
+    };
+    let a: Args = args::parse_with(table, argv).map_err(|e| refuse(Class::Arg, e.0))?;
     if let Some(n) = NOT_PORTED_EARLY.iter().find(|n| a.given(n)) {
         return Err(refuse(Class::NotPorted, format!("-{n} is not supported by blast-rs")));
     }
@@ -458,14 +496,21 @@ pub fn resolve<S: AsRef<str>>(argv: &[S]) -> Result<Resolved, Refusal> {
         "dc-megablast" => Task::DcMegablast,
         "blastn" => Task::Blastn,
         "blastn-short" => Task::BlastnShort,
-        _ => {
-            return Err(refuse(
-                Class::NotPorted,
-                "-task rmblastn is not supported in blastn mode (use blast-rs's rmblastn program)",
-            ));
-        }
+        "rmblastn" => Task::Rmblastn,
+        _ => return Err(refuse(Class::NotPorted, "-task vecscreen is not supported by blast-rs")),
     };
     let mut o = task_defaults(task);
+    // RMBlast's matrix options and their rmblastn defaults: the rmblastn
+    // program has them with defaults; blastn mode takes the same defaults
+    // for -task rmblastn, and none otherwise
+    let rm = program == Program::Rmblastn || task == Task::Rmblastn;
+    let rm_default = |n: &str| match n {
+        "matrix" => Some(""),
+        "mask_level" => Some("-1"),
+        "mask_level_algo" => Some("cross_subject"),
+        _ => None,
+    };
+    let rmv = |n: &str| a.get(n).or(if rm { rm_default(n) } else { None }).map(str::to_string);
 
     // CBlastDatabaseArgs
     let target = if let Some(db) = a.get("db") {
@@ -483,18 +528,28 @@ pub fn resolve<S: AsRef<str>>(argv: &[S]) -> Result<Resolved, Refusal> {
         o.db_length = d;
     }
 
-    // CGenericSearchArgs (+ blast-rs's -matrix)
+    // CGenericSearchArgs. With a -matrix, gap costs not given come from
+    // the matrix's preferred row in BLAST's built-in table
+    // (BLAST_GetProteinGapExistenceExtendParams): none for RMBlast's
+    // matrices (one row, and the search starts at row 1), so 0 / 0
     if let Some(e) = a.real("evalue") {
         o.expect_value = e;
     }
-    if let Some(m) = a.get("matrix") {
-        o.matrix = Some(m.to_string());
+    let matrix = rmv("matrix");
+    if let Some(m) = &matrix {
+        if PROTEIN_MATRICES.iter().any(|p| p.eq_ignore_ascii_case(m)) {
+            return Err(refuse(Class::NotPorted, format!("-matrix {m}: protein matrices are not supported by blast-rs")));
+        }
     }
-    if let Some(g) = a.int("gapopen") {
-        o.gap_open = g;
+    match a.int("gapopen") {
+        Some(g) => o.gap_open = g,
+        None if matrix.is_some() => o.gap_open = 0,
+        None => {}
     }
-    if let Some(g) = a.int("gapextend") {
-        o.gap_extend = g;
+    match a.int("gapextend") {
+        Some(g) => o.gap_extend = g,
+        None if matrix.is_some() => o.gap_extend = 0,
+        None => {}
     }
     if let Some(x) = a.real("xdrop_ungap") {
         o.x_dropoff = x;
@@ -520,6 +575,9 @@ pub fn resolve<S: AsRef<str>>(argv: &[S]) -> Result<Resolved, Refusal> {
     }
     if let Some(m) = a.int("max_hsps") {
         o.max_hsps_per_subject = m;
+    }
+    if let Some(b) = a.boolean("sum_stats") {
+        o.do_sum_stats = b;
     }
 
     // CNuclArgs
@@ -555,6 +613,32 @@ pub fn resolve<S: AsRef<str>>(argv: &[S]) -> Result<Resolved, Refusal> {
         o.dust = parse_dust(d)?;
     }
 
+    // CRMBlastNArg (RMBlast)
+    if let Some(m) = matrix {
+        o.matrix = Some(m);
+    }
+    o.complexity_adjusted_scoring = a.flag("complexity_adjust");
+    if let Some(m) = rmv("mask_level") {
+        o.mask_level = args::parse_int(&m).unwrap() as i32;
+    }
+    if let Some(al) = rmv("mask_level_algo") {
+        o.per_subject_masklevel = al == "per_subject";
+    }
+    if let (Some(l), Some(k), Some(al)) = (a.real("matrix_lambda"), a.real("matrix_k"), a.real("matrix_alpha")) {
+        o.matrix_lambda = l;
+        o.matrix_k = k;
+        o.matrix_alpha = al;
+        if let Some(b) = a.real("matrix_beta") {
+            o.matrix_beta = b;
+        }
+    }
+    // rmblastn falls back to -xdrop_ungap as the cutoff, reading a real
+    // argument as an integer: CArgs refuses that cast. Reproduced for the
+    // rmblastn program only (its oracle); blastn mode does not have it.
+    if program == Program::Rmblastn && !a.given("min_raw_gapped_score") && a.given("xdrop_ungap") {
+        return Err(refuse(Class::Arg, "Argument \"xdrop_ungap\". Attempt to cast to a wrong (Integer) type"));
+    }
+
     // CGappedArgs
     o.gapped_calculation = !a.flag("ungapped");
 
@@ -580,7 +664,9 @@ pub fn resolve<S: AsRef<str>>(argv: &[S]) -> Result<Resolved, Refusal> {
     if let Some(w) = a.int("window_size") {
         o.window_size = w;
     }
-    o.scan_range = a.int("off_diagonal_range").unwrap();
+    if a.exists("off_diagonal_range") {
+        o.scan_range = a.int("off_diagonal_range").unwrap();
+    }
 
     // CQueryOptionsArgs
     let strand = match a.get("strand").unwrap() {
@@ -595,6 +681,9 @@ pub fn resolve<S: AsRef<str>>(argv: &[S]) -> Result<Resolved, Refusal> {
 
     // CFormattingArgs
     let (fmt, spec, delim) = parse_outfmt(a.get("outfmt").unwrap())?;
+    if fmt == 17 && program == Program::Rmblastn {
+        return Err(refuse(Class::Input, "SAM format is only applicable to blastn"));
+    }
     let mut hitlist = o.hitlist_size;
     if fmt <= 4 {
         let mut nd = 500;
@@ -666,8 +755,10 @@ pub fn resolve<S: AsRef<str>>(argv: &[S]) -> Result<Resolved, Refusal> {
         return Err(Refusal { class: Class::Options, msg, options: Some(o) });
     }
 
-    // blast-rs: reward/penalty scoring with no valid statistics
-    if o.matrix.is_none() && (o.reward <= 0 || o.reward + 3 * o.penalty >= 0) {
+    // blast-rs: reward/penalty scoring with no valid statistics (a
+    // non-empty -matrix scores instead; M3 checks its statistics)
+    let matrix_scoring = o.matrix.as_deref().is_some_and(|m| !m.is_empty());
+    if !matrix_scoring && (o.reward <= 0 || o.reward + 3 * o.penalty >= 0) {
         let msg = format!(
             "-reward {} -penalty {}: the expected score per aligned pair is not negative, so no Karlin-Altschul \
              statistics exist for this scoring (BLAST 2.17 handles this per query and can crash)",
@@ -676,7 +767,7 @@ pub fn resolve<S: AsRef<str>>(argv: &[S]) -> Result<Resolved, Refusal> {
         return Err(Refusal { class: Class::NoStatistics, msg, options: Some(o) });
     }
     // the gapped statistics table BLAST looks up at search start
-    if o.matrix.is_none() && o.gapped_calculation {
+    if !matrix_scoring && o.gapped_calculation {
         if let Err(msg) = check_gapped_scoring(o.reward, o.penalty, o.gap_open, o.gap_extend) {
             return Err(Refusal { class: Class::Engine, msg, options: Some(o) });
         }
@@ -731,6 +822,31 @@ mod tests {
         assert!(check_gapped_scoring(3, -4, 0, 0).is_err()); // no linear row
         assert!(check_gapped_scoring(2, -1, 5, 2).is_err());
         assert!(check_gapped_scoring(1, -3, 10, 10).is_ok()); // infinite domain
+    }
+
+    #[test]
+    fn rmblastn_preset() {
+        let q = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"); // any readable file
+        let rm = ["-db", "x", "-query", q, "-matrix", "25p41g.matrix", "-gapopen", "25", "-gapextend", "5",
+                  "-min_raw_gapped_score", "27", "-dust", "no", "-outfmt", "6"];
+        let r = resolve_program(Program::Rmblastn, &rm).expect("RepeatMasker's call is accepted");
+        assert_eq!(r.task, Task::Rmblastn);
+        assert_eq!((r.core.reward, r.core.penalty, r.core.mask_level), (0, 0, -1));
+        assert_eq!(r.core.matrix.as_deref(), Some("25p41g.matrix"));
+        // blastn -task rmblastn takes the same defaults
+        let mut b = rm.to_vec();
+        b.extend(["-task", "rmblastn"]);
+        let rb = resolve_program(Program::Blastn, &b).unwrap();
+        assert_eq!(rb.core.dump(), r.core.dump());
+        // gap costs not given with a matrix: 0 / 0, refused by validation
+        let no_gaps: Vec<&str> =
+            rm.iter().copied().filter(|a| !["-gapopen", "25", "-gapextend", "5"].contains(a)).collect();
+        assert_eq!(resolve_program(Program::Rmblastn, &no_gaps).unwrap_err().class, Class::Options);
+        // RMBlast's -xdrop_ungap cast error, rmblastn only
+        let mut x: Vec<&str> =
+            rm.iter().copied().filter(|a| !["-min_raw_gapped_score", "27"].contains(a)).collect();
+        x.extend(["-xdrop_ungap", "20"]);
+        assert_eq!(resolve_program(Program::Rmblastn, &x).unwrap_err().class, Class::Arg);
     }
 
     #[test]

@@ -8,55 +8,28 @@
 //! option dump) and a verdict line `V <class> <message>`;
 //! `tests/blastn/frontend.sh` compares them with BLAST.
 
-use blast_rs::blastn::frontend::{self, Class};
-use std::{env, io::Write, process::exit};
-
-fn digest(lines: &[String]) {
-    if let Ok(p) = env::var("BLAST_RS_DIGEST") {
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
-            for l in lines {
-                let _ = writeln!(f, "{l}");
-            }
-        }
-    }
-}
+use blast_rs::blastn::{cli, frontend::Program};
+use std::{env, process::exit};
 
 fn main() {
     let argv: Vec<String> = env::args().skip(1).collect();
     if argv.iter().any(|a| a == "-h" || a == "-help") {
         println!("USAGE\n  blastn [options]: BLAST 2.17 blastn options; see `blastn -help` of NCBI BLAST+ 2.17.");
-        println!("  blast-rs adds: -matrix <name> (custom scoring matrix), -clean-input (repair problem input).");
+        println!("  blast-rs adds: -task rmblastn with RMBlast's -matrix, -complexity_adjust, -mask_level,");
+        println!("  -mask_level_algo, -matrix_lambda/_k/_alpha/_beta; -clean-input (repair problem input).");
         return;
     }
     if argv.iter().any(|a| a == "-version") {
         println!("blastn: 2.17.0+\n Package: blast 2.17.0 (blast_rs {})", env!("CARGO_PKG_VERSION"));
         return;
     }
-    match frontend::resolve(&argv) {
-        Err(r) => {
-            let mut d = Vec::new();
-            if let Some(o) = &r.options {
-                d.push(o.dump());
-            }
-            d.push(format!("V\t{}\t{}", r.class.name(), r.msg.replace('\n', " ")));
-            digest(&d);
-            let prefix = match r.class {
-                Class::Arg => "Command line argument error: ",
-                Class::Input | Class::Options => "BLAST query/options error: ",
-                Class::InputEngine | Class::Engine => "BLAST engine error: ",
-                Class::Other => "Error: ",
-                Class::NoStatistics | Class::NotPorted => "blast-rs: ",
-            };
-            eprintln!("{prefix}{}", r.msg);
-            exit(r.class.exit_code());
-        }
-        Ok(res) => {
-            digest(&[res.core.dump(), "V\taccept\t".to_string()]);
-            for w in &res.warnings {
-                eprintln!("Warning: [blastn] {w}");
-            }
-            eprintln!("blast-rs: blastn {} options accepted; the search engine for blastn mode is not implemented yet", res.task.name());
-            exit(1);
-        }
+    let res = cli::resolve_or_exit(Program::Blastn, &argv);
+    for w in &res.warnings {
+        eprintln!("Warning: [blastn] {w}");
     }
+    eprintln!(
+        "blast-rs: blastn {} options accepted; the search engine for blastn mode is not implemented yet",
+        res.task.name()
+    );
+    exit(1);
 }

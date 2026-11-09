@@ -25,6 +25,10 @@ fn main() {
         println!("{}", rmblastn::version());
         return;
     }
+    // BLAST's front end first: the same verdicts, exit codes and option
+    // dump as RMBlast's rmblastn (blast_rs::blastn); the search below then
+    // supports RepeatMasker's options
+    blast_rs::blastn::cli::resolve_or_exit(blast_rs::blastn::frontend::Program::Rmblastn, &args);
     let query = match rmblastn::query_path(&args) {
         Some(path) => std::fs::read(path).unwrap_or_else(|e| fail(format!("cannot read {path}: {e}"))),
         None => {

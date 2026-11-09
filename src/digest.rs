@@ -197,6 +197,8 @@ pub fn read(path: &str) -> io::Result<Digest> {
                                                         log_k: fl(10)?, h: fl(11)? }),
                 }
             }
+            // the front end's option dump and verdict (instrument_options.py)
+            "O" | "V" => {}
             "M" => {
                 let m = (0..256).map(|k| int(k + 2).map(|v| v as i32)).collect::<Result<Vec<_>, _>>()?;
                 d.matrices.push((int(1)? as u32, m));

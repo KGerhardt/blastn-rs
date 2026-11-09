@@ -54,8 +54,16 @@ pub struct CoreOptions {
     pub reward: i32,
     pub penalty: i32,
     pub gapped_calculation: bool,
+    /// `-complexity_adjust` (RMBlast)
+    pub complexity_adjusted_scoring: bool,
     pub gap_open: i32,
     pub gap_extend: i32,
+    /// `-matrix_lambda`, `-matrix_k`, `-matrix_alpha`, `-matrix_beta`
+    /// (RMBlast: user-supplied gapped statistics for a custom matrix)
+    pub matrix_lambda: f64,
+    pub matrix_k: f64,
+    pub matrix_alpha: f64,
+    pub matrix_beta: f64,
     // LookupTableOptions
     pub lut_type: i32,
     pub word_size: i32,
@@ -73,6 +81,10 @@ pub struct CoreOptions {
     pub hitlist_size: i32,
     pub culling_limit: i32,
     pub mask_level: i32,
+    /// `-mask_level_algo per_subject` (RMBlast)
+    pub per_subject_masklevel: bool,
+    /// `-sum_stats` (rmblastn only)
+    pub do_sum_stats: bool,
     pub min_diag_separation: i32,
     pub query_cov_hsp_perc: f64,
     pub max_hsps_per_subject: i32,
@@ -161,15 +173,15 @@ impl CoreOptions {
         f.int("score.reward", self.reward as i64);
         f.int("score.penalty", self.penalty as i64);
         f.int("score.gapped_calculation", self.gapped_calculation as i64);
-        f.int("score.complexity_adjusted_scoring", 0);
+        f.int("score.complexity_adjusted_scoring", self.complexity_adjusted_scoring as i64);
         f.int("score.gap_open", self.gap_open as i64);
         f.int("score.gap_extend", self.gap_extend as i64);
         f.int("score.is_ooframe", 0);
         f.int("score.shift_pen", 32767);
-        f.dbl("score.matrix_lambda", 0.0);
-        f.dbl("score.matrix_k", 0.0);
-        f.dbl("score.matrix_alpha", 0.0);
-        f.dbl("score.matrix_beta", 0.0);
+        f.dbl("score.matrix_lambda", self.matrix_lambda);
+        f.dbl("score.matrix_k", self.matrix_k);
+        f.dbl("score.matrix_alpha", self.matrix_alpha);
+        f.dbl("score.matrix_beta", self.matrix_beta);
         f.dbl("lut.threshold", 0.0);
         f.int("lut.lut_type", self.lut_type as i64);
         f.int("lut.word_size", self.word_size as i64);
@@ -194,8 +206,8 @@ impl CoreOptions {
         f.int("hit.total_hsp_limit", 0);
         f.int("hit.culling_limit", self.culling_limit as i64);
         f.int("hit.mask_level", self.mask_level as i64);
-        f.int("hit.per_subject_masklevel", 0);
-        f.int("hit.do_sum_stats", 0);
+        f.int("hit.per_subject_masklevel", self.per_subject_masklevel as i64);
+        f.int("hit.do_sum_stats", self.do_sum_stats as i64);
         f.int("hit.longest_intron", 0);
         f.int("hit.min_hit_length", 0);
         f.int("hit.min_diag_separation", self.min_diag_separation as i64);
