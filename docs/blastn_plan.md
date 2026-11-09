@@ -364,6 +364,18 @@ every task, rather than task by task.
   cases: boundary lengths 4,999,999 to 10,000,000; a 6.3 Mb genome with
   masks across the overlap; a 20 Mb subject whose middle chunk is all
   masked). All agree. Merging HSPs across chunks belongs to M5/M6.
+- **Step 5: seeding, two exact tracks merged** (2026-11-09):
+  - **A, BLAST's scan** (`src/scan.rs`, `seedscan`): every contiguous
+    table/scanner/extender, all dc-megablast templates, query lower-case
+    masks, `-strand`, subject soft masks. Gate `seed_scan_gate.py`:
+    115/115 seed digests, 44/44 combinations, 16S included.
+  - **B, FM-index** (`src/sais.rs`, `src/fmindex.rs`, `src/seed_fm.rs`,
+    `seed_fm`): contiguous seeds from per-chunk-pack FM-indexes, restored
+    to BLAST's order by the key `(OID, chunk, ⌈s_off/step⌉, diagonal)`.
+    Gate `seed_fm_gate.sh`: 53/53, 26.3 M seeds.
+  - Findings: docs/seed_scan_findings.md, docs/seed_fm_findings.md.
+  - Still to come in seeding: DUST and other query masks through M2,
+    multiple batches and query splitting, database masks.
 - **Found on the way:**
   - stock makeblastdb 2.17.0 aborts with `-parse_seqids` when a record
     whose only id is a gi is followed by another record ("Input id list
