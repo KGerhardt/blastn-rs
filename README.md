@@ -153,3 +153,4 @@ Other open items:
 | [docs/design.md](docs/design.md) | Pipeline architecture and exact-mode techniques |
 | [docs/performance_mode.md](docs/performance_mode.md) | Performance-mode design |
 | [docs/research.md](docs/research.md) | Literature and prior art on fast X-drop, seeding and chaining |
+| [docs/blastn_plan.md](docs/blastn_plan.md) | Plan for a general `blastn` replacement (all nucleotide tasks, `-outfmt 6/7`) |
