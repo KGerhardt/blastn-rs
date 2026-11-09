@@ -80,6 +80,11 @@ every milestone.
 
 ## Design rules (user, 2026-11-09)
 
+- **Superset of BLAST and RMBlast.** For each feature, the
+  more feature-complete tool is the target: RMBlast's matrices and columns
+  are available everywhere, and stock's tolerance of empty records is
+  kept. Details in docs/decisions.md.
+
 - **Output never depends on the thread count.** BLAST's own does:
   megablast's diagonal hash reuses cells across subjects
   (`s_BlastDiagHashInsert`, docs/seed_order.md §6), so which subjects a

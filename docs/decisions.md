@@ -61,6 +61,18 @@ Parked, not rejected. Start with the cheap measurements in PLAN.md phase 0.
 
 ## Decided for the blastn generalisation (2026-11-09)
 
+- **blast-rs is a superset of BLAST and RMBlast** (user, 2026-11-09).
+  - For each task or feature, the more feature-complete of the two tools
+    is the target, and its output is the reference.
+  - RMBlast adds custom and extended matrices (`-matrix`,
+    `-complexity_adjust`, `-mask_level`, the matrix statistics options) and
+    extra tabular columns (`kdiv`, `cpg_kdiv`, `perc_sub`, …). blast-rs
+    offers them in every mode.
+  - Where one tool fails and the other doesn't (empty records: stock skips
+    them, RMBlast stops), the working behaviour is the target.
+  - Where both work but differ on the same input, the difference is
+    recorded here.
+
 - **Output independent of thread count.** blast-rs reproduces
   single-thread BLAST for any `-num_threads` (BLAST's own output isn't:
   docs/seed_order.md §6).
@@ -87,7 +99,7 @@ Each entry: what's open, where it shows up, what decides it.
 | makeblastdb crashes on gi-only records followed by others | makeblastdb port | blast-rs should build such databases (a departure). Decide with the 2b writer. |
 | Network lookups for accession-like headerless FASTA (BLAST fetches from GenBank) | M2 | Not reproduced; refuse or treat as sequence. Decide in M2. |
 | rmblastn search parameters from `CoreOptions` | M3/M4 | The front end resolves rmblastn; the search still parses its own options until the engine takes `CoreOptions`. |
-| RMBlast's extra tabular columns (`kdiv`, `cpg_kdiv`, `perc_sub`, …) in blastn mode | M7 | Stock blastn ignores them as unknown columns; RMBlast's blastn prints them. Proposed: follow stock in blastn mode, keep them in rmblastn mode. **User to confirm.** |
+| RMBlast's extra tabular columns (`kdiv`, `cpg_kdiv`, `perc_sub`, …) in blastn mode | M7 | **Decided (superset rule):** printed in every mode, as RMBlast's blastn does. Stock ignores them as unknown names, so a command line asking for them gives more columns than stock. |
 | Effective search space overflow (64-bit multiply; `-dbsize 1e15` gives a negative space and e-values 0.0) | M3 | Reachable with nt-sized databases. Reproduce, or depart with a correct value and list it. Decide in M3. |
 | Batches made only of empty query records (stock: fatal, exit 3, even mid-run) | M2 | Departure 1 already says empty records are skipped cleanly; this extends it. Gate on stock. |
 
