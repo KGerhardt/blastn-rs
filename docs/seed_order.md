@@ -14,6 +14,17 @@ diagonal routine, in that order.
 - Hits are ordered by **scan position**, not by the reported `s_off`.
 - Batching into `offset_pairs` never changes the order: a position is
   never split.
+- **Closed form from the reported offsets** (contiguous seeds; checked on
+  53 blastn.digest cases, docs/seed_fm_findings.md): an extender moves a
+  hit left by at most `word_size - lut = step - 1`, and never right, so
+  `p = ⌈s_off / step⌉ · step` (chunk-relative) and the chain entry is
+  `q_off + (p - s_off)`. Within one `p` that is the diagonal order. The
+  order is therefore `(OID, chunk, ⌈s_off/step⌉, diagonal q_off - s_off)`,
+  with the diagonal **descending** for MB tables and **ascending** for
+  SmallNa / Na. Sorting by `s_off` alone (the "subject start position"
+  order) is right only when `step = 1` and the chain direction is used
+  as the tie-break.
+- No two hits of one chunk report the same `(q_off, s_off)`.
 
 ## 1. Table choice (`BlastChooseNaLookupTable`)
 **Inputs:**
@@ -113,7 +124,20 @@ lookup table and diagonal state.
   - report `(q-left, s-left)`.
 - **SmallNa:** AlignedOneByte when `lut%4==0 && step%4==0 && ws-lut<=4`,
   otherwise SmallNaExtend. Both compare against the compressed query,
-  where an ambiguous base reads as `code & 3`, so N reads as G.
+  where an ambiguous base reads as `code & 3`, so N reads as G. The
+  extension bases may be ambiguous; only the lookup window is clean.
+  - Both are bounded by the hit's context (`q_start`, `q_range`), and by
+    `s_off` / `s_range` in the subject.
+  - **AlignedOneByte skips the right check** when
+    `q_off + lut >= query->length`, i.e. for the lookup word that ends the
+    last context (the minus strand's end). Such a hit is accepted after
+    the left check alone, **without a full word**. It changes the seeds in
+    every OneByte case of the gate (docs/seed_fm_findings.md).
+- **Every other seed is backed by an exact `word_size` match** inside the
+  chunk containing its lookup window (blastna query for Direct / MB / Na,
+  compressed query for SmallNa). Conversely, every such match yields a
+  seed at the one scan position among its first `step` bases (several
+  matches on one diagonal can yield the same seed).
 - `s_range = scan_range[2] + lut`.
 - **Diagonal entry:**
   1. reject if `s_off_pos < last_hit` (the digest's seed count is taken
@@ -235,7 +259,16 @@ the seeding stage, see above):
    seed.rs's merge) fits.
 4. **Two-hit diagonal logic** (§5).
 5. **Subject chunks over 5 Mb:** chunk-relative grid, duplicated overlap,
-   per-chunk ranges and offsets.
+   per-chunk ranges and offsets. (Seeds now reproduced by src/seed_fm.rs,
+   branch seed-fm. With the whole subject's grid instead of the chunk's,
+   seeds differ whenever `step` doesn't divide 4,999,900: steps 3, 6, 18.)
 6. **Query splitting** above 1 / 5 Mb.
 7. **Subject masking** (`-db_soft_mask` / `-db_hard_mask`).
 8. Lower priority: `-use_index`, and thread count (DiagHash history).
+
+## Digest notes
+- `blastn.digest` writes one subject line per `BlastNaWordFinder` call
+  with seeds, so one per chunk.
+- Its batch counter goes up whenever the OID does not increase, so a
+  subject's second chunk gets the **next batch number** (and fresh `P` /
+  `M` lines). Compare chunk lines in file order, not by batch.
