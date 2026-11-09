@@ -153,5 +153,5 @@ fn simd_engine_matches_reference() {
 
 mod lane_gen {
     use blast_rs::{gapped::{DpTask, GappedParams}, matrix::SENTINEL_SCORE, query::Query};
-    include!("gapped_random_gen.rs");
+    include!("gapped_random/gen.rs");
 }

@@ -1,4 +1,5 @@
-// Random lane tasks for gapped_random.rs (include!).
+// Random lane tasks for gapped_random.rs (include!; in a subdirectory so
+// Cargo does not build it as a test of its own).
 
 pub struct Rng(pub u64);
 impl Rng {
