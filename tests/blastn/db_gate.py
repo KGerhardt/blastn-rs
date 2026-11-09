@@ -8,7 +8,8 @@ BLAST's view comes from stock blastdbcmd (-info: title, sequence count,
 total length, longest sequence, version, volumes; -entry all with --seqs:
 OID, length and sequence of every searched OID) and from the instrumented
 blastn (blastn.digest: the D line of totals the search reads, see
-instrument_dbtotals.py). With --ids, also one line per definition line of
+instrument_dbtotals.py) and the K lines of subject chunks
+(instrument_chunks.py). With --ids, also one line per definition line of
 every searched OID: taxid, the preferred Seq-id (FASTA form and bare),
 the gi and the stored title (blastdbcmd -outfmt '%o %T %i %a %g %t'). blast-rs's view comes from `dbcheck`. A case
 passes when every field agrees, or when both refuse the database.
@@ -178,6 +179,11 @@ def blast_view(db, cwd, blastdb):
     r = run([DIGEST, '-task', 'blastn', '-query', q, '-db', db, '-outfmt', '6'], cwd, blastdb, {'RMB_DIGEST': dg})
     d = [l.rstrip('\n') for l in open(dg) if l.startswith('D\t')]
     out.append(d[0] if d else f'D\t(blastn failed: {r.stderr.decode(errors="replace").strip()[:120]})')
+    seen = set()
+    for l in open(dg):   # K lines (subject chunks) of the first query batch
+        if l.startswith('K\t') and l not in seen:
+            seen.add(l)
+            out.append(l.rstrip('\n'))
     if ids:
         r = run([f'{BIN}/blastdbcmd', '-db', db, '-entry', 'all', '-outfmt', '%o\t%T\t%i\t%a\t%g\t%t'], cwd, blastdb)
         out += ['id\t' + l for l in r.stdout.decode(errors='replace').splitlines()]
@@ -188,7 +194,7 @@ def blast_view(db, cwd, blastdb):
 
 
 def ours(db, cwd, blastdb):
-    r = run([DBCHECK, db] + (['--ids'] if ids else []) + (['--seqs'] if seqs else []), cwd, blastdb)
+    r = run([DBCHECK, db, '--chunks'] + (['--ids'] if ids else []) + (['--seqs'] if seqs else []), cwd, blastdb)
     if r.returncode != 0:
         return None, r.stderr.decode(errors='replace').strip().splitlines()[-1:]
     return r.stdout.decode(errors='replace').splitlines(), None

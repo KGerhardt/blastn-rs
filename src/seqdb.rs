@@ -718,3 +718,95 @@ mod tests {
         assert_eq!(split_names("d\\v"), vec!["d/v"]);
     }
 }
+
+// ---------------------------------------------------------------- chunks
+
+/// `MAX_DBSEQ_LEN`: subjects longer than this are searched in chunks.
+pub const MAX_DBSEQ_LEN: i32 = 5_000_000;
+/// `DBSEQ_CHUNK_OVERLAP`: consecutive chunks overlap by this much.
+pub const DBSEQ_CHUNK_OVERLAP: i32 = 100;
+
+/// One chunk of a subject, as the preliminary search scans it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chunk {
+    /// BLAST's `subject->chunk` (counts chunks skipped as wholly masked)
+    pub index: i32,
+    /// start in the subject
+    pub offset: i32,
+    pub length: i32,
+    /// scan ranges in chunk coordinates
+    pub ranges: Vec<(i32, i32)>,
+}
+
+/// A subject's chunks as `s_GetNextSubjectChunk` (`blast_engine.c`)
+/// produces them for a nucleotide search with the default overlap.
+/// `soft`: the subject's soft-masking scan ranges (`-subject
+/// -lcase_masking`; empty when unmasked).
+pub fn chunks(len: i32, soft: &[(i32, i32)]) -> Vec<Chunk> {
+    let masked = !soft.is_empty();
+    let full = [(0, len)];
+    let soft_ranges: &[(i32, i32)] = if masked { soft } else { &full };
+    let mut out = Vec::new();
+    let (mut next, mut index, mut sm) = (0i32, -1i32, 0usize);
+    while next < len {
+        let residual = next % 4;
+        let offset = next - residual;
+        let length;
+        if offset + MAX_DBSEQ_LEN < len {
+            length = MAX_DBSEQ_LEN;
+            next = offset + MAX_DBSEQ_LEN - DBSEQ_CHUNK_OVERLAP;
+        } else {
+            length = len - offset;
+            next = len;
+        }
+        index += 1;
+        if offset == 0 && residual == 0 && next == len {
+            out.push(Chunk { index, offset, length, ranges: soft_ranges.to_vec() });
+            continue;
+        }
+        if !masked {
+            out.push(Chunk { index, offset, length, ranges: vec![(residual, length)] });
+            continue;
+        }
+        // soft masking: the ranges overlapping the chunk, walking on from
+        // where the previous chunk stopped
+        let end = offset + length;
+        let mut i = sm;
+        while soft[i].1 < offset {
+            i += 1;
+        }
+        let start = i;
+        while i < soft.len() && soft[i].0 < end {
+            i += 1;
+        }
+        sm = i.saturating_sub(1);
+        if i == start {
+            continue; // wholly masked: skipped, its index used
+        }
+        let mut ranges: Vec<(i32, i32)> = soft[start..i].iter().map(|&(l, r)| (l - offset, r - offset)).collect();
+        if ranges[0].0 < 0 {
+            ranges[0].0 = 0;
+        }
+        let last = ranges.len() - 1;
+        if ranges[last].1 > length {
+            ranges[last].1 = length;
+        }
+        out.push(Chunk { index, offset, length, ranges });
+    }
+    out
+}
+
+#[cfg(test)]
+mod chunk_tests {
+    use super::*;
+
+    #[test]
+    fn plain() {
+        assert_eq!(chunks(4_641_652, &[]), vec![Chunk { index: 0, offset: 0, length: 4_641_652, ranges: vec![(0, 4_641_652)] }]);
+        let c = chunks(6_264_404, &[]);
+        assert_eq!(c[1], Chunk { index: 1, offset: 4_999_900, length: 1_264_504, ranges: vec![(0, 1_264_504)] });
+        assert_eq!(chunks(5_000_000, &[]).len(), 1);
+        assert_eq!(chunks(5_000_001, &[])[1].length, 101);
+        assert!(chunks(0, &[]).is_empty());
+    }
+}

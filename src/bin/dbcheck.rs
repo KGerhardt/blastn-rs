@@ -1,7 +1,7 @@
 //! dbcheck: a `-db` string as blast-rs's database layer opens it, printed
 //! for comparison with BLAST (tests/blastn/db_gate.py):
 //!
-//!   dbcheck '<-db string>' [--ids] [--seqs]
+//!   dbcheck '<-db string>' [--chunks] [--ids] [--seqs]
 //!
 //! Lines: `title`, `num_seqs`, `total_length`, `max_len`, `version`, `volume <path>`
 //! (as `blastdbcmd -info` reports them), the totals the search reads (`D ...`, as
@@ -54,6 +54,16 @@ fn subject_mode(a: &[String]) {
         };
         println!("S\t{oid}\t{}\t{:016x}\t{:016x}\t{}\t{}\t{ranges}", s.len(), subjects::fnv1a(&s.packed),
                  subjects::fnv1a(&s.blastna), if s.seq_ranges.is_empty() { 0 } else { 1 }, s.seq_ranges.len());
+        // then its chunks, as the engine scans them right after
+        print_chunks(oid, s.len() as i32, &s.seq_ranges);
+    }
+}
+
+/// K lines: a subject's chunks as instrument_chunks.py prints them.
+fn print_chunks(oid: usize, len: i32, soft: &[(i32, i32)]) {
+    for c in blast_rs::seqdb::chunks(len, soft) {
+        let r = c.ranges.iter().map(|(l, r)| format!("{l}-{r}")).collect::<Vec<_>>().join(",");
+        println!("K\t{oid}\t{}\t{}\t{}\t{}\t{r}", c.index, c.offset, c.length, c.ranges.len());
     }
 }
 
@@ -84,6 +94,15 @@ fn main() {
     let t = db.totals();
     writeln!(o, "D\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", t.total_length, t.total_length_stats, t.num_seqs,
              t.num_seqs_stats, t.max_len, t.min_len, t.avg_len, t.used_total_length, t.used_num_seqs).unwrap();
+    if a.iter().any(|x| x == "--chunks") {
+        o.flush().unwrap();
+        for oid in (0..db.num_oids()).filter(|&i| db.included(i)) {
+            let n = db.seq_len(oid);
+            if n > 0 {
+                print_chunks(oid, n as i32, &[]);
+            }
+        }
+    }
     if a.iter().any(|x| x == "--ids") {
         // per definition line of each searched OID, as blastdbcmd -outfmt
         // '%o %T %i %a %g %t' writes them (CBlastDeflineUtil)

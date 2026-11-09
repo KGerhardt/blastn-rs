@@ -351,6 +351,19 @@ every task, rather than task by task.
   Not yet: empty records (stock skips them and counts them; the RMBlast
   oracle stops), and wiring subjects behind one source interface with
   `SeqDb` (done when the search consumes them).
+- **Step 4 done** (`seqdb::chunks`): subjects over 5,000,000 bases in
+  chunks as `s_GetNextSubjectChunk` makes them:
+  - starts at multiples of 4,999,900, overlapping by 100;
+  - a single-chunk subject keeps its own scan ranges;
+  - for soft-masked subjects, the walk over the scan ranges carries on
+    from chunk to chunk, and a wholly masked chunk is skipped but keeps
+    its index.
+
+  Gate: new `instrument_chunks.py` `K` line (OID, chunk, offset, length,
+  ranges), in both `db_gate.py` (47 cases) and `subject_gate.py` (26
+  cases: boundary lengths 4,999,999 to 10,000,000; a 6.3 Mb genome with
+  masks across the overlap; a 20 Mb subject whose middle chunk is all
+  masked). All agree. Merging HSPs across chunks belongs to M5/M6.
 - **Found on the way:**
   - stock makeblastdb 2.17.0 aborts with `-parse_seqids` when a record
     whose only id is a gi is followed by another record ("Input id list
