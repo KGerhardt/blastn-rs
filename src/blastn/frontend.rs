@@ -1,0 +1,742 @@
+//! blastn's front end: command line → resolved search options, as BLAST
+//! 2.17.0's `CBlastnAppArgs::SetOptions` does it, with the same verdicts.
+//!
+//! Order (it matters, later steps overwrite earlier ones):
+//! 1. `CArgs` parsing and checks ([`super::args`]);
+//! 2. the task's defaults (`CBlastOptionsFactory::CreateTask`,
+//!    `blast_nucl_options.cpp`, `disc_nucl_options.cpp`);
+//! 3. each argument group's `ExtractAlgorithmOptions`, in `CBlastnAppArgs`
+//!    order: database, generic search, nucleotide, discontiguous megablast,
+//!    filtering, gapped, HSP filtering, window size, off-diagonal range,
+//!    megablast index, query options, formatting, threads;
+//! 4. `CBlastOptionsLocal::Validate` (`BLAST_ValidateOptions`); BLAST's
+//!    instrumented build dumps the options here (the `O` line);
+//! 5. the scoring statistics check BLAST makes when the search starts
+//!    (`Blast_KarlinBlkNuclGappedCalc`), decided here from the options.
+//!
+//! Verdict classes and BLAST's exit codes:
+//! - [`Class::Arg`]: command line error (1), before any options exist;
+//! - [`Class::Input`]: an argument group rejected a value (1), before
+//!   `Validate`; [`Class::InputEngine`]: the same, raised as an engine
+//!   exception (3: `-query_loc`, `-subject_loc`); [`Class::Other`]: an
+//!   uncaught exception (255: `-outfmt` out of range);
+//! - [`Class::Options`]: `Validate` failed (1), after the `O` dump;
+//! - [`Class::Engine`]: scoring BLAST can't compute statistics for (3),
+//!   after the `O` dump.
+//!
+//! blast-rs's own verdicts (see docs/blastn_plan.md, "Deliberate
+//! departures"): [`Class::NoStatistics`] refuses reward/penalty scoring
+//! whose expected score is not negative (BLAST behaves per query and can
+//! crash), and [`Class::NotPorted`] refuses options outside blast-rs's
+//! scope. Both exit 1.
+
+use super::args::{self, Args};
+use super::options::*;
+use crate::nucl_ka;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    Arg,
+    Input,
+    InputEngine,
+    Other,
+    Options,
+    Engine,
+    NoStatistics,
+    NotPorted,
+}
+
+impl Class {
+    pub fn exit_code(self) -> i32 {
+        match self {
+            Class::InputEngine | Class::Engine => 3,
+            Class::Other => 255,
+            _ => 1,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Class::Arg => "arg",
+            Class::Input => "input",
+            Class::InputEngine => "input-engine",
+            Class::Other => "other",
+            Class::Options => "options",
+            Class::Engine => "engine",
+            Class::NoStatistics => "no-statistics",
+            Class::NotPorted => "not-ported",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Refusal {
+    pub class: Class,
+    pub msg: String,
+    /// the options as BLAST would dump them, when it gets that far
+    pub options: Option<CoreOptions>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Task {
+    Megablast,
+    DcMegablast,
+    Blastn,
+    BlastnShort,
+}
+
+impl Task {
+    pub fn name(self) -> &'static str {
+        match self {
+            Task::Megablast => "megablast",
+            Task::DcMegablast => "dc-megablast",
+            Task::Blastn => "blastn",
+            Task::BlastnShort => "blastn-short",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Strand {
+    Both,
+    Plus,
+    Minus,
+}
+
+/// A 0-based, inclusive range (`-query_loc`, `-subject_loc`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Range {
+    pub from: u32,
+    pub to: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Target {
+    /// `-db`: database names, space separated
+    Db(String),
+    /// `-subject` FASTA and `-subject_loc`
+    Subject { path: String, range: Option<Range> },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutFmt {
+    /// 6 (tabular) or 7 (tabular with comments)
+    pub kind: i32,
+    /// the column list as given (empty: the default `std` columns)
+    pub columns: Vec<String>,
+    pub delim: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Resolved {
+    pub task: Task,
+    pub core: CoreOptions,
+    /// `-query` (`-` is standard input)
+    pub query: String,
+    /// `-out` (`-` is standard output)
+    pub out: String,
+    pub target: Target,
+    pub strand: Strand,
+    pub query_loc: Option<Range>,
+    pub lcase_masking: bool,
+    pub parse_deflines: bool,
+    pub outfmt: OutFmt,
+    pub num_threads: i32,
+    pub mt_mode: i32,
+    /// `-searchsp` was given: BLAST then sets `OLD_FSC=true` in its
+    /// environment, which changes the effective-length calculation
+    pub old_fsc: bool,
+    /// `-clean-input` (blast-rs)
+    pub clean_input: bool,
+    /// warnings BLAST prints for this command line
+    pub warnings: Vec<String>,
+}
+
+/// Options blast-rs refuses before resolving anything: they change which
+/// database sequences are searched, need remote services or other data
+/// sources, or replace the command line.
+const NOT_PORTED_EARLY: &[&str] = &[
+    "remote", "entrez_query", "import_search_strategy", "export_search_strategy", "gilist", "seqidlist",
+    "negative_gilist", "negative_seqidlist", "taxids", "negative_taxids", "taxidlist", "negative_taxidlist",
+    "no_taxid_expansion", "db_soft_mask", "db_hard_mask", "filtering_db", "window_masker_taxid",
+    "window_masker_db", "index_name",
+];
+
+fn refuse(class: Class, msg: impl Into<String>) -> Refusal {
+    Refusal { class, msg: msg.into(), options: None }
+}
+
+/// The task's defaults, as `CBlastOptionsFactory::CreateTask` leaves them.
+pub fn task_defaults(task: Task) -> CoreOptions {
+    // megablast (SetTraditionalMegablastDefaults)
+    let mut o = CoreOptions {
+        gap_x_dropoff: 25.0,
+        gap_x_dropoff_final: 100.0,
+        prelim_gap_ext: GREEDY,
+        tback_ext: GREEDY,
+        matrix: None,
+        reward: 1,
+        penalty: -2,
+        gapped_calculation: true,
+        gap_open: 0,
+        gap_extend: 0,
+        lut_type: MB_LOOKUP,
+        word_size: 28,
+        mb_template_length: 0,
+        mb_template_type: 0,
+        gap_trigger: 27.0,
+        window_size: 0,
+        scan_range: 0,
+        x_dropoff: 0.0,
+        expect_value: 10.0,
+        cutoff_score: 0,
+        percent_identity: 0.0,
+        hitlist_size: 500,
+        culling_limit: 0,
+        mask_level: 101,
+        min_diag_separation: 6,
+        query_cov_hsp_perc: 0.0,
+        max_hsps_per_subject: 0,
+        best_hit: None,
+        culling: None,
+        subject_besthit: None,
+        strand_option: 3,
+        mask_at_hash: true,
+        dust: Some(DUST_DEFAULT),
+        wmask_struct: false,
+        db_length: 0,
+        searchsp_eff: 0,
+    };
+    match task {
+        Task::Megablast => {}
+        Task::DcMegablast => {
+            // CDiscNucleotideOptionsHandle: MB lookup table with a template,
+            // blastn scoring and DP extension, megablast hit saving
+            o.mb_template_type = 0;
+            o.mb_template_length = 18;
+            o.word_size = 11;
+            o.x_dropoff = 20.0;
+            o.window_size = 40;
+            o.gap_x_dropoff = 30.0;
+            o.prelim_gap_ext = DYN_PROG;
+            o.tback_ext = DYN_PROG;
+            o.reward = 2;
+            o.penalty = -3;
+            o.gap_open = 5;
+            o.gap_extend = 2;
+        }
+        Task::Blastn | Task::BlastnShort => {
+            // SetTraditionalBlastnDefaults
+            o.lut_type = NA_LOOKUP;
+            o.word_size = 11;
+            o.x_dropoff = 20.0;
+            o.gap_x_dropoff = 30.0;
+            o.prelim_gap_ext = DYN_PROG;
+            o.tback_ext = DYN_PROG;
+            o.reward = 2;
+            o.penalty = -3;
+            o.gap_open = 5;
+            o.gap_extend = 2;
+            o.min_diag_separation = 50;
+            if task == Task::BlastnShort {
+                o.reward = 1;
+                o.penalty = -3;
+                o.expect_value = 1000.0;
+                o.word_size = 7;
+                // ClearFilterOptions (it also allocates an empty
+                // window-masker struct)
+                o.dust = None;
+                o.mask_at_hash = false;
+                o.wmask_struct = true;
+            }
+        }
+    }
+    o
+}
+
+/// `ParseSequenceRange` (`blast_input_aux.cpp`).
+fn parse_range(s: &str, prefix: &str) -> Result<Range, Refusal> {
+    let err = |what: &str| refuse(Class::InputEngine, format!("{prefix} ({what})"));
+    let tokens: Vec<&str> = s.split('-').collect();
+    if tokens.len() != 2 || tokens[0].is_empty() || tokens[1].is_empty() {
+        return Err(err("Format: start-stop"));
+    }
+    let num = |t: &str| {
+        args::parse_decimal(t).filter(|v| i32::try_from(*v).is_ok()).ok_or_else(|| {
+            refuse(Class::Other, format!("Cannot convert string '{t}' to int"))
+        })
+    };
+    let (from, to) = (num(tokens[0])?, num(tokens[1])?);
+    if from <= 0 || to <= 0 {
+        return Err(err("range elements cannot be less than or equal to 0"));
+    }
+    if from == to {
+        return Err(err("range cannot be empty"));
+    }
+    if from > to {
+        return Err(err("start cannot be larger than stop"));
+    }
+    Ok(Range { from: from as u32 - 1, to: to as u32 - 1 })
+}
+
+/// `-dust`: "yes", "no" or "level window linker".
+fn parse_dust(v: &str) -> Result<Option<Dust>, Refusal> {
+    match v {
+        "no" => Ok(None),
+        "yes" => Ok(Some(DUST_DEFAULT)),
+        _ => {
+            let t: Vec<&str> = v.split(' ').collect();
+            if t.len() != 3 {
+                return Err(refuse(Class::Input, "Invalid number of arguments to filtering option"));
+            }
+            let n = |s: &str| {
+                args::parse_decimal(s)
+                    .and_then(|x| i32::try_from(x).ok())
+                    .ok_or_else(|| refuse(Class::Input, "Invalid input for filtering parameters"))
+            };
+            Ok(Some(Dust { level: n(t[0])?, window: n(t[1])?, linker: n(t[2])? }))
+        }
+    }
+}
+
+/// `CFormattingArgs::ParseFormattingString`, for blastn.
+fn parse_outfmt(v: &str) -> Result<(i32, String, String), Refusal> {
+    let v = v.trim_matches(|c: char| c.is_ascii_whitespace());
+    let (choice, mut spec) = match v.split_once(' ') {
+        Some((c, s)) => (c, s.to_string()),
+        None => (v, String::new()),
+    };
+    let mut delim = String::new();
+    if spec.starts_with("delim") {
+        let first = spec.split(' ').next().unwrap_or("").to_string();
+        match first.split_once('=') {
+            Some((_, d)) => {
+                delim = d.to_string();
+                // NStr::Replace replaces every occurrence
+                spec = spec.replace(&first, "").trim().to_string();
+            }
+            None => {
+                return Err(refuse(
+                    Class::Input,
+                    "Delimiter format is invalid. Valid format is delim=<delimiter value>",
+                ));
+            }
+        }
+    }
+    let val = args::parse_decimal(choice)
+        .and_then(|x| i32::try_from(x).ok())
+        .ok_or_else(|| refuse(Class::Input, format!("'{choice}' is not a valid output format")))?;
+    // EOutputFormat (blast_args.hpp): 0 pairwise .. 21 FASTA, eEndValue 22
+    if !(0..22).contains(&val) {
+        return Err(refuse(Class::Other, "Formatting choice is out of range"));
+    }
+    match val {
+        19 => return Err(refuse(Class::Input, "AIRR rearrangement format is only applicable to igblastn")),
+        21 => return Err(refuse(Class::Input, "FASTA output format is only applicable to magicblast")),
+        _ => {}
+    }
+    // tabular (6, 7), CSV (10, 20 with header) and SAM (17) keep a spec
+    if !matches!(val, 6 | 7 | 10 | 17 | 20) {
+        spec.clear();
+    }
+    if delim.is_empty() {
+        match val {
+            6 | 7 => delim = "\t".into(),
+            10 | 20 => delim = ",".into(),
+            _ => {}
+        }
+    }
+    Ok((val, spec, delim))
+}
+
+/// The gapped statistics BLAST looks up when the search starts
+/// (`s_GetNuclValuesArray`, `Blast_KarlinBlkNuclGappedCalc`).
+pub fn check_gapped_scoring(reward: i32, penalty: i32, gap_open: i32, gap_extend: i32) -> Result<(), String> {
+    let divisor = gcd(reward, penalty);
+    let (r, p) = if divisor != 1 && divisor != 0 { (reward / divisor, penalty / divisor) } else { (reward, penalty) };
+    let Some(pair) = nucl_ka::PAIRS.iter().find(|e| e.reward == r && -e.penalty == p) else {
+        return Err(format!("Substitution scores {r} and {p} are not supported"));
+    };
+    let d = if divisor == 0 { 1 } else { divisor } as f64;
+    let linear = pair.rows[0][0] == 0.0 && pair.rows[0][1] == 0.0;
+    let normal = if linear { &pair.rows[1..] } else { pair.rows };
+    if gap_open == 0 && gap_extend == 0 && linear {
+        return Ok(());
+    }
+    if normal.iter().any(|row| row[0] * d == gap_open as f64 && row[1] * d == gap_extend as f64) {
+        return Ok(());
+    }
+    if gap_open >= pair.gap_open_max * d as i32 && gap_extend >= pair.gap_extend_max * d as i32 {
+        return Ok(());
+    }
+    let mut msg = format!(
+        "Gap existence and extension values {gap_open} and {gap_extend} are not supported for substitution scores \
+         {reward} and {penalty}"
+    );
+    for row in normal {
+        msg.push_str(&format!("\n{} and {} are supported existence and extension values", row[0] * d, row[1] * d));
+    }
+    Err(msg)
+}
+
+/// `BLAST_Gcd`
+fn gcd(a: i32, b: i32) -> i32 {
+    let (mut a, mut b) = (a, b.abs());
+    if b > a {
+        std::mem::swap(&mut a, &mut b);
+    }
+    while b != 0 {
+        let c = a % b;
+        a = b;
+        b = c;
+    }
+    a
+}
+
+/// `BLAST_ValidateOptions` for blastn, plus `CBlastOptionsLocal::Validate`.
+fn validate(o: &CoreOptions) -> Result<(), String> {
+    // BlastScoringOptionsValidate
+    if !(o.penalty == 0 && o.reward == 0) && o.penalty >= 0 {
+        return Err("BLASTN penalty must be negative".into());
+    }
+    if o.gapped_calculation && o.gap_open > 0 && o.gap_extend == 0 {
+        return Err("BLASTN gap extension penalty cannot be 0".into());
+    }
+    // LookupTableOptionsValidate
+    if o.word_size <= 0 {
+        return Err("Word-size must be greater than zero".into());
+    }
+    if o.word_size < 4 {
+        return Err("Word-size must be 4 or greater for nucleotide comparison".into());
+    }
+    if o.word_size > 100 {
+        return Err("Word-size must be less than or equal to 100".into());
+    }
+    if o.mb_template_length > 0 {
+        if o.word_size != 11 && o.word_size != 12 {
+            return Err("Invalid discontiguous template parameters: word size must be either 11 or 12".into());
+        }
+        if ![16, 18, 21].contains(&o.mb_template_length) {
+            return Err("Invalid discontiguous template parameters: template length must be 16, 18, or 21".into());
+        }
+        if o.mb_template_type > 2 {
+            return Err("Invalid discontiguous template parameters: template type must be 0, 1, or 2".into());
+        }
+        if o.lut_type != MB_LOOKUP {
+            return Err("Invalid lookup table type for discontiguous Mega BLAST".into());
+        }
+    }
+    // BlastInitialWordOptionsValidate
+    if o.scan_range != 0 && o.window_size == 0 {
+        return Err("off_diagonal_range is only useful in 2-hit algorithm".into());
+    }
+    // BlastHitSavingOptionsValidate
+    if o.hitlist_size < 1 {
+        return Err("No hits are being saved".into());
+    }
+    if o.expect_value <= 0.0 && o.cutoff_score <= 0 {
+        return Err("expect value or cutoff score must be greater than zero".into());
+    }
+    // s_BlastExtensionScoringOptionsValidate
+    if o.gap_open == 0 && o.gap_extend == 0 && o.prelim_gap_ext != GREEDY && o.tback_ext != GREEDY {
+        return Err("Greedy extension must be used if gap existence and extension options are zero".into());
+    }
+    Ok(())
+}
+
+/// Resolve a blastn command line (without the program name).
+pub fn resolve<S: AsRef<str>>(argv: &[S]) -> Result<Resolved, Refusal> {
+    let a: Args = args::parse(argv).map_err(|e| refuse(Class::Arg, e.0))?;
+    if let Some(n) = NOT_PORTED_EARLY.iter().find(|n| a.given(n)) {
+        return Err(refuse(Class::NotPorted, format!("-{n} is not supported by blast-rs")));
+    }
+    if a.boolean("use_index") == Some(true) && a.given("use_index") {
+        return Err(refuse(Class::NotPorted, "-use_index true (megablast database indices) is not supported by blast-rs"));
+    }
+    let mut warnings = Vec::new();
+    let task = match a.get("task").unwrap() {
+        "megablast" => Task::Megablast,
+        "dc-megablast" => Task::DcMegablast,
+        "blastn" => Task::Blastn,
+        "blastn-short" => Task::BlastnShort,
+        _ => {
+            return Err(refuse(
+                Class::NotPorted,
+                "-task rmblastn is not supported in blastn mode (use blast-rs's rmblastn program)",
+            ));
+        }
+    };
+    let mut o = task_defaults(task);
+
+    // CBlastDatabaseArgs
+    let target = if let Some(db) = a.get("db") {
+        Target::Db(db.trim().to_string())
+    } else if let Some(s) = a.get("subject") {
+        let range = match a.get("subject_loc") {
+            Some(l) => Some(parse_range(l, "Invalid specification of subject location")?),
+            None => None,
+        };
+        Target::Subject { path: s.to_string(), range }
+    } else {
+        return Err(refuse(Class::Input, "Either a BLAST database or subject sequence(s) must be specified"));
+    };
+    if let Some(d) = a.int8("dbsize") {
+        o.db_length = d;
+    }
+
+    // CGenericSearchArgs (+ blast-rs's -matrix)
+    if let Some(e) = a.real("evalue") {
+        o.expect_value = e;
+    }
+    if let Some(m) = a.get("matrix") {
+        o.matrix = Some(m.to_string());
+    }
+    if let Some(g) = a.int("gapopen") {
+        o.gap_open = g;
+    }
+    if let Some(g) = a.int("gapextend") {
+        o.gap_extend = g;
+    }
+    if let Some(x) = a.real("xdrop_ungap") {
+        o.x_dropoff = x;
+    }
+    if let Some(x) = a.real("xdrop_gap") {
+        o.gap_x_dropoff = x;
+    }
+    if let Some(x) = a.real("xdrop_gap_final") {
+        o.gap_x_dropoff_final = x;
+    }
+    if let Some(w) = a.int("word_size") {
+        o.word_size = w;
+    }
+    let old_fsc = a.given("searchsp");
+    if let Some(s) = a.int8("searchsp") {
+        o.searchsp_eff = s;
+    }
+    if let Some(p) = a.real("perc_identity") {
+        o.percent_identity = p;
+    }
+    if let Some(p) = a.real("qcov_hsp_perc") {
+        o.query_cov_hsp_perc = p;
+    }
+    if let Some(m) = a.int("max_hsps") {
+        o.max_hsps_per_subject = m;
+    }
+
+    // CNuclArgs
+    if let Some(p) = a.int("penalty") {
+        o.penalty = p;
+    }
+    if let Some(r) = a.int("reward") {
+        o.reward = r;
+    }
+    if a.flag("no_greedy") {
+        o.prelim_gap_ext = DYN_PROG;
+        o.tback_ext = DYN_PROG;
+    }
+
+    // CDiscontiguousMegablastArgs
+    if let Some(c) = a.int("min_raw_gapped_score") {
+        o.cutoff_score = c;
+    }
+    if let Some(t) = a.get("template_type") {
+        o.mb_template_type = match t {
+            "coding" => 0,
+            "optimal" => 1,
+            _ => 2,
+        };
+    }
+    if let Some(l) = a.int("template_length") {
+        o.mb_template_length = l;
+    }
+
+    // CFilteringArgs
+    o.mask_at_hash = a.boolean("soft_masking").unwrap();
+    if let Some(d) = a.get("dust") {
+        o.dust = parse_dust(d)?;
+    }
+
+    // CGappedArgs
+    o.gapped_calculation = !a.flag("ungapped");
+
+    // CHspFilteringArgs
+    if let Some(c) = a.int("culling_limit").filter(|&c| c > 0) {
+        o.culling = Some(c);
+        o.culling_limit = c;
+    }
+    if let Some(v) = a.real("best_hit_overhang") {
+        let b = o.best_hit.get_or_insert(BestHit { overhang: v, score_edge: BEST_HIT_SCORE_EDGE_DEFAULT });
+        b.overhang = v;
+    }
+    if let Some(v) = a.real("best_hit_score_edge") {
+        let b = o.best_hit.get_or_insert(BestHit { overhang: BEST_HIT_OVERHANG_DEFAULT, score_edge: v });
+        b.score_edge = v;
+    }
+    if a.flag("subject_besthit") {
+        // DEFAULT_SUBJECT_BESTHIT_NUCL_MAX_RANGE_DIFF
+        o.subject_besthit = Some(3);
+    }
+
+    // CWindowSizeArg, COffDiagonalRangeArg
+    if let Some(w) = a.int("window_size") {
+        o.window_size = w;
+    }
+    o.scan_range = a.int("off_diagonal_range").unwrap();
+
+    // CQueryOptionsArgs
+    let strand = match a.get("strand").unwrap() {
+        "plus" => Strand::Plus,
+        "minus" => Strand::Minus,
+        _ => Strand::Both,
+    };
+    let query_loc = match a.get("query_loc") {
+        Some(l) => Some(parse_range(l, "Invalid specification of query location")?),
+        None => None,
+    };
+
+    // CFormattingArgs
+    let (fmt, spec, delim) = parse_outfmt(a.get("outfmt").unwrap())?;
+    let mut hitlist = o.hitlist_size;
+    if fmt <= 4 {
+        let mut nd = 500;
+        let mut na = 250;
+        if let Some(v) = a.int("num_descriptions") {
+            nd = v;
+        }
+        if let Some(v) = a.int("num_alignments") {
+            na = v;
+        }
+        if let Some(v) = a.int("max_target_seqs") {
+            nd = v;
+            na = v;
+            hitlist = v;
+        }
+        if a.given("num_descriptions") || a.given("num_alignments") {
+            hitlist = nd.max(na);
+        }
+    } else {
+        if a.given("num_descriptions") {
+            warnings.push(
+                "The parameter -num_descriptions is ignored for output formats > 4 . Use -max_target_seqs to \
+                 control output"
+                    .into(),
+            );
+        }
+        if a.given("line_length") {
+            warnings.push("The parameter -line_length is not applicable for output formats > 4 .".into());
+        }
+        if let Some(v) = a.int("max_target_seqs") {
+            hitlist = v;
+        } else if let Some(v) = a.int("num_alignments") {
+            hitlist = v;
+        }
+        if a.given("sorthits") {
+            warnings.push("The parameter -sorthits is ignored for output formats > 4.".into());
+        }
+    }
+    if hitlist < 5 {
+        warnings.push("Examining 5 or more matches is recommended".into());
+    }
+    o.hitlist_size = hitlist;
+    if a.given("sorthsps") && fmt != 0 {
+        warnings.push("The parameter -sorthsps is ignored for output formats != 0.".into());
+    }
+
+    // CMTArgs
+    let cpus = std::thread::available_parallelism().map(|n| n.get() as i32).unwrap_or(1);
+    let mut num_threads = a.int("num_threads").unwrap();
+    let mut mt_mode = a.int("mt_mode").unwrap();
+    if a.given("num_threads") {
+        if num_threads > cpus {
+            num_threads = cpus;
+            warnings.push(format!("Number of threads was reduced to {cpus} to match the number of available CPUs"));
+        }
+        if matches!(target, Target::Subject { .. }) && num_threads != 1 {
+            num_threads = 1;
+            let mut opt = "num_threads".to_string();
+            if mt_mode == 1 {
+                mt_mode = 2;
+                opt.push_str(" and mt_mode");
+            }
+            warnings.push(format!("'{opt}' is currently ignored when 'subject' is specified."));
+        }
+    }
+
+    // CBlastOptionsLocal::Validate: BLAST dumps the options here
+    if let Err(msg) = validate(&o) {
+        return Err(Refusal { class: Class::Options, msg, options: Some(o) });
+    }
+
+    // blast-rs: reward/penalty scoring with no valid statistics
+    if o.matrix.is_none() && (o.reward <= 0 || o.reward + 3 * o.penalty >= 0) {
+        let msg = format!(
+            "-reward {} -penalty {}: the expected score per aligned pair is not negative, so no Karlin-Altschul \
+             statistics exist for this scoring (BLAST 2.17 handles this per query and can crash)",
+            o.reward, o.penalty
+        );
+        return Err(Refusal { class: Class::NoStatistics, msg, options: Some(o) });
+    }
+    // the gapped statistics table BLAST looks up at search start
+    if o.matrix.is_none() && o.gapped_calculation {
+        if let Err(msg) = check_gapped_scoring(o.reward, o.penalty, o.gap_open, o.gap_extend) {
+            return Err(Refusal { class: Class::Engine, msg, options: Some(o) });
+        }
+    }
+
+    // outside blast-rs's scope, though BLAST accepts them
+    let late = if !matches!(fmt, 6 | 7) {
+        Some(format!("-outfmt {fmt} is not supported by blast-rs (only 6 and 7)"))
+    } else if a.flag("html") {
+        Some("-html is not supported by blast-rs".into())
+    } else if a.flag("show_gis") {
+        Some("-show_gis is not supported by blast-rs".into())
+    } else {
+        None
+    };
+    if let Some(msg) = late {
+        return Err(Refusal { class: Class::NotPorted, msg, options: Some(o) });
+    }
+
+    Ok(Resolved {
+        task,
+        core: o,
+        query: a.get("query").unwrap().to_string(),
+        out: a.get("out").unwrap().to_string(),
+        target,
+        strand,
+        query_loc,
+        lcase_masking: a.flag("lcase_masking"),
+        parse_deflines: a.flag("parse_deflines"),
+        outfmt: OutFmt {
+            kind: fmt,
+            columns: spec.split(' ').filter(|c| !c.is_empty()).map(String::from).collect(),
+            delim,
+        },
+        num_threads,
+        mt_mode,
+        old_fsc,
+        clean_input: a.flag("clean-input"),
+        warnings,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoring_tables() {
+        assert!(check_gapped_scoring(1, -2, 0, 0).is_ok());
+        assert!(check_gapped_scoring(2, -3, 5, 2).is_ok());
+        assert!(check_gapped_scoring(4, -6, 10, 4).is_ok()); // 2/-3 scaled by 2
+        assert!(check_gapped_scoring(3, -4, 0, 0).is_err()); // no linear row
+        assert!(check_gapped_scoring(2, -1, 5, 2).is_err());
+        assert!(check_gapped_scoring(1, -3, 10, 10).is_ok()); // infinite domain
+    }
+
+    #[test]
+    fn defaults_validate() {
+        for t in [Task::Megablast, Task::DcMegablast, Task::Blastn, Task::BlastnShort] {
+            assert!(validate(&task_defaults(t)).is_ok(), "{t:?}");
+        }
+    }
+}

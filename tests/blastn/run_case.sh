@@ -21,7 +21,10 @@ if [[ -n ${args:-} ]]; then
   for a in "${extra[@]}"; do cmd+=("${a//\\x20/ }"); done
 fi
 printf '%s\n' "${cmd[@]}" > "$RES/$id.cmd"
-if [[ ${DIGEST:-0} == 1 ]]; then rm -f "$RES/$id.dg"; export RMB_DIGEST=$RES/$id.dg; fi
+if [[ ${DIGEST:-0} == 1 ]]; then
+  : > "$RES/$id.dg"   # both programs append: start empty
+  export RMB_DIGEST=$RES/$id.dg BLAST_RS_DIGEST=$RES/$id.dg
+fi
 t0=$(date +%s%N)
 timeout "${TIMEOUT:-900}" "${cmd[@]}" > "$RES/$id.out" 2> "$RES/$id.err"
 rc=$?

@@ -1,0 +1,400 @@
+#id	args
+f0000	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -evalue=10
+f0001	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -evalue=1e-3
+f0002	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -evalue +5
+f0003	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -evalue .5
+f0004	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -evalue 1E2
+f0005	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -evalue 1e400
+f0006	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -evalue inf
+f0007	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -evalue nan
+f0008	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -evalue 5x
+f0009	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -evalue \x205
+f0010	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -evalue 5.
+f0011	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -evalue -0
+f0012	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -evalue 1e-400
+f0013	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -evalue 0x10
+f0014	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -evalue 0x1p3
+f0015	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -evalue 0x.8
+f0016	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -evalue 0X1A
+f0017	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -evalue 0x1.8p1
+f0018	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -evalue -0x10
+f0019	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -evalue 0x
+f0020	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -evalue 1e
+f0021	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -evalue 1e+
+f0022	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -evalue 0x10p
+f0023	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -evalue 1e5x
+f0024	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -evalue +.5e-2
+f0025	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -word_size 0x10
+f0026	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -word_size 011
+f0027	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -word_size +11
+f0028	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -word_size 11.0
+f0029	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -word_size \x2011
+f0030	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -word_size 2147483648
+f0031	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -word_size -2147483649
+f0032	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -word_size 0X0c
+f0033	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -word_size 12\x20
+f0034	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -soft_masking yes
+f0035	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -soft_masking T
+f0036	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -soft_masking 1
+f0037	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -soft_masking False
+f0038	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -soft_masking n
+f0039	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -soft_masking on
+f0040	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -soft_masking off
+f0041	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -soft_masking maybe
+f0042	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -soft_masking 
+f0043	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -penalty -3 -reward 2 -task blastn
+f0044	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -evalue 1 -evalue 2
+f0045	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -bogus_option 1
+f0046	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 positional
+f0047	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -ungapped true
+f0048	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -ungapped=1
+f0049	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -evalue
+f0050	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task=blastn
+f0051	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -word_size 3
+f0052	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -perc_identity -1
+f0053	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -perc_identity 100
+f0054	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -perc_identity 100.5
+f0055	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -qcov_hsp_perc 101
+f0056	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -max_hsps 0
+f0057	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -culling_limit -1
+f0058	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -culling_limit 0
+f0059	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -best_hit_overhang 0
+f0060	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -best_hit_overhang 0.5
+f0061	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -best_hit_overhang 0.49
+f0062	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -best_hit_score_edge 0.3
+f0063	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -max_target_seqs 0
+f0064	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -template_type coding -template_length 17
+f0065	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -template_type bogus -template_length 18
+f0066	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -strand Plus
+f0067	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task MEGABLAST
+f0068	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task vecscreen
+f0069	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -line_length 0
+f0070	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -sorthits 5
+f0071	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -sorthsps -1
+f0072	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -num_threads 0
+f0073	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -mt_mode 3 -num_threads 2
+f0074	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -searchsp -1
+f0075	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -dbsize -5
+f0076	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -penalty 1
+f0077	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -reward -1
+f0078	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -window_size -1
+f0079	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -off_diagonal_range -1
+f0080	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -num_descriptions -1
+f0081	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -num_alignments -1
+f0082	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -out /tmp/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+f0083	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -subject {C}/q/sars1.fa
+f0084	-query {C}/q/short.fa -outfmt 6 -subject_loc 1-100
+f0085	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -template_type coding
+f0086	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -template_length 18
+f0087	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -mt_mode 1
+f0088	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -mt_mode 1 -num_threads 2
+f0089	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -culling_limit 1 -best_hit_overhang 0.1
+f0090	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -culling_limit 1 -best_hit_score_edge 0.1
+f0091	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -max_target_seqs 5 -num_alignments 3
+f0092	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -max_target_seqs 5 -num_descriptions 3
+f0093	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -num_descriptions 3 -num_alignments 4
+f0094	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -entrez_query x
+f0095	-query {C}/q/short.fa -outfmt 6
+f0096	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -dust yes
+f0097	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -dust no
+f0098	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -dust YES
+f0099	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -dust No
+f0100	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -dust 20\x2064
+f0101	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -dust 20\x20\x2064\x201
+f0102	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -dust \x2020\x2064\x201
+f0103	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -dust a\x20b\x20c
+f0104	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -dust 0x10\x2064\x201
+f0105	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -dust -5\x2064\x201
+f0106	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -dust +1\x2002\x203
+f0107	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -dust 10\x2032\x202
+f0108	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -dust 20\x2064\x201\x20
+f0109	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -dust 1e2\x2064\x201
+f0110	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -dust 2147483648\x2064\x201
+f0111	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -query_loc 5-1
+f0112	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -query_loc 0-10
+f0113	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -query_loc 10
+f0114	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -query_loc 1-1
+f0115	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -query_loc a-5
+f0116	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -query_loc 1--5
+f0117	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -query_loc 1-100000
+f0118	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -query_loc \x201-10
+f0119	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -query_loc 1-10\x20
+f0120	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -query_loc +1-10
+f0121	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -query_loc 1-0x10
+f0122	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -query_loc 2147483648-2147483649
+f0123	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -query_loc -5
+f0124	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -query_loc 5-
+f0125	-query {C}/q/short.fa -outfmt 6 -subject {C}/q/sars1.fa -subject_loc 5-1
+f0126	-query {C}/q/short.fa -outfmt 6 -subject {C}/q/sars1.fa -subject_loc 1-500
+f0127	-query {C}/q/short.fa -outfmt 6 -subject {C}/q/sars1.fa -subject_loc x
+f0128	-query {C}/q/short.fa -db {C}/db/viral -outfmt x
+f0129	-query {C}/q/short.fa -db {C}/db/viral -outfmt -1
+f0130	-query {C}/q/short.fa -db {C}/db/viral -outfmt 22
+f0131	-query {C}/q/short.fa -db {C}/db/viral -outfmt 21
+f0132	-query {C}/q/short.fa -db {C}/db/viral -outfmt 19
+f0133	-query {C}/q/short.fa -db {C}/db/viral -outfmt 20
+f0134	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6\x20delim=,\x20qseqid
+f0135	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6\x20delim\x20qseqid
+f0136	-query {C}/q/short.fa -db {C}/db/viral -outfmt \x206
+f0137	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6\x20\x20qseqid
+f0138	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6\x20qseqid\x20bogus
+f0139	-query {C}/q/short.fa -db {C}/db/viral -outfmt 0
+f0140	-query {C}/q/short.fa -db {C}/db/viral -outfmt 5
+f0141	-query {C}/q/short.fa -db {C}/db/viral -outfmt 10
+f0142	-query {C}/q/short.fa -db {C}/db/viral -outfmt 17
+f0143	-query {C}/q/short.fa -db {C}/db/viral -outfmt 7\x20std
+f0144	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6\x20delim=:\x20qseqid\x20sseqid
+f0145	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6\x20delim=
+f0146	-query {C}/q/short.fa -db {C}/db/viral -outfmt 18
+f0147	-query {C}/q/short.fa -db {C}/db/viral -outfmt +6
+f0148	-query {C}/q/short.fa -db {C}/db/viral -outfmt 06
+f0149	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6.0
+f0150	-query {C}/q/short.fa -db {C}/db/viral -outfmt 10\x20qseqid
+f0151	-query {C}/q/short.fa -db {C}/db/viral -outfmt 20\x20qseqid
+f0152	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -num_alignments 0
+f0153	-query {C}/q/short.fa -db {C}/db/viral -outfmt 0 -num_alignments 0
+f0154	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -num_alignments 7
+f0155	-query {C}/q/short.fa -db {C}/db/viral -outfmt 0 -num_alignments 7
+f0156	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -num_descriptions 9
+f0157	-query {C}/q/short.fa -db {C}/db/viral -outfmt 0 -num_descriptions 9
+f0158	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -max_target_seqs 3
+f0159	-query {C}/q/short.fa -db {C}/db/viral -outfmt 0 -max_target_seqs 3
+f0160	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -max_target_seqs 600
+f0161	-query {C}/q/short.fa -db {C}/db/viral -outfmt 0 -max_target_seqs 600
+f0162	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -line_length 80
+f0163	-query {C}/q/short.fa -db {C}/db/viral -outfmt 0 -line_length 80
+f0164	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -sorthits 1
+f0165	-query {C}/q/short.fa -db {C}/db/viral -outfmt 0 -sorthits 1
+f0166	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -sorthsps 2
+f0167	-query {C}/q/short.fa -db {C}/db/viral -outfmt 0 -sorthsps 2
+f0168	-query {C}/q/short.fa -db {C}/db/viral -outfmt 0 -num_descriptions 9 -num_alignments 3
+f0169	-query {C}/q/short.fa -db {C}/db/viral -outfmt 0 -num_descriptions 0 -num_alignments 0
+f0170	-query {C}/q/short.fa -db {C}/db/viral -outfmt 0 -num_descriptions 700
+f0171	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task megablast
+f0172	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task megablast -penalty 0 -reward 1
+f0173	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task megablast -penalty 0 -reward 0
+f0174	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task megablast -gapopen 5 -gapextend 0
+f0175	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task megablast -gapopen 5 -gapextend 0 -ungapped
+f0176	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task megablast -gapopen 0 -gapextend 0
+f0177	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task megablast -gapopen 0 -gapextend 0 -no_greedy
+f0178	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task megablast -word_size 101
+f0179	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task megablast -word_size 100
+f0180	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task megablast -word_size 13 -template_type coding -template_length 18
+f0181	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task megablast -word_size 12 -template_type optimal -template_length 21
+f0182	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task megablast -off_diagonal_range 10
+f0183	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task megablast -off_diagonal_range 10 -window_size 0
+f0184	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task megablast -window_size 20 -off_diagonal_range 5
+f0185	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task megablast -evalue 0
+f0186	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task megablast -evalue 0 -min_raw_gapped_score 30
+f0187	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task megablast -evalue -1 -min_raw_gapped_score -5
+f0188	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task megablast -no_greedy
+f0189	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task megablast -ungapped
+f0190	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task megablast -xdrop_ungap 0 -xdrop_gap -1 -xdrop_gap_final 1e300
+f0191	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task megablast -dust 0\x200\x200 -soft_masking false -lcase_masking
+f0192	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task megablast -culling_limit 3 -subject_besthit
+f0193	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task megablast -best_hit_score_edge 0.2
+f0194	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task megablast -best_hit_overhang 0.2 -best_hit_score_edge 0.3
+f0195	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task megablast -searchsp 1000 -dbsize 5
+f0196	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task megablast -perc_identity 50.5 -qcov_hsp_perc 12.25 -max_hsps 2
+f0197	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task megablast -strand minus -query_loc 2-20 -parse_deflines
+f0198	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn
+f0199	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -penalty 0 -reward 1
+f0200	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -penalty 0 -reward 0
+f0201	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -gapopen 5 -gapextend 0
+f0202	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -gapopen 5 -gapextend 0 -ungapped
+f0203	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -gapopen 0 -gapextend 0
+f0204	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -gapopen 0 -gapextend 0 -no_greedy
+f0205	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -word_size 101
+f0206	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -word_size 100
+f0207	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -word_size 13 -template_type coding -template_length 18
+f0208	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -word_size 12 -template_type optimal -template_length 21
+f0209	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -off_diagonal_range 10
+f0210	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -off_diagonal_range 10 -window_size 0
+f0211	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -window_size 20 -off_diagonal_range 5
+f0212	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -evalue 0
+f0213	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -evalue 0 -min_raw_gapped_score 30
+f0214	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -evalue -1 -min_raw_gapped_score -5
+f0215	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -no_greedy
+f0216	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -ungapped
+f0217	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -xdrop_ungap 0 -xdrop_gap -1 -xdrop_gap_final 1e300
+f0218	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -dust 0\x200\x200 -soft_masking false -lcase_masking
+f0219	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -culling_limit 3 -subject_besthit
+f0220	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -best_hit_score_edge 0.2
+f0221	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -best_hit_overhang 0.2 -best_hit_score_edge 0.3
+f0222	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -searchsp 1000 -dbsize 5
+f0223	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -perc_identity 50.5 -qcov_hsp_perc 12.25 -max_hsps 2
+f0224	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -strand minus -query_loc 2-20 -parse_deflines
+f0225	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task dc-megablast
+f0226	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task dc-megablast -penalty 0 -reward 1
+f0227	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task dc-megablast -penalty 0 -reward 0
+f0228	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task dc-megablast -gapopen 5 -gapextend 0
+f0229	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task dc-megablast -gapopen 5 -gapextend 0 -ungapped
+f0230	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task dc-megablast -gapopen 0 -gapextend 0
+f0231	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task dc-megablast -gapopen 0 -gapextend 0 -no_greedy
+f0232	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task dc-megablast -word_size 101
+f0233	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task dc-megablast -word_size 100
+f0234	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task dc-megablast -word_size 13 -template_type coding -template_length 18
+f0235	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task dc-megablast -word_size 12 -template_type optimal -template_length 21
+f0236	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task dc-megablast -off_diagonal_range 10
+f0237	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task dc-megablast -off_diagonal_range 10 -window_size 0
+f0238	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task dc-megablast -window_size 20 -off_diagonal_range 5
+f0239	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task dc-megablast -evalue 0
+f0240	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task dc-megablast -evalue 0 -min_raw_gapped_score 30
+f0241	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task dc-megablast -evalue -1 -min_raw_gapped_score -5
+f0242	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task dc-megablast -no_greedy
+f0243	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task dc-megablast -ungapped
+f0244	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task dc-megablast -xdrop_ungap 0 -xdrop_gap -1 -xdrop_gap_final 1e300
+f0245	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task dc-megablast -dust 0\x200\x200 -soft_masking false -lcase_masking
+f0246	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task dc-megablast -culling_limit 3 -subject_besthit
+f0247	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task dc-megablast -best_hit_score_edge 0.2
+f0248	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task dc-megablast -best_hit_overhang 0.2 -best_hit_score_edge 0.3
+f0249	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task dc-megablast -searchsp 1000 -dbsize 5
+f0250	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task dc-megablast -perc_identity 50.5 -qcov_hsp_perc 12.25 -max_hsps 2
+f0251	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task dc-megablast -strand minus -query_loc 2-20 -parse_deflines
+f0252	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn-short
+f0253	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn-short -penalty 0 -reward 1
+f0254	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn-short -penalty 0 -reward 0
+f0255	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn-short -gapopen 5 -gapextend 0
+f0256	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn-short -gapopen 5 -gapextend 0 -ungapped
+f0257	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn-short -gapopen 0 -gapextend 0
+f0258	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn-short -gapopen 0 -gapextend 0 -no_greedy
+f0259	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn-short -word_size 101
+f0260	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn-short -word_size 100
+f0261	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn-short -word_size 13 -template_type coding -template_length 18
+f0262	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn-short -word_size 12 -template_type optimal -template_length 21
+f0263	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn-short -off_diagonal_range 10
+f0264	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn-short -off_diagonal_range 10 -window_size 0
+f0265	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn-short -window_size 20 -off_diagonal_range 5
+f0266	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn-short -evalue 0
+f0267	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn-short -evalue 0 -min_raw_gapped_score 30
+f0268	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn-short -evalue -1 -min_raw_gapped_score -5
+f0269	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn-short -no_greedy
+f0270	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn-short -ungapped
+f0271	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn-short -xdrop_ungap 0 -xdrop_gap -1 -xdrop_gap_final 1e300
+f0272	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn-short -dust 0\x200\x200 -soft_masking false -lcase_masking
+f0273	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn-short -culling_limit 3 -subject_besthit
+f0274	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn-short -best_hit_score_edge 0.2
+f0275	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn-short -best_hit_overhang 0.2 -best_hit_score_edge 0.3
+f0276	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn-short -searchsp 1000 -dbsize 5
+f0277	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn-short -perc_identity 50.5 -qcov_hsp_perc 12.25 -max_hsps 2
+f0278	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn-short -strand minus -query_loc 2-20 -parse_deflines
+f0279	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 1 -penalty -2
+f0280	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 1 -penalty -2 -gapopen 0 -gapextend 0
+f0281	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 1 -penalty -2 -gapopen 5 -gapextend 2
+f0282	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 1 -penalty -2 -gapopen 2 -gapextend 2
+f0283	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 1 -penalty -2 -gapopen 10 -gapextend 10
+f0284	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 1 -penalty -2 -gapopen 4 -gapextend 4
+f0285	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 1 -penalty -2 -gapopen 12 -gapextend 8
+f0286	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 1 -penalty -2 -gapopen 3 -gapextend 3
+f0287	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 2 -penalty -3
+f0288	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 2 -penalty -3 -gapopen 0 -gapextend 0
+f0289	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 2 -penalty -3 -gapopen 5 -gapextend 2
+f0290	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 2 -penalty -3 -gapopen 2 -gapextend 2
+f0291	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 2 -penalty -3 -gapopen 10 -gapextend 10
+f0292	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 2 -penalty -3 -gapopen 4 -gapextend 4
+f0293	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 2 -penalty -3 -gapopen 12 -gapextend 8
+f0294	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 2 -penalty -3 -gapopen 3 -gapextend 3
+f0295	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 3 -penalty -4
+f0296	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 3 -penalty -4 -gapopen 0 -gapextend 0
+f0297	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 3 -penalty -4 -gapopen 5 -gapextend 2
+f0298	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 3 -penalty -4 -gapopen 2 -gapextend 2
+f0299	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 3 -penalty -4 -gapopen 10 -gapextend 10
+f0300	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 3 -penalty -4 -gapopen 4 -gapextend 4
+f0301	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 3 -penalty -4 -gapopen 12 -gapextend 8
+f0302	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 3 -penalty -4 -gapopen 3 -gapextend 3
+f0303	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 4 -penalty -6
+f0304	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 4 -penalty -6 -gapopen 0 -gapextend 0
+f0305	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 4 -penalty -6 -gapopen 5 -gapextend 2
+f0306	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 4 -penalty -6 -gapopen 2 -gapextend 2
+f0307	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 4 -penalty -6 -gapopen 10 -gapextend 10
+f0308	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 4 -penalty -6 -gapopen 4 -gapextend 4
+f0309	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 4 -penalty -6 -gapopen 12 -gapextend 8
+f0310	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 4 -penalty -6 -gapopen 3 -gapextend 3
+f0311	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 6 -penalty -9
+f0312	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 6 -penalty -9 -gapopen 0 -gapextend 0
+f0313	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 6 -penalty -9 -gapopen 5 -gapextend 2
+f0314	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 6 -penalty -9 -gapopen 2 -gapextend 2
+f0315	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 6 -penalty -9 -gapopen 10 -gapextend 10
+f0316	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 6 -penalty -9 -gapopen 4 -gapextend 4
+f0317	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 6 -penalty -9 -gapopen 12 -gapextend 8
+f0318	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 6 -penalty -9 -gapopen 3 -gapextend 3
+f0319	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 2 -penalty -4
+f0320	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 2 -penalty -4 -gapopen 0 -gapextend 0
+f0321	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 2 -penalty -4 -gapopen 5 -gapextend 2
+f0322	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 2 -penalty -4 -gapopen 2 -gapextend 2
+f0323	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 2 -penalty -4 -gapopen 10 -gapextend 10
+f0324	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 2 -penalty -4 -gapopen 4 -gapextend 4
+f0325	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 2 -penalty -4 -gapopen 12 -gapextend 8
+f0326	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 2 -penalty -4 -gapopen 3 -gapextend 3
+f0327	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 3 -penalty -6
+f0328	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 3 -penalty -6 -gapopen 0 -gapextend 0
+f0329	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 3 -penalty -6 -gapopen 5 -gapextend 2
+f0330	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 3 -penalty -6 -gapopen 2 -gapextend 2
+f0331	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 3 -penalty -6 -gapopen 10 -gapextend 10
+f0332	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 3 -penalty -6 -gapopen 4 -gapextend 4
+f0333	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 3 -penalty -6 -gapopen 12 -gapextend 8
+f0334	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 3 -penalty -6 -gapopen 3 -gapextend 3
+f0335	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 4 -penalty -5
+f0336	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 4 -penalty -5 -gapopen 0 -gapextend 0
+f0337	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 4 -penalty -5 -gapopen 5 -gapextend 2
+f0338	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 4 -penalty -5 -gapopen 2 -gapextend 2
+f0339	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 4 -penalty -5 -gapopen 10 -gapextend 10
+f0340	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 4 -penalty -5 -gapopen 4 -gapextend 4
+f0341	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 4 -penalty -5 -gapopen 12 -gapextend 8
+f0342	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 4 -penalty -5 -gapopen 3 -gapextend 3
+f0343	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 5 -penalty -4
+f0344	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 5 -penalty -4 -gapopen 0 -gapextend 0
+f0345	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 5 -penalty -4 -gapopen 5 -gapextend 2
+f0346	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 5 -penalty -4 -gapopen 2 -gapextend 2
+f0347	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 5 -penalty -4 -gapopen 10 -gapextend 10
+f0348	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 5 -penalty -4 -gapopen 4 -gapextend 4
+f0349	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 5 -penalty -4 -gapopen 12 -gapextend 8
+f0350	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 5 -penalty -4 -gapopen 3 -gapextend 3
+f0351	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 1 -penalty -6
+f0352	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 1 -penalty -6 -gapopen 0 -gapextend 0
+f0353	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 1 -penalty -6 -gapopen 5 -gapextend 2
+f0354	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 1 -penalty -6 -gapopen 2 -gapextend 2
+f0355	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 1 -penalty -6 -gapopen 10 -gapextend 10
+f0356	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 1 -penalty -6 -gapopen 4 -gapextend 4
+f0357	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 1 -penalty -6 -gapopen 12 -gapextend 8
+f0358	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 1 -penalty -6 -gapopen 3 -gapextend 3
+f0359	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 2 -penalty -1
+f0360	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 2 -penalty -1 -gapopen 0 -gapextend 0
+f0361	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 2 -penalty -1 -gapopen 5 -gapextend 2
+f0362	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 2 -penalty -1 -gapopen 2 -gapextend 2
+f0363	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 2 -penalty -1 -gapopen 10 -gapextend 10
+f0364	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 2 -penalty -1 -gapopen 4 -gapextend 4
+f0365	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 2 -penalty -1 -gapopen 12 -gapextend 8
+f0366	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 2 -penalty -1 -gapopen 3 -gapextend 3
+f0367	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task megablast -reward 1 -penalty -5
+f0368	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task megablast -reward 3 -penalty -4
+f0369	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task megablast -reward 3 -penalty -2
+f0370	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task megablast -reward 5 -penalty -4
+f0371	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 2 -penalty -1 -ungapped
+f0372	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 3 -penalty -1
+f0373	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 3 -penalty -1 -ungapped
+f0374	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 6 -penalty -2
+f0375	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 6 -penalty -2 -ungapped
+f0376	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 5 -penalty -1
+f0377	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 5 -penalty -1 -ungapped
+f0378	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 0 -penalty -1
+f0379	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 0 -penalty -1 -ungapped
+f0380	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 0 -penalty -3
+f0381	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task blastn -reward 0 -penalty -3 -ungapped
+f0382	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -remote
+f0383	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -gilist x
+f0384	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -use_index true
+f0385	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -use_index false
+f0386	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -html
+f0387	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -show_gis
+f0388	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -task rmblastn
+f0389	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -window_masker_taxid 9606
+f0390	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -index_name x
+f0391	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -export_search_strategy /dev/null
+f0392	-query {C}/q/short.fa -db {C}/db/viral -outfmt 5
+f0393	-query {C}/q/short.fa -outfmt 6 -subject {C}/q/sars1.fa -num_threads 2
+f0394	-query {C}/q/short.fa -outfmt 6 -subject {C}/q/sars1.fa -num_threads 2 -mt_mode 1
+f0395	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -num_threads 4096
+f0396	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -num_threads 2 -mt_mode 2
+f0397	-db {C}/db/viral -outfmt 6 -query {C}/q/does_not_exist.fa
+f0398	-query {C}/q/short.fa -db {C}/db/viral -outfmt 6 -dbsize 0x10 -searchsp +7

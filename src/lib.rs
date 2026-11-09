@@ -3,12 +3,14 @@
 
 pub mod batch;
 pub mod blastdb;
+pub mod blastn;
 pub mod compat;
 pub mod digest;
 pub mod gapped;
 pub mod gapped_simd;
 pub mod makeblastdb;
 pub mod matrix;
+pub mod nucl_ka;
 pub mod output;
 pub mod packed;
 pub mod params;
