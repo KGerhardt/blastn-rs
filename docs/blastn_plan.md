@@ -324,6 +324,25 @@ every task, rather than task by task.
   done, and the search never uses the lookups. The database format will
   be revised later, and there's likely a better way to store the same
   information, so the writer waits until that format is settled.
+- **Step 3 done** (`src/fasta.rs`, `src/subjects.rs`). `-subject` as
+  BLAST builds it in memory (docs/subject_mode.md):
+  - the one FASTA reader (`needletail`, line structure kept), with NCBI's
+    nucleotide transform: residues, masks, comments, `>?N` gap lines, the
+    plausibility check;
+  - `-subject_loc` cutting;
+  - the 2-bit sequence with ambiguities resolved by `CRandom` seeded with
+    the length;
+  - true codes;
+  - the doubled-mask scan ranges;
+  - the totals.
+
+  Gate: `tests/blastn/subject_gate.py` against `blastn.digest`'s `S` line
+  (new `instrument_subjects.py`: per subject length, packed and blastna
+  hashes, scan ranges) and `D` line. All 21 cases agree.
+
+  Not yet: empty records (stock skips them and counts them; the RMBlast
+  oracle stops), and wiring subjects behind one source interface with
+  `SeqDb` (done when the search consumes them).
 - **Found on the way:**
   - stock makeblastdb 2.17.0 aborts with `-parse_seqids` when a record
     whose only id is a gi is followed by another record ("Input id list

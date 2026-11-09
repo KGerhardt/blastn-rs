@@ -12,8 +12,56 @@
 use blast_rs::seqdb::SeqDb;
 use std::io::{self, Write};
 
+/// `dbcheck --subject <fasta> [--loc a-b] [--lcase]`: the D line and one
+/// S line per subject, as instrument_dbtotals.py / instrument_subjects.py
+/// print them for `blastn -subject`.
+fn subject_mode(a: &[String]) {
+    use blast_rs::subjects;
+    let path = &a[1];
+    let loc = a.iter().position(|x| x == "--loc").map(|i| {
+        let (f, t) = a[i + 1].split_once('-').unwrap();
+        (f.parse::<u32>().unwrap() - 1, t.parse::<u32>().unwrap() - 1)
+    });
+    let lcase = a.iter().any(|x| x == "--lcase");
+    let fail = |e: String| -> ! {
+        eprintln!("BLAST error: {e}");
+        std::process::exit(2);
+    };
+    let raw = blast_rs::fasta::read_file(std::path::Path::new(path)).unwrap_or_else(|e| fail(e));
+    let mut rep = subjects::ReadReport::default();
+    let recs = subjects::ncbi_nucleotide(&raw, &mut rep).unwrap_or_else(|e| fail(e));
+    if recs.is_empty() {
+        fail("Empty CBlastQueryVector".into());
+    }
+    let subj = subjects::build(&recs, loc, lcase).unwrap_or_else(|e| fail(e));
+    let t = subjects::totals(&subj);
+    if t.avg_len == 0 {
+        fail("The average subject length is too short".into());
+    }
+    for w in &rep.warnings {
+        eprintln!("Warning: {w}");
+    }
+    println!("D\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", t.total_length, t.total_length_stats, t.num_seqs,
+             t.num_seqs_stats, t.max_len, t.min_len, t.avg_len, t.used_total_length, t.used_num_seqs);
+    for (oid, s) in subj.iter().enumerate() {
+        if s.is_empty() {
+            continue; // the engine skips subjects shorter than its minimum
+        }
+        let ranges = if s.seq_ranges.is_empty() {
+            "-".to_string()
+        } else {
+            s.seq_ranges.iter().map(|(l, r)| format!("{l}-{r}")).collect::<Vec<_>>().join(",")
+        };
+        println!("S\t{oid}\t{}\t{:016x}\t{:016x}\t{}\t{}\t{ranges}", s.len(), subjects::fnv1a(&s.packed),
+                 subjects::fnv1a(&s.blastna), if s.seq_ranges.is_empty() { 0 } else { 1 }, s.seq_ranges.len());
+    }
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
+    if a.first().map(String::as_str) == Some("--subject") {
+        return subject_mode(&a);
+    }
     let db = match SeqDb::open(&a[0]) {
         Ok(d) => d,
         Err(e) => {

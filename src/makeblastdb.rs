@@ -101,14 +101,14 @@ impl BuildTime {
 }
 
 /// NCBI's `CRandom` (lagged Fibonacci, `util/random_gen`), seeded.
-struct CRandom {
+pub(crate) struct CRandom {
     state: [u32; 33],
     rj: usize,
     rk: usize,
 }
 
 impl CRandom {
-    fn new(seed: u32) -> Self {
+    pub(crate) fn new(seed: u32) -> Self {
         let mut state = [0u32; 33];
         state[0] = seed;
         for i in 1..33 {
@@ -121,7 +121,7 @@ impl CRandom {
         r
     }
 
-    fn get(&mut self) -> u32 {
+    pub(crate) fn get(&mut self) -> u32 {
         let r = self.state[self.rk].wrapping_add(self.state[self.rj]);
         self.state[self.rk] = r;
         if self.rk == 0 {
