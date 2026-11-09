@@ -1,6 +1,7 @@
 # Plan: blast-rs as a general `blastn` replacement
 
-Written 2026-11-09. Status: **planned, not started.**
+Written 2026-11-09; milestones reordered the same day into functional
+order (database first). Status: **M0 in progress.**
 
 ## Goal
 
@@ -41,7 +42,8 @@ every milestone.
   - several `-db` names;
   - `-subject` / `-subject_loc` (the two-sequence mode).
 - `-outfmt 6` / `7` with every column that doesn't need taxonomy data.
-- `-num_threads` inside one call, with output identical to one thread.
+- `-num_threads` inside one call, on our own many-core design (not BLAST's
+  threading), with output identical to BLAST's single-thread output.
 
 ### Out of scope (for now)
 
@@ -73,14 +75,14 @@ every milestone.
   - Any disagreement is recorded here, and the stock binary is the oracle
     for the affected options.
 - `makeblastdb` 2.17 for databases (ours is already byte-identical for
-  non-`-parse_seqids` builds; M7 extends it).
+  non-`-parse_seqids` builds; M1 extends it).
 
 ## What we have vs. what's new
 
 | Component | Today (rmblastn port) | Needed for blastn |
 |---|---|---|
 | Lookup tables (small / standard / MB contiguous) | all three kinds and their extenders, in BLAST's hit order (`seed.rs`) | the same; add discontiguous MB templates (dc-megablast) |
-| Database index | **library side indexed**: every DB position as a `u64` sorted by its next 16 bases (8 bytes per base), merged against the query's words and replayed in BLAST's hit order | **FM-index over the database with order correction** (M7): well under a byte per base, built once and stored next to the BLAST DB, with the same order replay |
+| Database index | **library side indexed**: every DB position as a `u64` sorted by its next 16 bases (8 bytes per base), merged against the query's words and replayed in BLAST's hit order | **FM-index over the database with order correction**: well under a byte per base, built once and stored next to the BLAST DB, with the same order replay (M1) |
 | Ungapped X-drop (SIMD) | exact, matrix scoring | the same kernel on a reward/penalty matrix; X-drop converted from bits; two-hit window (dc-megablast) |
 | Gapped DP score-only + `ALIGN_EX` traceback (SIMD lanes) | exact | reused as is for `blastn`, `blastn-short` and `dc-megablast` |
 | **Greedy gapped alignment** (megablast) | none | new: `greedy_align.c`, both the non-affine and the affine variant, score-only and traceback |
@@ -91,14 +93,32 @@ every milestone.
 | Query splitting | refused above 1 Mb | `split_query.c` chunks and merge |
 | Output | RepeatMasker's two column lists | `-outfmt 6/7`, any non-taxonomy column, BLAST's number formatting |
 | Seq-ids | first token of the defline | Seq-id parsing of query deflines and `-parse_seqids` databases (`gb\|…\|`, `ref\|…\|`, `lcl\|`, `Query_N`) |
-| Threads | one call is single-threaded | intra-call threads with deterministic merge |
+| Threads | one call is single-threaded | our own many-core design with a deterministic merge (BLAST's threading is not reproduced) |
 
 ## Milestones
 
-Each milestone ends with a conformance gate: the oracle and blast-rs run
-on the corpus × option matrix for that milestone, and every `-outfmt 6`
-row is identical with **all supported columns** selected. Per-stage digests
-are added only where a failure needs locating, as in the rmblastn port.
+The milestones follow the data's path through the program:
+
+1. database;
+2. query;
+3. scoring and statistics;
+4. seeding and ungapped extension;
+5. gapped extension;
+6. traceback and hit saving;
+7. output;
+8. threads.
+
+BLAST's engine is shared by all tasks, so each stage is built once, for
+every task, rather than task by task.
+
+**How a stage is checked before end-to-end output exists:**
+- RMBlast's `rmblastn` accepts `-task`, `-reward` and `-penalty`, and runs
+  the same engine as `blastn`. So the stage-digest build used for the
+  rmblastn port (`~/rmfast-work/tools/rmblast-src/rmblastn.digest`, made by
+  `~/rmfast-work/build/instrument_*.py`) can check blastn tasks stage by
+  stage.
+- Each milestone extends that instrumentation to its stage.
+- From M6 on, `-outfmt 6` rows are compared end to end.
 
 ### M0. Harness, oracle, front end
 
@@ -107,158 +127,38 @@ are added only where a failure needs locating, as in the rmblastn port.
 2. **Corpus** (in `~/rmfast-work/blastn-corpus/`, not in the repo):
    - short reads (Illumina-like, 150 bp; with N);
    - long reads (ONT-like, 10–50 kb, high indel rate);
-   - 16S / amplicons against a SILVA slice;
-   - viral genomes against each other;
-   - bacterial genomes (~5 Mb, crossing the megablast split threshold);
-   - a human chromosome slice (> 1 Mb, crossing the blastn split threshold);
+   - 16S;
+   - viral genomes;
+   - bacterial genomes (~5 Mb);
+   - a human chromosome slice (> 1 Mb);
    - very short queries (< 30 bp);
    - adversarial cases: all-N, IUPAC codes, lower case, empty records,
      duplicate IDs, Seq-id-like deflines;
-   - databases: one small, one multi-volume (forced by
-     `-max_file_sz`), one `-parse_seqids`, one larger than RAM on the test
-     box.
-3. **Option matrix:** per task, the defaults plus sweeps of word size,
-   reward/penalty/gap costs (every supported combination), e-value,
-   max_target_seqs, max_hsps, culling, strand, ungapped, dust on/off/params,
-   lcase, soft masking, perc_identity, qcov_hsp_perc.
-4. `tests/blastn_conformance.sh`: runs both programs and compares rows.
-   Failures print the first differing row, with query and subject.
-5. **`blastn` binary skeleton.** It parses BLAST's argument syntax with
-   BLAST's task defaults (`blast_nucl_options.cpp`, `disc_nucl_options.cpp`,
-   `blast_options_handle.cpp`) and option constraints (`blast_args.cpp`).
-   It refuses everything not yet supported. Exact error-message wording is
-   not a goal; refusing what BLAST refuses is.
-6. **Internal options struct.** This replaces `SearchParams::from_rmblastn_args`
-   as the single source of truth. rmblastn becomes one preset of it
-   (matrix scoring, RMBlast statistics).
+   - databases: small, multi-volume, `-parse_seqids`, and later one larger
+     than RAM.
+3. **Option matrix:** per task, the defaults plus option sweeps.
+4. `tests/blastn/conformance.sh`: runs two programs and compares rows.
+5. **Stage-digest oracle for blastn tasks:** confirm `rmblastn.digest -task
+   blastn|megablast|blastn-short|dc-megablast` runs, and that its seed and
+   extension digests match RMBlast's blastn behaviour.
+6. **`blastn` front end:**
+   - BLAST's argument syntax and task defaults (`blast_nucl_options.cpp`,
+     `disc_nucl_options.cpp`, `blast_options_handle.cpp`) and its option
+     constraints (`blast_args.cpp`);
+   - refuses what isn't ported;
+   - one internal options struct, of which rmblastn is a preset.
 
-### M1. `-task blastn`, small databases, unmasked, `-outfmt 6/7`
+### M1. Database layer
 
-This is the closest to what exists: same pipeline, different scoring and
-statistics.
-
-1. **Scoring from reward/penalty.** Build the matrix as
-   `BlastScoreBlkNuclMatrixCreate` does, ambiguity-code rows included
-   (they are averages, not the same as RepeatMasker's matrix files). Also:
-   - the supported reward/penalty/gap combinations and BLAST's rejection of
-     the others (`Blast_KarlinBlkNuclGappedCalc`, the `blastn_values_*`
-     tables);
-   - non-affine gap costs (0/0) as BLAST resolves them.
-2. **Statistics:**
-   - ungapped KA (computed) and gapped KA (from the tables), with alpha/beta;
-   - `BLAST_Cutoffs`, both the e-value-driven path and the gap trigger
-     (27 bits);
-   - `reduced_nucl_cutoff_score`;
-   - X-drops converted from bits (20 / 30 / 100);
-   - length adjustment and effective search space over the whole database.
-
-   Source: `blast_stat.c`, `blast_parameters.c`, `blast_setup.c`.
-3. **E-values and bit scores** on every HSP, with BLAST's exact float
-   operations and order.
-4. **Hit saving:**
-   - the e-value cutoff in prelim and traceback;
-   - `hitlist_size` pruning (prelim keeps a heap; traceback re-sorts; the
-     known `max_target_seqs` semantics);
-   - `-max_hsps`, `-perc_identity`, `-qcov_hsp_perc`;
-   - `min_diag_separation` (50 for blastn) in containment checks.
-
-   Source: `blast_hits.c`, `blast_traceback.c`, `blast_engine.c`.
-5. **HSP filters:** `-culling_limit` (`hspfilter_culling.c`) and
-   best-hit (`hspfilter_besthit.c`), with their writer/pipe order.
-6. **Final ordering** of subjects and of HSPs within a subject (e-value,
-   then score, then subject OID, then coordinates; check every tie-breaker
-   against the source).
-7. `-strand`, `-query_loc`, `-ungapped`, `-searchsp`, `-dbsize`.
-8. **`-outfmt 6/7`:**
-   - every non-taxonomy column from `format_flags.cpp` / `tabular.cpp`;
-   - BLAST's number formatting (e-value precision bands, bit score rounding,
-     `pident` to 3 decimals);
-   - `btop`;
-   - `qcovs` / `qcovus` (per subject, over all HSPs);
-   - frames and `sstrand`;
-   - the `7` header and the "hits found" line.
-
-   For ID columns on plain databases, take the first token of the defline;
-   full Seq-id handling comes in M7.
-
-**Gate:** corpus × options for `-task blastn`. The rmblastn regression
-passes too.
-
-### M2. Query masking
-
-1. **Symmetric DUST** (`dustmask/symdust.cpp`; level 20, window 64,
-   linker 1, and the `-dust "l w k"` form), applied per query and per strand
-   as `dust_filter.cpp` does.
-2. **Mask at hash** (soft masking, the default): masked regions are left
-   out of the lookup table but still extended through. Hard masking
-   (`-soft_masking false`) replaces them with N before search.
-3. `-lcase_masking`.
-4. Masked spans clipped by `-query_loc` and by query chunks.
-
-**Gate:** M1's matrix with masking on (the default) and off.
-
-### M3. `-task blastn-short`
-
-- Word size 7, reward/penalty 1/−3, e-value 1000, no filtering.
-- Small lookup table (already ported).
-- Short-query statistics edge cases: the length adjustment exceeds the
-  query length, and contexts are invalid.
-
-**Gate:** short-query corpus.
-
-### M4. Megablast (the default task)
-
-1. **Megablast lookup table** with BLAST's choice of `lut` and scan stride
-   for word sizes 16–64+ and query sizes. Seeding is mostly ported; verify
-   it at word size 28 and its sweep.
-2. **Greedy gapped alignment** (`greedy_align.c`):
-   - `BLAST_GreedyAlign`, the non-affine case (the default 0/0 gap costs,
-     with costs derived from reward/penalty);
-   - `BLAST_AffineGreedyAlign`, used when gap costs are given;
-   - both in score-only mode for prelim and in traceback mode, with the
-     X-drop in score units (`BLAST_GAP_X_DROPOFF_GREEDY` = 25 bits) and
-     BLAST's diagonal bookkeeping;
-   - its integration in `blast_gapalign.c`: `BLAST_GreedyGappedAlignment`,
-     the seed-point choice, and the `MB_HSP` containment checks
-     (`min_diag_separation` 6).
-3. Greedy traceback: the edit script and its conversion, and the
-   ambiguity re-evaluation that the greedy path does differently from DP.
-4. **SIMD for greedy:** port it exact and scalar first; vectorise only
-   what the profile asks for.
-
-**Gate:** corpus × megablast options (word sizes, gap costs, reward/penalty).
-
-### M5. `-task dc-megablast`
-
-1. **Discontiguous templates** (`blast_nalookup.c`, `blast_nascan.c`):
-   - template types 0/1/2 (coding / optimal / both);
-   - lengths 16/18/21;
-   - word size 11/12;
-   - the two-template scan and its hit order.
-2. **Two-hit ungapped triggering**: window 40, the diagonal table and
-   `last_hit` bookkeeping for two hits (`na_ungapped.c`).
-3. DP gapped stage (already ported) with dc-megablast's scoring defaults.
-
-**Gate:** corpus × dc-megablast options.
-
-### M6. Long queries
-
-- `split_query.c` / `split_query_cxx.cpp`:
-  - the chunk size per program (1 Mb for blastn, 5 Mb for megablast and
-    dc-megablast) and the overlap;
-  - context mapping;
-  - masked locations per chunk;
-  - the HSP merge across chunk boundaries (`Blast_HSPListsMerge`, its
-    containment and overlap rules);
-  - statistics over the whole query, not per chunk.
-- This must be exact. The existing performance mode feeds whole sequences
-  differently, which is a different contract, so it is not a substitute.
-
-**Gate:** > 1 Mb and > 5 Mb queries under each task.
-
-### M7. Databases and Seq-ids
-
-1. **FM-index over the database, with order correction.** Identical
+1. **Reading databases:**
+   - multi-volume databases, `.nal` alias files (including `LENGTH` /
+     `NSEQ` overrides), and several `-db` names as one virtual database;
+   - database length and sequence count as the statistics see them.
+2. **Headers and Seq-ids:**
+   - `-parse_seqids` databases: BER decoding of `.nhr` Seq-ids, and the
+     `.nog`/`.nos`/`.not` lookups;
+   - extend our byte-identical makeblastdb to `-parse_seqids`.
+3. **FM-index over the database, with order correction.** Identical
    results are what matter, not BLAST's route to them. BLAST finds seeds
    by scanning every subject base through a query lookup table. We instead
    ask an index of the database where the query's words occur, then put
@@ -278,7 +178,7 @@ passes too.
      - locate the occurrences, then map positions to OIDs.
    - **Order correction:** BLAST's diagonal / `last_hit` bookkeeping
      depends on the order in which hits arrive. Per subject (in OID order),
-     sort the hits into BLAST's scan order:
+     and per subject chunk (item 4), sort the hits into BLAST's scan order:
      - subject offset at the scan stride;
      - within one offset, the lookup chain's order (decreasing `q_off` for
        megablast, increasing for the small and standard tables);
@@ -286,10 +186,8 @@ passes too.
        word. Same rule set as `seed.rs`.
 
      `seed.rs` already proves this contract on all 670 captured calls by
-     merging sorted tables; only the index underneath changes. Discontiguous
-     templates (M5) need a spaced-word variant: index lookups per template
-     position set, or a check after a contiguous core match. The design
-     choice is part of M5.
+     merging sorted tables; only the index underneath changes.
+     Discontiguous templates need a spaced-word variant, designed in M4.
    - **Locate cost:** high-copy words have very large occurrence lists.
      BLAST pays for these too: it extends every one. So the index must not
      be the bottleneck. Options:
@@ -302,57 +200,200 @@ passes too.
      have hits are decoded from the `.nsq` on demand, as today.
    - **Index file:** a blast-rs file beside the standard BLAST database,
      built by a `blast-rs index` step or on first use, and tied to the
-     database's `.nsq` size and modification time, as `Libraries` does now.
-     The BLAST database stays the source of truth for sequences, headers
-     and statistics.
+     database's `.nsq` size and modification time. The BLAST database stays
+     the source of truth for sequences, headers and statistics.
    - **Prior art:** BWA / bowtie2 for FM-index seeding; Myers's FastGA
      for sorted-merge seeding (already used in `seed.rs`).
    - **Small databases:** keep today's sorted index for repeat libraries
      if it remains faster there. Choose per database; both give identical
      results by the order contract.
-2. **Multi-volume databases and `.nal` alias files**, including database
-   length and sequence count for the statistics, and alias-file overrides
-   (`LENGTH`, `NSEQ`).
-3. **Several `-db` names** (one virtual database).
-4. **`-parse_seqids` databases:**
-   - Seq-ids in the ASN.1 headers (`.nhr` BER decode) and the
-     `.nog`/`.nos`/`.not` lookups;
-   - `makeblastdb -parse_seqids`, extending our byte-identical builder;
-   - the ID columns `sseqid`, `sallseqid`, `sacc`, `saccver`, `sgi`,
-     `sallgi`, `stitle`, `salltitles`.
-5. **Query Seq-ids:**
-   - defline parsing (`CFastaReader` with blastn's flags);
-   - `qseqid` / `qacc` / `qaccver` / `qgi`;
-   - `Query_N` / `lcl|` handling;
-   - `-parse_deflines`.
-6. **`-subject` / `-subject_loc`** (the two-sequence mode):
-   - each subject as its own search space and statistics;
-   - the different output ordering;
+4. **Subject chunking.** BLAST splits subjects over 5,000,000 bases
+   (`MAX_DBSEQ_LEN`) into chunks:
+   - each chunk overlaps the previous one by 100 bases
+     (`DBSEQ_CHUNK_OVERLAP`);
+   - chunk starts are rounded down to a multiple of 4;
+   - subject mask ranges are clipped per chunk (`s_GetNextSubjectChunk`).
+
+   Each chunk is searched on its own, and its HSPs are merged with
+   `Blast_HSPListsMerge`. Words in an overlap are seen twice, once per
+   chunk, so the order correction works per chunk.
+5. **`-subject` / `-subject_loc`** (the two-sequence mode) as a sequence
+   source:
+   - per-subject statistics (`BLAST_OneSubjectUpdateParameters` when the
+     database length is 0);
    - several subjects in one FASTA.
 
-**Gate:** each DB shape, and `-subject` vs `-db` on the same data.
+**Gate:**
+- (a) For every OID: sequence, length, title, Seq-ids and the database
+  totals identical to `blastdbcmd`.
+- (b) Seed digests from the FM-index seeder identical to the sorted-index
+  seeder and to `rmblastn.digest`. Checked on the 670 captured calls, and
+  on blastn-corpus runs covering every lookup table kind and
+  > 5 Mb subjects.
 
-### M8. Threads inside one call
+### M2. Query layer
 
-- `-num_threads N`:
-  - BLAST's database-chunk threading (`-mt_mode 0`) and query threading
-    (`-mt_mode 1`, from 2.12);
-  - the merge into the single-thread result, as BLAST's final sort produces
-    it.
+1. **Reading queries:**
+   - FASTA parsing as blastn's `CFastaReader` does it (flags, Seq-id
+     parsing, `Query_N` / `lcl|`, `-parse_deflines`);
+   - `-query_loc`, `-strand`.
+2. **Masking:**
+   - symmetric DUST (`dustmask/symdust.cpp`; level 20, window 64, linker
+     1, and `-dust "l w k"`);
+   - `-lcase_masking`;
+   - mask at hash (soft, the default: masked words stay out of the lookup
+     table only) vs hard masking (`BlastSetUp_MaskQuery`, which keeps the
+     unmasked copy for identity counts).
+3. **Query batching:** `CBatchSizeMixer` with the blastn and megablast
+   chunk sizes (already ported for rmblastn).
+4. **Query splitting:**
+   - `split_query.c` / `split_query_cxx.cpp`: 1 Mb for blastn, 5 Mb for
+     megablast and dc-megablast;
+   - the overlap, context mapping, and masks per chunk;
+   - the HSP merge across chunks (`BlastHSPStreamMerge`);
+   - whole-query statistics.
 
-  Output must equal `-num_threads 1`.
-- Our scheduler doesn't have to mirror BLAST's. It only has to merge
-  deterministically: rayon over subjects or chunks, with a stable final
-  sort.
+   This must be exact. The existing performance mode is a different
+   contract, so it is not a substitute.
 
-**Gate:** each task at 1, 4 and 16 threads, outputs identical to each other
-and to the oracle.
+**Gate:** mask-location digests (instrument the `lookup_segments`) and
+seed digests with masking on and off, on split queries.
+
+### M3. Scoring and statistics
+
+1. **Reward/penalty matrices** as `BlastScoreBlkNuclMatrixCreate` builds
+   them, with the ambiguity-code rows.
+2. **Accepted and rejected combinations:**
+   - the reward/penalty/gap combinations BLAST accepts, and its rejection
+     of the others (`Blast_KarlinBlkNuclGappedCalc`, `blastn_values_*`);
+   - how 0/0 (non-affine) gap costs are resolved.
+3. **Karlin-Altschul parameters:**
+   - ungapped (computed from the query composition) and gapped (from the
+     tables), with alpha/beta;
+   - the sum-statistics parameters for `-ungapped` (`do_sum_stats` is on
+     for ungapped searches).
+4. **Cutoffs and X-drops:**
+   - `BLAST_Cutoffs` (e-value-driven, and the gap trigger at 27 bits);
+   - `reduced_nucl_cutoff_score`;
+   - X-drops converted from bits (20 / 30 / 25 for greedy / 100).
+5. **Search space:**
+   - length adjustment and effective search space;
+   - `-searchsp`, `-dbsize`, and the per-subject variant from M1.
+
+   Source: `blast_stat.c`, `blast_parameters.c`, `blast_setup.c`.
+
+**Gate:** a per-context parameter digest from the instrumented build: KA
+values, cutoffs, X-drops, adjustment and search space. `blast_parameters.c`
+already has a debug printer for these.
+
+### M4. Seeding and ungapped extension, all tasks
+
+1. **Lookup table choice:** `BlastChooseNaLookupTable` for every word size
+   and query size; the megablast table and scan stride at word sizes 16–64+
+   (word size 28 is the default).
+2. **Discontiguous templates:**
+   - template types 0/1/2, lengths 16/18/21, word size 11/12;
+   - the two-template scan and its hit order;
+   - the FM-index variant for spaced words.
+3. **Two-hit triggering:** window 40 (dc-megablast), the diagonal table /
+   hash, and `last_hit` bookkeeping.
+4. **Ungapped X-drop on reward/penalty matrices:** the existing SIMD
+   kernel, with new parameters.
+
+**Gate:** seed and ungapped-extension digests for every task and word size.
+
+### M5. Gapped extension
+
+1. **DP score-only:** already ported, with SIMD lanes. Check it on
+   reward/penalty matrices.
+2. **Greedy alignment** (`greedy_align.c`, the megablast default):
+   - `BLAST_GreedyAlign` (non-affine; the default 0/0 costs derived from
+     reward/penalty) and `BLAST_AffineGreedyAlign`;
+   - score-only for prelim, with the X-drop in score units;
+   - the integration in `BLAST_GetGappedScore` / `BLAST_GreedyGappedAlignment`:
+     seed-point choice, interval-tree containment (min_diag_separation 6),
+     and prelim traceback kept from greedy.
+
+   Port it scalar and exact, and verify per HSP. SIMD only where the profile
+   asks.
+
+**Gate:** gapped digests (extend `instrument_gapalign.py` to the greedy
+path) for every task.
+
+### M6. Traceback and hit saving
+
+1. **Traceback:**
+   - DP (`ALIGN_EX`, ported) and greedy traceback;
+   - ambiguity re-evaluation (greedy re-evaluates every HSP);
+   - identity and length tests (`-perc_identity`);
+   - common-endpoint and containment purges;
+   - e-values and bit scores with C's float operations in C's order.
+2. **Preliminary hit saving:**
+   - prelim e-value reaping;
+   - the hit-list heap (`Blast_HitListUpdate`: rank by prelim e-value,
+     then score, then OID, with tie replacement): the real `max_target_seqs`
+     semantics;
+   - culling and best-hit writers (prelim `culling_max + 3`).
+3. **Traceback-stage filters:**
+   - culling and best-hit pipes;
+   - `-max_hsps`, `-qcov_hsp_perc`, `-subject_besthit`;
+   - final sort by e-value and pruning to hitlist size.
+4. **Sum statistics** (`link_hsps.c`) for `-ungapped`.
+5. **`-outfmt 6 std`** rows, enough to gate end to end.
+
+**Gate:** first end-to-end check: corpus × options for every task,
+`-outfmt 6 std`, identical rows. The rmblastn regression passes too.
+
+### M7. Output
+
+- Every non-taxonomy column from `format_flags.cpp` / `tabular.cpp`:
+  - ID columns from M1/M2's Seq-ids;
+  - `qcovs` / `qcovus` (per subject, over all HSPs);
+  - `btop`, frames, `sstrand`.
+- BLAST's number formatting: e-value bands, bit scores truncated over 99.9,
+  `pident` to 3 decimals.
+- `-outfmt 7` headers and the "hits found" lines.
+
+**Gate:** the full corpus × options with every supported column.
+
+### M8. Threads: our own many-core design
+
+BLAST's threading is not reproduced. It was designed before many-core
+machines were the norm and scales poorly:
+- OpenMP over subject batches in traceback;
+- split-by-database or split-by-query modes;
+- `-mt_mode` heuristics.
+
+blast-rs gets its own design:
+- **Output contract:** at any thread count, identical to BLAST's
+  single-thread output. `-num_threads` sets our worker count; `-mt_mode`
+  is accepted and ignored.
+- **Work units:**
+  - DB index partitions × query batches for seeding and extension;
+  - per-subject (or per-chunk) gapped and traceback work;
+  - streaming between stages, with bounded memory;
+  - a deterministic merge into BLAST's final order.
+- **Target:** wall time ≈ CPU / threads in every phase, not just overall
+  (avg cores per phase reported).
+- **The hard part is query batching.** BLAST sizes the next query batch
+  from the previous batch's extension count (`CBatchSizeMixer`). Batch
+  composition sets the lookup table, and so the seed order. So batch
+  boundaries are a serial chain. Options:
+  - pipeline it: batch *k*'s seeding and ungapped stage fixes batch *k+1*'s
+    boundary, while *k*'s gapped and traceback work runs in parallel;
+  - or find that the extension count can be had more cheaply than the full
+    ungapped stage.
+- Reuse what the rmblastn compat mode and perf mode learned (rayon,
+  regions, seams, the `cores.rs` budget in MaskerAide).
+
+**Gate:** identical output at 1, 4, 16 and 20 threads on every task, and
+measured per-phase core use.
 
 ### M9. Performance pass
 
 - Profile each task on the corpus against blastn 2.17 at equal threads.
 - Expected hot spots:
-  - megablast: the greedy aligner and the DB scan;
+  - megablast: the greedy aligner and the index lookups;
   - blastn: ungapped and gapped (the SIMD kernels already exist).
 - The rule is unchanged: no speed-up that changes a row.
 
@@ -360,22 +401,20 @@ and to the oracle.
 
 | Milestone | Size | Notes |
 |---|---|---|
-| M0 harness + front end | M | worth doing carefully; every later gate rests on it |
-| M1 blastn task, stats, filters, outfmt 6/7 | L | biggest by line count; mostly porting deterministic C |
-| M2 masking | S–M | symdust is ~300 lines |
-| M3 blastn-short | S | mostly M1's edge cases |
-| M4 megablast / greedy | L | the one new algorithm; the default task, so high value |
-| M5 dc-megablast | M | templates + two-hit |
-| M6 long queries | M | merge rules are subtle |
-| M7 databases / Seq-ids | L | the FM-index with order correction is the main design change; ASN.1 header decode |
-| M8 threads | S–M | deterministic merge |
+| M0 harness, oracle, front end | M | every later gate rests on it |
+| M1 database layer | L | FM-index + order correction, subject chunking, ASN.1 Seq-ids |
+| M2 query layer | M | DUST, masking, query splitting |
+| M3 scoring and statistics | M | deterministic C, float order matters |
+| M4 seeding and ungapped | M | discontiguous templates, two-hit |
+| M5 gapped | L | greedy is the one new algorithm |
+| M6 traceback and hit saving | L | heap pruning, culling, sum stats |
+| M7 output | S–M | |
+| M8 threads | M | the batching chain is the hard part |
 | M9 performance | open | |
 
 Usable checkpoints:
-
-- after **M1 + M2**: `blastn -task blastn` on small databases;
-- after **M4**: the default `blastn` on small databases;
-- after **M7**: any database.
+- after **M6**: every task end to end with `-outfmt 6 std`;
+- after **M7**: any column.
 
 ## Risks and open questions
 
@@ -396,5 +435,8 @@ Usable checkpoints:
   Before the index is trusted, check it against the existing sorted index
   on the 670 captured calls and on the blastn corpus. Locate cost on very
   repetitive databases is the main performance unknown.
+- **Serial query batching.** BLAST's batch boundaries depend on the
+  previous batch's extension count, and batch composition sets the lookup
+  table. M8 has to parallelise around this chain without changing it.
 - **Scope creep in output.** Formats other than 6/7 are excluded; adding
   one later reuses the same HSP structs.
