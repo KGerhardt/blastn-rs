@@ -208,7 +208,7 @@ impl SeedParams {
 
 /// Overflow cells the small table would need: 2, plus (hits + 1) for every
 /// word with more than one query offset.
-fn small_overflow_cells(q: &Query, word_size: usize, lut: usize) -> usize {
+pub fn small_overflow_cells(q: &Query, word_size: usize, lut: usize) -> usize {
     let w = query_words(q, word_size, lut);
     let mut cells = 2;
     let mut i = 0;
@@ -223,7 +223,7 @@ fn small_overflow_cells(q: &Query, word_size: usize, lut: usize) -> usize {
 }
 
 /// Every `lut`-long, unambiguous query word: `code << 32 | q_off`, sorted.
-fn query_words(q: &Query, word_size: usize, lut: usize) -> Vec<u64> {
+pub fn query_words(q: &Query, word_size: usize, lut: usize) -> Vec<u64> {
     let mask = (1u64 << (2 * lut)) - 1;
     let mut out = Vec::new();
     for c in &q.contexts {
@@ -335,7 +335,7 @@ pub fn find_hits_block(db: &NuclDb, idx: &LibIndex, q: &Query, p: &SeedParams, w
 /// sentinels and ambiguity codes never match), left first. Returns the
 /// word's start.
 #[inline]
-fn extend_exact(q: &Query, packed: &[u8], s_len: usize, q_off: usize, s_off: usize, p: &SeedParams) -> Option<(usize, usize)> {
+pub fn extend_exact(q: &Query, packed: &[u8], s_len: usize, q_off: usize, s_off: usize, p: &SeedParams) -> Option<(usize, usize)> {
     let ext_to = p.word_size - p.lut;
     let mut left = 0;
     // q.buf[k + 1] is q_off k
@@ -354,13 +354,13 @@ fn extend_exact(q: &Query, packed: &[u8], s_len: usize, q_off: usize, s_off: usi
 
 /// The query as `BlastCompressBlastnaSequence` sees it: each blastna code
 /// masked to two bits (so N, code 14, reads as G), and 0 outside the buffer.
-struct CompressedQuery<'a> {
+pub struct CompressedQuery<'a> {
     buf: &'a [u8],
     len: isize,
 }
 
 impl<'a> CompressedQuery<'a> {
-    fn new(q: &'a Query) -> Self {
+    pub fn new(q: &'a Query) -> Self {
         CompressedQuery { buf: &q.buf, len: q.blast_len() as isize }
     }
     #[inline]
@@ -401,7 +401,7 @@ fn context_of(q: &Query, q_off: usize) -> &Context {
 /// `s_BlastSmallNaExtendAlignedOneByte`: the hit starts on a byte boundary in
 /// the subject; look one byte left and, if still short, one byte right.
 #[inline]
-fn extend_small_one_byte(q: &Query, cq: &CompressedQuery, packed: &[u8], s_len: usize,
+pub fn extend_small_one_byte(q: &Query, cq: &CompressedQuery, packed: &[u8], s_len: usize,
                          q_off: usize, s_off: usize, p: &SeedParams) -> Option<(usize, usize)> {
     let ext_to = p.word_size - p.lut;
     let c = context_of(q, q_off);
@@ -427,7 +427,7 @@ fn extend_small_one_byte(q: &Query, cq: &CompressedQuery, packed: &[u8], s_len: 
 /// past the hit, and not before the subject or the context start) and right
 /// (not past the subject or the context end); they must total the word size.
 #[inline]
-fn extend_small(q: &Query, cq: &CompressedQuery, packed: &[u8], s_len: usize,
+pub fn extend_small(q: &Query, cq: &CompressedQuery, packed: &[u8], s_len: usize,
                 q_off: usize, s_off: usize, p: &SeedParams) -> Option<(usize, usize)> {
     let c = context_of(q, q_off);
     let (q_start, q_range) = (c.start, c.start + c.len);

@@ -23,6 +23,7 @@ pub mod rmblastn;
 pub mod search;
 pub mod seqdb;
 pub mod subjects;
+pub mod scan;
 pub mod seed;
 pub mod traceback;
 pub mod ungapped;
