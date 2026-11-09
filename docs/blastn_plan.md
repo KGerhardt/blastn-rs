@@ -107,6 +107,9 @@ departure is listed here and covered by a test.
    clear warning and the search continues with the other queries or
    subjects. The output is identical to stock's (stock also skips it); only
    the stderr wording may differ. RMBlast's batch abort is not reproduced.
+   Stock BLAST itself is fatal (exit 3) when a query batch holds only
+   empty records, even mid-run (docs/query_layer.md); blast-rs skips them
+   there too.
 2. **Input cleaning option** (`-clean-input`): a
    mode that reports and repairs problem input before searching: empty
    records, duplicate IDs, characters BLAST would reject or silently

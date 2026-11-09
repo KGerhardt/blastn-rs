@@ -87,3 +87,7 @@ Each entry: what's open, where it shows up, what decides it.
 | makeblastdb crashes on gi-only records followed by others | makeblastdb port | blast-rs should build such databases (a departure). Decide with the 2b writer. |
 | Network lookups for accession-like headerless FASTA (BLAST fetches from GenBank) | M2 | Not reproduced; refuse or treat as sequence. Decide in M2. |
 | rmblastn search parameters from `CoreOptions` | M3/M4 | The front end resolves rmblastn; the search still parses its own options until the engine takes `CoreOptions`. |
+| RMBlast's extra tabular columns (`kdiv`, `cpg_kdiv`, `perc_sub`, …) in blastn mode | M7 | Stock blastn ignores them as unknown columns; RMBlast's blastn prints them. Proposed: follow stock in blastn mode, keep them in rmblastn mode. **User to confirm.** |
+| Effective search space overflow (64-bit multiply; `-dbsize 1e15` gives a negative space and e-values 0.0) | M3 | Reachable with nt-sized databases. Reproduce, or depart with a correct value and list it. Decide in M3. |
+| Batches made only of empty query records (stock: fatal, exit 3, even mid-run) | M2 | Departure 1 already says empty records are skipped cleanly; this extends it. Gate on stock. |
+
