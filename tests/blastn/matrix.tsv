@@ -1,0 +1,450 @@
+#id	task	query	target	outfmt	args	tag
+c0000	megablast	q/reads_short.fa	db:db/viral	6		default
+c0001	megablast	q/reads_short.fa	db:db/bact	6		default
+c0002	megablast	q/reads_long.fa	db:db/bact3	6		default
+c0003	megablast	q/16S_q.fa	db:db16S/16S_ribosomal_RNA	6		default
+c0004	megablast	q/viral_q.fa	db:db/viral	6		default
+c0005	megablast	q/viral_q.fa	db:db/viral_ps	6		default
+c0006	megablast	q/ecoli.fa	db:db/bact_mv	6		default
+c0007	megablast	q/paeru_6M.fa	db:db/bact3	6		default
+c0008	megablast	q/chr21_1p2M.fa	db:db/chr21_sub	6		default
+c0009	megablast	q/gator_200k.fa	db:db/edta	6		default
+c0010	megablast	q/adversarial.fa	db:db/viral	6		default
+c0011	megablast	q/adversarial.fa	db:db/viral_ps	6		default
+c0012	megablast	q/short.fa	db:db/viral	6		default
+c0013	megablast	q/reads_short.fa	db:db/bact_mv	6		default
+c0014	dc-megablast	q/reads_short.fa	db:db/viral	6		default
+c0015	dc-megablast	q/reads_long.fa	db:db/bact3	6		default
+c0016	dc-megablast	q/16S_q.fa	db:db16S/16S_ribosomal_RNA	6		default
+c0017	dc-megablast	q/viral_q.fa	db:db/viral	6		default
+c0018	dc-megablast	q/viral_q.fa	db:db/viral_ps	6		default
+c0019	dc-megablast	q/adversarial.fa	db:db/viral	6		default
+c0020	dc-megablast	q/gator_200k.fa	db:db/edta	6		default
+c0021	dc-megablast	q/paeru_6M.fa	db:db/chr21_sub	6		default
+c0022	dc-megablast	q/reads_short.fa	db:db/bact_mv	6		default
+c0023	blastn	q/reads_short.fa	db:db/viral	6		default
+c0024	blastn	q/reads_short.fa	db:db/bact	6		default
+c0025	blastn	q/reads_long.fa	db:db/bact3	6		default
+c0026	blastn	q/16S_q.fa	db:db16S/16S_ribosomal_RNA	6		default
+c0027	blastn	q/viral_q.fa	db:db/viral	6		default
+c0028	blastn	q/viral_q.fa	db:db/viral_ps	6		default
+c0029	blastn	q/adversarial.fa	db:db/viral	6		default
+c0030	blastn	q/adversarial.fa	db:db/viral_ps	6		default
+c0031	blastn	q/chr21_1p2M.fa	db:db/chr21_sub	6		default
+c0032	blastn	q/gator_200k.fa	db:db/edta	6		default
+c0033	blastn	q/short.fa	db:db/viral	6		default
+c0034	blastn	q/reads_short.fa	db:db/bact_mv	6		default
+c0035	blastn-short	q/short.fa	db:db/viral	6		default
+c0036	blastn-short	q/short.fa	db:db/viral_ps	6		default
+c0037	blastn-short	q/adversarial.fa	db:db/viral	6		default
+c0038	blastn-short	q/reads_short.fa	db:db/viral	6		default
+c0039	blastn-short	q/short.fa	db:db/bact3	6		default
+c0040	megablast	q/reads_short.fa	db:db/viral	6	-word_size 8	word
+c0041	megablast	q/reads_short.fa	db:db/viral	6	-word_size 11	word
+c0042	megablast	q/reads_short.fa	db:db/viral	6	-word_size 12	word
+c0043	megablast	q/reads_short.fa	db:db/viral	6	-word_size 16	word
+c0044	megablast	q/reads_short.fa	db:db/viral	6	-word_size 20	word
+c0045	megablast	q/reads_short.fa	db:db/viral	6	-word_size 24	word
+c0046	megablast	q/reads_short.fa	db:db/viral	6	-word_size 28	word
+c0047	megablast	q/reads_short.fa	db:db/viral	6	-word_size 32	word
+c0048	megablast	q/reads_short.fa	db:db/viral	6	-word_size 48	word
+c0049	megablast	q/reads_short.fa	db:db/viral	6	-word_size 64	word
+c0050	megablast	q/reads_short.fa	db:db/viral	6	-word_size 100	word
+c0051	blastn	q/reads_short.fa	db:db/viral	6	-word_size 3	word
+c0052	blastn	q/reads_short.fa	db:db/viral	6	-word_size 4	word
+c0053	blastn	q/reads_short.fa	db:db/viral	6	-word_size 5	word
+c0054	blastn	q/reads_short.fa	db:db/viral	6	-word_size 7	word
+c0055	blastn	q/reads_short.fa	db:db/viral	6	-word_size 8	word
+c0056	blastn	q/reads_short.fa	db:db/viral	6	-word_size 11	word
+c0057	blastn	q/reads_short.fa	db:db/viral	6	-word_size 12	word
+c0058	blastn	q/reads_short.fa	db:db/viral	6	-word_size 14	word
+c0059	blastn	q/reads_short.fa	db:db/viral	6	-word_size 15	word
+c0060	blastn	q/reads_short.fa	db:db/viral	6	-word_size 16	word
+c0061	blastn	q/reads_short.fa	db:db/viral	6	-word_size 20	word
+c0062	blastn	q/reads_short.fa	db:db/viral	6	-word_size 28	word
+c0063	blastn	q/reads_short.fa	db:db/viral	6	-word_size 40	word
+c0064	blastn-short	q/short.fa	db:db/viral	6	-word_size 4	word
+c0065	blastn-short	q/short.fa	db:db/viral	6	-word_size 5	word
+c0066	blastn-short	q/short.fa	db:db/viral	6	-word_size 6	word
+c0067	blastn-short	q/short.fa	db:db/viral	6	-word_size 7	word
+c0068	blastn-short	q/short.fa	db:db/viral	6	-word_size 8	word
+c0069	blastn-short	q/short.fa	db:db/viral	6	-word_size 11	word
+c0070	blastn-short	q/short.fa	db:db/viral	6	-word_size 16	word
+c0071	dc-megablast	q/reads_short.fa	db:db/viral	6	-word_size 11	word
+c0072	dc-megablast	q/reads_short.fa	db:db/viral	6	-word_size 12	word
+c0073	dc-megablast	q/reads_short.fa	db:db/viral	6	-word_size 13	word
+c0074	dc-megablast	q/reads_short.fa	db:db/viral	6	-word_size 16	word
+c0075	dc-megablast	q/viral_q.fa	db:db/viral	6	-template_type coding -template_length 16 -word_size 11	template
+c0076	dc-megablast	q/viral_q.fa	db:db/viral	6	-template_type coding -template_length 16 -word_size 12	template
+c0077	dc-megablast	q/viral_q.fa	db:db/viral	6	-template_type coding -template_length 18 -word_size 11	template
+c0078	dc-megablast	q/viral_q.fa	db:db/viral	6	-template_type coding -template_length 18 -word_size 12	template
+c0079	dc-megablast	q/viral_q.fa	db:db/viral	6	-template_type coding -template_length 21 -word_size 11	template
+c0080	dc-megablast	q/viral_q.fa	db:db/viral	6	-template_type coding -template_length 21 -word_size 12	template
+c0081	dc-megablast	q/viral_q.fa	db:db/viral	6	-template_type optimal -template_length 16 -word_size 11	template
+c0082	dc-megablast	q/viral_q.fa	db:db/viral	6	-template_type optimal -template_length 16 -word_size 12	template
+c0083	dc-megablast	q/viral_q.fa	db:db/viral	6	-template_type optimal -template_length 18 -word_size 11	template
+c0084	dc-megablast	q/viral_q.fa	db:db/viral	6	-template_type optimal -template_length 18 -word_size 12	template
+c0085	dc-megablast	q/viral_q.fa	db:db/viral	6	-template_type optimal -template_length 21 -word_size 11	template
+c0086	dc-megablast	q/viral_q.fa	db:db/viral	6	-template_type optimal -template_length 21 -word_size 12	template
+c0087	dc-megablast	q/viral_q.fa	db:db/viral	6	-template_type coding_and_optimal -template_length 16 -word_size 11	template
+c0088	dc-megablast	q/viral_q.fa	db:db/viral	6	-template_type coding_and_optimal -template_length 16 -word_size 12	template
+c0089	dc-megablast	q/viral_q.fa	db:db/viral	6	-template_type coding_and_optimal -template_length 18 -word_size 11	template
+c0090	dc-megablast	q/viral_q.fa	db:db/viral	6	-template_type coding_and_optimal -template_length 18 -word_size 12	template
+c0091	dc-megablast	q/viral_q.fa	db:db/viral	6	-template_type coding_and_optimal -template_length 21 -word_size 11	template
+c0092	dc-megablast	q/viral_q.fa	db:db/viral	6	-template_type coding_and_optimal -template_length 21 -word_size 12	template
+c0093	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -5 -gapopen 0 -gapextend 0	scoring
+c0094	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -5 -gapopen 0 -gapextend 0	scoring
+c0095	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -5 -gapopen 3 -gapextend 3	scoring
+c0096	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -5 -gapopen 3 -gapextend 3	scoring
+c0097	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -5	scoring
+c0098	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -5	scoring
+c0099	dc-megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -5	scoring
+c0100	blastn-short	q/short.fa	db:db/viral	6	-reward 1 -penalty -5	scoring
+c0101	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -4 -gapopen 0 -gapextend 0	scoring
+c0102	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -4 -gapopen 0 -gapextend 0	scoring
+c0103	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -4 -gapopen 1 -gapextend 2	scoring
+c0104	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -4 -gapopen 1 -gapextend 2	scoring
+c0105	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -4 -gapopen 0 -gapextend 2	scoring
+c0106	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -4 -gapopen 0 -gapextend 2	scoring
+c0107	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -4 -gapopen 2 -gapextend 1	scoring
+c0108	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -4 -gapopen 2 -gapextend 1	scoring
+c0109	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -4 -gapopen 1 -gapextend 1	scoring
+c0110	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -4 -gapopen 1 -gapextend 1	scoring
+c0111	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -4	scoring
+c0112	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -4	scoring
+c0113	dc-megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -4	scoring
+c0114	blastn-short	q/short.fa	db:db/viral	6	-reward 1 -penalty -4	scoring
+c0115	blastn	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -7 -gapopen 0 -gapextend 0	scoring
+c0116	megablast	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -7 -gapopen 0 -gapextend 0	scoring
+c0117	blastn	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -7 -gapopen 2 -gapextend 4	scoring
+c0118	megablast	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -7 -gapopen 2 -gapextend 4	scoring
+c0119	blastn	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -7 -gapopen 0 -gapextend 4	scoring
+c0120	megablast	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -7 -gapopen 0 -gapextend 4	scoring
+c0121	blastn	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -7 -gapopen 4 -gapextend 2	scoring
+c0122	megablast	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -7 -gapopen 4 -gapextend 2	scoring
+c0123	blastn	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -7 -gapopen 2 -gapextend 2	scoring
+c0124	megablast	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -7 -gapopen 2 -gapextend 2	scoring
+c0125	blastn	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -7	scoring
+c0126	megablast	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -7	scoring
+c0127	dc-megablast	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -7	scoring
+c0128	blastn-short	q/short.fa	db:db/viral	6	-reward 2 -penalty -7	scoring
+c0129	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -3 -gapopen 0 -gapextend 0	scoring
+c0130	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -3 -gapopen 0 -gapextend 0	scoring
+c0131	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -3 -gapopen 2 -gapextend 2	scoring
+c0132	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -3 -gapopen 2 -gapextend 2	scoring
+c0133	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -3 -gapopen 1 -gapextend 2	scoring
+c0134	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -3 -gapopen 1 -gapextend 2	scoring
+c0135	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -3 -gapopen 0 -gapextend 2	scoring
+c0136	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -3 -gapopen 0 -gapextend 2	scoring
+c0137	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -3 -gapopen 2 -gapextend 1	scoring
+c0138	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -3 -gapopen 2 -gapextend 1	scoring
+c0139	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -3 -gapopen 1 -gapextend 1	scoring
+c0140	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -3 -gapopen 1 -gapextend 1	scoring
+c0141	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -3	scoring
+c0142	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -3	scoring
+c0143	dc-megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -3	scoring
+c0144	blastn-short	q/short.fa	db:db/viral	6	-reward 1 -penalty -3	scoring
+c0145	blastn	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -5 -gapopen 0 -gapextend 0	scoring
+c0146	megablast	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -5 -gapopen 0 -gapextend 0	scoring
+c0147	blastn	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -5 -gapopen 2 -gapextend 4	scoring
+c0148	megablast	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -5 -gapopen 2 -gapextend 4	scoring
+c0149	blastn	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -5 -gapopen 0 -gapextend 4	scoring
+c0150	megablast	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -5 -gapopen 0 -gapextend 4	scoring
+c0151	blastn	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -5 -gapopen 4 -gapextend 2	scoring
+c0152	megablast	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -5 -gapopen 4 -gapextend 2	scoring
+c0153	blastn	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -5 -gapopen 2 -gapextend 2	scoring
+c0154	megablast	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -5 -gapopen 2 -gapextend 2	scoring
+c0155	blastn	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -5	scoring
+c0156	megablast	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -5	scoring
+c0157	dc-megablast	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -5	scoring
+c0158	blastn-short	q/short.fa	db:db/viral	6	-reward 2 -penalty -5	scoring
+c0159	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -2 -gapopen 0 -gapextend 0	scoring
+c0160	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -2 -gapopen 0 -gapextend 0	scoring
+c0161	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -2 -gapopen 2 -gapextend 2	scoring
+c0162	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -2 -gapopen 2 -gapextend 2	scoring
+c0163	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -2 -gapopen 1 -gapextend 2	scoring
+c0164	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -2 -gapopen 1 -gapextend 2	scoring
+c0165	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -2 -gapopen 0 -gapextend 2	scoring
+c0166	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -2 -gapopen 0 -gapextend 2	scoring
+c0167	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -2 -gapopen 3 -gapextend 1	scoring
+c0168	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -2 -gapopen 3 -gapextend 1	scoring
+c0169	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -2 -gapopen 2 -gapextend 1	scoring
+c0170	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -2 -gapopen 2 -gapextend 1	scoring
+c0171	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -2 -gapopen 1 -gapextend 1	scoring
+c0172	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -2 -gapopen 1 -gapextend 1	scoring
+c0173	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -2	scoring
+c0174	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -2	scoring
+c0175	dc-megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -2	scoring
+c0176	blastn-short	q/short.fa	db:db/viral	6	-reward 1 -penalty -2	scoring
+c0177	blastn	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -3 -gapopen 0 -gapextend 0	scoring
+c0178	megablast	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -3 -gapopen 0 -gapextend 0	scoring
+c0179	blastn	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -3 -gapopen 4 -gapextend 4	scoring
+c0180	megablast	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -3 -gapopen 4 -gapextend 4	scoring
+c0181	blastn	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -3 -gapopen 2 -gapextend 4	scoring
+c0182	megablast	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -3 -gapopen 2 -gapextend 4	scoring
+c0183	blastn	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -3 -gapopen 0 -gapextend 4	scoring
+c0184	megablast	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -3 -gapopen 0 -gapextend 4	scoring
+c0185	blastn	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -3 -gapopen 3 -gapextend 3	scoring
+c0186	megablast	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -3 -gapopen 3 -gapextend 3	scoring
+c0187	blastn	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -3 -gapopen 6 -gapextend 2	scoring
+c0188	megablast	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -3 -gapopen 6 -gapextend 2	scoring
+c0189	blastn	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -3 -gapopen 5 -gapextend 2	scoring
+c0190	megablast	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -3 -gapopen 5 -gapextend 2	scoring
+c0191	blastn	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -3 -gapopen 4 -gapextend 2	scoring
+c0192	megablast	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -3 -gapopen 4 -gapextend 2	scoring
+c0193	blastn	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -3 -gapopen 2 -gapextend 2	scoring
+c0194	megablast	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -3 -gapopen 2 -gapextend 2	scoring
+c0195	blastn	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -3	scoring
+c0196	megablast	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -3	scoring
+c0197	dc-megablast	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -3	scoring
+c0198	blastn-short	q/short.fa	db:db/viral	6	-reward 2 -penalty -3	scoring
+c0199	blastn	q/reads_short.fa	db:db/viral	6	-reward 3 -penalty -4 -gapopen 6 -gapextend 3	scoring
+c0200	megablast	q/reads_short.fa	db:db/viral	6	-reward 3 -penalty -4 -gapopen 6 -gapextend 3	scoring
+c0201	blastn	q/reads_short.fa	db:db/viral	6	-reward 3 -penalty -4 -gapopen 5 -gapextend 3	scoring
+c0202	megablast	q/reads_short.fa	db:db/viral	6	-reward 3 -penalty -4 -gapopen 5 -gapextend 3	scoring
+c0203	blastn	q/reads_short.fa	db:db/viral	6	-reward 3 -penalty -4 -gapopen 4 -gapextend 3	scoring
+c0204	megablast	q/reads_short.fa	db:db/viral	6	-reward 3 -penalty -4 -gapopen 4 -gapextend 3	scoring
+c0205	blastn	q/reads_short.fa	db:db/viral	6	-reward 3 -penalty -4 -gapopen 6 -gapextend 2	scoring
+c0206	megablast	q/reads_short.fa	db:db/viral	6	-reward 3 -penalty -4 -gapopen 6 -gapextend 2	scoring
+c0207	blastn	q/reads_short.fa	db:db/viral	6	-reward 3 -penalty -4 -gapopen 5 -gapextend 2	scoring
+c0208	megablast	q/reads_short.fa	db:db/viral	6	-reward 3 -penalty -4 -gapopen 5 -gapextend 2	scoring
+c0209	blastn	q/reads_short.fa	db:db/viral	6	-reward 3 -penalty -4 -gapopen 4 -gapextend 2	scoring
+c0210	megablast	q/reads_short.fa	db:db/viral	6	-reward 3 -penalty -4 -gapopen 4 -gapextend 2	scoring
+c0211	blastn	q/reads_short.fa	db:db/viral	6	-reward 3 -penalty -4	scoring
+c0212	megablast	q/reads_short.fa	db:db/viral	6	-reward 3 -penalty -4	scoring
+c0213	dc-megablast	q/reads_short.fa	db:db/viral	6	-reward 3 -penalty -4	scoring
+c0214	blastn-short	q/short.fa	db:db/viral	6	-reward 3 -penalty -4	scoring
+c0215	blastn	q/reads_short.fa	db:db/viral	6	-reward 4 -penalty -5 -gapopen 0 -gapextend 0	scoring
+c0216	megablast	q/reads_short.fa	db:db/viral	6	-reward 4 -penalty -5 -gapopen 0 -gapextend 0	scoring
+c0217	blastn	q/reads_short.fa	db:db/viral	6	-reward 4 -penalty -5 -gapopen 6 -gapextend 5	scoring
+c0218	megablast	q/reads_short.fa	db:db/viral	6	-reward 4 -penalty -5 -gapopen 6 -gapextend 5	scoring
+c0219	blastn	q/reads_short.fa	db:db/viral	6	-reward 4 -penalty -5 -gapopen 5 -gapextend 5	scoring
+c0220	megablast	q/reads_short.fa	db:db/viral	6	-reward 4 -penalty -5 -gapopen 5 -gapextend 5	scoring
+c0221	blastn	q/reads_short.fa	db:db/viral	6	-reward 4 -penalty -5 -gapopen 4 -gapextend 5	scoring
+c0222	megablast	q/reads_short.fa	db:db/viral	6	-reward 4 -penalty -5 -gapopen 4 -gapextend 5	scoring
+c0223	blastn	q/reads_short.fa	db:db/viral	6	-reward 4 -penalty -5 -gapopen 3 -gapextend 5	scoring
+c0224	megablast	q/reads_short.fa	db:db/viral	6	-reward 4 -penalty -5 -gapopen 3 -gapextend 5	scoring
+c0225	blastn	q/reads_short.fa	db:db/viral	6	-reward 4 -penalty -5	scoring
+c0226	megablast	q/reads_short.fa	db:db/viral	6	-reward 4 -penalty -5	scoring
+c0227	dc-megablast	q/reads_short.fa	db:db/viral	6	-reward 4 -penalty -5	scoring
+c0228	blastn-short	q/short.fa	db:db/viral	6	-reward 4 -penalty -5	scoring
+c0229	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -1 -gapopen 3 -gapextend 2	scoring
+c0230	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -1 -gapopen 3 -gapextend 2	scoring
+c0231	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -1 -gapopen 2 -gapextend 2	scoring
+c0232	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -1 -gapopen 2 -gapextend 2	scoring
+c0233	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -1 -gapopen 1 -gapextend 2	scoring
+c0234	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -1 -gapopen 1 -gapextend 2	scoring
+c0235	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -1 -gapopen 0 -gapextend 2	scoring
+c0236	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -1 -gapopen 0 -gapextend 2	scoring
+c0237	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -1 -gapopen 4 -gapextend 1	scoring
+c0238	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -1 -gapopen 4 -gapextend 1	scoring
+c0239	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -1 -gapopen 3 -gapextend 1	scoring
+c0240	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -1 -gapopen 3 -gapextend 1	scoring
+c0241	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -1 -gapopen 2 -gapextend 1	scoring
+c0242	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -1 -gapopen 2 -gapextend 1	scoring
+c0243	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -1	scoring
+c0244	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -1	scoring
+c0245	dc-megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -1	scoring
+c0246	blastn-short	q/short.fa	db:db/viral	6	-reward 1 -penalty -1	scoring
+c0247	blastn	q/reads_short.fa	db:db/viral	6	-reward 3 -penalty -2 -gapopen 5 -gapextend 5	scoring
+c0248	megablast	q/reads_short.fa	db:db/viral	6	-reward 3 -penalty -2 -gapopen 5 -gapextend 5	scoring
+c0249	blastn	q/reads_short.fa	db:db/viral	6	-reward 3 -penalty -2	scoring
+c0250	megablast	q/reads_short.fa	db:db/viral	6	-reward 3 -penalty -2	scoring
+c0251	dc-megablast	q/reads_short.fa	db:db/viral	6	-reward 3 -penalty -2	scoring
+c0252	blastn-short	q/short.fa	db:db/viral	6	-reward 3 -penalty -2	scoring
+c0253	blastn	q/reads_short.fa	db:db/viral	6	-reward 5 -penalty -4 -gapopen 10 -gapextend 6	scoring
+c0254	megablast	q/reads_short.fa	db:db/viral	6	-reward 5 -penalty -4 -gapopen 10 -gapextend 6	scoring
+c0255	blastn	q/reads_short.fa	db:db/viral	6	-reward 5 -penalty -4 -gapopen 8 -gapextend 6	scoring
+c0256	megablast	q/reads_short.fa	db:db/viral	6	-reward 5 -penalty -4 -gapopen 8 -gapextend 6	scoring
+c0257	blastn	q/reads_short.fa	db:db/viral	6	-reward 5 -penalty -4	scoring
+c0258	megablast	q/reads_short.fa	db:db/viral	6	-reward 5 -penalty -4	scoring
+c0259	dc-megablast	q/reads_short.fa	db:db/viral	6	-reward 5 -penalty -4	scoring
+c0260	blastn-short	q/short.fa	db:db/viral	6	-reward 5 -penalty -4	scoring
+c0261	dc-megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -2 -gapopen 2 -gapextend 2	scoring
+c0262	blastn-short	q/short.fa	db:db/viral	6	-reward 1 -penalty -2 -gapopen 2 -gapextend 2	scoring
+c0263	dc-megablast	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -3 -gapopen 5 -gapextend 2	scoring
+c0264	blastn-short	q/short.fa	db:db/viral	6	-reward 2 -penalty -3 -gapopen 5 -gapextend 2	scoring
+c0265	dc-megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -3 -gapopen 2 -gapextend 1	scoring
+c0266	blastn-short	q/short.fa	db:db/viral	6	-reward 1 -penalty -3 -gapopen 2 -gapextend 1	scoring
+c0267	dc-megablast	q/reads_short.fa	db:db/viral	6	-reward 4 -penalty -5 -gapopen 6 -gapextend 5	scoring
+c0268	blastn-short	q/short.fa	db:db/viral	6	-reward 4 -penalty -5 -gapopen 6 -gapextend 5	scoring
+c0269	blastn	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -4	scoring-edge
+c0270	megablast	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -4	scoring-edge
+c0271	blastn	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -4 -gapopen 4 -gapextend 4	scoring-edge
+c0272	megablast	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -4 -gapopen 4 -gapextend 4	scoring-edge
+c0273	blastn	q/reads_short.fa	db:db/viral	6	-reward 3 -penalty -6	scoring-edge
+c0274	megablast	q/reads_short.fa	db:db/viral	6	-reward 3 -penalty -6	scoring-edge
+c0275	blastn	q/reads_short.fa	db:db/viral	6	-reward 3 -penalty -1	scoring-edge
+c0276	megablast	q/reads_short.fa	db:db/viral	6	-reward 3 -penalty -1	scoring-edge
+c0277	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -6	scoring-edge
+c0278	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -6	scoring-edge
+c0279	blastn	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -1	scoring-edge
+c0280	megablast	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -1	scoring-edge
+c0281	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -2 -gapopen 7 -gapextend 3	scoring-edge
+c0282	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -2 -gapopen 7 -gapextend 3	scoring-edge
+c0283	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -2 -gapopen 0 -gapextend 1	scoring-edge
+c0284	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -2 -gapopen 0 -gapextend 1	scoring-edge
+c0285	blastn	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -3 -gapopen 1 -gapextend 1	scoring-edge
+c0286	megablast	q/reads_short.fa	db:db/viral	6	-reward 2 -penalty -3 -gapopen 1 -gapextend 1	scoring-edge
+c0287	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -3 -gapopen 10 -gapextend 10	scoring-edge
+c0288	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty -3 -gapopen 10 -gapextend 10	scoring-edge
+c0289	blastn	q/reads_short.fa	db:db/viral	6	-reward 0 -penalty -1	scoring-edge
+c0290	megablast	q/reads_short.fa	db:db/viral	6	-reward 0 -penalty -1	scoring-edge
+c0291	blastn	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty 1	scoring-edge
+c0292	megablast	q/reads_short.fa	db:db/viral	6	-reward 1 -penalty 1	scoring-edge
+c0293	megablast	q/viral_q.fa	db:db/viral	6	-evalue 1e-30	evalue
+c0294	megablast	q/viral_q.fa	db:db/viral	6	-evalue 1e-5	evalue
+c0295	megablast	q/viral_q.fa	db:db/viral	6	-evalue 0.001	evalue
+c0296	megablast	q/viral_q.fa	db:db/viral	6	-evalue 1	evalue
+c0297	megablast	q/viral_q.fa	db:db/viral	6	-evalue 100	evalue
+c0298	megablast	q/viral_q.fa	db:db/viral	6	-evalue 1000	evalue
+c0299	megablast	q/16S_q.fa	db:db16S/16S_ribosomal_RNA	6	-max_target_seqs 1	max_target_seqs
+c0300	megablast	q/16S_q.fa	db:db16S/16S_ribosomal_RNA	6	-max_target_seqs 5	max_target_seqs
+c0301	megablast	q/16S_q.fa	db:db16S/16S_ribosomal_RNA	6	-max_target_seqs 50	max_target_seqs
+c0302	megablast	q/viral_q.fa	db:db/viral	6	-max_hsps 1	max_hsps
+c0303	megablast	q/viral_q.fa	db:db/viral	6	-max_hsps 3	max_hsps
+c0304	megablast	q/16S_q.fa	db:db16S/16S_ribosomal_RNA	6	-culling_limit 1	culling
+c0305	megablast	q/16S_q.fa	db:db16S/16S_ribosomal_RNA	6	-culling_limit 2	culling
+c0306	megablast	q/reads_short.fa	db:db/viral	6	-strand plus	strand
+c0307	megablast	q/reads_short.fa	db:db/viral	6	-strand minus	strand
+c0308	megablast	q/reads_short.fa	db:db/viral	6	-ungapped	ungapped
+c0309	megablast	q/gator_200k.fa	db:db/edta	6	-dust no	dust
+c0310	megablast	q/adversarial.fa	db:db/viral	6	-dust no	dust
+c0311	megablast	q/gator_200k.fa	db:db/edta	6	-dust yes	dust
+c0312	megablast	q/adversarial.fa	db:db/viral	6	-dust yes	dust
+c0313	megablast	q/gator_200k.fa	db:db/edta	6	-dust 20\x2064\x201	dust
+c0314	megablast	q/adversarial.fa	db:db/viral	6	-dust 20\x2064\x201	dust
+c0315	megablast	q/gator_200k.fa	db:db/edta	6	-dust 10\x2032\x202	dust
+c0316	megablast	q/adversarial.fa	db:db/viral	6	-dust 10\x2032\x202	dust
+c0317	megablast	q/gator_200k.fa	db:db/edta	6	-dust 30\x20128\x203	dust
+c0318	megablast	q/adversarial.fa	db:db/viral	6	-dust 30\x20128\x203	dust
+c0319	megablast	q/adversarial.fa	db:db/viral	6	-lcase_masking	lcase
+c0320	megablast	q/gator_200k.fa	db:db/edta	6	-lcase_masking	lcase
+c0321	megablast	q/gator_200k.fa	db:db/edta	6	-soft_masking false	soft_masking
+c0322	megablast	q/adversarial.fa	db:db/viral	6	-soft_masking false	soft_masking
+c0323	megablast	q/viral_q.fa	db:db/viral	6	-perc_identity 90	perc_identity
+c0324	megablast	q/viral_q.fa	db:db/viral	6	-perc_identity 97	perc_identity
+c0325	megablast	q/reads_short.fa	db:db/viral	6	-qcov_hsp_perc 50	qcov_hsp_perc
+c0326	megablast	q/reads_short.fa	db:db/viral	6	-qcov_hsp_perc 90	qcov_hsp_perc
+c0327	megablast	q/16S_q.fa	db:db16S/16S_ribosomal_RNA	6	-best_hit_overhang 0.1 -best_hit_score_edge 0.1	best_hit
+c0328	megablast	q/16S_q.fa	db:db16S/16S_ribosomal_RNA	6	-best_hit_overhang 0.25	best_hit
+c0329	megablast	q/viral_q.fa	db:db/viral	6	-subject_besthit	subject_besthit
+c0330	megablast	q/sars2.fa	db:db/viral	6	-query_loc 1000-20000	query_loc
+c0331	megablast	q/sars2.fa	db:db/viral	6	-query_loc 21000-21500 -strand minus	query_loc
+c0332	megablast	q/sars2.fa	subject:q/corona_subjects.fa	6		subject
+c0333	megablast	q/sars2.fa	subject:q/sars1.fa	6	-subject_loc 20000-25000	subject
+c0334	megablast	q/reads_short.fa	subject:dbfa/viral.fa	6		subject
+c0335	megablast	q/viral_q.fa	db:db/viral	6	-xdrop_ungap 10 -xdrop_gap 15 -xdrop_gap_final 50	xdrop
+c0336	megablast	q/viral_q.fa	db:db/viral	6	-min_raw_gapped_score 60	min_raw
+c0337	megablast	q/viral_q.fa	db:db/viral	6	-searchsp 1000000000	searchsp
+c0338	megablast	q/viral_q.fa	db:db/viral	6	-dbsize 5000000000	dbsize
+c0339	megablast	q/viral_q.fa	db:db/viral	6	-window_size 0	window
+c0340	megablast	q/viral_q.fa	db:db/viral	6	-off_diagonal_range 10	window
+c0341	megablast	q/viral_q.fa	db:db/viral	6	-no_greedy	greedy
+c0342	megablast	q/viral_q.fa	db:db/viral	6	-sum_stats true	sum_stats
+c0343	blastn	q/viral_q.fa	db:db/viral	6	-evalue 1e-30	evalue
+c0344	blastn	q/viral_q.fa	db:db/viral	6	-evalue 1e-5	evalue
+c0345	blastn	q/viral_q.fa	db:db/viral	6	-evalue 0.001	evalue
+c0346	blastn	q/viral_q.fa	db:db/viral	6	-evalue 1	evalue
+c0347	blastn	q/viral_q.fa	db:db/viral	6	-evalue 100	evalue
+c0348	blastn	q/viral_q.fa	db:db/viral	6	-evalue 1000	evalue
+c0349	blastn	q/16S_q.fa	db:db16S/16S_ribosomal_RNA	6	-max_target_seqs 1	max_target_seqs
+c0350	blastn	q/16S_q.fa	db:db16S/16S_ribosomal_RNA	6	-max_target_seqs 5	max_target_seqs
+c0351	blastn	q/16S_q.fa	db:db16S/16S_ribosomal_RNA	6	-max_target_seqs 50	max_target_seqs
+c0352	blastn	q/viral_q.fa	db:db/viral	6	-max_hsps 1	max_hsps
+c0353	blastn	q/viral_q.fa	db:db/viral	6	-max_hsps 3	max_hsps
+c0354	blastn	q/16S_q.fa	db:db16S/16S_ribosomal_RNA	6	-culling_limit 1	culling
+c0355	blastn	q/16S_q.fa	db:db16S/16S_ribosomal_RNA	6	-culling_limit 2	culling
+c0356	blastn	q/reads_short.fa	db:db/viral	6	-strand plus	strand
+c0357	blastn	q/reads_short.fa	db:db/viral	6	-strand minus	strand
+c0358	blastn	q/reads_short.fa	db:db/viral	6	-ungapped	ungapped
+c0359	blastn	q/gator_200k.fa	db:db/edta	6	-dust no	dust
+c0360	blastn	q/adversarial.fa	db:db/viral	6	-dust no	dust
+c0361	blastn	q/gator_200k.fa	db:db/edta	6	-dust yes	dust
+c0362	blastn	q/adversarial.fa	db:db/viral	6	-dust yes	dust
+c0363	blastn	q/gator_200k.fa	db:db/edta	6	-dust 20\x2064\x201	dust
+c0364	blastn	q/adversarial.fa	db:db/viral	6	-dust 20\x2064\x201	dust
+c0365	blastn	q/gator_200k.fa	db:db/edta	6	-dust 10\x2032\x202	dust
+c0366	blastn	q/adversarial.fa	db:db/viral	6	-dust 10\x2032\x202	dust
+c0367	blastn	q/gator_200k.fa	db:db/edta	6	-dust 30\x20128\x203	dust
+c0368	blastn	q/adversarial.fa	db:db/viral	6	-dust 30\x20128\x203	dust
+c0369	blastn	q/adversarial.fa	db:db/viral	6	-lcase_masking	lcase
+c0370	blastn	q/gator_200k.fa	db:db/edta	6	-lcase_masking	lcase
+c0371	blastn	q/gator_200k.fa	db:db/edta	6	-soft_masking false	soft_masking
+c0372	blastn	q/adversarial.fa	db:db/viral	6	-soft_masking false	soft_masking
+c0373	blastn	q/viral_q.fa	db:db/viral	6	-perc_identity 90	perc_identity
+c0374	blastn	q/viral_q.fa	db:db/viral	6	-perc_identity 97	perc_identity
+c0375	blastn	q/reads_short.fa	db:db/viral	6	-qcov_hsp_perc 50	qcov_hsp_perc
+c0376	blastn	q/reads_short.fa	db:db/viral	6	-qcov_hsp_perc 90	qcov_hsp_perc
+c0377	blastn	q/16S_q.fa	db:db16S/16S_ribosomal_RNA	6	-best_hit_overhang 0.1 -best_hit_score_edge 0.1	best_hit
+c0378	blastn	q/16S_q.fa	db:db16S/16S_ribosomal_RNA	6	-best_hit_overhang 0.25	best_hit
+c0379	blastn	q/viral_q.fa	db:db/viral	6	-subject_besthit	subject_besthit
+c0380	blastn	q/sars2.fa	db:db/viral	6	-query_loc 1000-20000	query_loc
+c0381	blastn	q/sars2.fa	db:db/viral	6	-query_loc 21000-21500 -strand minus	query_loc
+c0382	blastn	q/sars2.fa	subject:q/corona_subjects.fa	6		subject
+c0383	blastn	q/sars2.fa	subject:q/sars1.fa	6	-subject_loc 20000-25000	subject
+c0384	blastn	q/reads_short.fa	subject:dbfa/viral.fa	6		subject
+c0385	blastn	q/viral_q.fa	db:db/viral	6	-xdrop_ungap 10 -xdrop_gap 15 -xdrop_gap_final 50	xdrop
+c0386	blastn	q/viral_q.fa	db:db/viral	6	-min_raw_gapped_score 60	min_raw
+c0387	blastn	q/viral_q.fa	db:db/viral	6	-searchsp 1000000000	searchsp
+c0388	blastn	q/viral_q.fa	db:db/viral	6	-dbsize 5000000000	dbsize
+c0389	blastn	q/viral_q.fa	db:db/viral	6	-window_size 0	window
+c0390	blastn	q/viral_q.fa	db:db/viral	6	-off_diagonal_range 10	window
+c0391	blastn	q/viral_q.fa	db:db/viral	6	-no_greedy	greedy
+c0392	blastn	q/viral_q.fa	db:db/viral	6	-sum_stats true	sum_stats
+c0393	dc-megablast	q/viral_q.fa	db:db/viral	6	-evalue 1e-30	evalue
+c0394	dc-megablast	q/viral_q.fa	db:db/viral	6	-evalue 1e-5	evalue
+c0395	dc-megablast	q/viral_q.fa	db:db/viral	6	-evalue 0.001	evalue
+c0396	dc-megablast	q/viral_q.fa	db:db/viral	6	-evalue 1	evalue
+c0397	dc-megablast	q/viral_q.fa	db:db/viral	6	-evalue 100	evalue
+c0398	dc-megablast	q/viral_q.fa	db:db/viral	6	-evalue 1000	evalue
+c0399	dc-megablast	q/16S_q.fa	db:db16S/16S_ribosomal_RNA	6	-max_target_seqs 1	max_target_seqs
+c0400	dc-megablast	q/16S_q.fa	db:db16S/16S_ribosomal_RNA	6	-max_target_seqs 5	max_target_seqs
+c0401	dc-megablast	q/16S_q.fa	db:db16S/16S_ribosomal_RNA	6	-max_target_seqs 50	max_target_seqs
+c0402	dc-megablast	q/viral_q.fa	db:db/viral	6	-max_hsps 1	max_hsps
+c0403	dc-megablast	q/viral_q.fa	db:db/viral	6	-max_hsps 3	max_hsps
+c0404	dc-megablast	q/16S_q.fa	db:db16S/16S_ribosomal_RNA	6	-culling_limit 1	culling
+c0405	dc-megablast	q/16S_q.fa	db:db16S/16S_ribosomal_RNA	6	-culling_limit 2	culling
+c0406	dc-megablast	q/reads_short.fa	db:db/viral	6	-strand plus	strand
+c0407	dc-megablast	q/reads_short.fa	db:db/viral	6	-strand minus	strand
+c0408	dc-megablast	q/reads_short.fa	db:db/viral	6	-ungapped	ungapped
+c0409	dc-megablast	q/gator_200k.fa	db:db/edta	6	-dust no	dust
+c0410	dc-megablast	q/adversarial.fa	db:db/viral	6	-dust no	dust
+c0411	dc-megablast	q/gator_200k.fa	db:db/edta	6	-dust yes	dust
+c0412	dc-megablast	q/adversarial.fa	db:db/viral	6	-dust yes	dust
+c0413	dc-megablast	q/gator_200k.fa	db:db/edta	6	-dust 20\x2064\x201	dust
+c0414	dc-megablast	q/adversarial.fa	db:db/viral	6	-dust 20\x2064\x201	dust
+c0415	dc-megablast	q/gator_200k.fa	db:db/edta	6	-dust 10\x2032\x202	dust
+c0416	dc-megablast	q/adversarial.fa	db:db/viral	6	-dust 10\x2032\x202	dust
+c0417	dc-megablast	q/gator_200k.fa	db:db/edta	6	-dust 30\x20128\x203	dust
+c0418	dc-megablast	q/adversarial.fa	db:db/viral	6	-dust 30\x20128\x203	dust
+c0419	dc-megablast	q/adversarial.fa	db:db/viral	6	-lcase_masking	lcase
+c0420	dc-megablast	q/gator_200k.fa	db:db/edta	6	-lcase_masking	lcase
+c0421	dc-megablast	q/gator_200k.fa	db:db/edta	6	-soft_masking false	soft_masking
+c0422	dc-megablast	q/adversarial.fa	db:db/viral	6	-soft_masking false	soft_masking
+c0423	dc-megablast	q/viral_q.fa	db:db/viral	6	-perc_identity 90	perc_identity
+c0424	dc-megablast	q/viral_q.fa	db:db/viral	6	-perc_identity 97	perc_identity
+c0425	dc-megablast	q/reads_short.fa	db:db/viral	6	-qcov_hsp_perc 50	qcov_hsp_perc
+c0426	dc-megablast	q/reads_short.fa	db:db/viral	6	-qcov_hsp_perc 90	qcov_hsp_perc
+c0427	dc-megablast	q/16S_q.fa	db:db16S/16S_ribosomal_RNA	6	-best_hit_overhang 0.1 -best_hit_score_edge 0.1	best_hit
+c0428	dc-megablast	q/16S_q.fa	db:db16S/16S_ribosomal_RNA	6	-best_hit_overhang 0.25	best_hit
+c0429	dc-megablast	q/viral_q.fa	db:db/viral	6	-subject_besthit	subject_besthit
+c0430	dc-megablast	q/sars2.fa	db:db/viral	6	-query_loc 1000-20000	query_loc
+c0431	dc-megablast	q/sars2.fa	db:db/viral	6	-query_loc 21000-21500 -strand minus	query_loc
+c0432	dc-megablast	q/sars2.fa	subject:q/corona_subjects.fa	6		subject
+c0433	dc-megablast	q/sars2.fa	subject:q/sars1.fa	6	-subject_loc 20000-25000	subject
+c0434	dc-megablast	q/reads_short.fa	subject:dbfa/viral.fa	6		subject
+c0435	dc-megablast	q/viral_q.fa	db:db/viral	6	-xdrop_ungap 10 -xdrop_gap 15 -xdrop_gap_final 50	xdrop
+c0436	dc-megablast	q/viral_q.fa	db:db/viral	6	-min_raw_gapped_score 60	min_raw
+c0437	dc-megablast	q/viral_q.fa	db:db/viral	6	-searchsp 1000000000	searchsp
+c0438	dc-megablast	q/viral_q.fa	db:db/viral	6	-dbsize 5000000000	dbsize
+c0439	dc-megablast	q/viral_q.fa	db:db/viral	6	-window_size 0	window
+c0440	dc-megablast	q/viral_q.fa	db:db/viral	6	-off_diagonal_range 10	window
+c0441	dc-megablast	q/viral_q.fa	db:db/viral	6	-no_greedy	greedy
+c0442	dc-megablast	q/viral_q.fa	db:db/viral	6	-sum_stats true	sum_stats
+c0443	megablast	q/viral_q.fa	db:db/viral	7		outfmt7
+c0444	blastn	q/reads_short.fa	db:db/viral	7		outfmt7
+c0445	dc-megablast	q/viral_q.fa	db:db/viral	7		outfmt7
+c0446	blastn-short	q/short.fa	db:db/viral	7		outfmt7
+c0447	megablast	q/adversarial.fa	db:db/viral_ps	7		outfmt7
+c0448	megablast	q/sars2.fa	subject:q/corona_subjects.fa	7		outfmt7
