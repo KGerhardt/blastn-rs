@@ -657,6 +657,37 @@ databases; FM index build excluded, scan table build included):**
 - **Keep both seeders and choose per search** from database size and
   expected seed count.
 
+**Large genome (zebra finch bTaeGut7v0.4, 2.16 Gb, 84 sequences;
+2026-11-09; logs in `~/rmfast-work/bigtest/`):**
+
+| Case (seeds) | Scan | FM, 5 Mb packs (405) | FM, 200 Mb packs (11) | BLAST whole search |
+|---|---|---|---|---|
+| megablast, 1,000 × 150 bp reads (14.2 M) | 2.36 s, 0.55 GB | 31.6 s | 15.8 s, 11.7 GB | 112 s |
+| blastn, same reads (984 M) | 25.2 s | 186 s, **31.6 GB peak** | — | — |
+| megablast, 40 kb region (281 k) | 1.19 s | 8.0 s | 2.7 s | — |
+| blastn, 40 kb region (88.6 M) | 7.3 s | 41.1 s | — | — |
+
+- **Correctness:** the two seeders agree on seed totals in all four
+  cases, and BLAST's own digest matches the scan line for line on
+  megablast reads.
+- **Scan:** a pass over 2.16 Gb takes ~1.2 s on one thread
+  (~0.53 ns/base), as on small databases.
+- **FM layout correction:** search cost multiplies with the number of
+  indexes. 405 packs of 5 Mb did 1.14 G search steps for 246 k words;
+  11 packs of 200 Mb did 42 M. **Use large indexes** (one per volume, or
+  hundreds of Mb), with chunk-relative positions from a segment table,
+  not ~5 Mb packs.
+- **FM limits once search is fixed:**
+  - locate (~0.4 µs per occurrence at sample 32) and extend+sort;
+  - candidates are held in memory for the whole run, which reached 31 GB
+    on 984 M seeds. FM seeding must stream per chunk.
+- **Seeding is a small share of a BLAST search** (2.4 s of 112 s for
+  megablast reads), so the stages after seeding matter more for speed.
+- **Choice:** the scan is the default seeder. FM becomes competitive only
+  for specific queries against very large databases, and only once its
+  locates are cut (dedupe per conserved run: 9 occurrences per seed on
+  the 40 kb region; sample 8).
+
 Improvement directions:
 - **FM index:**
   - locate once per conserved run, since consecutive word matches fall in
