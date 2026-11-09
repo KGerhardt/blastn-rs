@@ -58,3 +58,32 @@ Parked, not rejected. Start with the cheap measurements in PLAN.md phase 0.
   (`matrix_only_scoring`, complexity adjustment, `-mask_level`).
 - For contrast: TRF is AGPL-3, which is why MaskerAide runs it as a separate
   `trf-server` process rather than linking it.
+
+## Decided for the blastn generalisation (2026-11-09)
+
+- **Output independent of thread count.** blast-rs reproduces
+  single-thread BLAST for any `-num_threads` (BLAST's own output isn't:
+  docs/seed_order.md §6).
+- **One FASTA reader** (`needletail`) with per-use transforms
+  (`src/fasta.rs`; `src/subjects.rs` is the first transform).
+- **Deliberate departures from BLAST** are listed in `blastn_plan.md`.
+  They cover empty records, `-clean-input`, ID lengths, custom matrices,
+  scoring with no valid statistics, and `blastn -task rmblastn`.
+- **The database format will be revised** for efficiency once the
+  pipeline works. BLAST's format is read exactly in the meantime.
+
+## Open topics
+
+Each entry: what's open, where it shows up, what decides it.
+
+| Topic | Where | Status / what decides it |
+|---|---|---|
+| Writing `-parse_seqids` databases (ID parsing with NCBI's accession table, `.nog/.nos/.not/.nnd/.nni`, LMDB accession tables) | M1 step 2b | **Deferred** until the revised database format is settled. Reading them is done. |
+| Revised database format (storage of sequences, ids, lookups; FM-index vs sorted index per seed kind) | M1 step 5, later | Open. Discontiguous templates favour a sorted index keyed by template bases (docs/seed_order.md). Decide after seeding works for every task. |
+| Empty FASTA records in `-subject` / queries | M1 step 3, M2 | Follow stock BLAST: skip with a warning, keep the OID, count it in the totals. The RMBlast oracle stops on them, so the gate needs stock BLAST (e-values / D totals). |
+| One sequence-source interface for databases and `-subject` | M1 → M4 | Do it when the search reads subjects; a subject set is an in-memory volume. |
+| Scan semantics of BLAST's inverted mask ranges (`(b_i, a_i)` from doubled masks) | M4 | Reproduced as data; how the scanner treats them is decided by the M4 seed digests. |
+| Thread-independent diagonal-hash state | M8 | Rebuild or prove irrelevant the hash state at each parallel unit. |
+| makeblastdb crashes on gi-only records followed by others | makeblastdb port | blast-rs should build such databases (a departure). Decide with the 2b writer. |
+| Network lookups for accession-like headerless FASTA (BLAST fetches from GenBank) | M2 | Not reproduced; refuse or treat as sequence. Decide in M2. |
+| rmblastn search parameters from `CoreOptions` | M3/M4 | The front end resolves rmblastn; the search still parses its own options until the engine takes `CoreOptions`. |
