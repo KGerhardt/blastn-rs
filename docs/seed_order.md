@@ -162,6 +162,16 @@ lookup table and diagonal state.
   SmallNa overflow).
 - In the scanner column, a bare `_7_2` means `s_BlastSmallNaScanSubject_7_2`
   (SmallNa scanners); MB and Na scanners are named as such.
+- **Na-fb for ws 11 and ws ≥ 13 needs `max_q_off ≥ 32768`** (seed scan
+  track, 2026-11-09): with approx < 12000 (< 8500) neither approx ≥ 32767
+  nor the overflow can happen (`2 + Σ(n+1) ≤ 2 + 2·approx`). It takes
+  thousands of short queries in one batch (e.g. a 3 kb query plus 8000
+  one-base queries with `BATCH_SIZE` set). For ws 7–8 the overflow is
+  reachable on its own: a 1 kb unit repeated 16 times (approx 31998) gives
+  Na 8/1 for ws 8.
+- **ws 9, MB 9/1 scans with MB_Any**, not `s_MBScanSubject_9_1`:
+  `s_MBChooseScanSubject` lacks an `else` (`if (step==1) …_9_1; if
+  (step==2) …_9_2; else …_Any`). Same hits either way.
 
 | ws | approx | table lut/step | scanner | extender |
 |---|---|---|---|---|
@@ -178,6 +188,30 @@ lookup table and diagonal state.
 Megablast at ws 28 uses SmallNa 8/21 for small queries, then MB 11/18, then
 MB 12/17.
 
+## Verified by the seed scan port (src/scan.rs, 2026-11-09)
+`tests/blastn/seed_scan_gate.py`, 115 cases, seeds and order hash identical
+per word-finder call (docs/seed_scan_findings.md):
+- every row above (44 table / width / stride / scanner / extender
+  combinations, incl. both Na fallbacks and the overflow);
+- all 12 discontiguous templates and the three two-template pairs, with
+  dc-megablast and with `-task megablast -template_*`;
+- subject chunks (a 6.26 Mb subject from a database and from `-subject`);
+- query lower-case masks (lookup segments, incl. fully masked contexts and
+  masks at either end), `-strand plus|minus`;
+- `-subject -lcase_masking` subject soft masking (per-range grid
+  `left + ws - lut … right - lut`, generic extenders, `s_range = right`),
+  also across chunk ends;
+- NCBI's 16S database (27,618 subjects) for blastn, megablast, dc-megablast.
+
+Notes:
+- The digest's seed count is taken before `s_TypeOfWord`, so this gate
+  says nothing about `masked_locations`; the extension digest does.
+- The digest writes one line per **word-finder call**, i.e. per chunk; a
+  subject's second chunk has the same OID, so it starts a new digest
+  "batch" (and repeats the `P`/`M` lines).
+- The discontiguous "no segment-length test" has no effect: a segment that
+  holds a template window (16–21) is longer than the word size (11–12).
+
 ## Covered by seed.rs / ungapped.rs (670 RMBlast calls) vs missing
 **Covered:**
 - table choice (all widths, both fallbacks);
@@ -188,10 +222,11 @@ MB 12/17.
   fields, per-subject offset);
 - `s_TypeOfWord` for SmallNa.
 
-**Missing:**
+**Missing** (items 1, 3, 5 and part of 7 are now covered by src/scan.rs for
+the seeding stage, see above):
 1. **Query masking:**
-   - DUST, `-lcase_masking` and `-strand`;
-   - their effect on segments, approx and max_q_off;
+   - DUST (`-lcase_masking` and `-strand`: done in scan.rs);
+   - their effect on segments, approx and max_q_off (done for lower case);
    - `-soft_masking false`.
 2. **`s_TypeOfWord` with real masks** for Na / MB tables.
 3. **Discontiguous MB:** templates, the window ambiguity rule, keying by
