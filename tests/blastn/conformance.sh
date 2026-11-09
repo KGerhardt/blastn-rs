@@ -11,6 +11,7 @@
 # ~/rmfast-work/blastn-conformance), MATRIX (default matrix.tsv beside this
 # script), JOBS (parallel cases, default 8), FILTER (regex on the matrix
 # line, e.g. 'megablast|dust'), TIMEOUT (seconds per case, default 900),
+# DIGEST (1: each case also writes <id>.dg, the RMB_DIGEST stage digests),
 # NORMALIZE_VERSION (1: ignore the version in outfmt 7's "# BLASTN x" line).
 #
 # A case matches when stdout is byte-identical, the exit status is the same,

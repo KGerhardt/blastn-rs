@@ -1,8 +1,8 @@
 # Plan: blast-rs as a general `blastn` replacement
 
 Written 2026-11-09; milestones reordered the same day into functional
-order (database first). Status: **M0 in progress** (harness and
-oracle check done; front end next).
+order (database first). Status: **M0 in progress** (harness, oracle
+check and blastn digest oracle done; front end next).
 
 ## Goal
 
@@ -196,9 +196,25 @@ every task, rather than task by task.
      than RAM.
 3. **Option matrix:** per task, the defaults plus option sweeps.
 4. `tests/blastn/conformance.sh`: runs two programs and compares rows.
-5. **Stage-digest oracle for blastn tasks:** confirm `rmblastn.digest -task
-   blastn|megablast|blastn-short|dc-megablast` runs, and that its seed and
-   extension digests match RMBlast's blastn behaviour.
+5. **Stage-digest oracle for blastn tasks.** Done 2026-11-09.
+   - `rmblastn` can't stand in for blastn: its front end has its own
+     defaults (with `-task blastn` it rejects the default gap costs:
+     "Greedy extension must be used if gap existence and extension options
+     are zero"). 219 of 449 cases differ from RMBlast's `blastn`.
+   - Instead, **`blastn.digest`**: the `blastn` app relinked in the
+     instrumented tree (`~/rmfast-work/build/rmblast-instr`; in
+     `ReleaseMT/build/app/blast`, `make -f ../../Makefile.app.tmpl
+     srcdir=<src>/app/blast TMPL=blastn`), copied to
+     `~/rmfast-work/tools/rmblast-src/blastn.digest`. It is blastn's own
+     front end on the instrumented engine.
+   - Its output equals RMBlast's `blastn` on all 449 cases, with
+     `RMB_DIGEST` off and on (`DIGEST=1 conformance.sh run ...` writes
+     `<id>.dg` per case).
+   - Coverage: every task produces `P`/`M` (parameters, matrix), seed and
+     ungapped lines, `G` (gapped) and `T` (traceback) lines. `G`'s greedy
+     flag is 1 on all megablast cases and 0 on the other tasks. The only
+     cases without `G` lines have nothing to extend (`-ungapped`, no
+     seeds, or `-reward 0`, which BLAST accepts and never searches).
 6. **`blastn` front end:**
    - BLAST's argument syntax and task defaults (`blast_nucl_options.cpp`,
      `disc_nucl_options.cpp`, `blast_options_handle.cpp`) and its option

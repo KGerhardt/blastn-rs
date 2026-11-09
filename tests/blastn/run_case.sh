@@ -2,6 +2,8 @@
 # run_case.sh <blastn> <result dir> <matrix line>: one conformance case.
 # Writes <id>.out (stdout), <id>.err (stderr), <id>.rc (exit status and
 # seconds) and <id>.cmd (the command line, one argument per line).
+# With DIGEST=1, also <id>.dg: the RMB_DIGEST stage digests (needs an
+# instrumented build, e.g. ~/rmfast-work/tools/rmblast-src/blastn.digest).
 set -uo pipefail
 PROG=$1 RES=$2 LINE=$3
 C=${CORPUS:-$HOME/rmfast-work/blastn-corpus}
@@ -19,6 +21,7 @@ if [[ -n ${args:-} ]]; then
   for a in "${extra[@]}"; do cmd+=("${a//\\x20/ }"); done
 fi
 printf '%s\n' "${cmd[@]}" > "$RES/$id.cmd"
+if [[ ${DIGEST:-0} == 1 ]]; then rm -f "$RES/$id.dg"; export RMB_DIGEST=$RES/$id.dg; fi
 t0=$(date +%s%N)
 timeout "${TIMEOUT:-900}" "${cmd[@]}" > "$RES/$id.out" 2> "$RES/$id.err"
 rc=$?
