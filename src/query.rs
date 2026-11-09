@@ -110,6 +110,32 @@ impl Query {
         Query { buf, contexts, packed: None }
     }
 
+    /// As blastn lays out a batch with `-strand` (docs/query_layer.md §2):
+    /// two contexts per query, the unused strand's of length 0, which
+    /// takes no sentinel and shares its offset with the next context.
+    pub fn from_seqs_strands<S: AsRef<[u8]>>(seqs: &[S], plus: bool, minus: bool) -> Self {
+        let mut buf = vec![SENTINEL];
+        let mut contexts = Vec::new();
+        for s in seqs {
+            let s = s.as_ref();
+            for (on, rev) in [(plus, false), (minus, true)] {
+                let start = buf.len() - 1;
+                if !on || s.is_empty() {
+                    contexts.push(Context { start, len: 0 });
+                    continue;
+                }
+                contexts.push(Context { start, len: s.len() });
+                if rev {
+                    buf.extend(s.iter().rev().map(|&b| BLASTNA_COMPLEMENT[b as usize]));
+                } else {
+                    buf.extend_from_slice(s);
+                }
+                buf.push(SENTINEL);
+            }
+        }
+        Query { buf, contexts, packed: None }
+    }
+
     /// One sequence as a query, held packed: contexts as `from_seqs` lays
     /// them out (plus at 0, minus at len + 1), bases decoded on request.
     pub fn from_packed(seq: std::sync::Arc<crate::packed::PackedSeq>) -> Self {
