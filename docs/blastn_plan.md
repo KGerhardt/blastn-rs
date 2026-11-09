@@ -299,6 +299,12 @@ every task, rather than task by task.
   Gate: `db_gate.py --ids` against `blastdbcmd -outfmt '%o %T %i %a %g
   %t'`, one line per definition line. All 47 cases agree, including 16S
   and a fixture with every Seq-id kind.
+- **Step 2b deferred (user, 2026-11-09):** writing `-parse_seqids`
+  databases (ID parsing with NCBI's accession table; the `.nog/.nos/.not/
+  .nnd/.nni` lookups; LMDB accession tables in `.ndb`). Reading them is
+  done, and the search never uses the lookups. The database format will
+  be revised later, and there's likely a better way to store the same
+  information, so the writer waits until that format is settled.
 - **Found on the way:**
   - stock makeblastdb 2.17.0 aborts with `-parse_seqids` when a record
     whose only id is a gi is followed by another record ("Input id list
