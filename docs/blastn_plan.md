@@ -78,7 +78,26 @@ every milestone.
 - `makeblastdb` 2.17 for databases (ours is already byte-identical for
   non-`-parse_seqids` builds; M1 extends it).
 
-## Deliberate departures from BLAST
+## Design rules (user, 2026-11-09)
+
+- **Output never depends on the thread count.** BLAST's own does:
+  megablast's diagonal hash reuses cells across subjects
+  (`s_BlastDiagHashInsert`, docs/seed_order.md §6), so which subjects a
+  thread saw before changes later extensions. blast-rs reproduces
+  single-thread BLAST for every `-num_threads`. The M8 design has to
+  rebuild, or prove irrelevant, the hash state at the start of each unit
+  of parallel work, rather than inherit a thread's history.
+- **One FASTA reader.** Queries, `-subject` and makeblastdb input go
+  through a single Rust reader (planned: `needletail`). Each use applies a
+  small function to the records it emits: NCBI's residue rules (dropped
+  characters with their warnings, U→T, hyphens), the first-line
+  plausibility check, `;` comments, `>?N` gap lines, lower-case masks,
+  ids. The reader must keep line structure (needletail's `raw_seq`
+  keeps line breaks), because several of those rules are per line. A
+  header line like `>?N` is a gap inside a record, so the per-use layer
+  merges it back into the previous record.
+
+
 
 Identity is owed wherever BLAST produces results. Where BLAST fails, crashes
 or imposes an arbitrary limit, blast-rs may do better, and each such
