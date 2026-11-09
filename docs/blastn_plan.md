@@ -641,6 +641,40 @@ measured per-phase core use.
   - blastn: ungapped and gapped (the SIMD kernels already exist).
 - The rule is unchanged: no speed-up that changes a row.
 
+
+**Seeding speed (measured 2026-11-09, single thread, 53 cases on ≤40 Mb
+databases; FM index build excluded, scan table build included):**
+- **Measured costs:**
+  - FM index: ~0.6 µs per seed, almost all of it locating hits;
+  - scan: ~0.07 µs per seed plus one pass over the database at ~0.5 ns
+    per base.
+- **On small databases** the scan takes 0.2–0.45× the FM time (geometric
+  mean); the FM index wins only on small queries with few seeds.
+- **Crossover:** FM is cheaper below about 1 seed per 1,000 database
+  bases. Large databases with specific queries favour FM; seed-heavy
+  searches against small libraries favour the scan. Batching queries
+  favours the scan, since one pass serves the whole batch.
+- **Keep both seeders and choose per search** from database size and
+  expected seed count.
+
+Improvement directions:
+- **FM index:**
+  - locate once per conserved run, since consecutive word matches fall in
+    the same scan cell (up to step× fewer locates; 5–7 occurrences per
+    seed on 16S);
+  - a denser suffix-array sample (8–16: ~2× faster locate for ~1.5× the
+    index size);
+  - batched or cache-friendly locate.
+- **Scan:**
+  - a sparse lookup table for small queries (the dense 4^12 table is
+    64 MB and takes 50–65 ms to build);
+  - threads over OID ranges;
+  - sharing one pass across a query batch (BLAST's batching already does
+    this).
+- **Both:** seeds are independent per chunk, so they parallelise over
+  chunks, as long as the diagonal-hash state rules for thread-independent
+  output are kept (M8).
+
 ## Order and rough size
 
 | Milestone | Size | Notes |
