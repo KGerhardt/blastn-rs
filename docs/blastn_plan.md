@@ -473,8 +473,12 @@ seed digests with masking on and off, on split queries.
 3. **Karlin-Altschul parameters:**
    - ungapped (computed from the query composition) and gapped (from the
      tables), with alpha/beta;
-   - the sum-statistics parameters for `-ungapped` (`do_sum_stats` is on
-     for ungapped searches).
+   - no sum statistics: stock blastn `-ungapped` keeps `do_sum_stats=0`
+     and has no `-sum_stats` option (corrected 2026-11-09,
+     docs/scoring_stats.md); `link_hsps.c` matters only for rmblastn.
+
+   Spec: docs/scoring_stats.md (oracle: the C harness in
+   `~/rmfast-work/build/ka_harness`).
 4. **Cutoffs and X-drops:**
    - `BLAST_Cutoffs` (e-value-driven, and the gap trigger at 27 bits);
    - `reduced_nucl_cutoff_score`;
@@ -514,8 +518,12 @@ already has a debug printer for these.
      reward/penalty) and `BLAST_AffineGreedyAlign`;
    - score-only for prelim, with the X-drop in score units;
    - the integration in `BLAST_GetGappedScore` / `BLAST_GreedyGappedAlignment`:
-     seed-point choice, interval-tree containment (min_diag_separation 6),
-     and prelim traceback kept from greedy.
+     seed-point choice (greedy starts at the ungapped HSP's midpoint),
+     interval-tree containment (min_diag_separation 6). The prelim keeps no
+     greedy traceback; the traceback re-runs greedy (corrected 2026-11-09).
+
+   Spec: docs/gapped_extension.md (fuzz oracle: BLAST's own greedy code
+   built standalone in `~/rmfast-work/build/greedy_harness`).
 
    Port it scalar and exact, and verify per HSP. SIMD only where the profile
    asks.
@@ -541,7 +549,7 @@ path) for every task.
    - culling and best-hit pipes;
    - `-max_hsps`, `-qcov_hsp_perc`, `-subject_besthit`;
    - final sort by e-value and pruning to hitlist size.
-4. **Sum statistics** (`link_hsps.c`) for `-ungapped`.
+4. ~~Sum statistics for `-ungapped`~~: not used by stock blastn (see M3).
 5. **`-outfmt 6 std`** rows, enough to gate end to end.
 
 **Gate:** first end-to-end check: corpus × options for every task,
@@ -610,7 +618,7 @@ measured per-phase core use.
 | M3 scoring and statistics | M | deterministic C, float order matters |
 | M4 seeding and ungapped | M | discontiguous templates, two-hit |
 | M5 gapped | L | greedy is the one new algorithm |
-| M6 traceback and hit saving | L | heap pruning, culling, sum stats |
+| M6 traceback and hit saving | L | heap pruning, culling, best-hit filters |
 | M7 output | S–M | |
 | M8 threads | M | the batching chain is the hard part |
 | M9 performance | open | |
