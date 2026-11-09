@@ -1,0 +1,54 @@
+# id	task	word_size	db	query spec (seed_fm_query.py)	expected table (for the record)
+v_ws4	blastn-short	4	db/viral	sars2.fa:1000:60	SmallNa 4/1 Direct
+v_ws5	blastn-short	5	db/viral	sars2.fa:2000:60	SmallNa 5/1 Direct
+v_ws6amb	blastn-short	6	db/viral	sars2.fa:3000:60:amb	SmallNa 6/1 Direct
+v_ws7a	blastn-short	7	db/viral	sars2.fa:4000:100	SmallNa 6/2 Small
+v_ws7aamb	blastn-short	7	db/viral	sars2.fa:4000:120:amb	SmallNa 6/2 Small
+v_ws7b	blastn-short	7	db/viral	sars2.fa:5000:500	SmallNa 7/1 Direct
+v_ws7na	blastn-short	7	db/viral	sars2.fa:0:20000	Na 7/1 Direct
+v_ws8a	blastn	8	db/viral	sars2.fa:6000:2000:amb	SmallNa 7/2 Small
+v_ws8b	blastn	8	db/viral	sars2.fa:6000:6000	SmallNa 8/1 Direct
+v_ws8na	blastn	8	db/viral	sars2.fa:0:20000	Na 8/1 Direct
+v_ws9a	blastn	9	db/viral	sars2.fa:100:500:amb	SmallNa 7/3 Small
+v_ws9b	blastn	9	db/viral	sars2.fa:100:5000	SmallNa 8/2 Small
+v_ws9c	blastn	9	db/viral	sars2.fa:0:15000	MB 9/1 Direct
+v_ws10a	blastn	10	db/viral	sars2.fa:300:500:amb	SmallNa 7/4 Small
+v_ws10b	blastn	10	db/viral	sars2.fa:300:3000	SmallNa 8/3 Small
+v_ws10c	blastn	10	db/viral	sars2.fa:300:6000	MB 9/2 Exact
+v_ws10d	blastn	10	db/viral	sars2.fa:0:15000	MB 10/1 Direct
+v_ws11a	blastn	11	db/viral	sars2.fa:700:3000	SmallNa 8/4 OneByte
+v_ws11aamb	blastn	11	db/viral	sars2.fa:700:3000:amb	SmallNa 8/4 OneByte
+v_ws11b	blastn	11	db/viral	sars2.fa	MB 10/2 Exact
+v_ws11bamb	blastn	11	db/viral	sars2.fa:0:29903:amb	MB 10/2 Exact
+v_ws11c	megablast	11	db/viral	chr21_1p2M.fa:0:100000	MB 11/1 Direct
+v_ws12a	blastn	12	db/viral	sars2.fa:0:2000:amb	SmallNa 8/5 Small
+v_ws12b	blastn	12	db/viral	sars2.fa:0:6000	MB 9/4 Exact
+v_ws12c	blastn	12	db/viral	sars2.fa:0:20000	MB 10/3 Exact
+v_ws12d	megablast	12	db/viral	chr21_1p2M.fa:0:100000	MB 11/2 Exact
+v_ws12e	megablast	12	db/viral	chr21_1p2M.fa:0:460000	MB 12/1 Direct
+v_ws15a	blastn	15	db/viral	sars2.fa:0:2000	SmallNa 8/8 Small
+v_ws15c	megablast	15	db/viral	chr21_1p2M.fa:0:200000	MB 12/4 Exact (aligned)
+v_ws16a	blastn	16	db/viral	sars2.fa:0:2000:amb	SmallNa 8/9 Small
+v_ws16b	megablast	16	db/viral	sars2.fa	MB 11/6 Exact
+v_ws16c	megablast	16	db/viral	chr21_1p2M.fa:0:200000	MB 12/5 Exact
+v_mb28a	megablast	28	db/viral	sars2.fa:0:2000	SmallNa 8/21 Small
+v_mb28b	megablast	28	db/viral	sars2.fa	MB 11/18 Exact
+v_mb28c	megablast	28	db/viral	chr21_1p2M.fa:0:200000	MB 12/17 Exact
+v_short	blastn-short	7	db/viral	short.fa	SmallNa, 9 queries
+v_reads	blastn	11	db/viral	reads_short.fa	26 reads
+b_mb28	megablast	28	db/bact	paeru_6M.fa:4990000:20000	MB 11/18, across the chunk overlap
+b_bn11	blastn	11	db/bact	paeru_6M.fa:4990000:20000	MB 10/2, overlap
+b_ws12	blastn	12	db/bact	paeru_6M.fa:4990000:20000	MB 10/3, overlap (grid shift 1)
+b_ws16	megablast	16	db/bact	paeru_6M.fa:4990000:20000	MB 11/6, overlap (grid shift 4)
+b_ws10s	blastn	10	db/bact	paeru_6M.fa:4998500:3000	SmallNa 8/3, overlap
+b_ws11s	blastn	11	db/bact	paeru_6M.fa:4998000:3000:amb	SmallNa 8/4 OneByte, overlap
+b_ws9	blastn	9	db/bact	paeru_6M.fa:4999000:2000	SmallNa 8/2, overlap
+b_ws7	blastn-short	7	db/bact	paeru_6M.fa:4999800:200	SmallNa 7/1 Direct, overlap
+b_mb28e	megablast	28	db/bact	ecoli.fa:1000000:200000	MB 12/17
+b_reads	megablast	28	db/bact	reads_short.fa	reads
+s_mb	megablast	28	db16S/16S_ribosomal_RNA	16S_q.fa	27,618 subjects
+s_bn	blastn	11	db16S/16S_ribosomal_RNA	16S_q.fa	27,618 subjects
+s_ws20	megablast	20	db16S/16S_ribosomal_RNA	16S_q.fa	27,618 subjects
+e_mb	megablast	28	db/edta	gator_200k.fa	repeat library (high copy)
+e_bn	blastn	11	db/edta	gator_200k.fa:0:50000	repeat library (high copy)
+c_bn	blastn	11	db/chr21_sub	chr21_1p2M.fa:0:50000	human (Alu)

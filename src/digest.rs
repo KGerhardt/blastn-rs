@@ -198,8 +198,9 @@ pub fn read(path: &str) -> io::Result<Digest> {
                 }
             }
             // the front end's option dump and verdict (instrument_options.py),
-            // the database totals (instrument_dbtotals.py)
-            "O" | "V" | "D" => {}
+            // the database totals (instrument_dbtotals.py), subjects and chunks
+            // (instrument_subjects.py, instrument_chunks.py)
+            "O" | "V" | "D" | "S" | "K" => {}
             "M" => {
                 let m = (0..256).map(|k| int(k + 2).map(|v| v as i32)).collect::<Result<Vec<_>, _>>()?;
                 d.matrices.push((int(1)? as u32, m));
