@@ -1,7 +1,7 @@
 //! dbcheck: a `-db` string as blast-rs's database layer opens it, printed
 //! for comparison with BLAST (tests/blastn/db_gate.py):
 //!
-//!   dbcheck '<-db string>' [--seqs]
+//!   dbcheck '<-db string>' [--ids] [--seqs]
 //!
 //! Lines: `title`, `num_seqs`, `total_length`, `max_len`, `version`, `volume <path>`
 //! (as `blastdbcmd -info` reports them), the totals the search reads (`D ...`, as
@@ -36,6 +36,34 @@ fn main() {
     let t = db.totals();
     writeln!(o, "D\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", t.total_length, t.total_length_stats, t.num_seqs,
              t.num_seqs_stats, t.max_len, t.min_len, t.avg_len, t.used_total_length, t.used_num_seqs).unwrap();
+    if a.iter().any(|x| x == "--ids") {
+        // per definition line of each searched OID, as blastdbcmd -outfmt
+        // '%o %T %i %a %g %t' writes them (CBlastDeflineUtil)
+        use blast_rs::defline::{SeqId, worst_rank};
+        for oid in (0..db.num_oids()).filter(|&i| db.included(i)) {
+            match db.deflines(oid) {
+                Ok(set) => {
+                    for d in set {
+                        let best = worst_rank(&d.seqids);
+                        let gi = d.seqids.iter().find_map(|x| match x {
+                            SeqId::Gi(g) => Some(g.to_string()),
+                            _ => None,
+                        });
+                        write!(o, "id\t{oid}\t{}\t{}\t{}\t{}\t", d.taxid.unwrap_or(0),
+                               best.map(|b| b.fasta()).unwrap_or_default(),
+                               best.map(|b| b.bare_id()).unwrap_or_default(), gi.as_deref().unwrap_or("N/A"))
+                            .unwrap();
+                        match &d.title {
+                            Some(t) => o.write_all(t).unwrap(),
+                            None => o.write_all(b"N/A").unwrap(),
+                        }
+                        writeln!(o).unwrap();
+                    }
+                }
+                Err(e) => writeln!(o, "id\t{oid}\tERROR {e}").unwrap(),
+            }
+        }
+    }
     if a.iter().any(|x| x == "--seqs") {
         for oid in (0..db.num_oids()).filter(|&i| db.included(i)) {
             write!(o, "{oid}\t{}\t", db.seq_len(oid)).unwrap();

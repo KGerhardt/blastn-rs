@@ -290,6 +290,21 @@ every task, rather than task by task.
   v4, `-parse_seqids`, several names, duplicates, aliases (counts, stats,
   nested overrides, OID ranges, syntax), cwd / `$BLASTDB` resolution,
   quoted names, the v5 `.ndb` requirement, and BLAST's refusals.
+- **Step 2a done** (`src/defline.rs`): `.nhr` definition lines (BER
+  `Blast-def-line-set`, every Seq-id kind) decoded. On top of that:
+  - `CSeq_id` FASTA form, `TextScore` ranking (`WorstRank`), content
+    labels and blastdbcmd's bare id;
+  - SeqDB's rewrite of `gnl|BL_ORD_ID|n` to the global OID.
+
+  Gate: `db_gate.py --ids` against `blastdbcmd -outfmt '%o %T %i %a %g
+  %t'`, one line per definition line. All 47 cases agree, including 16S
+  and a fixture with every Seq-id kind.
+- **Found on the way:**
+  - stock makeblastdb 2.17.0 aborts with `-parse_seqids` when a record
+    whose only id is a gi is followed by another record ("Input id list
+    not in ascending oid order", `CWriteDB_LMDB`);
+  - blastdbcmd's `%f` regenerates titles (adds or removes "TPA:",
+    collapses whitespace) and isn't the stored data.
 - **Rebuilding the instrumented tree:** core objects are copied into
   `libxblast.a`, so after a core change also run `make` in
   `algo/blast/api`, then touch the app's `.o` to force a relink.

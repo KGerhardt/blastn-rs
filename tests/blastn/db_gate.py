@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """M1 database-layer gate: blast-rs's SeqDb against BLAST, case by case.
 
-    python3 -I tests/blastn/db_gate.py [--seqs] [--filter REGEX]
+    python3 -I tests/blastn/db_gate.py [--ids] [--seqs] [--filter REGEX]
 
 For each case (a -db string, a working directory and an optional $BLASTDB),
 BLAST's view comes from stock blastdbcmd (-info: title, sequence count,
 total length, longest sequence, version, volumes; -entry all with --seqs:
 OID, length and sequence of every searched OID) and from the instrumented
 blastn (blastn.digest: the D line of totals the search reads, see
-instrument_dbtotals.py). blast-rs's view comes from `dbcheck`. A case
+instrument_dbtotals.py). With --ids, also one line per definition line of
+every searched OID: taxid, the preferred Seq-id (FASTA form and bare),
+the gi and the stored title (blastdbcmd -outfmt '%o %T %i %a %g %t'). blast-rs's view comes from `dbcheck`. A case
 passes when every field agrees, or when both refuse the database.
 
 Fixtures (alias files, symlinked volumes) are written to
@@ -29,6 +31,7 @@ A = f'{C}/db_alias'
 DB = f'{C}/db'
 M1 = f'{C}/db_m1'
 seqs = '--seqs' in sys.argv
+ids = '--ids' in sys.argv
 filt = re.compile(sys.argv[sys.argv.index('--filter') + 1]) if '--filter' in sys.argv else None
 
 
@@ -101,6 +104,9 @@ CASES = [
     ('v4', f'{M1}/viral_v4', None, None),
     ('adversarial', f'{M1}/adv', None, None),
     ('longid', f'{M1}/longid', None, None),
+    ('ids_ps', f'{M1}/ids_ps', None, None),
+    ('ids2_ps', f'{M1}/ids2_ps', None, None),
+    ('empty_title', f'{M1}/empty_title', None, None),
     ('16S', f'{C}/db16S/16S_ribosomal_RNA', None, None),
     ('two_names', f'{DB}/viral {DB}/bact3', None, None),
     ('two_names_reversed', f'{DB}/bact3 {DB}/viral', None, None),
@@ -172,6 +178,9 @@ def blast_view(db, cwd, blastdb):
     r = run([DIGEST, '-task', 'blastn', '-query', q, '-db', db, '-outfmt', '6'], cwd, blastdb, {'RMB_DIGEST': dg})
     d = [l.rstrip('\n') for l in open(dg) if l.startswith('D\t')]
     out.append(d[0] if d else f'D\t(blastn failed: {r.stderr.decode(errors="replace").strip()[:120]})')
+    if ids:
+        r = run([f'{BIN}/blastdbcmd', '-db', db, '-entry', 'all', '-outfmt', '%o\t%T\t%i\t%a\t%g\t%t'], cwd, blastdb)
+        out += ['id\t' + l for l in r.stdout.decode(errors='replace').splitlines()]
     if seqs:
         r = run([f'{BIN}/blastdbcmd', '-db', db, '-entry', 'all', '-outfmt', '%o\t%l\t%s'], cwd, blastdb)
         out += r.stdout.decode(errors='replace').splitlines()
@@ -179,7 +188,7 @@ def blast_view(db, cwd, blastdb):
 
 
 def ours(db, cwd, blastdb):
-    r = run([DBCHECK, db] + (['--seqs'] if seqs else []), cwd, blastdb)
+    r = run([DBCHECK, db] + (['--ids'] if ids else []) + (['--seqs'] if seqs else []), cwd, blastdb)
     if r.returncode != 0:
         return None, r.stderr.decode(errors='replace').strip().splitlines()[-1:]
     return r.stdout.decode(errors='replace').splitlines(), None

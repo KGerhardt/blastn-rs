@@ -545,6 +545,23 @@ impl SeqDb {
         v.header(i)
     }
 
+    /// The decoded definition lines of `oid`, with `gnl|BL_ORD_ID|n`
+    /// rewritten to the global OID, as SeqDB returns them.
+    pub fn deflines(&self, oid: usize) -> Result<Vec<crate::defline::Defline>, String> {
+        use crate::defline::{ObjectId, SeqId};
+        let mut set = crate::defline::decode(self.header(oid))?;
+        for d in &mut set {
+            for id in &mut d.seqids {
+                if let SeqId::General { db, tag } = id {
+                    if db == "BL_ORD_ID" {
+                        *tag = ObjectId::Id(oid as i64);
+                    }
+                }
+            }
+        }
+        Ok(set)
+    }
+
     /// The database title (`CSeqDB::GetTitle`): alias TITLEs or volume
     /// titles, joined with "; " (empty ones skipped), cut at a NUL.
     pub fn title(&self) -> Vec<u8> {

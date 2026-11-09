@@ -5,6 +5,7 @@ pub mod batch;
 pub mod blastdb;
 pub mod blastn;
 pub mod compat;
+pub mod defline;
 pub mod digest;
 pub mod gapped;
 pub mod gapped_simd;
