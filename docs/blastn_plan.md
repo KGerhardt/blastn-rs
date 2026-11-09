@@ -1,7 +1,8 @@
 # Plan: blast-rs as a general `blastn` replacement
 
 Written 2026-11-09; milestones reordered the same day into functional
-order (database first). Status: **M0 in progress.**
+order (database first). Status: **M0 in progress** (harness and
+oracle check done; front end next).
 
 ## Goal
 
@@ -61,21 +62,74 @@ every milestone.
 
 ## The oracle
 
-- **RMBlast's `blastn`** (`~/rmfast-work/tools/rmblast-2.17.1/bin/`) is
-  expected to serve.
-  - The -RMH- patch should change results only when the scoring matrix
-    differs from BLAST's default scoring (`-matrix`, complexity adjust,
-    `-mask_level`). On reward/penalty scoring it should behave like stock
-    blastn 2.17.0.
-  - M0 confirms this: a stock NCBI 2.17.0 release binary
-    (`ncbi-blast-2.17.0+-x64-linux.tar.gz`) and RMBlast's `blastn` run the
-    whole corpus × option matrix, and their rows must agree.
-  - If they agree, RMBlast's copy is the oracle, and we keep one BLAST
-    install for both modes.
-  - Any disagreement is recorded here, and the stock binary is the oracle
-    for the affected options.
+- **RMBlast's `blastn`** (`~/rmfast-work/tools/rmblast-2.17.1/bin/`) is the
+  oracle. **Confirmed 2026-11-09** (`tests/blastn/conformance.sh`, 449
+  cases): its output equals stock NCBI 2.17.0's on every case (all tasks,
+  every reward/penalty/gap row, filters, databases, `-subject`, outfmt 6/7);
+  only the version string differs.
+  - The one disagreement: an **empty FASTA record**. Stock warns
+    "Sequence contains no data" and skips it; RMBlast aborts with
+    "BLAST engine error" (exit 3) and loses the rest of that query batch
+    (its output is an exact prefix of stock's). Stock is the reference
+    there, and blast-rs goes further (see below).
+  - Query sets in the harness stay small (a few sequences per file): a
+    scoring difference shows on every alignment, so more sequences add time,
+    not coverage.
 - `makeblastdb` 2.17 for databases (ours is already byte-identical for
   non-`-parse_seqids` builds; M1 extends it).
+
+## Deliberate departures from BLAST
+
+Identity is owed wherever BLAST produces results. Where BLAST fails, crashes
+or imposes an arbitrary limit, blast-rs may do better, and each such
+departure is listed here and covered by a test.
+
+1. **Empty records are skipped cleanly.** A record with no sequence gets one
+   clear warning and the search continues with the other queries or
+   subjects. The output is identical to stock's (stock also skips it); only
+   the stderr wording may differ. RMBlast's batch abort is not reproduced.
+2. **Input cleaning option** (name to be decided, e.g. `-clean_input`): a
+   mode that reports and repairs problem input before searching: empty
+   records, duplicate IDs, characters BLAST would reject or silently
+   convert (gaps, `U`, digits, stray whitespace), Windows line endings.
+   Off by default, so default behaviour stays BLAST's.
+3. **No sequence-ID length limit.** `makeblastdb -parse_seqids` rejects
+   local IDs over 50 characters ("the local id is too long"); our
+   makeblastdb and database reader accept any length. Stock blastn already
+   accepts long query and subject IDs, so query handling is unchanged.
+4. **Custom scoring matrices** (`-matrix`, as RMBlast offers) in general
+   blastn mode, not only in the rmblastn mode. Output on default scoring is
+   unaffected; with a matrix the reference is RMBlast.
+5. **Scoring with no valid statistics is refused up front.** If the
+   reward/penalty pair's expected score is not negative (for example
+   `-reward 3 -penalty -1` or `6 -2`, where it is exactly 0), blast-rs exits
+   with an error naming the problem. Stock 2.17.0 instead behaves per query
+   and can crash (see below).
+
+### Why stock crashes on `-reward 3 -penalty -1` (2026-11-09)
+
+Traced with gdb on the 2.17.0 release binary plus the source:
+
+1. The expected score of 3/-1 against uniform background is exactly 0, but
+   `BlastScoreFreqCalc` computes it in floating point from each strand's
+   composition, giving -2.2e-16, 0 or +1.1e-16 depending on the query.
+   `Blast_KarlinBlkUngappedCalc` requires a negative average, so per
+   strand it either "succeeds" with a meaningless tiny lambda or fails,
+   and a failed strand is marked invalid and its `kbp` freed
+   (`Blast_ScoreBlkKbpUngappedCalc`).
+2. 3/-1 has no `blastn_values_*` table, so `Blast_KarlinBlkNuclGappedCalc`
+   returns -1 with an error message for any valid strand.
+3. `BLAST_MainSetUp`'s C++ caller (`api/setup_factory.cpp`, around line 174)
+   aborts only if the **first** message in the list is an error. When one
+   strand failed the ungapped step, its warning comes first, the gapped
+   error is ignored, and the search runs.
+4. An alignment on the invalid strand reaches `Blast_HSPListGetEvalues`,
+   which dereferences that strand's freed (NULL) `kbp`; the guard is only an
+   `ASSERT`, compiled out in release builds. Segmentation fault.
+
+So per query: both strands invalid gives a warning and no hits (exit 0);
+both "valid" gives the clean "not supported" error (exit 3); one of each
+gives the crash.
 
 ## What we have vs. what's new
 
