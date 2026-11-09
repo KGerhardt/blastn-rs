@@ -88,11 +88,15 @@ departure is listed here and covered by a test.
    clear warning and the search continues with the other queries or
    subjects. The output is identical to stock's (stock also skips it); only
    the stderr wording may differ. RMBlast's batch abort is not reproduced.
-2. **Input cleaning option** (name to be decided, e.g. `-clean_input`): a
+2. **Input cleaning option** (`-clean-input`): a
    mode that reports and repairs problem input before searching: empty
    records, duplicate IDs, characters BLAST would reject or silently
    convert (gaps, `U`, digits, stray whitespace), Windows line endings.
    Off by default, so default behaviour stays BLAST's.
+
+Naming: options blast-rs adds use hyphens (`-clean-input`), the usual
+bioinformatics style. Options BLAST already has keep BLAST's underscore
+names, so existing command lines work unchanged.
 3. **No sequence-ID length limit.** `makeblastdb -parse_seqids` rejects
    local IDs over 50 characters ("the local id is too long"); our
    makeblastdb and database reader accept any length. Stock blastn already
