@@ -2,7 +2,7 @@
 
 Written 2026-11-09; milestones reordered the same day into functional
 order (database first). Status: **M0 done** (harness,
-oracle check, blastn digest oracle, front end). Next: M1..
+oracle check, blastn digest oracle, front end). Next: M1.
 
 ## Goal
 
