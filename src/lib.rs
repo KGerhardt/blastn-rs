@@ -19,6 +19,7 @@ pub mod query;
 pub mod rmblast_ka;
 pub mod rmblastn;
 pub mod search;
+pub mod seqdb;
 pub mod seed;
 pub mod traceback;
 pub mod ungapped;

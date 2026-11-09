@@ -1,0 +1,46 @@
+//! dbcheck: a `-db` string as blast-rs's database layer opens it, printed
+//! for comparison with BLAST (tests/blastn/db_gate.py):
+//!
+//!   dbcheck '<-db string>' [--seqs]
+//!
+//! Lines: `title`, `num_seqs`, `total_length`, `max_len`, `version`, `volume <path>`
+//! (as `blastdbcmd -info` reports them), the totals the search reads (`D ...`, as
+//! instrument_dbtotals.py prints them) and, with --seqs, one line per
+//! searched OID: `<oid> <length> <sequence>` (blastdbcmd -outfmt
+//! '%o %l %s'). Errors go to stderr with exit status 2.
+
+use blast_rs::seqdb::SeqDb;
+use std::io::{self, Write};
+
+fn main() {
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    let db = match SeqDb::open(&a[0]) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("BLAST Database error: {e}");
+            std::process::exit(2);
+        }
+    };
+    let out = io::stdout();
+    let mut o = io::BufWriter::new(out.lock());
+    o.write_all(b"title\t").unwrap();
+    o.write_all(&db.title()).unwrap();
+    writeln!(o).unwrap();
+    writeln!(o, "num_seqs\t{}", db.num_seqs()).unwrap();
+    writeln!(o, "total_length\t{}", db.total_length()).unwrap();
+    writeln!(o, "max_len\t{}", db.max_len()).unwrap();
+    writeln!(o, "version\t{}", db.volumes.first().map_or(0, |v| v.version)).unwrap();
+    for v in db.info_volumes() {
+        writeln!(o, "volume\t{}", v.display()).unwrap();
+    }
+    let t = db.totals();
+    writeln!(o, "D\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", t.total_length, t.total_length_stats, t.num_seqs,
+             t.num_seqs_stats, t.max_len, t.min_len, t.avg_len, t.used_total_length, t.used_num_seqs).unwrap();
+    if a.iter().any(|x| x == "--seqs") {
+        for oid in (0..db.num_oids()).filter(|&i| db.included(i)) {
+            write!(o, "{oid}\t{}\t", db.seq_len(oid)).unwrap();
+            o.write_all(&db.iupac(oid)).unwrap();
+            writeln!(o).unwrap();
+        }
+    }
+}

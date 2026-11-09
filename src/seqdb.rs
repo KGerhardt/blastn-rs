@@ -1,0 +1,703 @@
+//! BLAST nucleotide databases as BLAST 2.17's SeqDB opens them for a search
+//! (M1 of docs/blastn_plan.md; the rules are in docs/seqdb_semantics.md):
+//! a `-db` string of one or more names, each a volume (`.nin` / `.nsq` /
+//! `.nhr`, format 4 or 5) or an alias file (`.nal`) listing others; the
+//! volumes in SeqDB's OID order; the alias-file overrides of the totals
+//! (`NSEQ`, `LENGTH`, `STATS_NSEQ`, `STATS_TOTLEN`, `TITLE`) and OID ranges
+//! (`FIRST_OID` / `LAST_OID`); and the totals BLAST's search reads.
+//!
+//! Volumes are memory-mapped, so a database far larger than memory opens
+//! without reading it.
+//!
+//! Not supported (refused with an error): the alias keys that filter
+//! sequences by list (`GILIST`, `TILIST`, `SEQIDLIST`, `TAXIDLIST`,
+//! `OIDLIST`), `MIN_SEQ_LENGTH`, and group alias files (`index.alx`).
+
+use memmap2::Mmap;
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    ops::Deref,
+    path::{Path, PathBuf},
+};
+
+fn bad(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.into())
+}
+
+/// `BLAST_SEQSRC_MINLENGTH`: the minimum subject length the search uses
+/// when no alias file sets one.
+pub const SEQSRC_MINLENGTH: i32 = 10;
+
+/// File contents, memory-mapped (an empty file is not mappable).
+enum Bytes {
+    Map(Mmap),
+    Empty,
+}
+
+impl Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Bytes::Map(m) => m,
+            Bytes::Empty => &[],
+        }
+    }
+}
+
+fn map(path: &Path) -> io::Result<Bytes> {
+    let f = fs::File::open(path).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+    if f.metadata()?.len() == 0 {
+        return Ok(Bytes::Empty);
+    }
+    // SAFETY: the database files are read-only inputs; BLAST makes the same
+    // assumption (it maps them too)
+    Ok(Bytes::Map(unsafe { Mmap::map(&f)? }))
+}
+
+fn with_ext(base: &Path, ext: &str) -> PathBuf {
+    let mut s = base.as_os_str().to_owned();
+    s.push(ext);
+    PathBuf::from(s)
+}
+
+/// One volume: `<path>.nin`, `.nsq`, `.nhr`.
+pub struct Volume {
+    /// base path (no extension), as resolved
+    pub path: PathBuf,
+    pub version: u32,
+    pub title: Vec<u8>,
+    pub date: Vec<u8>,
+    pub num_oids: u32,
+    pub total_len: u64,
+    pub max_len: u32,
+    nin: Bytes,
+    /// byte offsets in `.nin` of the header, sequence and ambiguity offset
+    /// arrays (num_oids + 1 big-endian words each)
+    hdr_at: usize,
+    seq_at: usize,
+    amb_at: usize,
+    nsq: Bytes,
+    nhr: Bytes,
+}
+
+struct Cursor<'a> {
+    b: &'a [u8],
+    at: usize,
+}
+
+impl Cursor<'_> {
+    fn take(&mut self, n: usize) -> io::Result<&[u8]> {
+        let s = self.b.get(self.at..self.at + n).ok_or_else(|| bad(".nin truncated"))?;
+        self.at += n;
+        Ok(s)
+    }
+    fn be32(&mut self) -> io::Result<u32> {
+        Ok(u32::from_be_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn le64(&mut self) -> io::Result<u64> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn string(&mut self) -> io::Result<Vec<u8>> {
+        let n = self.be32()? as usize;
+        Ok(self.take(n)?.to_vec())
+    }
+}
+
+impl Volume {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let nin = map(&with_ext(path, ".nin"))?;
+        let mut c = Cursor { b: &nin, at: 0 };
+        let version = c.be32()?;
+        if version != 4 && version != 5 {
+            return Err(bad(format!("{}: unsupported BLAST database version {version}", path.display())));
+        }
+        if c.be32()? != 0 {
+            return Err(bad(format!("{}: not a nucleotide database", path.display())));
+        }
+        if version == 5 {
+            c.be32()?; // volume number
+        }
+        let title = c.string()?;
+        let lmdb = if version == 5 { Some(c.string()?) } else { None };
+        let date = c.string()?;
+        let num_oids = c.be32()?;
+        let total_len = c.le64()?;
+        let max_len = c.be32()?;
+        let hdr_at = c.at;
+        let n = num_oids as usize + 1;
+        let (seq_at, amb_at) = (hdr_at + 4 * n, hdr_at + 8 * n);
+        if nin.len() < amb_at + 4 * n {
+            return Err(bad(format!("{}.nin truncated", path.display())));
+        }
+        if let Some(l) = lmdb {
+            // version 5 needs its LMDB (.ndb) to open, as SeqDB does
+            let ndb = path.parent().unwrap_or(Path::new(".")).join(String::from_utf8_lossy(&l).as_ref());
+            if !ndb.exists() {
+                return Err(bad(format!("File {} not found", ndb.display())));
+            }
+        }
+        let nsq = map(&with_ext(path, ".nsq"))?;
+        let nhr = map(&with_ext(path, ".nhr"))?;
+        Ok(Volume { path: path.to_path_buf(), version, title, date, num_oids, total_len, max_len, nin, hdr_at,
+                    seq_at, amb_at, nsq, nhr })
+    }
+
+    #[inline]
+    fn word(&self, at: usize, i: usize) -> usize {
+        u32::from_be_bytes(self.nin[at + 4 * i..at + 4 * i + 4].try_into().unwrap()) as usize
+    }
+
+    /// Length in bases of local OID `i`.
+    pub fn seq_len(&self, i: usize) -> usize {
+        let (a, b) = (self.word(self.seq_at, i), self.word(self.amb_at, i));
+        (b - a - 1) * 4 + (self.nsq[b - 1] & 3) as usize
+    }
+
+    /// The 2-bit packed sequence through its final byte (whose low two bits
+    /// hold the number of bases in it).
+    pub fn packed(&self, i: usize) -> &[u8] {
+        &self.nsq[self.word(self.seq_at, i)..self.word(self.amb_at, i)]
+    }
+
+    /// The ambiguity runs: (position, length, ncbi4na code).
+    pub fn ambiguities(&self, i: usize) -> Vec<(u32, u32, u8)> {
+        decode_ambiguities(&self.nsq[self.word(self.amb_at, i)..self.word(self.seq_at, i + 1)])
+    }
+
+    /// The header record (`Blast-def-line-set`, BER).
+    pub fn header(&self, i: usize) -> &[u8] {
+        &self.nhr[self.word(self.hdr_at, i)..self.word(self.hdr_at, i + 1)]
+    }
+}
+
+/// Ambiguity runs as SeqDB decodes them (`s_SeqDBRebuildDNA_NA8`):
+/// big-endian words, the first a count whose top bit marks the long format
+/// (two words per run).
+pub fn decode_ambiguities(raw: &[u8]) -> Vec<(u32, u32, u8)> {
+    let w: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_be_bytes(c.try_into().unwrap())).collect();
+    let mut out = Vec::new();
+    let Some(&first) = w.first() else { return out };
+    let long = first & 0x8000_0000 != 0;
+    let num = (first & 0x7FFF_FFFF) as usize;
+    let mut i = 1;
+    while i < num + 1 && i < w.len() {
+        let code = ((w[i] >> 28) & 0xF) as u8;
+        let (len, pos) = if long {
+            (((w[i] >> 16) & 0xFFF) + 1, *w.get(i + 1).unwrap_or(&0))
+        } else {
+            (((w[i] >> 24) & 0xF) + 1, w[i] & 0xFF_FFFF)
+        };
+        out.push((pos, len, code));
+        i += if long { 2 } else { 1 };
+    }
+    out
+}
+
+/// ncbi4na code to IUPAC letter
+const NCBI4NA_IUPAC: &[u8; 16] = b"-ACMGRSVTWYHKDBN";
+
+// ---------------------------------------------------------------- names
+
+/// `SeqDB_SplitQuoted`: names separated by spaces; `"..."` groups text with
+/// spaces (an opening quote also ends the current name); tabs stay inside
+/// names; empty names are dropped.
+pub fn split_names(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    for c in s.chars() {
+        match c {
+            '"' => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+                quoted = !quoted;
+            }
+            ' ' if !quoted => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    // SeqDB_ConvertOSPath: both separators become the OS one
+    out.into_iter().map(|n| n.replace('\\', "/")).collect()
+}
+
+/// A directory as SeqDB normalises it (links followed), or as given.
+fn normalize(p: &Path) -> PathBuf {
+    fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// A base path with its directory normalised, so that two names for the
+/// same volume compare equal.
+fn normalize_base(p: &Path) -> PathBuf {
+    match (p.parent(), p.file_name()) {
+        (Some(d), Some(f)) if !d.as_os_str().is_empty() => normalize(d).join(f),
+        (_, Some(f)) => normalize(Path::new(".")).join(f),
+        _ => p.to_path_buf(),
+    }
+}
+
+/// The BLAST database search path: cwd, `$BLASTDB`, then `.ncbirc`'s
+/// `[BLAST] BLASTDB` (`CSeqDBAtlas::GenerateSearchPath`), each split on
+/// `:` with empty parts dropped.
+pub fn search_path() -> Vec<PathBuf> {
+    let mut v = vec![normalize(Path::new("."))];
+    let mut add = |s: &str| {
+        for part in s.split(':').filter(|p| !p.is_empty()) {
+            v.push(normalize(Path::new(part)));
+        }
+    };
+    if let Ok(b) = std::env::var("BLASTDB") {
+        add(&b);
+    }
+    if let Some(b) = ncbirc_blastdb() {
+        add(&b);
+    }
+    v
+}
+
+/// `BLASTDB` from the `[BLAST]` section of `.ncbirc` (current directory,
+/// then `$NCBI`, then the home directory).
+fn ncbirc_blastdb() -> Option<String> {
+    let mut dirs = vec![PathBuf::from(".")];
+    if let Ok(n) = std::env::var("NCBI") {
+        dirs.push(PathBuf::from(n));
+    }
+    if let Ok(h) = std::env::var("HOME") {
+        dirs.push(PathBuf::from(h));
+    }
+    for d in dirs {
+        let Ok(text) = fs::read_to_string(d.join(".ncbirc")) else { continue };
+        let mut in_blast = false;
+        for line in text.lines() {
+            let l = line.trim();
+            if l.starts_with('[') {
+                in_blast = l.eq_ignore_ascii_case("[blast]");
+            } else if in_blast {
+                if let Some((k, v)) = l.split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("BLASTDB") {
+                        return Some(v.trim().to_string());
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    None
+}
+
+/// The first search-path entry holding `name.nal` or `name.nin` (absolute
+/// names: themselves only).
+fn find_on_path(name: &str, roads: &[PathBuf]) -> Option<PathBuf> {
+    let p = Path::new(name);
+    let exists = |b: &Path| with_ext(b, ".nal").exists() || with_ext(b, ".nin").exists();
+    if p.is_absolute() {
+        return exists(p).then(|| p.to_path_buf());
+    }
+    roads.iter().map(|r| r.join(p)).find(|b| exists(b))
+}
+
+// ---------------------------------------------------------------- aliases
+
+/// One alias file (or the synthetic top node for the `-db` string).
+struct AliasNode {
+    /// the `.nal` file (the top node: none)
+    file: Option<PathBuf>,
+    values: BTreeMap<String, String>,
+    subs: Vec<AliasNode>,
+    /// direct volumes, deduplicated within the node
+    vols: Vec<PathBuf>,
+}
+
+/// `CSeqDBAliasNode::x_ReadValues`
+fn read_alias(path: &Path) -> io::Result<BTreeMap<String, String>> {
+    let text = fs::read(path)?;
+    let mut values = BTreeMap::new();
+    for line in text.split(|&b| b == b'\n' || b == b'\r') {
+        let line = String::from_utf8_lossy(line);
+        let l = line.trim_start_matches(' ');
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let (k, v) = match l.find([' ', '\t']) {
+            Some(i) => (&l[..i], &l[i..]),
+            None => (l, ""),
+        };
+        let v = v.trim_matches([' ', '\t']).replace('\t', " ");
+        values.insert(k.to_string(), v);
+    }
+    Ok(values)
+}
+
+const LIST_FILTERS: &[&str] = &["GILIST", "TILIST", "SEQIDLIST", "TAXIDLIST", "OIDLIST"];
+
+struct Resolver {
+    roads: Vec<PathBuf>,
+    cwd: PathBuf,
+}
+
+impl Resolver {
+    fn alias(&self, base: &Path, ancestors: &mut Vec<PathBuf>) -> io::Result<AliasNode> {
+        let key = normalize_base(base);
+        if ancestors.contains(&key) {
+            return Err(bad(format!("Alias files are mutually recursive ({})", base.display())));
+        }
+        let values = read_alias(&with_ext(base, ".nal"))?;
+        for k in LIST_FILTERS.iter().chain(&["MIN_SEQ_LENGTH"]) {
+            if values.contains_key(*k) {
+                return Err(bad(format!(
+                    "{}.nal: {k} is not supported by blast-rs (sequence lists filter the database)",
+                    base.display()
+                )));
+            }
+        }
+        let list = values.get("DBLIST").map(String::as_str).unwrap_or("");
+        let names = split_names(list);
+        if names.is_empty() {
+            return Err(bad(format!("No database names were found in alias file [{}.nal].", base.display())));
+        }
+        ancestors.push(key);
+        let dir = base.parent().map(Path::to_path_buf).unwrap_or_default();
+        let own = base.file_name().unwrap().to_owned();
+        let mut node = AliasNode { file: Some(with_ext(&normalize_base(base), ".nal")), values, subs: Vec::new(), vols: Vec::new() };
+        for x in names {
+            let xp = Path::new(&x);
+            let has_dir = xp.parent().is_some_and(|d| !d.as_os_str().is_empty());
+            // (0) the alias names itself: the volume beside it
+            if !has_dir && xp.file_name() == Some(own.as_os_str()) {
+                push_vol(&mut node.vols, dir.join(xp));
+                continue;
+            }
+            // (1) an alias beside this one (or at an absolute path)
+            let q = if xp.is_absolute() { xp.to_path_buf() } else { dir.join(xp) };
+            if with_ext(&q, ".nal").exists() {
+                node.subs.push(self.alias(&q, ancestors)?);
+                continue;
+            }
+            // (2) a volume of that base name in the working directory
+            let local = self.cwd.join(xp.file_name().unwrap_or_default());
+            if with_ext(&local, ".nin").exists() {
+                push_vol(&mut node.vols, local);
+                continue;
+            }
+            // (3) a volume beside this alias
+            if with_ext(&q, ".nin").exists() {
+                push_vol(&mut node.vols, q);
+                continue;
+            }
+            // (4) anywhere on the search path
+            if let Some(b) = find_on_path(&x, &self.roads) {
+                if with_ext(&b, ".nal").exists() {
+                    node.subs.push(self.alias(&b, ancestors)?);
+                } else {
+                    push_vol(&mut node.vols, b);
+                }
+                continue;
+            }
+            ancestors.pop();
+            return Err(bad(format!(
+                "Could not find volume or alias file ({x}) referenced in alias file ({}).",
+                with_ext(base, ".nal").display()
+            )));
+        }
+        ancestors.pop();
+        Ok(node)
+    }
+}
+
+fn push_vol(vols: &mut Vec<PathBuf>, p: PathBuf) {
+    let p = normalize_base(&p);
+    if !vols.contains(&p) {
+        vols.push(p);
+    }
+}
+
+// ---------------------------------------------------------------- database
+
+/// A database as one search sees it.
+pub struct SeqDb {
+    /// the `-db` string, trimmed (outfmt 7's `# Database:` line)
+    pub name: String,
+    /// volumes in OID order
+    pub volumes: Vec<Volume>,
+    /// global OID of each volume's first sequence, plus the total
+    oid_start: Vec<usize>,
+    /// included OID ranges `[start, end)` when an alias restricts them
+    /// (`FIRST_OID` / `LAST_OID`); `None`: every OID
+    pub oid_ranges: Option<Vec<(usize, usize)>>,
+    top: AliasNode,
+}
+
+/// The totals BLAST's search reads from its sequence source
+/// (`seqsrc_seqdb.cpp`), and the two its statistics use
+/// (`BLAST_GapAlignSetUp`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Totals {
+    pub total_length: i64,
+    pub total_length_stats: i64,
+    pub num_seqs: i32,
+    pub num_seqs_stats: i32,
+    pub max_len: i32,
+    pub min_len: i32,
+    pub avg_len: i32,
+    /// statistics: STATS_TOTLEN if positive, else the total length
+    pub used_total_length: i64,
+    /// statistics: STATS_NSEQ if positive, else the number of sequences
+    pub used_num_seqs: i32,
+}
+
+impl SeqDb {
+    /// Open a `-db` string with the search path BLAST would use.
+    pub fn open(db: &str) -> io::Result<Self> {
+        let name = db.trim_matches(' ').to_string();
+        let names = split_names(&name);
+        if names.is_empty() {
+            return Err(bad("No database names given"));
+        }
+        let r = Resolver { roads: search_path(), cwd: normalize(Path::new(".")) };
+        let mut top = AliasNode { file: None, values: BTreeMap::new(), subs: Vec::new(), vols: Vec::new() };
+        for x in &names {
+            let Some(base) = find_on_path(x, &r.roads) else {
+                return Err(bad(format!("No alias or index file found for nucleotide database [{x}] in search path [{}]",
+                                       r.roads.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(":"))));
+            };
+            if with_ext(&base, ".nal").exists() {
+                top.subs.push(r.alias(&base, &mut Vec::new())?);
+                continue;
+            }
+            // a top-level name with a directory skips the working-directory
+            // lookup ("skip local")
+            let local = r.cwd.join(Path::new(x).file_name().unwrap_or_default());
+            if !x.contains('/') && with_ext(&local, ".nin").exists() {
+                push_vol(&mut top.vols, local);
+            } else {
+                push_vol(&mut top.vols, base);
+            }
+        }
+        // every leaf volume once, sorted by base name, then full path
+        let mut all = Vec::new();
+        collect_vols(&top, &mut all);
+        all.sort_by(|a, b| (volume_sort_name(a), a).cmp(&(volume_sort_name(b), b)));
+        all.dedup();
+        let volumes = all.iter().map(|p| Volume::open(p)).collect::<io::Result<Vec<_>>>()?;
+        if volumes.iter().any(|v| v.version == 4) && volumes.iter().any(|v| v.version == 5) {
+            return Err(bad("DB list contains both Version 4 and Version 5 dbs"));
+        }
+        let mut oid_start = vec![0usize];
+        for v in &volumes {
+            oid_start.push(oid_start.last().unwrap() + v.num_oids as usize);
+        }
+        let mut db = SeqDb { name, volumes, oid_start, oid_ranges: None, top };
+        if has_key(&db.top, &["FIRST_OID", "LAST_OID"]) {
+            let ranges = db.node_ranges(&db.top);
+            db.oid_ranges = Some(ranges);
+        }
+        Ok(db)
+    }
+
+    /// Number of OIDs (all volumes, before any alias range).
+    pub fn num_oids(&self) -> usize {
+        *self.oid_start.last().unwrap()
+    }
+
+    /// The volume holding global OID `oid`, and its index there.
+    pub fn locate(&self, oid: usize) -> (&Volume, usize) {
+        let v = self.oid_start.partition_point(|&s| s <= oid) - 1;
+        (&self.volumes[v], oid - self.oid_start[v])
+    }
+
+    /// Whether `oid` is searched (alias OID ranges).
+    pub fn included(&self, oid: usize) -> bool {
+        match &self.oid_ranges {
+            None => oid < self.num_oids(),
+            Some(r) => r.iter().any(|&(a, b)| oid >= a && oid < b),
+        }
+    }
+
+    pub fn seq_len(&self, oid: usize) -> usize {
+        let (v, i) = self.locate(oid);
+        v.seq_len(i)
+    }
+
+    /// The sequence in IUPAC letters, ambiguity codes restored (blastdbcmd's
+    /// `%s`).
+    pub fn iupac(&self, oid: usize) -> Vec<u8> {
+        let (v, i) = self.locate(oid);
+        let n = v.seq_len(i);
+        let p = v.packed(i);
+        let mut s: Vec<u8> = (0..n).map(|k| b"ACGT"[((p[k / 4] >> (6 - 2 * (k % 4))) & 3) as usize]).collect();
+        for (pos, len, code) in v.ambiguities(i) {
+            let (a, b) = ((pos as usize).min(n), (pos as usize + len as usize).min(n));
+            s[a..b].fill(NCBI4NA_IUPAC[code as usize]);
+        }
+        s
+    }
+
+    pub fn header(&self, oid: usize) -> &[u8] {
+        let (v, i) = self.locate(oid);
+        v.header(i)
+    }
+
+    /// The database title (`CSeqDB::GetTitle`): alias TITLEs or volume
+    /// titles, joined with "; " (empty ones skipped), cut at a NUL.
+    pub fn title(&self) -> Vec<u8> {
+        let mut parts = Vec::new();
+        self.walk_titles(&self.top, &mut parts);
+        let mut t = parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(&b"; "[..]);
+        if let Some(z) = t.iter().position(|&b| b == 0) {
+            t.truncate(z);
+        }
+        t
+    }
+
+    /// `CSeqDB::GetNumSeqs` (alias NSEQ, else the volumes' counts).
+    pub fn num_seqs(&self) -> i64 {
+        self.walk_sum(&self.top, "NSEQ", &|v| v.num_oids as i64)
+    }
+
+    /// `CSeqDB::GetTotalLength` (alias LENGTH, else the volumes' lengths).
+    pub fn total_length(&self) -> i64 {
+        self.walk_sum(&self.top, "LENGTH", &|v| v.total_len as i64)
+    }
+
+    /// The "Volumes" `blastdbcmd -info` lists (`FindVolumePaths`,
+    /// non-recursive): the top level's volumes, each top-level alias's
+    /// volumes and its sub-aliases' `.nal` files, in volume order. Display
+    /// only; the search uses [`SeqDb::volumes`].
+    pub fn info_volumes(&self) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = self.top.vols.clone();
+        for n in &self.top.subs {
+            v.extend(n.vols.iter().cloned());
+            v.extend(n.subs.iter().filter_map(|s| s.file.clone()));
+        }
+        v.sort_by(|a, b| (volume_sort_name(a), a).cmp(&(volume_sort_name(b), b)));
+        v.dedup();
+        v
+    }
+
+    /// `CSeqDB::GetMaxLength`: the longest volume maximum.
+    pub fn max_len(&self) -> u32 {
+        self.volumes.iter().map(|v| v.max_len).max().unwrap_or(0)
+    }
+
+    pub fn totals(&self) -> Totals {
+        let total_length = self.total_length();
+        let num_seqs = self.num_seqs() as i32;
+        let total_length_stats = self.walk_sum(&self.top, "STATS_TOTLEN", &|_| 0);
+        let num_seqs_stats = self.walk_sum(&self.top, "STATS_NSEQ", &|_| 0) as i32;
+        let used_total_length = if total_length_stats > 0 { total_length_stats } else { total_length };
+        let used_num_seqs = if num_seqs_stats > 0 { num_seqs_stats } else { num_seqs };
+        Totals {
+            total_length,
+            total_length_stats,
+            num_seqs,
+            num_seqs_stats,
+            max_len: self.max_len() as i32,
+            min_len: SEQSRC_MINLENGTH,
+            avg_len: (total_length / (num_seqs.max(1) as i64)) as i32,
+            used_total_length,
+            used_num_seqs,
+        }
+    }
+
+    /// `CSeqDBAliasNode::WalkNodes` for a summed key: a node with the key
+    /// contributes its value (and hides what is below it); otherwise its
+    /// sub-aliases, then its volumes.
+    fn walk_sum(&self, node: &AliasNode, key: &str, vol: &dyn Fn(&Volume) -> i64) -> i64 {
+        if let Some(v) = node.values.get(key) {
+            return v.trim().parse::<i64>().unwrap_or(0);
+        }
+        let mut s: i64 = node.subs.iter().map(|n| self.walk_sum(n, key, vol)).sum();
+        for p in &node.vols {
+            s += self.volumes.iter().find(|v| &v.path == p).map(vol).unwrap_or(0);
+        }
+        s
+    }
+
+    fn walk_titles(&self, node: &AliasNode, out: &mut Vec<Vec<u8>>) {
+        if let Some(t) = node.values.get("TITLE") {
+            out.push(t.as_bytes().to_vec());
+            return;
+        }
+        for n in &node.subs {
+            self.walk_titles(n, out);
+        }
+        for p in &node.vols {
+            if let Some(v) = self.volumes.iter().find(|v| &v.path == p) {
+                out.push(v.title.clone());
+            }
+        }
+    }
+
+    /// The OIDs a node includes: the union of its sub-aliases' and its own
+    /// volumes' OIDs, restricted by its FIRST_OID / LAST_OID (1-based,
+    /// inclusive, global OID space).
+    fn node_ranges(&self, node: &AliasNode) -> Vec<(usize, usize)> {
+        let mut r: Vec<(usize, usize)> = node.subs.iter().flat_map(|n| self.node_ranges(n)).collect();
+        for p in &node.vols {
+            if let Some(k) = self.volumes.iter().position(|v| &v.path == p) {
+                r.push((self.oid_start[k], self.oid_start[k + 1]));
+            }
+        }
+        let first = node.values.get("FIRST_OID").and_then(|v| v.trim().parse::<usize>().ok());
+        let last = node.values.get("LAST_OID").and_then(|v| v.trim().parse::<usize>().ok());
+        if first.is_some() || last.is_some() {
+            let lo = first.map_or(0, |f| f.saturating_sub(1));
+            let hi = last.unwrap_or(usize::MAX);
+            r = r.into_iter().map(|(a, b)| (a.max(lo), b.min(hi))).filter(|(a, b)| a < b).collect();
+        }
+        r.sort();
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (a, b) in r {
+            match merged.last_mut() {
+                Some(m) if a <= m.1 => m.1 = m.1.max(b),
+                _ => merged.push((a, b)),
+            }
+        }
+        merged
+    }
+}
+
+/// `SeqDB_CompareVolume`'s first key: the file name without its directory
+/// and without a `.nal` / `.nin` / `.ndb`-style extension.
+fn volume_sort_name(p: &Path) -> String {
+    let f = p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    for ext in [".nal", ".nin", ".ndb", ".pal", ".pin", ".pdb"] {
+        if let Some(b) = f.strip_suffix(ext) {
+            return b.to_string();
+        }
+    }
+    f
+}
+
+fn collect_vols(node: &AliasNode, out: &mut Vec<PathBuf>) {
+    out.extend(node.vols.iter().cloned());
+    for n in &node.subs {
+        collect_vols(n, out);
+    }
+}
+
+fn has_key(node: &AliasNode, keys: &[&str]) -> bool {
+    keys.iter().any(|k| node.values.contains_key(*k)) || node.subs.iter().any(|n| has_key(n, keys))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names() {
+        assert_eq!(split_names("a  b"), vec!["a", "b"]);
+        assert_eq!(split_names("\"x y\" z"), vec!["x y", "z"]);
+        assert_eq!(split_names("a\"b c\""), vec!["a", "b c"]);
+        assert_eq!(split_names("a\tb"), vec!["a\tb"]);
+        assert_eq!(split_names("d\\v"), vec!["d/v"]);
+    }
+}

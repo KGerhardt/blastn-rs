@@ -280,6 +280,20 @@ every task, rather than task by task.
 
 ### M1. Database layer
 
+**Status:** step 1 done 2026-11-09 (`src/seqdb.rs`; rules in
+`docs/seqdb_semantics.md`).
+- **Gate:** `tests/blastn/db_gate.py [--seqs]` compares `dbcheck` with
+  stock `blastdbcmd` (`-info`, `-entry all`) and with `blastn.digest`'s `D`
+  line. The `D` line comes from `instrument_dbtotals.py` and holds every
+  total the search reads in `BLAST_GapAlignSetUp`.
+- **Result:** all 44 cases agree, with sequences: single, multi-volume,
+  v4, `-parse_seqids`, several names, duplicates, aliases (counts, stats,
+  nested overrides, OID ranges, syntax), cwd / `$BLASTDB` resolution,
+  quoted names, the v5 `.ndb` requirement, and BLAST's refusals.
+- **Rebuilding the instrumented tree:** core objects are copied into
+  `libxblast.a`, so after a core change also run `make` in
+  `algo/blast/api`, then touch the app's `.o` to force a relink.
+
 1. **Reading databases:**
    - multi-volume databases, `.nal` alias files (including `LENGTH` /
      `NSEQ` overrides), and several `-db` names as one virtual database;
