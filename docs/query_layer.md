@@ -605,6 +605,32 @@ hit list per query after the merge, for the merge gate.
 - query splitting, chunk masks with re-DUST, offset corrections, HSP merge;
 - the digest hooks above.
 
+## Status (2026-11-10)
+
+Built in `src/blastn/query_layer.rs` (+ `src/batch.rs`, `src/mask/`):
+- step 1 reader (`read`, `cut`: numbering, `-query_loc` cut/empty/drop);
+- step 2 contexts and buffer (`build`), gate `qlayer_gate.py` 94/94 on `P`
+  lines;
+- step 3 DUST (and every other masker, `MaskConfig`), gates `dust_gate.py`,
+  `mask_gate.py`, `winmask_gate.py`;
+- step 4 masks → segments → hard masking (`query_masks`, `build`), gate
+  `seed_scan_gate.py` `ql_*` (21 cases);
+- step 5 batching (`batch::Batcher`, `take_batch`): first batch and fixed
+  `BATCH_SIZE` gated; later mixer batches need the engine's extension count;
+- step 6 splitting, layout and masks (`plan_chunks`, `stored_masks`,
+  `chunk_masks`, `build_chunk`), gate `seed_scan_gate.py` `sp_*` (17 cases,
+  BLAST-exact under `-warts-and-all`). Two BLAST defects in chunk masks are
+  registered as warts (decisions.md): the `RestrictToSeqInt` off-by-one and
+  the missing `-query_loc` offset. DUST and WindowMasker re-run per chunk
+  (BLAST does); the non-BLAST maskers keep their whole-query masks.
+
+Still open, with the stage that needs them: KA-driven context invalidation
+(wire `params::derive_batch` in when the prelim search runs), offsets back
+to the full query and the HSP merge after a split (M5/M6), `masked_locations`
+(M4), empty-record handling end to end (stock semantics, departure 1),
+`-parse_deflines` ids, the `-query_loc` + split mask defect confirmed only
+through seeds (no direct mask hook).
+
 ## Implementation order
 1. **Query reader** (generalise `subjects.rs` into a shared nucleotide
    transform, parameterised). Gate: ids and lengths vs stock tabular output

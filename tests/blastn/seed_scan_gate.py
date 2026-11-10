@@ -318,6 +318,31 @@ QL_CASES = [
 ]
 CASES += QL_CASES
 
+# query splitting (src/blastn/query_layer.rs plan_chunks / build_chunk):
+# chunk layout, per-chunk DUST, BLAST's chunk mask restriction (our side runs
+# -warts-and-all); the 7th field is extra environment
+SPLIT_CASES = [
+    ('sp_basic', 'blastn', None, 'e9000', 'viral', [], {'CHUNK_SIZE': '3300'}),
+    ('sp_dust', 'blastn', None, 'trN', 'chr21', D, {'CHUNK_SIZE': '5000'}),
+    ('sp_dust_small', 'blastn', None, 'trN', 'chr21', D, {'CHUNK_SIZE': '1200'}),
+    ('sp_dust12', 'blastn', None, 'trN', 'chr21', ['-dust', '12 32 3'], {'CHUNK_SIZE': '1500'}),
+    ('sp_lc', 'blastn', None, 'trN', 'chr21', D + LC, {'CHUNK_SIZE': '3300'}),
+    ('sp_lc_nodust', 'blastn', None, 'trN', 'chr21', LC, {'CHUNK_SIZE': '2000'}),
+    ('sp_hard', 'blastn', None, 'trN', 'chr21', D + LC + ['-soft_masking', 'false'], {'CHUNK_SIZE': '3300'}),
+    ('sp_minus', 'blastn', None, 'trN', 'chr21', D + LC + ['-strand', 'minus'], {'CHUNK_SIZE': '2500'}),
+    ('sp_plus', 'blastn', None, 'trN', 'chr21', D + ['-strand', 'plus'], {'CHUNK_SIZE': '2500'}),
+    ('sp_loc', 'blastn', None, 'trN', 'chr21', D + ['-query_loc', '1001-5200'], {'CHUNK_SIZE': '1500'}),
+    ('sp_loc_lc', 'blastn', None, 'trN', 'chr21', D + LC + ['-query_loc', '501-5800'], {'CHUNK_SIZE': '1800'}),
+    ('sp_loc_hard', 'blastn', None, 'trN', 'chr21', D + LC + ['-query_loc', '501-5800', '-soft_masking', 'false'],
+     {'CHUNK_SIZE': '1800'}),
+    ('sp_mega', 'megablast', None, 'trN', 'chr21', D + LC, {'CHUNK_SIZE': '3000'}),
+    ('sp_dc', 'dc-megablast', None, 'trN', 'chr21', D + LC, {'CHUNK_SIZE': '3000'}),
+    ('sp_ungapped', 'blastn', None, 'trN', 'chr21', D + ['-ungapped'], {'CHUNK_SIZE': '1200'}),
+    ('sp_overlap', 'blastn', None, 'trN', 'chr21', D + LC, {'CHUNK_SIZE': '2000', 'OVERLAP_CHUNK_SIZE': '300'}),
+    ('sp_multi', 'blastn', None, '16S', 'viral', D, {'CHUNK_SIZE': '3000'}),
+]
+CASES += SPLIT_CASES
+
 # scale: NCBI's 16S database (27,618 subjects)
 CASES += [
     ('db16S_bn', 'blastn', None, '16S', '16S', []),
@@ -372,10 +397,10 @@ def command(task, ws, qfx, target, extra):
     return a + extra
 
 
-def blast(args):
+def blast(args, extra_env=None):
     dg = os.path.join(SCRATCH, 'gate.dg')
     open(dg, 'w').close()
-    env = dict(os.environ, RMB_DIGEST=dg, BATCH_SIZE='100000000')
+    env = dict(os.environ, RMB_DIGEST=dg, BATCH_SIZE='100000000', **(extra_env or {}))
     t = time.time()
     r = subprocess.run(['nice', DIGEST] + args + ['-num_threads', '1', '-out', '/dev/null'], env=env,
                        capture_output=True, text=True)
@@ -387,10 +412,12 @@ def blast(args):
     return lines, batches, el
 
 
-def ours(args):
+def ours(args, extra_env=None):
     t = time.time()
-    # -warts-and-all: BLAST's own DUST merge (blast-rs corrects it by default)
-    r = subprocess.run([SEEDSCAN] + args + ['-warts-and-all'], capture_output=True, text=True)
+    # -warts-and-all: BLAST's own DUST merge and chunk mask restriction
+    # (blast-rs corrects them by default)
+    r = subprocess.run([SEEDSCAN] + args + ['-warts-and-all'], capture_output=True, text=True,
+                       env=dict(os.environ, **(extra_env or {})))
     el = time.time() - t
     if r.returncode != 0:
         return None, None, r.stderr.strip(), el
@@ -407,17 +434,19 @@ def main():
     os.makedirs(SCRATCH, exist_ok=True)
     if '--list' in sys.argv:
         for c in CASES:
-            print(c[0], ' '.join(command(*c[1:])))
+            print(c[0], ' '.join(command(*c[1:6])), c[6] if len(c) > 6 else '')
         return
     fails, seen = 0, set()
     print(f"{'case':16} {'table':8} {'lut':>3} {'step':>4} {'scanner':18} {'extender':28} {'calls':>5} "
           f"{'seeds':>10}  {'blast s':>7} {'scan s':>7}  verdict")
-    for label, task, ws, qfx, target, extra in CASES:
+    for case in CASES:
+        label, task, ws, qfx, target, extra = case[:6]
+        env = case[6] if len(case) > 6 else None
         if filt and not filt.search(label):
             continue
         args = command(task, ws, qfx, target, extra)
-        theirs, batches, t_blast = blast(args)
-        mine, info, err, t_ours = ours(args)
+        theirs, batches, t_blast = blast(args, env)
+        mine, info, err, t_ours = ours(args, env)
         if theirs is None or mine is None:
             print(f'{label:16} ERROR {batches if theirs is None else err}')
             fails += 1

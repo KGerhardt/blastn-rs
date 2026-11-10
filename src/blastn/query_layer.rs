@@ -183,6 +183,222 @@ fn hard_mask(q: &mut Query, masks: &[Vec<(u32, u32)>]) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Query splitting (docs/query_layer.md §5)
+
+/// `SplitQuery_GetOverlapChunkSize`: `$OVERLAP_CHUNK_SIZE` or 100.
+pub fn overlap_size() -> Result<i64, String> {
+    match std::env::var("OVERLAP_CHUNK_SIZE") {
+        Ok(v) if !v.trim().is_empty() => super::args::parse_decimal(&v)
+            .and_then(|x| i32::try_from(x).ok())
+            .map(|x| x as i64)
+            .ok_or_else(|| format!("OVERLAP_CHUNK_SIZE: not an integer: {v:?}")),
+        _ => Ok(100),
+    }
+}
+
+/// One query's part of a chunk: the batch query index and its interval
+/// within the searched range (inclusive).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChunkPart {
+    pub query: usize,
+    pub from: usize,
+    pub to: usize,
+}
+
+/// One chunk: its bounds in the concatenated (one-strand) batch, half-open,
+/// and the queries it holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chunk {
+    pub bounds: (u64, u64),
+    pub parts: Vec<ChunkPart>,
+}
+
+/// `CQuerySplitter`: the chunks of a batch whose searched lengths are
+/// `lens`, or `None` when it isn't split (one chunk, or `-ungapped`:
+/// SB-1082). `chunk_size` and `overlap` are `size_t`s in BLAST: negative
+/// values wrap.
+pub fn plan_chunks(lens: &[usize], chunk_size: i64, overlap: i64, gapped: bool) -> Option<Vec<Chunk>> {
+    if !gapped {
+        return None;
+    }
+    let t: u64 = lens.iter().map(|&l| l as u64).sum();
+    let (c, o) = (chunk_size as u64, overlap as u64);
+    // SplitQuery_CalculateNumChunks
+    let n = if c > o { (t / (c - o)) as u32 } else { 0 };
+    if n <= 1 {
+        return None;
+    }
+    let n64 = n as u64;
+    let mut cs = (t.wrapping_add((n64 - 1).wrapping_mul(o))) / n64;
+    if n64 < cs.wrapping_sub(o) {
+        cs += 1;
+    }
+    // x_ComputeChunkRanges
+    let mut bounds = Vec::new();
+    let mut start = 0u64;
+    for k in 0..n {
+        let mut end = start.wrapping_add(cs);
+        if end >= t || k + 1 == n {
+            end = t;
+        }
+        bounds.push((start, end));
+        start = start.wrapping_add(cs.wrapping_sub(o));
+        if start > t || end == t {
+            break;
+        }
+    }
+    // x_ComputeQueryRangesForChunks: query i occupies [Σ lens before, + len)
+    let mut qstart = Vec::with_capacity(lens.len());
+    let mut acc = 0u64;
+    for &l in lens {
+        qstart.push(acc);
+        acc += l as u64;
+    }
+    let chunks = bounds
+        .into_iter()
+        .map(|(cf, ce)| {
+            let parts = lens
+                .iter()
+                .enumerate()
+                .filter(|&(i, &l)| l > 0 && qstart[i] < ce && cf < qstart[i] + l as u64)
+                .map(|(i, &l)| {
+                    let (qf, qe) = (qstart[i], qstart[i] + l as u64);
+                    // s_SetSplitQuerySeqInterval
+                    let from = cf.saturating_sub(qf) as usize;
+                    let to = (if ce >= qe { qe - qf } else { ce - qf }) as usize - 1;
+                    ChunkPart { query: i, from, to }
+                })
+                .collect();
+            Chunk { bounds: (cf, ce), parts }
+        })
+        .collect();
+    Some(chunks)
+}
+
+/// The masks BLAST stores in the query vector after the full setup (DUST
+/// and the other maskers, with lower case), full-record coordinates,
+/// inclusive.
+pub fn stored_masks(rec: &QueryRecord, o: &LayerOptions) -> Result<Vec<(u32, u32)>, String> {
+    let Some(r) = rec.range.clone().filter(|r| !r.is_empty()) else { return Ok(Vec::new()) };
+    let lcase = o.lcase_masking.then_some(&rec.lcase[..]);
+    let m = o.masking.final_masks(&rec.residues, r, o.strand == Strand::Minus, lcase)?;
+    Ok(m.into_iter().map(|x| (x.start, x.end - 1)).collect())
+}
+
+/// One chunk part's masks, chunk-local, inclusive, as the chunk's setup
+/// sees them (docs/query_layer.md §5 "Masks"):
+/// 1. the stored full masks restricted to the chunk interval;
+/// 2. BLAST's own maskers re-run on the chunk interval (DUST with a fresh
+///    `CRandom`, and WindowMasker), unioned with (1) when DUST found
+///    something; the other `-mask-algo` maskers keep their whole-query
+///    masks (1);
+/// 3. restricted to the chunk's Seq-loc and shifted (`BlastSeqLoc_
+///    RestrictToInterval`), then `BlastSeqLocCombine`.
+///
+/// Under `-warts-and-all`, BLAST's restriction in step 1 exactly:
+/// `TMaskedQueryRegions::RestrictToSeqInt` with the chunk interval
+/// *without* the `-query_loc` offset (`s_SetSplitQuerySeqInterval(…, 0,
+/// …)`; the masks are in full-record coordinates), its inclusive end read
+/// as exclusive and the clipped exclusive end written back as inclusive (a
+/// mask ending inside the chunk grows by one base), and WindowMasker's
+/// replacement. By default: the proper intersection with the chunk's
+/// Seq-loc, and the union.
+pub fn chunk_masks(rec: &QueryRecord, stored: &[(u32, u32)], part: &ChunkPart, o: &LayerOptions)
+                   -> Result<Vec<(u32, u32)>, String> {
+    use crate::mask::{Algo, dust::dust_query, merge_abutting};
+    let lf = rec.range.as_ref().map_or(0, |r| r.start);
+    let (cf, ct) = (lf + part.from, lf + part.to); // the chunk Seq-loc, full coords, inclusive
+    let warts = o.masking.warts_and_all;
+    let minus = o.strand == Strand::Minus;
+    // 1. restrict the stored masks
+    let restricted: Vec<(u32, u32)> = if warts {
+        let (a0, b0) = (part.from as i64, part.to as i64 - 1); // [from, to) of the range-relative interval
+        stored
+            .iter()
+            .filter_map(|&(a, b)| {
+                let (x, y) = ((a as i64).max(a0), (b as i64).min(b0));
+                (x <= y).then_some((x as u32, (y + 1) as u32))
+            })
+            .collect()
+    } else {
+        stored
+            .iter()
+            .filter_map(|&(a, b)| {
+                let (x, y) = ((a as usize).max(cf), (b as usize).min(ct));
+                (x <= y).then_some((x as u32, y as u32))
+            })
+            .collect()
+    };
+    // 2. BLAST's maskers on the chunk interval
+    let mut list = restricted;
+    if o.masking.algos.contains(&Algo::Dust) {
+        let d = dust_query(&o.masking.dust, &rec.residues, cf..ct + 1, minus);
+        if !d.is_empty() {
+            let mut all: Vec<Range<u32>> = list.iter().map(|&(a, b)| a..b + 1).collect();
+            all.extend(d);
+            list = merge_abutting(all).into_iter().map(|r| (r.start, r.end - 1)).collect();
+        }
+    }
+    if o.masking.algos.contains(&Algo::WindowMasker) {
+        let wm = o.masking.winmask.as_ref().ok_or("windowmasker needs a counts file")?;
+        let w = wm.mask_query_blast(&rec.residues, cf..ct + 1, minus && warts);
+        if warts {
+            list = w.into_iter().map(|r| (r.start, r.end - 1)).collect();
+        } else {
+            let mut all: Vec<Range<u32>> = list.iter().map(|&(a, b)| a..b + 1).collect();
+            all.extend(w);
+            list = merge_abutting(all).into_iter().map(|r| (r.start, r.end - 1)).collect();
+        }
+    }
+    // 3. BlastSeqLoc_RestrictToInterval(cf, ct), then BlastSeqLocCombine(0)
+    let mut v: Vec<(i64, i64)> = if cf == 0 && ct == 0 {
+        list.iter().map(|&(a, b)| (a as i64, b as i64)).collect()
+    } else {
+        list.iter()
+            .map(|&(a, b)| (0i64.max(a as i64 - cf as i64), (b as i64).min(ct as i64) - cf as i64))
+            .filter(|&(l, r)| l <= r)
+            .collect()
+    };
+    v.sort_by_key(|&(l, _)| l);
+    let mut out: Vec<(i64, i64)> = Vec::with_capacity(v.len());
+    for (l, r) in v {
+        match out.last_mut() {
+            Some(t) if t.1 > l => t.1 = t.1.max(r),
+            _ => out.push((l, r)),
+        }
+    }
+    Ok(out.into_iter().map(|(l, r)| (l as u32, r as u32)).collect())
+}
+
+/// One chunk laid out as a batch (its own buffer, masks, segments, hard
+/// masking).
+pub fn build_chunk(recs: &[&QueryRecord], stored: &[Vec<(u32, u32)>], chunk: &Chunk, o: &LayerOptions)
+                   -> Result<QueryBatch, String> {
+    let seqs: Vec<Vec<u8>> = chunk
+        .parts
+        .iter()
+        .map(|p| {
+            let r = recs[p.query];
+            let lf = r.range.as_ref().map_or(0, |x| x.start);
+            r.residues[lf + p.from..=lf + p.to].iter().map(|&c| encode(c)).collect()
+        })
+        .collect();
+    let mut query = Query::from_seqs_strands(&seqs, o.strand != Strand::Minus, o.strand != Strand::Plus);
+    let masks: Vec<Vec<(u32, u32)>> = chunk
+        .parts
+        .iter()
+        .map(|p| chunk_masks(recs[p.query], &stored[p.query], p, o))
+        .collect::<Result<_, _>>()?;
+    let segments = scan::lookup_segments(&query, &masks);
+    let mut nomask = None;
+    if !o.soft_masking && masks.iter().any(|m| !m.is_empty()) {
+        nomask = Some(query.buf.clone());
+        hard_mask(&mut query, &masks);
+    }
+    Ok(QueryBatch { records: chunk.parts.iter().map(|p| p.query).collect(), query, nomask, masks, segments })
+}
+
 /// The reverse complement of a blastna slice (for tests and reports).
 pub fn revcomp(s: &[u8]) -> Vec<u8> {
     s.iter().rev().map(|&b| BLASTNA_COMPLEMENT[b as usize]).collect()
@@ -201,6 +417,25 @@ mod tests {
         assert_eq!(cut(50, r(49, 199)), Some(49..50)); // 1 base
         assert_eq!(cut(300, r(39, 399)), Some(39..300)); // to clipped
         assert_eq!(cut(0, None), Some(0..0));
+    }
+
+    #[test]
+    fn chunk_plans() {
+        // docs/query_layer.md §5 [verified]: T=3000, C=1200 -> [0,1551) [1451,3000)
+        let c = plan_chunks(&[3000], 1200, 100, true).unwrap();
+        assert_eq!(c.iter().map(|x| x.bounds).collect::<Vec<_>>(), vec![(0, 1551), (1451, 3000)]);
+        assert_eq!(c[1].parts, vec![ChunkPart { query: 0, from: 1451, to: 2999 }]);
+        // T=9000, C=3300: contexts of 4551 and 4549
+        let c = plan_chunks(&[9000], 3300, 100, true).unwrap();
+        assert_eq!(c.iter().map(|x| x.bounds.1 - x.bounds.0).collect::<Vec<_>>(), vec![4551, 4549]);
+        // no split: one chunk's worth, or ungapped
+        assert!(plan_chunks(&[2000], 1200, 100, true).is_none());
+        assert!(plan_chunks(&[3000], 1200, 100, false).is_none());
+        // a query straddling a chunk edge, and an empty one in no chunk
+        let c = plan_chunks(&[1000, 0, 2000], 1200, 100, true).unwrap();
+        assert!(c[0].parts.iter().all(|p| p.query != 1));
+        assert_eq!(c[0].parts[0], ChunkPart { query: 0, from: 0, to: 999 });
+        assert_eq!(c[0].parts[1].query, 2);
     }
 
     #[test]
