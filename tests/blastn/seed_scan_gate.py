@@ -364,6 +364,17 @@ MATRIX_CASES = [
 ]
 CASES += MATRIX_CASES
 
+# the prelim gapped stage, DP (G lines): megablast -no_greedy, subjects over
+# 5 Mb (one G line per chunk)
+GAP_CASES = [
+    ('gp_nogreedy', 'megablast', None, 'e30000', 'bact', ['-no_greedy', '-gapopen', '2', '-gapextend', '1']),
+    ('gp_nogreedy_mb', 'megablast', 16, 'trN', 'chr21', ['-no_greedy', '-gapopen', '4', '-gapextend', '2',
+                                                         '-dust', 'yes']),
+    ('gp_chunk_dp', 'blastn', None, 'p3000@4998500', 'subjfx:lcbig', LC),
+    ('gp_dc_big', 'dc-megablast', None, 'e30000', 'bact', []),
+]
+CASES += GAP_CASES
+
 # scale: NCBI's 16S database (27,618 subjects)
 CASES += [
     ('db16S_bn', 'blastn', None, '16S', '16S', []),
@@ -434,6 +445,8 @@ def blast(args, extra_env=None):
     if r.returncode != 0:
         return None, f'blastn exit {r.returncode}: {r.stderr.strip()[:300]}', el
     lines = [l.split('\t')[:8] for l in open(dg).read().splitlines() if l and not l[0].isalpha()]
+    # the prelim gapped stage (G lines); greedy ones (field 12 = 1) are not ported yet
+    lines += [l.split('\t') for l in open(dg).read().splitlines() if l.startswith('G\t') and l.split('\t')[12] != '1']
     batches = {int(l.split('\t')[1]) for l in open(dg).read().splitlines() if l.startswith('P\t')}
     return lines, batches, el
 
@@ -441,7 +454,8 @@ def blast(args, extra_env=None):
 def ours(args, extra_env=None):
     t = time.time()
     extra_env = dict(extra_env or {})
-    if extra_env.pop('PROGRAM', None) == 'rmblastn':
+    rmb = extra_env.pop('PROGRAM', None) == 'rmblastn'
+    if rmb:
         extra_env.update(SEEDSCAN_PROGRAM='rmblastn', BLASTMAT=MATDIR)
     # -warts-and-all: BLAST's own DUST merge and chunk mask restriction
     # (blast-rs corrects them by default)
@@ -454,8 +468,9 @@ def ours(args, extra_env=None):
     for l in r.stdout.splitlines():
         if l.startswith('I\t'):
             info = dict(kv.split('=', 1) for kv in l.split('\t')[1:])
-        else:
+        elif not l.startswith('G\t'):
             lines.append(l.split('\t'))
+    lines += [l.split('\t') for l in r.stdout.splitlines() if l.startswith('G\t')]
     return lines, info, r.stderr.strip(), el
 
 
@@ -488,8 +503,9 @@ def main():
         ok = theirs == mine
         if not ok:
             fails += 1
-        nseeds = sum(int(l[3]) for l in theirs)
-        print(f'{label:16} {key[0]:8} {key[1]:>3} {key[2]:>4} {key[3]:18} {key[4]:28} {len(theirs):>5} {nseeds:>10}  '
+        nseeds = sum(int(l[3]) for l in theirs if l[0] != 'G')
+        ngapped = sum(1 for l in theirs if l[0] == 'G')
+        print(f'{label:16} {key[0]:8} {key[1]:>3} {key[2]:>4} {key[3]:18} {key[4]:28} {len(theirs) - ngapped:>5} {nseeds:>10} G{ngapped:<4} '
               f'{t_blast:7.2f} {t_seed:7.3f}  {"ok" if ok else "MISMATCH"}'
               + ('' if len(batches) <= 1 else f'  (query batches in digest: {sorted(batches)})'))
         if not ok:
