@@ -28,6 +28,8 @@
 
 use std::{io, path::Path};
 
+use crate::crandom::CRandom;
+
 /// A database's files, by extension.
 pub struct DbFiles {
     pub ndb: Vec<u8>,
@@ -97,48 +99,6 @@ impl BuildTime {
     /// `.njs`'s "last-updated" (the date above, read back: seconds 0).
     fn njs_date(&self) -> String {
         format!("{:04}-{:02}-{:02}T{:02}:{:02}:00", self.year, self.month, self.day, self.hour, self.minute)
-    }
-}
-
-/// NCBI's `CRandom` (lagged Fibonacci, `util/random_gen`), seeded.
-pub(crate) struct CRandom {
-    state: [u32; 33],
-    rj: usize,
-    rk: usize,
-}
-
-impl CRandom {
-    pub(crate) fn new(seed: u32) -> Self {
-        let mut state = [0u32; 33];
-        state[0] = seed;
-        for i in 1..33 {
-            state[i] = 1103515245u32.wrapping_mul(state[i - 1]).wrapping_add(12345);
-        }
-        let mut r = CRandom { state, rj: 12, rk: 32 };
-        for _ in 0..10 * 33 {
-            r.get();
-        }
-        r
-    }
-
-    pub(crate) fn get(&mut self) -> u32 {
-        let r = self.state[self.rk].wrapping_add(self.state[self.rj]);
-        self.state[self.rk] = r;
-        if self.rk == 0 {
-            self.rk = 32;
-            self.rj = self.rj.wrapping_sub(1);
-            if self.rj == usize::MAX {
-                self.rj = 32;
-            }
-        } else {
-            self.rk -= 1;
-            if self.rj == 0 {
-                self.rj = 32;
-            } else {
-                self.rj -= 1;
-            }
-        }
-        r >> 1
     }
 }
 

@@ -246,7 +246,8 @@ pub fn dust_query(full: &[u8], loc: Range<u32>, strand: QueryStrand,
 3. A whole-query result becomes `[0, len-1]`.
 4. `PackedSeqLocToMaskedQueryRegions` puts it on both frames (query_layer
    §3 pipeline from step 2 on).
-- `-outfmt 11` omits a whole-query mask.
+- ~~`-outfmt 11` omits a whole-query mask.~~ Wrong: it lists them
+  (all-A records of 16–40 bp show `from 0, to len-1`; checked 2026-11-10).
 
 ## 5. Parameters, defaults, output; the merge wart candidate
 
@@ -328,6 +329,20 @@ pub fn dust_query(full: &[u8], loc: Range<u32>, strand: QueryStrand,
   directly. `ncbidust.c` is already that port.
 
 ## 7. Implementation order
+
+**Status (2026-11-10):** steps 1–3 and the DUST part of step 4 are done:
+`src/crandom.rs`, `src/mask/dust.rs` (`DustCore`, `NcbiDust`, `DustMerge`,
+`SDust`, `dust_query`), the `dustcheck` bin and `tests/blastn/dust_gate.py`.
+The gate runs blastn `-outfmt 11` directly (the C port was lost with /tmp):
+**337/337 cases identical** under `-warts-and-all` (7 fixture classes ×
+38 parameter sets incl. out-of-range ones, `-query_loc`, `-strand
+plus/minus/both`, minus + `-query_loc`, blastn-short `-dust yes`), ~2.3 min
+at 4 jobs. The default (`Union`) only adds bases (6645 over 710
+query-cases, almost all short/fuzz records); 0 on chr21 2 Mb, 400 chr21
+contigs and the 6.3 Mb P. aeruginosa genome, which are also identical.
+Speed: 6.3 Mb in 0.11 s including FASTA reading. Remaining: the
+lower-case union and query-layer hook (steps 4–5), chunk re-DUST (6),
+`-mask-algo sdust` CLI (7; `SDust` itself exists, not yet gated).
 
 1. **`CRandom`** to a shared module, plus `default_state()`. Unit test:
    the first 8 values of `GetRand()&3` from the C port.

@@ -6,7 +6,7 @@
 //! true-code (blastna) sequence the traceback reads, and the totals.
 
 use crate::fasta::RawRecord;
-use crate::makeblastdb::CRandom;
+use crate::crandom::CRandom;
 
 /// ncbi4na code of an upper-case IUPAC letter (A 1, C 2, G 4, T 8).
 fn ncbi4na(c: u8) -> u8 {
