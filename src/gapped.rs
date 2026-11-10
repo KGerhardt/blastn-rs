@@ -44,6 +44,9 @@ pub struct GappedParams {
     /// per context: `min_raw_gapped_score`
     pub cutoff: Vec<i32>,
     pub min_diag_separation: i32,
+    /// greedy extension (megablast's prelim `eGreedyScoreOnly`) with this
+    /// scoring instead of DP
+    pub greedy: Option<crate::greedy::GreedyScoring>,
 }
 
 impl GappedParams {
@@ -51,7 +54,7 @@ impl GappedParams {
     pub fn new(m: &[[i32; 16]; 16], gap_open: i32, gap_extend: i32, xdrop_gap: i32,
                min_raw_gapped_score: i32, contexts: usize) -> Self {
         GappedParams { dp: *m, gap_open, gap_extend, x_dropoff: xdrop_gap,
-                       cutoff: vec![min_raw_gapped_score; contexts], min_diag_separation: 50 }
+                       cutoff: vec![min_raw_gapped_score; contexts], min_diag_separation: 50, greedy: None }
     }
 }
 
@@ -1071,7 +1074,7 @@ struct Start {
     s_off: i32,
 }
 
-fn start_of(q: &Query, ih: &InitHsp) -> Start {
+fn start_of(q: &Query, ih: &InitHsp, greedy: bool) -> Start {
     let context = q.contexts.partition_point(|c| c.start as i32 <= ih.q_off) - 1;
     let cs = q.contexts[context].start as i32;
     let clen = q.contexts[context].len as i32;
@@ -1079,7 +1082,11 @@ fn start_of(q: &Query, ih: &InitHsp) -> Start {
     let q_start = ih.q_start - cs;
     let tmp = Hsp { context: context as i32, score: ih.score, q_off: q_start, q_end: q_start + ih.length,
                     s_off: ih.s_start, s_end: ih.s_start + ih.length, q_gapped_start: 0, s_gapped_start: 0 };
-    if tmp.s_end >= s_off + 8 {
+    if greedy {
+        // greedy starts at the middle of the ungapped alignment
+        q_off = q_start + ih.length / 2;
+        s_off = ih.s_start + ih.length / 2;
+    } else if tmp.s_end >= s_off + 8 {
         s_off += 3;
         q_off += 3;
     }
@@ -1088,20 +1095,21 @@ fn start_of(q: &Query, ih: &InitHsp) -> Start {
 
 /// The tree logic of `BLAST_GetGappedScore` over sorted initial HSPs, with
 /// each gapped extension's result from `dp(index, start)`: (score, q_start,
-/// q_stop, s_start, s_stop).
+/// q_stop, s_start, s_stop), and the start the try records and the HSP keeps
+/// as `gapped_start` (DP: the start; greedy: the aligner's seed estimate).
 fn replay(gp: &GappedParams, q: &Query, s_len: usize, inits: &[InitHsp],
-          mut dp: impl FnMut(usize, &Start) -> (i32, i32, i32, i32, i32)) -> (Vec<Try>, Vec<Hsp>) {
+          mut dp: impl FnMut(usize, &Start) -> ((i32, i32, i32, i32, i32), (i32, i32))) -> (Vec<Try>, Vec<Hsp>) {
     let qlen = q.blast_len() as i32;
     let mut tree = Tree::new(qlen + 1, s_len as i32 + 1);
     let mut hsps: Vec<Hsp> = Vec::new();
     let mut tries = Vec::new();
     for (index, ih) in inits.iter().enumerate() {
-        let st = start_of(q, ih);
+        let st = start_of(q, ih, gp.greedy.is_some());
         if tree.contains(&hsps, &st.tmp, st.cs, gp.min_diag_separation) {
             continue;
         }
-        let (score, qs, qe, ss, se) = dp(index, &st);
-        let (context, q_off, s_off) = (st.context, st.q_off, st.s_off);
+        let ((score, qs, qe, ss, se), (q_off, s_off)) = dp(index, &st);
+        let context = st.context;
         let saved = score >= gp.cutoff[context];
         tries.push(Try { index: index as i32, context: context as i32, q_off, s_off, score,
                          q_start: qs, q_stop: qe, s_start: ss, s_stop: se, saved });
@@ -1120,8 +1128,16 @@ fn replay(gp: &GappedParams, q: &Query, s_len: usize, inits: &[InitHsp],
 pub fn run_subject<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, q: &Query, sb: &[u8],
                                       inits: &mut [InitHsp]) -> (Vec<Try>, Vec<Hsp>) {
     inits.sort_by(compare_init);
+    if let Some(sc) = gp.greedy {
+        return replay(gp, q, sb.len(), inits, |_, st| {
+            let ctx = &q.buf[st.cs as usize + 1..(st.cs + st.clen) as usize + 1];
+            let h = crate::greedy::greedy_gapped_alignment(ctx, sb, &sc, gp.x_dropoff, st.q_off, st.s_off);
+            ((h.score, h.q_start, h.q_stop, h.s_start, h.s_stop), (h.q_seed, h.s_seed))
+        });
+    }
     replay(gp, q, sb.len(), inits, |_, st| {
-        dyn_prog::<STATS>(ws, gp, q, st.cs as usize, st.clen, sb, st.q_off, st.s_off, st.tmp.score)
+        (dyn_prog::<STATS>(ws, gp, q, st.cs as usize, st.clen, sb, st.q_off, st.s_off, st.tmp.score),
+         (st.q_off, st.s_off))
     })
 }
 
@@ -1181,7 +1197,8 @@ pub fn run_subject_grouped(ws: &mut Workspace, gp: &GappedParams, q: &Query, sb:
     for m in &members {
         let sub: Vec<InitHsp> = m.iter().map(|&i| inits[i]).collect();
         let (t, h) = replay(gp, q, sb.len(), &sub, |_, st| {
-            dyn_prog::<false>(ws, gp, q, st.cs as usize, st.clen, sb, st.q_off, st.s_off, st.tmp.score)
+            (dyn_prog::<false>(ws, gp, q, st.cs as usize, st.clen, sb, st.q_off, st.s_off, st.tmp.score),
+             (st.q_off, st.s_off))
         });
         let mut hi = 0;
         for mut x in t {
@@ -1203,7 +1220,8 @@ pub fn run_subject_ref<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams,
                                           inits: &mut [InitHsp]) -> (Vec<Try>, Vec<Hsp>) {
     inits.sort_by(compare_init);
     replay(gp, q, sb.len(), inits, |_, st| {
-        dyn_prog_ref::<STATS>(ws, gp, q, st.cs as usize, st.clen, sb, st.q_off, st.s_off, st.tmp.score)
+        (dyn_prog_ref::<STATS>(ws, gp, q, st.cs as usize, st.clen, sb, st.q_off, st.s_off, st.tmp.score),
+         (st.q_off, st.s_off))
     })
 }
 
@@ -1220,7 +1238,7 @@ pub fn run_subjects_simd(eng: &mut crate::gapped_simd::Engine, ws: &mut Workspac
     for (sb, inits) in subjects.iter_mut() {
         inits.sort_by(compare_init);
         for ih in inits.iter() {
-            let st = start_of(q, ih);
+            let st = start_of(q, ih, false);
             let (l, r, ql, sl) = DpTask::pair(gp, q, st.cs as usize, st.clen, sb, st.q_off, st.s_off, st.tmp.score);
             let li = tasks.len();
             tasks.push(l);
@@ -1238,7 +1256,7 @@ pub fn run_subjects_simd(eng: &mut crate::gapped_simd::Engine, ws: &mut Workspac
     for (sb, inits) in subjects.iter() {
         let slots = &slots[at..at + inits.len()];
         at += inits.len();
-        out.push(replay(gp, q, sb.len(), inits, |index, _| {
+        out.push(replay(gp, q, sb.len(), inits, |index, st| {
             let (li, ri, ql, sl) = slots[index];
             let (left, qb, sbl) = res[li];
             let (right, q_stop, s_stop) = if ri == usize::MAX {
@@ -1247,7 +1265,7 @@ pub fn run_subjects_simd(eng: &mut crate::gapped_simd::Engine, ws: &mut Workspac
                 let (r, qf, sf) = res[ri];
                 (r, ql + qf, sl + sf)
             };
-            (left + right, ql - qb, q_stop, sl - sbl, s_stop)
+            ((left + right, ql - qb, q_stop, sl - sbl, s_stop), (st.q_off, st.s_off))
         }));
     }
     out

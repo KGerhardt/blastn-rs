@@ -373,6 +373,19 @@ GAP_CASES = [
     ('gp_chunk_dp', 'blastn', None, 'p3000@4998500', 'subjfx:lcbig', LC),
     ('gp_dc_big', 'dc-megablast', None, 'e30000', 'bact', []),
 ]
+GAP_CASES += [
+    # greedy (megablast's prelim): non-affine default, affine, odd/even reward
+    ('gr_mega', 'megablast', None, 'c100000@350000', 'chr21', []),
+    ('gr_mega_ecoli', 'megablast', None, 'e100000', 'bact', []),
+    ('gr_affine', 'megablast', None, 'c100000@350000', 'chr21', ['-gapopen', '2', '-gapextend', '1']),
+    ('gr_affine_odd', 'megablast', None, 'e30000', 'bact', ['-gapopen', '3', '-gapextend', '1']),
+    ('gr_even', 'megablast', None, 'c100000@350000', 'chr21', ['-reward', '2', '-penalty', '-3']),
+    ('gr_even_affine', 'megablast', None, 'e30000', 'bact', ['-reward', '2', '-penalty', '-3', '-gapopen', '5',
+                                                             '-gapextend', '2']),
+    ('gr_trN', 'megablast', 16, 'trN', 'chr21', ['-dust', 'yes']),
+    ('gr_minus', 'megablast', None, 'c30000@400000', 'chr21', ['-strand', 'minus']),
+    ('gr_iupac', 'megablast', 16, 'iupac5000', 'bact', []),
+]
 CASES += GAP_CASES
 
 # scale: NCBI's 16S database (27,618 subjects)
@@ -445,8 +458,8 @@ def blast(args, extra_env=None):
     if r.returncode != 0:
         return None, f'blastn exit {r.returncode}: {r.stderr.strip()[:300]}', el
     lines = [l.split('\t')[:8] for l in open(dg).read().splitlines() if l and not l[0].isalpha()]
-    # the prelim gapped stage (G lines); greedy ones (field 12 = 1) are not ported yet
-    lines += [l.split('\t') for l in open(dg).read().splitlines() if l.startswith('G\t') and l.split('\t')[12] != '1']
+    # the prelim gapped stage (G lines), DP and greedy
+    lines += [l.split('\t') for l in open(dg).read().splitlines() if l.startswith('G\t')]
     batches = {int(l.split('\t')[1]) for l in open(dg).read().splitlines() if l.startswith('P\t')}
     return lines, batches, el
 

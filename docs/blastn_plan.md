@@ -686,6 +686,21 @@ multi-batch split case at M6.
 **Gate:** gapped digests (extend `instrument_gapalign.py` to the greedy
 path) for every task.
 
+**Status (2026-11-10): done for the prelim gapped stage.** DP tasks run on
+the existing engine with blastn's parameters (`derive_batch`: reward/penalty
+matrix, X-drop from bits, per-context hit cutoffs; `min_diag_separation`
+from the options). Greedy is `src/greedy.rs`, a literal scalar port of
+`BLAST_GreedyAlign` (incl. the four sentinel writes),
+`BLAST_AffineGreedyAlign` (Gdb3, per-distance diagonal bounds, ring rows)
+and the `BLAST_GreedyGappedAlignment` wrapper (retry on non-convergence,
+score conversion, seed estimate as `gapped_start`); `GappedParams.greedy`
+switches the replay to the midpoint start. Gate: `seed_scan_gate.py`
+compares the digest's G lines for every case: all identical, including the
+16S database under megablast (25,805 G lines), affine, odd/even reward,
+IUPAC queries, minus strand, rmblastn `-matrix`. rmblastn 646/646.
+Not done: fuzzing greedy against the C harness (G lines cover it so far);
+speed (second pass, after feature completeness).
+
 ### M6. Traceback and hit saving
 
 1. **Traceback:**

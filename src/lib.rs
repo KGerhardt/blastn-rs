@@ -11,6 +11,7 @@ pub mod digest;
 pub mod fasta;
 pub mod gapped;
 pub mod gapped_simd;
+pub mod greedy;
 pub mod makeblastdb;
 pub mod mask;
 pub mod matrix;
