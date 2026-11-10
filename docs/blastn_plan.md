@@ -697,35 +697,63 @@ path) for every task.
 
 ### M8. Threads: our own many-core design
 
-BLAST's threading is not reproduced. It was designed before many-core
-machines were the norm and scales poorly:
-- OpenMP over subject batches in traceback;
-- split-by-database or split-by-query modes;
-- `-mt_mode` heuristics.
+**Goal (user, 2026-11-10):** where BLAST's parallelism is essentially
+nonexistent, blast-rs takes `-threads N` (or `--threads N`, or BLAST's
+`-num_threads N`) and means it: wall time ≈ CPU / threads in every phase,
+output byte-identical to BLAST's single-thread output at every thread
+count. BLAST's own threading (OpenMP over subject batches in traceback,
+split-by-database or split-by-query modes, `-mt_mode` heuristics) is not
+reproduced; `-mt_mode` is accepted and ignored.
 
-blast-rs gets its own design:
-- **Output contract:** at any thread count, identical to BLAST's
-  single-thread output. `-num_threads` sets our worker count; `-mt_mode`
-  is accepted and ignored.
-- **Work units:**
-  - DB index partitions × query batches for seeding and extension;
-  - per-subject (or per-chunk) gapped and traceback work;
-  - streaming between stages, with bounded memory;
-  - a deterministic merge into BLAST's final order.
-- **Target:** wall time ≈ CPU / threads in every phase, not just overall
-  (avg cores per phase reported).
-- **The hard part is query batching.** BLAST sizes the next query batch
-  from the previous batch's extension count (`CBatchSizeMixer`). Batch
-  composition sets the lookup table, and so the seed order. So batch
-  boundaries are a serial chain. Options:
-  - pipeline it: batch *k*'s seeding and ungapped stage fixes batch *k+1*'s
-    boundary, while *k*'s gapped and traceback work runs in parallel;
-  - or find that the extension count can be had more cheaply than the full
-    ungapped stage.
-- Reuse what the rmblastn compat mode and perf mode learned (rayon,
-  regions, seams, the `cores.rs` budget in MaskerAide).
+**Preliminary design (2026-11-10; revisit once M4–M6 exist).**
 
-**Gate:** identical output at 1, 4, 16 and 20 threads on every task, and
+Queries are logically independent, but BLAST shares one lookup table and
+one scan of each subject among all queries of a batch. Parallelising per
+query would rescan the database once per query instead of once per batch,
+which wastes CPU (docs/decisions.md: efficiency over scale). So the subject
+axis is the parallel axis and the query axis the reduction axis.
+
+Where BLAST couples queries, and what each costs:
+
+| Coupling | Effect | Parallel-safe? |
+|---|---|---|
+| Batch-level parameters | table type, `lut`, scan step, extender (from the batch's `approx`), diagonal array vs hash (concatenated length > 8000; `hit_len` is a Uint1 in the array): a query's seeds depend on its batch | yes, once the batch is fixed: constants for every task in it |
+| Batch boundaries (`CBatchSizeMixer`) | batch k+1's size comes from batch k's saved ungapped extensions | serial chain, at the seed + ungapped stage only |
+| Shared diagonal state (two-hit) | diagonals are in concatenated query coordinates: a hit in context A's last `window` bases can be the first hit for context B's first `window` bases (also plus/minus of one query) | real, confined to context boundaries |
+| DiagHash cell reuse across subjects (docs/seed_order.md §6) | stale cells from earlier subjects are reused | believed harmless (stale cells never pass the window tests), **to prove at M4** with a subject-order shuffle test |
+| Hit-list heap | top N subjects per query | yes: e-value, score, OID is a total order, so the kept set is arrival-order independent |
+
+Work decomposition:
+1. **Batches are sequential at the prelim stage, pipelined.** Batch k's
+   ungapped stage fixes batch k+1's boundary as soon as it ends; batch k's
+   gapped extension and traceback run alongside batch k+1. (After a split
+   batch the next size is known at once: its chunks report 0 extensions.)
+2. **Main unit: (batch or split chunk, subject chunk).** BLAST resets the
+   diagonal state per subject and per 5 Mb subject chunk (offset jump), so
+   these units are independent given the batch parameters (pending the
+   DiagHash proof). One scan per unit serves all of the batch's queries.
+   Split-query chunks are independent setups, merged afterwards in chunk
+   order (BlastHSPStreamMerge rules).
+3. **Per (query, subject) pair:** ungapped → gapped → traceback,
+   sequential inside the pair (BLAST's containment checks are order
+   dependent there), parallel across pairs.
+4. **Per query, deterministic reductions:** top-N under the total order,
+   culling, sorting; output streamed in query order.
+5. **Few units** (many queries against one short subject): process query
+   groups speculatively with empty incoming diagonal state; once the
+   preceding group finishes, check whether its boundary state touches any of
+   this group's first-`window` hits, and recompute the group only if so.
+   Exact, no serial chain in the common case. Only worth building if those
+   workloads matter.
+
+Memory: units stream (bounded queues between stages); per-thread scratch
+(diagonal arrays, DP rows) reused, never per unit.
+
+Reuse what the rmblastn compat and perf modes learned (rayon, regions,
+seams, the `cores.rs` budget in MaskerAide).
+
+**Gate:** identical output at 1, 4, 16 and 20 threads on every task; a
+subject-order shuffle test (fresh state per unit) for the DiagHash claim;
 measured per-phase core use.
 
 ### M9. Performance pass

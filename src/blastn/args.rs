@@ -225,6 +225,8 @@ pub const OPTIONS: &[Desc] = &[
     key("ultra-min-score", T::Real),
     key("ultra-window", T::Int8).c(C::IntGe(1)),
     key("mask-out", T::FileOut),
+    // blast-rs's worker count (BLAST's -num_threads is accepted too)
+    key("threads", T::Int).c(C::IntGe(1)),
 ];
 
 /// RMBlast 2.17.1's `rmblastn` options: blastn's, with task `rmblastn` by
@@ -258,7 +260,7 @@ pub fn rmblastn_options() -> &'static [Desc] {
 /// blast-rs's own options (accepted as `-name` or `--name`).
 pub const OWN: &[&str] = &[
     "clean-input", "warts-and-all", "mask-algo", "longdust", "tantan-period", "tantan-r", "tantan-min-prob",
-    "ultra-period", "ultra-indel", "ultra-min-score", "ultra-window", "mask-out",
+    "ultra-period", "ultra-indel", "ultra-min-score", "ultra-window", "mask-out", "threads",
 ];
 
 /// Database-restricting options blast-rs has not ported.

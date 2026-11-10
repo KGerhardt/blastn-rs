@@ -159,9 +159,10 @@ pub struct Resolved {
     pub parse_deflines: bool,
     pub outfmt: OutFmt,
     pub num_threads: i32,
-    /// the thread count blast-rs's own parallel stages use: `-num_threads`
-    /// as given (capped at the CPU count), also with `-subject`, where BLAST
-    /// forces 1; results never depend on it
+    /// the thread count blast-rs's own parallel stages use: `-threads`
+    /// (`--threads`), else `-num_threads` as given (also with `-subject`,
+    /// where BLAST forces 1), capped at the CPU count; results never depend
+    /// on it (docs/blastn_plan.md M8)
     pub threads: usize,
     pub mt_mode: i32,
     /// `-searchsp` was given: BLAST then sets `OLD_FSC=true` in its
@@ -745,7 +746,11 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
     // CMTArgs
     let cpus = std::thread::available_parallelism().map(|n| n.get() as i32).unwrap_or(1);
     let mut num_threads = a.int("num_threads").unwrap();
-    let threads = (a.int("num_threads").unwrap().min(std::thread::available_parallelism().map_or(1, |n| n.get()) as i32)).max(1) as usize;
+    // blast-rs's own worker count: -threads, else -num_threads as given
+    // (also with -subject, where BLAST forces 1); capped at the CPU count
+    let threads = (a.int("threads").unwrap_or_else(|| a.int("num_threads").unwrap())
+        .min(std::thread::available_parallelism().map_or(1, |n| n.get()) as i32))
+    .max(1) as usize;
     let mut mt_mode = a.int("mt_mode").unwrap();
     if a.given("num_threads") {
         if num_threads > cpus {
