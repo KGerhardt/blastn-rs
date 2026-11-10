@@ -241,6 +241,33 @@ pub fn cutoff_score(k: &Karlin, e: f64, searchsp: f64) -> i32 {
     es.max(1)
 }
 
+/// `BLAST_KarlinStoE_simple` as `Blast_HSPListGetEvalues` calls it for
+/// blastn (no gap decay, scale 1): `searchsp * exp(-lambda * S + log K)`,
+/// with S's low bit cleared under the table's `round_down` (gapped
+/// searches only). No block, or lambda <= 0 (RMBlast's mode 3), gives 1.0
+/// (RMBlast's guard; stock BLAST asserts there).
+pub fn evalue(k: Option<&Karlin>, score: i32, searchsp: i128, round_down: bool) -> f64 {
+    match k {
+        Some(k) if k.lambda > 0.0 => {
+            if k.lambda < 0.0 || k.k < 0.0 || k.h < 0.0 {
+                return -1.0;
+            }
+            let s = if round_down { score & !1 } else { score };
+            searchsp as f64 * ((-k.lambda * s as f64) + k.log_k).exp()
+        }
+        _ => 1.0,
+    }
+}
+
+/// `Blast_HSPListGetBitScores`: `(S * lambda - log K) / ln 2` of the raw
+/// (unrounded) score; 0 without statistics.
+pub fn bit_score(k: Option<&Karlin>, score: i32) -> f64 {
+    match k {
+        Some(k) if k.lambda > 0.0 => (score as f64 * k.lambda - k.log_k) / LN2,
+        _ => 0.0,
+    }
+}
+
 /// The batch's parameters for these contexts. `Err`: setup fails, with
 /// BLAST's message (or the scoring isn't ported). A batch with no valid
 /// context is not an error here: BLAST's message for it is the caller's.

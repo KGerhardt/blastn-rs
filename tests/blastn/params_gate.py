@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""M3 step 5 gate: a batch's derived search parameters (cutoffs, X-drops,
+"""M3 steps 5-6 gate: a batch's derived search parameters (cutoffs, X-drops,
 hit-saving cutoffs, effective lengths) against BLAST's, for blastn.
 
     python3 -I tests/blastn/params_gate.py [--filter REGEX]
@@ -11,6 +11,9 @@ batch's lines (docs/scoring_stats.md §4, §6):
   E   per context: search space, adjustment, valid, hit cutoff, gapped block
   EP  gap_x_dropoff_final, round_down           (traceback)
   G   gap_x_dropoff, hit cutoffs min/max        (gapped stage)
+  R   per reported HSP: strand, raw score, e-value, bit score (the
+      tabular output); blast-rs recomputes the last two from the score
+      with its own parameters and formatting
 normalised to `paramcheck`'s form. A case passes when every line BLAST
 prints is identical to blast-rs's (lines BLAST doesn't print, e.g. G/EP of
 an ungapped search, aren't compared). Options in OURS_ONLY go to blast-rs
@@ -60,6 +63,17 @@ def fixtures():
         'long': seq(3000),
     }
     paths = {}
+    # many partial copies, 5-35% diverged, both strands: weak to strong HSPs
+    noisy = seq(1200)
+    rc = lambda x: x[::-1].translate(str.maketrans('ACGT', 'TGCA'))
+    parts = []
+    for i in range(60):
+        a = rng.randrange(0, 1100)
+        piece = mutate(noisy[a:a + rng.randrange(20, 250)], rng.choice([0.05, 0.1, 0.2, 0.3, 0.35]))
+        parts.append(seq(rng.randrange(20, 200)) + (rc(piece) if i % 2 else piece))
+    paths['noisy'] = (fasta('q_noisy', [noisy]), fasta('s_noisy', [''.join(parts[:30]), ''.join(parts[30:])]))
+    big = seq(120_000)   # a bit score above 99999 needs a ~100 kb alignment
+    paths['big'] = (fasta('q_big', [big]), fasta('s_big', [seq(500) + big + seq(500)]))
     for k, s in q.items():
         # subjects: the query (lightly mutated) in random flanks, and filler
         subj = [seq(300) + mutate(s, 0.03) + seq(500), seq(2000), seq(120) + s[: max(20, len(s) // 2)] + seq(90)]
@@ -105,6 +119,22 @@ CASES = [
     ('overflow_warts', 'long', ['-task', 'megablast', '-dbsize', '1000000000000000', '-warts-and-all']),
     ('strand_plus', 'uni', ['-task', 'blastn', '-strand', 'plus']),
     ('strand_minus', 'gc', ['-task', 'megablast', '-strand', 'minus']),
+    # e-values and bit scores over many HSPs (formatting bands, round_down)
+    ('noisy_blastn', 'noisy', ['-task', 'blastn', '-evalue', '1000']),
+    ('noisy_short', 'noisy', ['-task', 'blastn-short', '-evalue', '1000']),
+    ('noisy_mb', 'noisy', ['-task', 'megablast', '-evalue', '1000']),
+    ('noisy_dcmb', 'noisy', ['-task', 'dc-megablast', '-evalue', '1000']),
+    ('noisy_1_1', 'noisy', ['-task', 'blastn', '-reward', '1', '-penalty', '-1', '-gapopen', '3', '-gapextend', '2',
+                            '-evalue', '1000']),
+    ('noisy_4_5', 'noisy', ['-task', 'blastn', '-reward', '4', '-penalty', '-5', '-gapopen', '12', '-gapextend', '8',
+                            '-evalue', '1000']),
+    ('noisy_ungapped', 'noisy', ['-task', 'blastn', '-ungapped', '-evalue', '1000']),
+    ('noisy_tiny_e', 'noisy', ['-task', 'blastn', '-dbsize', '1000', '-evalue', '1000']),
+    ('noisy_huge_db', 'noisy', ['-task', 'megablast', '-dbsize', '100000000000000', '-evalue', '1e10']),
+    ('noisy_lowbits', 'noisy', ['-task', 'blastn-short', '-reward', '1', '-penalty', '-1', '-gapopen', '3',
+                                '-gapextend', '2', '-word_size', '4', '-evalue', '1e9']),
+    ('big_mb', 'big', ['-task', 'megablast']),
+    ('noisy_minus', 'noisy', ['-task', 'blastn', '-strand', 'minus', '-evalue', '1000']),
 ]
 
 
@@ -112,11 +142,15 @@ def blast(q, s, opts):
     dg = os.path.join(SCRATCH, 'gate.dg')
     open(dg, 'w').close()
     env = dict(os.environ, RMB_DIGEST=dg)
-    r = subprocess.run([DIGEST, '-query', q, '-subject', s, '-outfmt', '6', '-dust', 'no']
+    r = subprocess.run([DIGEST, '-query', q, '-subject', s, '-outfmt', '6 sstrand score evalue bitscore', '-dust', 'no']
                        + [o for o in opts if o not in OURS_ONLY], env=env, capture_output=True)
     if r.returncode != 0:
         return None, r.stderr.decode(errors='replace').strip().splitlines()[-1:]
-    out, seen, first_batch, in_ep = [], set(), None, False
+    rows = [l.split('\t') for l in r.stdout.decode().splitlines() if l]
+    with open(os.path.join(SCRATCH, 'scores.tsv'), 'w') as f:
+        for x in rows:
+            f.write(f'{x[0]}\t{x[1]}\n')
+    out, seen, first_batch, in_ep = ['R\t' + '\t'.join(x) for x in rows], set(), None, False
     for line in open(dg):
         f = line.rstrip('\n').split('\t')
         if f[0] == 'P':
@@ -139,7 +173,7 @@ def blast(q, s, opts):
 
 def ours(q, s, opts):
     r = subprocess.run([PARAMCHECK, '-query', q, '-subject', s, '-outfmt', '6', '-dust', 'no'] + opts,
-                       capture_output=True)
+                       capture_output=True, env=dict(os.environ, SCORES=os.path.join(SCRATCH, 'scores.tsv')))
     if r.returncode != 0:
         return None, r.stderr.decode(errors='replace').strip().splitlines()[-1:]
     return r.stdout.decode().splitlines(), None

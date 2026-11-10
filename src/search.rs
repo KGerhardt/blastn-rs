@@ -393,6 +393,7 @@ pub(crate) fn traceback_params(p: &SearchParams, gp: &GappedParams, bp: &BatchPa
         expect: p.expect,
         karlin: stats.karlin.clone(),
         eff_searchsp: stats.eff_searchsp.clone(),
+        round_down: bp.round_down,
     }
 }
 

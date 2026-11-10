@@ -560,7 +560,7 @@ mod tests {
             let x_dropoff = if round % 10 == 9 { rng.range(300, 3000) } else { rng.range(1, 200) } as i32;
             let p = TbParams { m, gap_open, gap_extend, x_dropoff, cutoff: vec![0; 2], min_diag_separation: 0,
                                complexity: None, reward: 0, expect: 10.0, karlin: vec![None; 2],
-                               eff_searchsp: vec![0; 2] };
+                               eff_searchsp: vec![0; 2], round_down: false };
             // subject: random bases, a few ambiguity codes; query: a mutated
             // slice of it
             let s_len = rng.range(20, 2500) as usize;
@@ -696,6 +696,9 @@ pub struct TbParams {
     /// search space
     pub karlin: Vec<Option<Karlin>>,
     pub eff_searchsp: Vec<i128>,
+    /// e-values from the score with its low bit cleared (the nucleotide
+    /// table's `round_down`; gapped reward/penalty searches)
+    pub round_down: bool,
 }
 
 /// An HSP through traceback (the `BlastHSP` fields that matter here).
@@ -1251,25 +1254,11 @@ fn traceback_list_with(p: &TbParams, q: &Query, sb: &[u8], list: &[Hsp], mut pla
     // e-values, the e-value reap, bit scores
     for h in out.iter_mut() {
         let c = h.context as usize;
-        match p.karlin[c] {
-            Some(kb) if kb.lambda > 0.0 => {
-                h.evalue = if kb.lambda < 0.0 || kb.k < 0.0 || kb.h < 0.0 {
-                    -1.0
-                } else {
-                    p.eff_searchsp[c] as f64 * ((-kb.lambda * h.score as f64) + kb.log_k).exp()
-                };
-                h.evalue /= 1.0;
-            }
-            _ => h.evalue = 1.0,
-        }
+        h.evalue = crate::params::evalue(p.karlin[c].as_ref(), h.score, p.eff_searchsp[c], p.round_down);
     }
     out.retain(|h| !(h.evalue > p.expect));
     for h in out.iter_mut() {
-        let c = h.context as usize;
-        h.bit_score = match p.karlin[c] {
-            Some(kb) if kb.lambda > 0.0 => (h.score as f64 * kb.lambda - kb.log_k) / 0.69314718055994530941723212145818,
-            _ => 0.0,
-        };
+        h.bit_score = crate::params::bit_score(p.karlin[h.context as usize].as_ref(), h.score);
     }
     (out, tries)
 }

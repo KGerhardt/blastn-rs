@@ -571,7 +571,26 @@ and `kacheck` reads its effective lengths through the same function.
 - **Not yet supported:** `-ungapped` with `-matrix` (it needs the
   matrix's ungapped block; it is refused).
 
-Next: step 6, e-values and bit scores.
+Step 6 done (2026-11-09): e-values and bit scores.
+- **Code:** `params::evalue` applies `round_down` to gapped reward/penalty
+  searches only, and keeps RMBlast's 1.0 guard for missing statistics.
+  `params::bit_score` uses the unrounded score. rmblastn's traceback now
+  calls both.
+- **Formatting:** BLAST's tabular e-value and bit-score formatting is
+  `output::tabular_evalue` / `tabular_bit_score`.
+- **Gate:** `params_gate.py` adds R rows: each reported HSP's raw score is
+  recomputed into e-value and bit-score text and compared with BLAST's
+  tabular output. 48/48 cases, about 107k rows. They cover every
+  formatting band:
+  - e-values `0.0`, scientific, <0.1, <1, <10 and ≥10;
+  - bit scores below 10 (with the leading space), mid-range, above 99.9
+    and scientific;
+  - the cases also take in `round_down` pairs, `-ungapped`, `-dbsize`
+    down to 1000 and the overflow.
+- **Regression:** rmblastn 646/646 identical.
+
+M3 is complete. Not yet supported: `-ungapped` with `-matrix`, which needs
+the matrix's ungapped statistics.
 
 1. **Reward/penalty matrices** as `BlastScoreBlkNuclMatrixCreate` builds
    them, with the ambiguity-code rows.

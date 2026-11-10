@@ -7,6 +7,11 @@
 //!   EP gap_x_dropoff_final round_down
 //!   G  gap_x_dropoff hit_cutoff_min hit_cutoff_max
 //!
+//! With SCORES=<file> of `sstrand<TAB>score` rows (BLAST's
+//! `-outfmt "6 sstrand score"` for a single query), also one row per score:
+//!
+//!   R  sstrand score evalue bitscore    (tabular formatting)
+//!
 //! Supports `-subject` and a single query batch (the gate's queries are
 //! short); no masking (pass `-dust no`), the query read as plain FASTA.
 
@@ -72,4 +77,16 @@ fn main() {
     // over every context, as the G line's instrumentation reads them
     let (lo, hi) = (bp.hit_cutoff[first..].iter().min().unwrap(), bp.hit_cutoff[first..].iter().max().unwrap());
     println!("G\t{}\t{lo}\t{hi}", bp.gap_x_dropoff);
+    if let Ok(path) = std::env::var("SCORES") {
+        let text = std::fs::read_to_string(path).unwrap_or_else(|e| fail(e.to_string()));
+        for line in text.lines().filter(|l| !l.is_empty()) {
+            let (strand, score) = line.split_once('\t').unwrap();
+            let score: i32 = score.trim().parse().unwrap();
+            let c = (strand == "minus") as usize;   // single query: context 0 plus, 1 minus
+            let k = bp.stats.karlin[c].as_ref();
+            let e = params::evalue(k, score, bp.stats.eff_searchsp[c], bp.round_down);
+            println!("R\t{strand}\t{score}\t{}\t{}", blast_rs::output::tabular_evalue(e),
+                     blast_rs::output::tabular_bit_score(params::bit_score(k, score)));
+        }
+    }
 }
