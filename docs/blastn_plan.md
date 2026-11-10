@@ -720,7 +720,7 @@ Where BLAST couples queries, and what each costs:
 | Batch-level parameters | table type, `lut`, scan step, extender (from the batch's `approx`), diagonal array vs hash (concatenated length > 8000; `hit_len` is a Uint1 in the array): a query's seeds depend on its batch | yes, once the batch is fixed: constants for every task in it |
 | Batch boundaries (`CBatchSizeMixer`) | batch k+1's size comes from batch k's saved ungapped extensions | serial chain, at the seed + ungapped stage only |
 | Shared diagonal state (two-hit) | diagonals are in concatenated query coordinates: a hit in context A's last `window` bases can be the first hit for context B's first `window` bases (also plus/minus of one query) | real, confined to context boundaries |
-| DiagHash cell reuse across subjects (docs/seed_order.md §6) | stale cells from earlier subjects are reused | believed harmless (stale cells never pass the window tests), **to prove at M4** with a subject-order shuffle test |
+| DiagHash cell reuse across subjects (docs/seed_order.md §6; batches over 8000 bp, so most megablast batches) | **real** (corrected 2026-11-10): in one-hit mode a cell is stale once `s_off - level > 1 - word_size`, so a current-subject cell can be taken over while still informative and the diagonal forgets. Which cell an insert takes depends on the bucket chain's layout, and so on how many cells earlier subjects left | see "DiagHash speculation" below |
 | Hit-list heap | top N subjects per query | yes: e-value, score, OID is a total order, so the kept set is arrival-order independent |
 
 Work decomposition:
@@ -739,6 +739,17 @@ Work decomposition:
    dependent there), parallel across pairs.
 4. **Per query, deterministic reductions:** top-N under the total order,
    culling, sorting; output streamed in query order.
+   **DiagHash speculation (exact).** At a subject's start every leftover
+   cell is stale and interchangeable (their `diag` values never matter: a
+   walk takes the first stale cell, and a retrieve of an old cell acts like
+   a miss), so the whole history is 512 per-bucket cell counts `L_b`. Run
+   each subject in parallel with unlimited leftover cells, counting the old
+   cells it consumes per bucket (`u_b`). A serial pass over the `u` vectors
+   gives each subject's true `L` (`L' = L + max(0, u - L)` per bucket) and
+   flags the subjects with some `L_b < u_b`; only those are recomputed with
+   the exact chain state. `L` only grows, so after the first subjects nearly
+   every subject validates. Gate: output identical to the serial history at
+   every thread count, plus a count of recomputed subjects.
 5. **Few units** (many queries against one short subject): process query
    groups speculatively with empty incoming diagonal state; once the
    preceding group finishes, check whether its boundary state touches any of
@@ -752,9 +763,9 @@ Memory: units stream (bounded queues between stages); per-thread scratch
 Reuse what the rmblastn compat and perf modes learned (rayon, regions,
 seams, the `cores.rs` budget in MaskerAide).
 
-**Gate:** identical output at 1, 4, 16 and 20 threads on every task; a
-subject-order shuffle test (fresh state per unit) for the DiagHash claim;
-measured per-phase core use.
+**Gate:** identical output at 1, 4, 16 and 20 threads on every task
+(including megablast batches over 8000 bp, where the DiagHash speculation
+is exercised); measured per-phase core use.
 
 ### M9. Performance pass
 
