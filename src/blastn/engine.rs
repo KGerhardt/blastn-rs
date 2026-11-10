@@ -16,7 +16,7 @@
 //! An [`Observer`] sees each stage's output for the digest gates.
 //!
 //! Not yet (refused with a message): query
-//! splitting end to end, subjects over 5 Mb end to end, `-ungapped`,
+//! splitting end to end, `-ungapped`,
 //! culling and best-hit, `-max_hsps` / `-qcov_hsp_perc` /
 //! `-subject_besthit`, `-perc_identity`, hard masking end to end.
 
@@ -551,10 +551,8 @@ pub fn run(r: &Resolved, opts: RunOptions, obs: &mut impl Observer) -> Result<(V
                 let len = tgt.len(oid);
                 let soft = tgt.soft(oid);
                 let cks = chunks(len as i32, soft);
-                if cks.len() > 1 && !opts.prelim_only {
-                    return Err("subjects over 5 Mb are not implemented end to end yet".into());
-                }
-                let mut subject_hsps: Vec<Hsp> = Vec::new();
+                // the merged prelim list over the subject's chunks
+                let mut combined: Option<Vec<Hsp>> = None;
                 for c in cks {
                     let s = &packed[c.offset as usize / 4..];
                     let ranges = (!soft.is_empty()).then_some(&c.ranges[..]);
@@ -591,18 +589,28 @@ pub fn run(r: &Resolved, opts: RunOptions, obs: &mut impl Observer) -> Result<(V
                     if o.gapped_calculation && !inits.is_empty() {
                         let sb: Vec<u8> = (0..clen).map(|i| crate::blastdb::base_at(s, i)).collect();
                         inits.sort_by(gapped::compare_init);
-                        let (tries, hsps) = gapped::run_subject::<false>(&mut ws, &gs.gp, q, &sb, &mut inits);
+                        let (tries, mut hsps) = gapped::run_subject::<false>(&mut ws, &gs.gp, q, &sb, &mut inits);
                         obs.gapped(oid, &inits, &tries, &hsps, &gs.gp, gs.cut);
-                        subject_hsps.extend(hsps);
+                        if !opts.prelim_only && !hsps.is_empty() {
+                            // s_BlastSearchEngineOneContext, per chunk: purge,
+                            // sort, shift to subject coordinates, merge
+                            gapped::purge_common_endpoints(&mut hsps);
+                            hsps.sort_by(gapped::cmp_score);
+                            for h in hsps.iter_mut() {
+                                h.s_off += c.offset;
+                                h.s_end += c.offset;
+                                h.s_gapped_start += c.offset;
+                            }
+                            let overlap = if c.offset == 0 { 0 } else { 100 };
+                            gapped::merge_subject_chunk(&mut combined, hsps, c.offset, overlap, true);
+                        }
                     }
                 }
+                let Some(subject_hsps) = combined else { continue };
                 if opts.prelim_only || subject_hsps.is_empty() {
                     continue;
                 }
-                // s_BlastSearchEngineOneContext / Core: purge, sort, prelim
-                // e-values, the prelim e-value reap
-                gapped::purge_common_endpoints(&mut subject_hsps);
-                subject_hsps.sort_by(gapped::cmp_score);
+                // s_BlastSearchEngineCore: prelim e-values, the e-value reap
                 let mut list: Vec<PHsp> = subject_hsps
                     .into_iter()
                     .map(|h| {

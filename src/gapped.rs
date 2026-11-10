@@ -1270,3 +1270,83 @@ pub fn run_subjects_simd(eng: &mut crate::gapped_simd::Engine, ws: &mut Workspac
     }
     out
 }
+
+// ---- subject chunks: Blast_HSPListsMerge (subject split) ----
+
+/// `s_BlastMergeTwoHSPs` (no traceback yet): fold `b` into `a` when an end
+/// of `b` lies in `a`'s box (subject frames are always equal here).
+fn merge_two(a: &mut Hsp, b: &Hsp, allow_gap: bool) -> bool {
+    if !allow_gap && (a.s_off - b.s_off - a.q_off + b.q_off) != 0 {
+        return false;
+    }
+    let inside = |q: i32, s: i32| a.q_off <= q && a.q_end >= q && a.s_off <= s && a.s_end >= s;
+    if !(inside(b.q_off, b.s_off) || inside(b.q_end, b.s_end)) {
+        return false;
+    }
+    let density = (a.score + b.score) as f64 * 1.0 / ((a.q_end - a.q_off) + (b.q_end - b.q_off)) as f64;
+    a.q_off = a.q_off.min(b.q_off);
+    a.s_off = a.s_off.min(b.s_off);
+    a.q_end = a.q_end.max(b.q_end);
+    a.s_end = a.s_end.max(b.s_end);
+    if b.score > a.score {
+        a.q_gapped_start = b.q_gapped_start;
+        a.s_gapped_start = b.s_gapped_start;
+        a.score = b.score;
+    }
+    a.score = ((density * (a.q_end - a.q_off) as f64) as i32).max(a.score);
+    true
+}
+
+/// A subject chunk's HSP list (already purged, sorted, and shifted to
+/// subject coordinates) merged into the running list (`Blast_HSPListsMerge`
+/// for a split subject, `kHspNumMax`): HSPs in the overlap strip are moved
+/// to the front of both lists, pairs of one context whose end and start
+/// diagonals are within 10 are merged, the rest appended, and the list
+/// re-sorted by score. `split`: the chunk's offset; `overlap`: 0 for the
+/// first chunk, else 100.
+pub fn merge_subject_chunk(combined: &mut Option<Vec<Hsp>>, mut new: Vec<Hsp>, split: i32, overlap: i32,
+                           allow_gap: bool) {
+    if new.is_empty() {
+        return;
+    }
+    let Some(comb) = combined.as_mut() else {
+        *combined = Some(new);
+        return;
+    };
+    let mut n1 = 0;
+    for i in 0..comb.len() {
+        if comb[i].s_end > split {
+            comb.swap(n1, i);
+            n1 += 1;
+        }
+    }
+    let mut n2 = 0;
+    for i in 0..new.len() {
+        if new[i].s_off < split + overlap {
+            new.swap(n2, i);
+            n2 += 1;
+        }
+    }
+    if n1 > 0 && n2 > 0 {
+        let mut alive = vec![true; new.len()];
+        for i in 0..n1 {
+            for j in 0..n2 {
+                if !alive[j] || comb[i].context != new[j].context {
+                    continue;
+                }
+                let end_diag = comb[i].q_end - comb[i].s_end;
+                let start_diag = new[j].q_off - new[j].s_off;
+                if (end_diag - start_diag).abs() < 10 && merge_two(&mut comb[i], &new[j].clone(), allow_gap) {
+                    alive[j] = false;
+                }
+            }
+        }
+        let mut k = alive.iter();
+        new.retain(|_| *k.next().unwrap());
+    }
+    // s_BlastHSPListsCombineByScore (everything kept): append, sort
+    comb.extend(new);
+    if comb.windows(2).any(|w| cmp_score(&w[0], &w[1]) == Ordering::Greater) {
+        comb.sort_by(cmp_score);
+    }
+}

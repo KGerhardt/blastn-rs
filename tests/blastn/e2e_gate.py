@@ -25,6 +25,7 @@ Q = {
     "trN": f"{SG}/trN.fa", "locmix": f"{SG}/locmix.fa", "lcmix": f"{SG}/lcmix.fa",
     "e9000": f"{SG}/e9000.fa", "iupac": f"{SG}/iupac5000.fa", "c3000": f"{SG}/c3000@100000.fa",
     "c100k": f"{SG}/c100000@350000.fa",
+    "pbound": f"{SG}/p3000@4998500.fa", "pbound20k": f"{SG}/p20000@4990000.fa",
 }
 DB = {"viral": f"{C}/db/viral", "bact": f"{C}/db/bact", "chr21": f"{C}/db/chr21_sub",
       "16S": f"{C}/db16S/16S_ribosomal_RNA"}
@@ -63,6 +64,11 @@ def cases():
         out.append((f"megablast/16Sdb/{lab}", "megablast", "16S", "16S", ex))
         out.append((f"megablast/c100k_chr21/{lab}", "megablast", "c100k", "chr21", ex))
     out.append(("megablast/ws16/c100k_chr21", "megablast", "c100k", "chr21", ["-word_size", "16"]))
+    # alignments across a 5 Mb subject chunk boundary (Blast_HSPListsMerge)
+    for task in TASKS:
+        for q in ["pbound", "pbound20k"]:
+            out.append((f"{task}/{q}/bact", task, q, "bact", []))
+            out.append((f"{task}/{q}/bact/minus", task, q, "bact", ["-strand", "minus"]))
     out.append(("blastn/locmix", "blastn", "locmix", "chr21", ["-query_loc", "37-900"]))
     return out
 
