@@ -142,9 +142,15 @@ names, so existing command lines work unchanged.
    local IDs over 50 characters ("the local id is too long"); our
    makeblastdb and database reader accept any length. Stock blastn already
    accepts long query and subject IDs, so query handling is unchanged.
-4. **Custom scoring matrices** (`-matrix`, as RMBlast offers) in general
-   blastn mode, not only in the rmblastn mode. Output on default scoring is
-   unaffected; with a matrix the reference is RMBlast.
+4. **Custom scoring matrices** (`-matrix`, as RMBlast offers) with
+   `blastn -task rmblastn`, not only in the separate rmblastn program.
+   **Narrowed (user, 2026-11-10):** the default invocation behaves like
+   BLAST, and stock blastn has no `-matrix`, so the matrix options
+   (`-matrix`, `-matrix_lambda/_k/_alpha/_beta`, `-complexity_adjust`) are
+   refused for every task but rmblastn, in both programs. RMBlast's other
+   tasks would run a reward/penalty-matrix hybrid (`matrix_only_scoring` is
+   set only by reward = penalty = 0), which blast-rs does not reproduce.
+   With a matrix the reference is RMBlast's rmblastn task.
 5. **Scoring with no valid statistics is refused up front.** If the
    reward/penalty pair's expected score is not negative (for example
    `-reward 3 -penalty -1` or `6 -2`, where it is exactly 0, or any

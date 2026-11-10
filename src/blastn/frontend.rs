@@ -511,6 +511,23 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
         "rmblastn" => Task::Rmblastn,
         _ => return Err(refuse(Class::NotPorted, "-task vecscreen is not supported by blast-rs")),
     };
+    // Scoring matrices are RMBlast's: stock blastn scores with -reward /
+    // -penalty and has no -matrix, and RMBlast's other tasks would run a
+    // reward/penalty-matrix hybrid. So the matrix options (and
+    // -complexity_adjust, which needs the matrix's FREQS) belong to task
+    // rmblastn only (user decision 2026-11-10; docs/decisions.md).
+    if task != Task::Rmblastn {
+        let given: Vec<&str> = ["matrix", "matrix_lambda", "matrix_k", "matrix_alpha", "matrix_beta", "complexity_adjust"]
+            .into_iter()
+            .filter(|n| a.given(n))
+            .collect();
+        if let Some(n) = given.first() {
+            return Err(refuse(
+                Class::Input,
+                format!("-{n} requires -task rmblastn (scoring matrices are RMBlast's; blastn scores with -reward/-penalty)"),
+            ));
+        }
+    }
     let mut o = task_defaults(task);
     // RMBlast's matrix options and their rmblastn defaults: the rmblastn
     // program has them with defaults; blastn mode takes the same defaults
@@ -979,6 +996,34 @@ mod tests {
         assert!(check_gapped_scoring(3, -4, 0, 0).is_err()); // no linear row
         assert!(check_gapped_scoring(2, -1, 5, 2).is_err());
         assert!(check_gapped_scoring(1, -3, 10, 10).is_ok()); // infinite domain
+    }
+
+    #[test]
+    fn matrix_needs_rmblastn_task() {
+        let q = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        let base = ["-db", "x", "-query", q, "-matrix", "25p41g.matrix", "-gapopen", "25", "-gapextend", "5",
+                    "-outfmt", "6"];
+        // blastn's default task (megablast) and any other non-rmblastn task: refused
+        for task in [None, Some("blastn"), Some("dc-megablast"), Some("blastn-short")] {
+            let mut v = base.to_vec();
+            if let Some(t) = task {
+                v.extend(["-task", t]);
+            }
+            let e = resolve_program(Program::Blastn, &v).unwrap_err();
+            assert_eq!(e.class, Class::Input, "{task:?}");
+            assert!(e.msg.contains("requires -task rmblastn"), "{}", e.msg);
+        }
+        // the rmblastn program with another task: refused too
+        let mut v = base.to_vec();
+        v.extend(["-task", "megablast"]);
+        assert!(resolve_program(Program::Rmblastn, &v).is_err());
+        // -complexity_adjust and the matrix statistics likewise
+        let v = ["-db", "x", "-query", q, "-complexity_adjust", "-outfmt", "6"];
+        assert!(resolve_program(Program::Blastn, &v).unwrap_err().msg.contains("-complexity_adjust"));
+        // with -task rmblastn: accepted
+        let mut v = base.to_vec();
+        v.extend(["-task", "rmblastn"]);
+        assert!(resolve_program(Program::Blastn, &v).is_ok());
     }
 
     #[test]

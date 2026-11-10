@@ -84,6 +84,25 @@ Parked, not rejected. Start with the cheap measurements in PLAN.md phase 0.
 - **The database format will be revised** for efficiency once the
   pipeline works. BLAST's format is read exactly in the meantime.
 
+## Scoring matrices belong to task rmblastn (user, 2026-11-10)
+
+The default invocation behaves like BLAST: a user copies a blastn command
+line, and stock blastn has no `-matrix` (only `-reward`/`-penalty`).
+RMBlast's matrix scoring is its matrix-only mode (`matrix_only_scoring`,
+set only when reward = penalty = 0, i.e. the rmblastn task): exact
+ungapped extensions, no greedy extension, raw-score statistics. RMBlast's
+other tasks with `-matrix` run a hybrid (the 4-base approximate pass
+filters by reward/penalty, the matrix scores). So:
+- `-matrix`, `-matrix_lambda`, `-matrix_k`, `-matrix_alpha`, `-matrix_beta`
+  and `-complexity_adjust` (which needs the matrix's FREQS) are refused
+  unless the task is rmblastn, in blastn and rmblastn alike (input error
+  naming the option);
+- the hybrid is not reproduced, not even under `-warts-and-all` (stock
+  BLAST never produces it);
+- `-mask_level` stays available in every task (a hit filter, not scoring).
+Gate: seed_scan_gate `mx_*` (task rmblastn at word sizes 7–28, SmallNa/MB,
+array/hash, lower case, minus strand, two matrices) vs rmblastn.digest.
+
 ## Warts-and-all mode (user, 2026-11-09)
 
 Clearly wrong BLAST behaviour, meaning output that is wrong rather than a

@@ -28,6 +28,8 @@ import time
 HOME = os.path.expanduser('~')
 C = os.environ.get('CORPUS', f'{HOME}/rmfast-work/blastn-corpus')
 DIGEST = f'{HOME}/rmfast-work/tools/rmblast-src/blastn.digest'
+RMB_DIGEST_BIN = f'{HOME}/rmfast-work/tools/rmblast-src/rmblastn.digest'
+MATDIR = f'{HOME}/rmfast-work/src/RepeatMasker/Matrices/ncbi/nt'
 SEEDSCAN = os.environ.get('SEEDSCAN', f'{HOME}/rmfast-work/build/blast_rs-target/release/seedscan')
 SCRATCH = os.environ.get('SCRATCH', f'{HOME}/rmfast-work/seed_scan_gate')
 filt = re.compile(sys.argv[sys.argv.index('--filter') + 1]) if '--filter' in sys.argv else None
@@ -343,6 +345,25 @@ SPLIT_CASES = [
 ]
 CASES += SPLIT_CASES
 
+# -matrix: scoring matrices belong to task rmblastn (blast-rs refuses them
+# elsewhere; user decision 2026-11-10). RMBlast's rmblastn program is the
+# oracle (SEEDSCAN_PROGRAM=rmblastn); word sizes cover the table kinds.
+MX = ['-matrix', '25p41g.matrix', '-gapopen', '25', '-gapextend', '5']
+RMB = {'PROGRAM': 'rmblastn'}
+MATRIX_CASES = [
+    ('mx_rmblastn', 'rmblastn', None, 's6000', 'viral', MX, RMB),
+    ('mx_ws7', 'rmblastn', 7, 's300', 'viral', MX, RMB),
+    ('mx_ws11', 'rmblastn', 11, 's6000', 'viral', MX, RMB),
+    ('mx_ws16', 'rmblastn', 16, 'e30000', 'bact', MX, RMB),
+    ('mx_ws28', 'rmblastn', 28, 'e30000', 'bact', MX, RMB),
+    ('mx_lc', 'rmblastn', None, 'trN', 'chr21', MX + LC + ['-dust', 'yes'], RMB),
+    ('mx_minus', 'rmblastn', 16, 'trN', 'chr21', MX + ['-strand', 'minus'], RMB),
+    ('mx_hash', 'rmblastn', 12, 'e20000', 'bact', MX, RMB),
+    ('mx_14p', 'rmblastn', 14, 'c30000@400000', 'chr21', ['-matrix', '14p41g.matrix', '-gapopen', '30',
+                                                          '-gapextend', '6'], RMB),
+]
+CASES += MATRIX_CASES
+
 # scale: NCBI's 16S database (27,618 subjects)
 CASES += [
     ('db16S_bn', 'blastn', None, '16S', '16S', []),
@@ -400,9 +421,14 @@ def command(task, ws, qfx, target, extra):
 def blast(args, extra_env=None):
     dg = os.path.join(SCRATCH, 'gate.dg')
     open(dg, 'w').close()
-    env = dict(os.environ, RMB_DIGEST=dg, BATCH_SIZE='100000000', **(extra_env or {}))
+    extra_env = dict(extra_env or {})
+    prog = DIGEST
+    if extra_env.pop('PROGRAM', None) == 'rmblastn':
+        prog = RMB_DIGEST_BIN
+        extra_env['BLASTMAT'] = MATDIR
+    env = dict(os.environ, RMB_DIGEST=dg, BATCH_SIZE='100000000', **extra_env)
     t = time.time()
-    r = subprocess.run(['nice', DIGEST] + args + ['-num_threads', '1', '-out', '/dev/null'], env=env,
+    r = subprocess.run(['nice', prog] + args + ['-num_threads', '1', '-out', '/dev/null'], env=env,
                        capture_output=True, text=True)
     el = time.time() - t
     if r.returncode != 0:
@@ -414,6 +440,9 @@ def blast(args, extra_env=None):
 
 def ours(args, extra_env=None):
     t = time.time()
+    extra_env = dict(extra_env or {})
+    if extra_env.pop('PROGRAM', None) == 'rmblastn':
+        extra_env.update(SEEDSCAN_PROGRAM='rmblastn', BLASTMAT=MATDIR)
     # -warts-and-all: BLAST's own DUST merge and chunk mask restriction
     # (blast-rs corrects them by default)
     r = subprocess.run([SEEDSCAN] + args + ['-warts-and-all'], capture_output=True, text=True,
