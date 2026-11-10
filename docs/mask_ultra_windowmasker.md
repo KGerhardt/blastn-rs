@@ -284,6 +284,37 @@ options 150 lines; gate script. About 1 day.
 
 ---
 
+### 1.6 Status (2026-11-10): done, parallel
+
+- `src/mask/ultra.rs` + `vendor/ULTRA/ultra_shim.cpp`, feature `ultra`.
+- **Parallel and deterministic** (user: "runs ultra with -t 1 on multiple
+  chunks in parallel"): ULTRA's windows are independent DP problems
+  (`RestartMatrix` per window); only the output join is order-dependent.
+  `blastrs_ultra_window` analyses one window on the calling thread's handle
+  (rayon, one handle per worker thread, ~310 MB each at `-p 100`);
+  `blastrs_ultra_join` then joins the windows' repeats in window order as the
+  single-threaded run does. Window geometry depends only on the window size
+  and overlap. Records are also masked in parallel, written in input order.
+- **Definition of the result:** `ultra -t 1 --disable_streaming_out` run on
+  each record alone. Stock ULTRA's whole-file output depends on the other
+  records in the file, in two ways (both found 2026-11-10 on a 6-record
+  file with 5 kb windows, 7–9 boundary joins differ):
+  1. streaming output: the flush timing of a buffer shared across records
+     decides joins at window boundaries;
+  2. even without streaming, `OutputRepeats` sorts all records' repeats with
+     an unstable `std::sort` keyed on (sequence, start), so tie order, and
+     with it joins, depends on the other records.
+  Per-record results are the only definition that allows independent,
+  parallel masking. On single-record inputs it equals plain `ultra -t 1`.
+- **Speed** (chr21 2 Mb, `-p 100 -i 3`): 7.5 s at 1 thread (stock 7.3 s),
+  2.3 s at 4, 1.65 s at 8. 3 Mb dense repeats: 11.5 → 2.3 s at 8.
+  Scaling is bounded by the window count (20 on chr21) and their uneven cost.
+- **Build fix:** the cc-built objects were 2× slower than plain `g++ -O3`
+  because `-fPIC` allows symbol interposition, blocking inlining; build.rs
+  now adds `-fno-semantic-interposition` for all vendored code.
+- Gate: `mask_gate.py` ultra cases, reference per record, blast-rs at
+  `-num_threads 1` and `8`: all identical (243/243 overall).
+
 ## 2. WindowMasker (Rust port)
 
 ### 2.1 How blastn uses it

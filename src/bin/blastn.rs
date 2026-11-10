@@ -10,6 +10,7 @@
 
 use blast_rs::blastn::{cli, frontend::{Program, Resolved, Strand}};
 use blast_rs::{fasta, subjects};
+use rayon::prelude::*;
 use std::io::{Read, Write};
 use std::{env, process::exit};
 
@@ -30,15 +31,22 @@ fn write_masks(r: &Resolved, path: &str) -> Result<(), String> {
     let f = std::fs::File::create(path).map_err(|e| format!("{path}: {e}"))?;
     let mut out = std::io::BufWriter::new(f);
     let minus = r.strand == Strand::Minus;
-    for rec in recs.iter().filter(|x| !x.residues.is_empty()) {
-        let seq = &rec.residues;
-        let last = seq.len() - 1;
-        let loc = match r.query_loc {
-            Some(l) => (l.from as usize).min(last)..(l.to as usize).min(last) + 1,
-            None => 0..seq.len(),
-        };
-        let lcase = r.lcase_masking.then_some(&rec.masks[..]);
-        let m = r.masking.final_masks(seq, loc, minus, lcase)?;
+    // records in parallel (and, inside ULTRA, windows); written in input order
+    let recs: Vec<_> = recs.iter().filter(|x| !x.residues.is_empty()).collect();
+    let masks: Vec<Vec<std::ops::Range<u32>>> = recs
+        .par_iter()
+        .map(|rec| {
+            let seq = &rec.residues;
+            let last = seq.len() - 1;
+            let loc = match r.query_loc {
+                Some(l) => (l.from as usize).min(last)..(l.to as usize).min(last) + 1,
+                None => 0..seq.len(),
+            };
+            let lcase = r.lcase_masking.then_some(&rec.masks[..]);
+            r.masking.final_masks(seq, loc, minus, lcase)
+        })
+        .collect::<Result<_, String>>()?;
+    for (rec, m) in recs.iter().zip(masks) {
         let name = rec.defline.split(|c| c.is_ascii_whitespace()).next().unwrap_or(&[]);
         let name = String::from_utf8_lossy(name);
         for x in m {
@@ -65,7 +73,14 @@ fn main() {
         eprintln!("Warning: [blastn] {w}");
     }
     if let Some(path) = &res.mask_out {
-        if let Err(e) = write_masks(&res, path) {
+        // masking work (e.g. ULTRA's windows) runs on -num_threads threads;
+        // the masks never depend on the count
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(res.threads).build();
+        let r = match pool {
+            Ok(pool) => pool.install(|| write_masks(&res, path)),
+            Err(e) => Err(e.to_string()),
+        };
+        if let Err(e) = r {
             eprintln!("BLAST query/options error: {e}");
             exit(1);
         }

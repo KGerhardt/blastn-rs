@@ -13,7 +13,9 @@ overlap or abut.
 |          | its window across N)                                               |
 | longdust | lh3/longdust 1.4-r97 CLI (-k -w -t)                                |
 | tantan   | tantan 7b3a4d4 -f 3 (-w -r -s)                                     |
-| ultra    | ULTRA 1.2.2 (99418b9) -t 1 --bed (-p -i -d -s --win_size)          |
+| ultra    | ULTRA 1.2.2 (99418b9) -t 1 --disable_streaming_out --bed (-p -i -d |
+|          | -s --win_size) on each record alone (first 60 records); blast-rs  |
+|          | on the 60-record file at -num_threads 1 and 8                      |
 
 Needs the blastn built with `--features tantan,ultra` (BLASTN_FX, default
 ~/rmfast-work/build/blast_rs-target-fx/release/blastn) and the reference
@@ -54,6 +56,8 @@ for lab, ours, ref in [
     ("win5000", ["-ultra-window", "5000"], ["-p", "100", "-i", "3", "-d", "3", "--win_size", "5000"]),
 ]:
     PARAMS.append(("ultra", lab, ours, ref))
+    # the same at 8 threads: windows and records in parallel, same masks
+    PARAMS.append(("ultra", lab + " t8", ours + ["-num_threads", "8"], ref))
 
 
 def merge(iv):
@@ -77,15 +81,53 @@ def parse_bed(text):
     return {k: merge(v) for k, v in m.items()}
 
 
+SPLIT = {}
+
+
+def split_records(path, scratch, cap=60):
+    """The first `cap` records of `path`, as one file per record (computed
+    once per fixture, before the parallel run)."""
+    if path in SPLIT:
+        return SPLIT[path]
+    recs = []
+    for line in open(path):
+        if line.startswith(">"):
+            if len(recs) == cap:
+                break
+            recs.append([line])
+        elif recs:
+            recs[-1].append(line)
+    base = os.path.join(scratch, "rec_" + os.path.basename(path))
+    files = []
+    for i, r in enumerate(recs):
+        f = f"{base}.{i}.fa"
+        with open(f, "w") as o:
+            o.writelines(r)
+        files.append(f)
+    sub = f"{base}.first{cap}.fa"
+    with open(sub, "w") as o:
+        for r in recs:
+            o.writelines(r)
+    SPLIT[path] = (sub, files)
+    return sub, files
+
+
 def run_ref(masker, ref, path, scratch):
     if masker == "ultra":
-        out = os.path.join(scratch, f"ultra_{os.getpid()}_{abs(hash((path, tuple(ref))))}.bed")
-        p = subprocess.run([f"{TOOLS}/ultra", "-t", "1", "--hide_settings", "--bed", "-o", out] + ref + [path],
-                           capture_output=True, text=True)
-        if p.returncode != 0:
-            return None, p.stderr[-300:]
-        text = open(out).read()
-        open(out, "w").close()
+        # ULTRA on each record alone: its whole-file output depends on the
+        # other records (an unstable sort of all records' repeats decides
+        # joins at window boundaries; with streaming, so does the buffer's
+        # flush timing), which blast-rs does not reproduce
+        _, files = split_records(path, scratch)
+        text = ""
+        for f in files:
+            out = f + f".{os.getpid()}.{abs(hash(tuple(ref)))}.bed"
+            p = subprocess.run([f"{TOOLS}/ultra", "-t", "1", "--disable_streaming_out", "--hide_settings", "--bed",
+                                "-o", out] + ref + [f], capture_output=True, text=True)
+            if p.returncode != 0:
+                return None, p.stderr[-300:]
+            text += open(out).read()
+            open(out, "w").close()
         return parse_bed(text), None
     p = subprocess.run(ref(path), capture_output=True, text=True)
     if p.returncode != 0:
@@ -109,6 +151,8 @@ def run_case(c, fx, scratch):
     o, e = run_ref(masker, ref, path, scratch)
     if o is None:
         return c, f"REF-ERR {e}", 0
+    if masker == "ultra":
+        path, _ = split_records(path, scratch)
     w, e = run_ours(masker, ours, path, fx["subj"], scratch)
     if w is None:
         return c, f"OURS-ERR {e}", 0
@@ -128,7 +172,17 @@ def main():
     os.makedirs(scratch, exist_ok=True)
     fx = dg.fixtures(scratch)
     files = [(n, fx[n]) for n in ["syn", "synN", "longN", "homo", "short", "nstart", "fuzz"]]
+    # several long records with N runs: ULTRA windows and joins per record
+    import random
+    r = random.Random(7)
+    mp = os.path.join(scratch, "multi.fa")
+    with open(mp, "w") as f:
+        for i in range(6):
+            f.write(f">m{i}\n" + dg.sprinkle(r, dg.tandem(r, r.randint(50000, 400000)), "N", 0.0005, 200) + "\n")
+    files.append(("multi", mp))
     files += [(os.path.basename(p).split(".")[0], p) for p in REAL if os.path.exists(p)]
+    for _, p in files:
+        split_records(p, scratch)
     cases = [(m, lab, ours, ref, n, p) for (m, lab, ours, ref) in PARAMS for (n, p) in files]
     if a.filter:
         rx = re.compile(a.filter)

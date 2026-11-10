@@ -1,13 +1,25 @@
 // blast-rs: a C entry point to ULTRA for masking (BSD-3, like ULTRA).
 // Compiled only with blast-rs's `ultra` feature.
 //
-// One handle = one single-threaded Ultra object. ultra_find() masks one
+// One handle = one single-threaded Ultra object.
+//
+// Parallel path (blastrs_ultra_window + blastrs_ultra_join): ULTRA's windows
+// are independent DP problems (RestartMatrix per window); only the output
+// join is order-dependent. Each window is analysed on any handle (one per
+// worker thread); the join then replays, on one handle, exactly what the
+// single-threaded run does after each window (append to outRepeats, set the
+// smallest read ID, stream out when more than repeatBuffer repeats wait),
+// in window order, and flushes. Window geometry depends only on the window
+// size and overlap, so the result equals `ultra -t 1 --disable_streaming_out`
+// for any thread count.
+//
+// Serial path: ultra_find() masks one
 // sequence, driving the windows exactly as ULTRA's FASTA reader does
 // (FASTAReader::ReadWindow: `window_size` new symbols per window, the last
 // `overlap` symbols of the previous window copied in front once the bases
 // read in the sequence reach `overlap`), then flushes ULTRA's own join and
 // filters (OutputRepeats). The result equals `ultra -t 1` with the same
-// settings, one record at a time. C++ exceptions never cross the boundary.
+// settings and --disable_streaming_out, one record at a time. C++ exceptions never cross the boundary.
 #include "cli.hpp"
 #include "ultra.hpp"
 #include <cstdint>
@@ -62,6 +74,11 @@ extern "C" void *blastrs_ultra_new(const ultra_params *p) {
     s->run_without_reader = true;
     s->hide_settings = true;
     s->threads = 1;
+    // ULTRA's streaming output makes joins at window boundaries depend on
+    // when its buffer (shared across records) flushes, so a record's repeats
+    // depend on the records before it; with it off, each record's repeats
+    // depend only on that record (= `ultra -t 1 --disable_streaming_out`)
+    s->disable_streaming_out = true;
     s->max_period = p->max_period;
     s->max_insert = p->max_insert;
     s->max_delete = p->max_delete;
@@ -125,6 +142,79 @@ extern "C" long long blastrs_ultra_find(void *vh, const char *seq, size_t n, ult
     }
     u->OutputRepeats(true);
 
+    size_t m = h->capture->out.size();
+    if (m > 0) {
+      ultra_repeat *r = (ultra_repeat *)malloc(sizeof(ultra_repeat) * m);
+      if (!r) return -1;
+      for (size_t i = 0; i < m; ++i) r[i] = h->capture->out[i];
+      *out = r;
+    }
+    h->capture->out.clear();
+    return (long long)m;
+  } catch (...) {
+    return -1;
+  }
+}
+
+/* The window size and overlap the handle's settings resolved to. */
+extern "C" void blastrs_ultra_geometry(void *vh, int64_t *window_size, int64_t *overlap) {
+  Handle *h = static_cast<Handle *>(vh);
+  *window_size = h->settings->window_size;
+  *overlap = h->settings->overlap;
+}
+
+/* Analyse one window of `seq`: new symbols [new_start, new_start+new_len),
+   preceded by the `ov_len` symbols before new_start as ULTRA's overlap.
+   Returns an opaque list of repeats for blastrs_ultra_join (NULL on
+   failure). */
+extern "C" void *blastrs_ultra_window(void *vh, const char *seq, uint64_t new_start, uint64_t new_len,
+                                      uint64_t ov_len, uint64_t read_id) {
+  try {
+    Handle *h = static_cast<Handle *>(vh);
+    Ultra *u = h->ultra;
+    uthread *uth = u->threads[0];
+    SequenceWindow *w = h->window;
+    w->PrepareWindow("q", 1, new_start, ov_len);
+    for (uint64_t i = 0; i < ov_len; ++i) w->seq[i] = SymbolForChar(seq[new_start - ov_len + i]);
+    for (uint64_t k = 0; k < new_len; ++k) w->newSeq[k] = SymbolForChar(seq[new_start + k]);
+    w->length = new_len;
+    w->end += new_len;
+    w->readID = read_id;
+    u->primaryThread = -10;  // keep the repeats in uth->repeats (as FindRepeatsInString)
+    u->AnalyzeSequenceWindow(w, uth);
+    std::vector<RepeatRegion *> *v = new std::vector<RepeatRegion *>(uth->repeats);
+    uth->repeats.clear();
+    return v;
+  } catch (...) {
+    return nullptr;
+  }
+}
+
+/* Join the windows' lists (in window order, read IDs 0..n-1) as `ultra -t 1`
+   does; takes ownership of the lists. Returns the repeat count (*out freed
+   with blastrs_ultra_free_repeats) or -1. */
+extern "C" long long blastrs_ultra_join(void *vh, void **lists, size_t nlists, ultra_repeat **out) {
+  *out = nullptr;
+  try {
+    Handle *h = static_cast<Handle *>(vh);
+    Ultra *u = h->ultra;
+    uthread *uth = u->threads[0];
+    h->capture->out.clear();
+    u->primaryThread = 0;
+    u->total_coverage = 0;
+    u->last_rep_end = 0;
+    for (size_t i = 0; i < nlists; ++i) {
+      std::vector<RepeatRegion *> *v = static_cast<std::vector<RepeatRegion *> *>(lists[i]);
+      // Ultra::AnalyzeSequenceWindow's primary-thread tail, single thread
+      uth->activeReadID = (int)i;
+      if (i == 0) uth->smallestReadID = 0;
+      u->outRepeats.insert(u->outRepeats.end(), v->begin(), v->end());
+      delete v;
+      lists[i] = nullptr;
+      uth->smallestReadID = uth->activeReadID;
+      if (u->outRepeats.size() > u->repeatBuffer && !u->settings->disable_streaming_out) u->OutputRepeats();
+    }
+    u->OutputRepeats(true);
     size_t m = h->capture->out.size();
     if (m > 0) {
       ultra_repeat *r = (ultra_repeat *)malloc(sizeof(ultra_repeat) * m);
