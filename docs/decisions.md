@@ -102,6 +102,20 @@ Each entry: what's open, where it shows up, what decides it.
 | RMBlast's extra tabular columns (`kdiv`, `cpg_kdiv`, `perc_sub`, …) in blastn mode | M7 | **Decided (superset rule):** printed in every mode, as RMBlast's blastn does. Stock ignores them as unknown names, so a command line asking for them gives more columns than stock. |
 | Effective search space overflow (64-bit multiply; `-dbsize 1e15` gives a negative space and e-values 0.0) | M3 | Reachable with nt-sized databases. Reproduce, or depart with a correct value and list it. Decide in M3. |
 | Batches made only of empty query records (stock: fatal, exit 3, even mid-run) | M2 | Departure 1 already says empty records are skipped cleanly; this extends it. Gate on stock. |
-| Revisit the FM-index seeder | after the pipeline works | **Deferred (user, 2026-11-09): the scan is the seeder; FM later.** Our FM-index is a first prototype: ~19–40 ns per LF step is far from tuned implementations, so the 2.16 Gb result (docs/blastn_plan.md M9) measures our code more than the technique. To try: grlBWT (user's lead: a BWT construction said to make inspecting the sequence flanking a seed easy; check what it offers for extension); faster rank structures; large packs or one index per volume; streaming per chunk; one locate per conserved run; a denser SA sample. The exact order key `(OID, chunk, ⌈s_off/step⌉, diagonal)` and the gate (tests/blastn/seed_fm_gate.sh) stay valid for any index. |
+| Revisit the FM-index seeder | after the pipeline works | **Deferred (user, 2026-11-09): the scan is the seeder; FM later.** Our FM-index is a first prototype: ~19–40 ns per LF step is far from tuned implementations, so the 2.16 Gb result (docs/blastn_plan.md M9) measures our code more than the technique. Researched (docs/grlbwt_research.md):
+- **grlBWT** only *builds* a run-length BWT of highly repetitive collections (GPL-3). It gives no locate or text access and gains nothing on a single genome, so it isn't worth a prototype.
+- The "easy flanking sequence" idea most likely matches bidirectional FMD-indexes (BWA-MEM, ropebwt3, b-move, move-rb), or GBWT. Our 2-bit sequence already gives the flanks.
+
+Revisit in this order, behind the existing gate:
+1. the left-maximal filter: locate only rows that can't extend left, then list each run's word matches from the 2-bit sequence (up to step× fewer locates);
+2. batched locate and search with prefetch, and a one-cache-line rank block (count + sample bits + the separator correction);
+3. one index per volume, huge pages, and a 4^12 k-mer interval table;
+4. streaming per chunk;
+5. libsais to build.
+
+Expected result:
+- the zebra finch genome reaches parity with the scan at best;
+- FM should clearly win on nt-scale databases with modest query sets (one scan pass of 1.5 Tbp is ~800 s);
+- move-r-style locate only for highly redundant collections. The exact order key `(OID, chunk, ⌈s_off/step⌉, diagonal)` and the gate (tests/blastn/seed_fm_gate.sh) stay valid for any index. |
 | Query masking modes beyond BLAST's DUST (superset) | M2 | **Proposed** (docs/lowcomplexity_research.md); user to confirm. Default: the exact DUST port. Add `-mask-algo LIST`, a union of maskers (`dust` = BLAST's, the default; `sdust` = DUST without random draws, which resets at N; `longdust` for long low-complexity regions, as `dust,longdust` with `-longdust "k w t"`; `tantan` only as a clean-room implementation or by calling the binary, since tantan is GPL-3). Add `-mask-out FILE`, a BED of the final masks. The same maskers could run at database build time, stored as BLAST mask algorithms 100–254, which `-db_soft_mask` can already read. |
 
