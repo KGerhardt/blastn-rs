@@ -41,6 +41,12 @@ MAXGAP = {(1, 5): (3, 3), (1, 4): (2, 2), (2, 7): (4, 4), (1, 3): (2, 2), (2, 5)
           (2, 3): (6, 4), (3, 4): (6, 3), (1, 1): (4, 2), (3, 2): (5, 5), (4, 5): (12, 8), (5, 4): (25, 10)}
 
 
+# (db length, number of sequences, extra environment)
+DBS = [(1_000_000, 1, {}), (1_649_333, 40, {}), (21_628_445, 44, {}), (2_162_893_666, 84, {}),
+       (1_000_000, 1, {'DBSIZE': '5000000000'}), (1_000_000, 1, {'SEARCHSP': '1000000000'}),
+       (1_000_000, 1, {'DBSIZE': '1000000000000000'}), (50, 3, {}), (10, 10, {})]
+
+
 def gcd(a, b):
     while b:
         a, b = b, a % b
@@ -92,9 +98,9 @@ def sequences(rng):
     return seqs
 
 
-def run(cmd):
-    r = subprocess.run(cmd, capture_output=True, text=True, env=dict(os.environ, MATRIX='1'))
-    return [l for l in r.stdout.splitlines() if not l.startswith(('efflen', 'msg'))]
+def run(cmd, extra_env=None):
+    r = subprocess.run(cmd, capture_output=True, text=True, env=dict(os.environ, MATRIX='1', **(extra_env or {})))
+    return [l for l in r.stdout.splitlines() if not l.startswith('msg')]
 
 
 def main():
@@ -111,8 +117,10 @@ def main():
     for r, p, go, ge, gapped in settings():
         supported = (r // gcd(r, -p), -p // gcd(r, -p)) in TABLE_ROWS
         for name, path in paths.items():
-            args = [str(r), str(p), str(go), str(ge), str(gapped), path]
-            a, b = run([KA] + args), run([KACHECK] + args)
+            # effective lengths: database totals, -dbsize, -searchsp, overflow
+            db = DBS[total % len(DBS)]
+            args = [str(r), str(p), str(go), str(ge), str(gapped), path, str(db[0]), str(db[1])]
+            a, b = run([KA] + args, db[2]), run([KACHECK] + args, db[2])
             if not supported:
                 a = [l for l in a if not l.startswith('alphabeta')]
                 b = [l for l in b if not l.startswith('alphabeta')]

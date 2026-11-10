@@ -514,7 +514,19 @@ Gate: `tests/blastn/ka_gate.py` compares `kacheck` with the C oracle
 - sequences of 1 base to 30 kb with IUPAC codes, N runs, all-N and
   homopolymers.
 
-Next: effective lengths, then cutoffs and X-drops, then e-values.
+Step 4 done: `eff_lengths` (`BLAST_CalcEffLengths`), covering:
+- α/β carried across contexts as in the C code;
+- the `-dbsize` / `-searchsp` overrides;
+- invalid contexts;
+- the wrapping `Int8` multiply.
+
+The same gate now compares the `efflen` lines, over database totals from
+1 Mb to 2.16 Gb, `-dbsize`, `-searchsp` and the overflow
+(`-dbsize 1e15` gives the same negative search space as BLAST): still
+9,639/9,639.
+
+Next: cutoffs and X-drops (oracle: the digest's P/G/EP lines, plus the
+proposed K/KS lines), then e-values.
 
 1. **Reward/penalty matrices** as `BlastScoreBlkNuclMatrixCreate` builds
    them, with the ambiguity-code rows.

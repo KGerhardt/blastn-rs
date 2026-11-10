@@ -554,3 +554,59 @@ mod tests {
         assert_eq!(p[4], 0.0);
     }
 }
+
+/// One context's effective lengths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EffLen {
+    pub length_adjustment: i32,
+    /// may be negative: BLAST's `Int8` multiply wraps for huge databases
+    pub searchsp: i64,
+}
+
+/// One context as `BLAST_CalcEffLengths` sees it.
+pub struct EffLenContext<'a> {
+    pub query_length: i32,
+    /// the ungapped block (`kbp_std`); `None`: invalid context
+    pub ungapped: Option<&'a Karlin>,
+    /// the gapped block (`kbp_gap_std`), for gapped searches
+    pub gapped: Option<&'a Karlin>,
+}
+
+/// `BLAST_CalcEffLengths` for blastn (reward/penalty scoring).
+/// `db_length` / `num_seqs`: the totals the search uses
+/// (`seqdb::Totals::used_*`); `dbsize` (`-dbsize`) overrides the length,
+/// `searchsp` (`-searchsp`, 0 = unset) replaces every context's space.
+pub fn eff_lengths(reward: i32, penalty: i32, gap_open: i32, gap_extend: i32, gapped_calculation: bool,
+                   contexts: &[EffLenContext], db_length: i64, num_seqs: i32, dbsize: i64, searchsp: i64)
+    -> Vec<EffLen> {
+    let db_length = if dbsize > 0 { dbsize } else { db_length };
+    let mut out = vec![EffLen { length_adjustment: 0, searchsp }; contexts.len()];
+    if db_length == 0 && searchsp == 0 {
+        return out;
+    }
+    let (mut alpha, mut beta) = (0.0f64, 0.0f64);
+    for (c, ctx) in contexts.iter().enumerate() {
+        let kbp = if gapped_calculation { ctx.gapped } else { ctx.ungapped };
+        let (Some(ungapped), Some(kbp)) = (ctx.ungapped, kbp) else { continue };
+        if ctx.query_length <= 0 {
+            continue;
+        }
+        if let Some((a, b)) = alpha_beta(reward, penalty, gap_open, gap_extend, ungapped, gapped_calculation) {
+            alpha = a;
+            beta = b;
+        }
+        let adj = crate::params::length_adjustment_for(kbp.k, kbp.log_k, alpha / kbp.lambda, beta,
+                                                         ctx.query_length, db_length, num_seqs);
+        let sp = if searchsp != 0 {
+            searchsp
+        } else {
+            let mut eff_db = db_length - num_seqs as i64 * adj as i64;
+            if eff_db <= 0 {
+                eff_db = 1;
+            }
+            eff_db.wrapping_mul((ctx.query_length - adj) as i64)
+        };
+        out[c] = EffLen { length_adjustment: adj, searchsp: sp };
+    }
+    out
+}
