@@ -64,6 +64,17 @@ def cases():
         out.append((f"megablast/16Sdb/{lab}", "megablast", "16S", "16S", ex))
         out.append((f"megablast/c100k_chr21/{lab}", "megablast", "c100k", "chr21", ex))
     out.append(("megablast/ws16/c100k_chr21", "megablast", "c100k", "chr21", ["-word_size", "16"]))
+    # -perc_identity (DP: in the traceback loop and after re-evaluation;
+    # greedy: after re-evaluation) and hard masking (identities on the
+    # unmasked query)
+    for task in TASKS:
+        for lab, ex in [("pid80", ["-perc_identity", "80"]), ("pid95", ["-perc_identity", "95"]),
+                        ("pid100", ["-perc_identity", "100"]),
+                        ("hard", ["-soft_masking", "false"]),
+                        ("hard_lc", ["-soft_masking", "false", "-lcase_masking"]),
+                        ("hard_pid", ["-soft_masking", "false", "-perc_identity", "90"])]:
+            for q, t in [("trN", "chr21"), ("16S", "16S"), ("lcmix", "chr21")]:
+                out.append((f"{task}/{lab}/{q}/{t}", task, q, t, ex))
     # alignments across a 5 Mb subject chunk boundary (Blast_HSPListsMerge)
     for task in TASKS:
         for q in ["pbound", "pbound20k"]:

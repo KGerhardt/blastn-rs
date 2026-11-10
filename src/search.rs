@@ -396,6 +396,7 @@ pub(crate) fn traceback_params(p: &SearchParams, gp: &GappedParams, bp: &BatchPa
         eff_searchsp: stats.eff_searchsp.clone(),
         round_down: bp.round_down,
         greedy: None,
+        percent_identity: 0.0,
     }
 }
 

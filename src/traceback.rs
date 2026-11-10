@@ -560,7 +560,7 @@ mod tests {
             let x_dropoff = if round % 10 == 9 { rng.range(300, 3000) } else { rng.range(1, 200) } as i32;
             let p = TbParams { m, gap_open, gap_extend, x_dropoff, cutoff: vec![0; 2], min_diag_separation: 0,
                                complexity: None, reward: 0, expect: 10.0, karlin: vec![None; 2],
-                               eff_searchsp: vec![0; 2], round_down: false , greedy: None };
+                               eff_searchsp: vec![0; 2], round_down: false , greedy: None, percent_identity: 0.0 };
             // subject: random bases, a few ambiguity codes; query: a mutated
             // slice of it
             let s_len = rng.range(20, 2500) as usize;
@@ -702,6 +702,8 @@ pub struct TbParams {
     /// greedy traceback (megablast's `eGreedyTbck`) with this scoring
     /// instead of `ALIGN_EX`
     pub greedy: Option<crate::greedy::GreedyScoring>,
+    /// `-perc_identity` (`s_HSPTest`; 0 never rejects)
+    pub percent_identity: f64,
 }
 
 /// An HSP through traceback (the `BlastHSP` fields that matter here).
@@ -793,7 +795,14 @@ fn complexity_adjust(score: i32, a: &Aligned, q: &impl Fn(i32) -> u8, lambda: f6
 
 /// `s_Blast_HSPGetNumIdentitiesAndPositives` (nucleotide): identical
 /// letters over the substitution runs.
-fn identities(h: &TbHsp, q: &impl Fn(i32) -> u8, s: &impl Fn(i32) -> u8) -> i32 {
+/// `Blast_HSPGetNumIdentities`: identities and the alignment length (every
+/// column, gaps included).
+fn identities_len(h: &TbHsp, q: &impl Fn(i32) -> u8, s: &impl Fn(i32) -> u8) -> (i32, i32) {
+    let len: i32 = h.edit.as_deref().unwrap_or(&[]).iter().map(|e| e.1).sum();
+    (identities_raw(h, q, s), len)
+}
+
+fn identities_raw(h: &TbHsp, q: &impl Fn(i32) -> u8, s: &impl Fn(i32) -> u8) -> i32 {
     let (mut qi, mut si, mut n) = (h.q_off, h.s_off, 0);
     for &(op, num) in h.edit.as_deref().unwrap_or(&[]) {
         match op {
@@ -1122,8 +1131,15 @@ fn plan(q: &Query, sb: &[u8], list: &[Hsp], m: &[[i32; 16]; 16]) -> Vec<Option<P
 /// `NuclDb::blastna` gives it (sentinel at 0). Returns the final list and
 /// every attempt, in order.
 pub fn traceback_list(p: &TbParams, q: &Query, sb: &[u8], list: &[Hsp]) -> (Vec<TbHsp>, Vec<TbTry>) {
+    traceback_list_nomask(p, q, None, sb, list)
+}
+
+/// [`traceback_list`] with the query's unmasked buffer (hard masking:
+/// identities count against `sequence_nomask`).
+pub fn traceback_list_nomask(p: &TbParams, q: &Query, nomask: Option<&[u8]>, sb: &[u8], list: &[Hsp])
+                             -> (Vec<TbHsp>, Vec<TbTry>) {
     let plans = plan(q, sb, list, &p.m);
-    traceback_list_with(p, q, sb, list, plans, |_, pl| {
+    traceback_list_with_nomask(p, q, nomask, sb, list, plans, |_, pl| {
         let (cs, clen) = (q.contexts[pl.h.context as usize].start as i32, q.contexts[pl.h.context as usize].len as i32);
         if let Some(g) = &p.greedy {
             let ctx = &q.buf[(cs + 1) as usize..(cs + 1 + clen) as usize];
@@ -1184,8 +1200,17 @@ pub fn traceback_lists(eng: &mut Engine, p: &TbParams, q: &Query, jobs: &[(&[u8]
 
 /// `traceback_list`'s replay, the alignment of planned HSP `i` from
 /// `align(i, plan)` (asked at most once per HSP).
-fn traceback_list_with(p: &TbParams, q: &Query, sb: &[u8], list: &[Hsp], mut plans: Vec<Option<Planned>>,
-                       mut align: impl FnMut(usize, &Planned) -> Aligned) -> (Vec<TbHsp>, Vec<TbTry>) {
+fn traceback_list_with(p: &TbParams, q: &Query, sb: &[u8], list: &[Hsp], plans: Vec<Option<Planned>>,
+                       align: impl FnMut(usize, &Planned) -> Aligned) -> (Vec<TbHsp>, Vec<TbTry>) {
+    traceback_list_with_nomask(p, q, None, sb, list, plans, align)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn traceback_list_with_nomask(p: &TbParams, q: &Query, nomask: Option<&[u8]>, sb: &[u8], list: &[Hsp],
+                              mut plans: Vec<Option<Planned>>, mut align: impl FnMut(usize, &Planned) -> Aligned)
+                              -> (Vec<TbHsp>, Vec<TbTry>) {
+    // s_HSPTest (min_hit_length is always 0 for blastn)
+    let fails = |n: i32, len: i32| (n as f64) * 100.0 < (len as f64) * p.percent_identity;
     let s_len = sb.len() as i32 - 2;
     let sub = |k: i32| sb[(k + 1) as usize];
     let qlen_all = q.blast_len() as i32;
@@ -1222,9 +1247,17 @@ fn traceback_list_with(p: &TbParams, q: &Query, sb: &[u8], list: &[Hsp], mut pla
         h.score = score;
         (h.q_off, h.s_off, h.q_end, h.s_end) = (a.q_start, a.s_start, a.q_stop, a.s_stop);
         h.edit = Some(a.edit);
-        // greedy: no identities here (Blast_HSPTest only for DP)
+        // greedy: no identities here (Blast_HSPTest only for DP); they count
+        // against the unmasked query
         if p.greedy.is_none() {
-            h.num_ident = identities(&h, &qc, &sadj);
+            let (n, len) = match nomask {
+                Some(b) => identities_len(&h, &|k: i32| b[(cs + 1 + k) as usize], &sadj),
+                None => identities_len(&h, &qc, &sadj),
+            };
+            h.num_ident = n;
+            if fails(n, len) {
+                continue;
+            }
         }
         // Blast_HSPTest: percent identity 0 and minimum length 0 never
         // reject; Blast_HSPAdjustSubjectOffset
@@ -1250,8 +1283,13 @@ fn traceback_list_with(p: &TbParams, q: &Query, sb: &[u8], list: &[Hsp], mut pla
         let qc = |k: i32| coder.get((cs + 1 + k) as usize);
         let mut delete = reevaluate_with_ambiguities(h, &qc, clen, &sub, s_len, p);
         if !delete {
-            h.num_ident = identities(h, &qc, &sub);
-            delete = false; // s_HSPTest never rejects here
+            // Blast_HSPTestIdentityAndLength, on the unmasked query
+            let (n, len) = match nomask {
+                Some(b) => identities_len(h, &|k: i32| b[(cs + 1 + k) as usize], &sub),
+                None => identities_len(h, &qc, &sub),
+            };
+            h.num_ident = n;
+            delete = fails(n, len);
         }
         if delete {
             *slot = None;

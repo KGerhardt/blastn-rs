@@ -18,7 +18,7 @@
 //! Not yet (refused with a message): query
 //! splitting end to end, `-ungapped`,
 //! culling and best-hit, `-max_hsps` / `-qcov_hsp_perc` /
-//! `-subject_besthit`, `-perc_identity`, hard masking end to end.
+//! `-subject_besthit`.
 
 use std::cmp::Ordering;
 
@@ -424,11 +424,8 @@ pub fn run(r: &Resolved, opts: RunOptions, obs: &mut impl Observer) -> Result<(V
         if o.culling.is_some() || o.best_hit.is_some() {
             return Err("-culling_limit / -best_hit_* are not implemented yet".into());
         }
-        if o.max_hsps_per_subject > 0 || o.subject_besthit.is_some() || r.core.percent_identity > 0.0 {
-            return Err("-max_hsps / -subject_besthit / -perc_identity are not implemented yet".into());
-        }
-        if !o.mask_at_hash {
-            return Err("-soft_masking false is not implemented end to end yet".into());
+        if o.max_hsps_per_subject > 0 || o.subject_besthit.is_some() {
+            return Err("-max_hsps / -subject_besthit are not implemented yet".into());
         }
     }
     let (recs, _rep) = query_layer::read(&r.query, r.query_loc)?;
@@ -671,6 +668,7 @@ pub fn run(r: &Resolved, opts: RunOptions, obs: &mut impl Observer) -> Result<(V
                 gap_open: o.gap_open,
                 gap_extend: o.gap_extend,
             }),
+            percent_identity: o.percent_identity,
         };
         let mut fin: Vec<HitHeap<TbHsp>> = (0..kept.len()).map(|_| HitHeap::new(o.hitlist_size.max(1) as usize)).collect();
         let mut sb_cache: Option<(u32, Vec<u8>)> = None;
@@ -679,7 +677,7 @@ pub fn run(r: &Resolved, opts: RunOptions, obs: &mut impl Observer) -> Result<(V
                 sb_cache = Some((oid, tgt.blastna(oid as usize)));
             }
             let sb = &sb_cache.as_ref().unwrap().1;
-            let (hsps, tries) = traceback::traceback_list(&tp, q, sb, &list);
+            let (hsps, tries) = traceback::traceback_list_nomask(&tp, q, setup.nomask.as_deref(), sb, &list);
             obs.traced(oid, qi as u32, &tries, &hsps);
             if !hsps.is_empty() {
                 fin[qi].update(oid, hsps);
