@@ -8,10 +8,9 @@
 //! option dump) and a verdict line `V <class> <message>`;
 //! `tests/blastn/frontend.sh` compares them with BLAST.
 
-use blast_rs::blastn::{cli, frontend::{Program, Resolved, Strand}};
-use blast_rs::{fasta, subjects};
+use blast_rs::blastn::{cli, frontend::{Program, Resolved}, query_layer};
 use rayon::prelude::*;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::{env, process::exit};
 
 /// `-mask-out FILE`: one BED line per final mask interval of every query
@@ -19,38 +18,18 @@ use std::{env, process::exit};
 /// lower-case runs), 0-based half-open, full-query coordinates, within
 /// `-query_loc`. The name column is the defline's first word.
 fn write_masks(r: &Resolved, path: &str) -> Result<(), String> {
-    let raw = if r.query == "-" {
-        let mut b = Vec::new();
-        std::io::stdin().read_to_end(&mut b).map_err(|e| e.to_string())?;
-        fasta::read_bytes(&b)?
-    } else {
-        fasta::read_file(std::path::Path::new(&r.query))?
-    };
-    let mut rep = subjects::ReadReport::default();
-    let recs = subjects::ncbi_nucleotide(&raw, &mut rep)?;
+    let (recs, _rep) = query_layer::read(&r.query, r.query_loc)?;
+    let lo = query_layer::LayerOptions::from_resolved(r);
     let f = std::fs::File::create(path).map_err(|e| format!("{path}: {e}"))?;
     let mut out = std::io::BufWriter::new(f);
-    let minus = r.strand == Strand::Minus;
     // records in parallel (and, inside ULTRA, windows); written in input order
-    let recs: Vec<_> = recs.iter().filter(|x| !x.residues.is_empty()).collect();
-    let masks: Vec<Vec<std::ops::Range<u32>>> = recs
-        .par_iter()
-        .map(|rec| {
-            let seq = &rec.residues;
-            let last = seq.len() - 1;
-            let loc = match r.query_loc {
-                Some(l) => (l.from as usize).min(last)..(l.to as usize).min(last) + 1,
-                None => 0..seq.len(),
-            };
-            let lcase = r.lcase_masking.then_some(&rec.masks[..]);
-            r.masking.final_masks(seq, loc, minus, lcase)
-        })
-        .collect::<Result<_, String>>()?;
+    let masks: Vec<Vec<(u32, u32)>> =
+        recs.par_iter().map(|rec| query_layer::query_masks(rec, &lo)).collect::<Result<_, String>>()?;
     for (rec, m) in recs.iter().zip(masks) {
-        let name = rec.defline.split(|c| c.is_ascii_whitespace()).next().unwrap_or(&[]);
-        let name = String::from_utf8_lossy(name);
-        for x in m {
-            writeln!(out, "{name}\t{}\t{}", x.start, x.end).map_err(|e| e.to_string())?;
+        let (Some(range), id) = (&rec.range, rec.id()) else { continue };
+        for (a, b) in m {
+            writeln!(out, "{id}\t{}\t{}", a as usize + range.start, b as usize + 1 + range.start)
+                .map_err(|e| e.to_string())?;
         }
     }
     out.flush().map_err(|e| e.to_string())

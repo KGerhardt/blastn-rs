@@ -28,8 +28,8 @@ import time
 HOME = os.path.expanduser('~')
 C = os.environ.get('CORPUS', f'{HOME}/rmfast-work/blastn-corpus')
 DIGEST = f'{HOME}/rmfast-work/tools/rmblast-src/blastn.digest'
-SEEDSCAN = os.environ.get('SEEDSCAN', f'{HOME}/rmfast-work/build/target-seed-scan/release/seedscan')
-SCRATCH = os.environ.get('SCRATCH', '/tmp/claude-1000/seed_scan_gate')
+SEEDSCAN = os.environ.get('SEEDSCAN', f'{HOME}/rmfast-work/build/blast_rs-target/release/seedscan')
+SCRATCH = os.environ.get('SCRATCH', f'{HOME}/rmfast-work/seed_scan_gate')
 filt = re.compile(sys.argv[sys.argv.index('--filter') + 1]) if '--filter' in sys.argv else None
 
 
@@ -68,6 +68,10 @@ def fixture(name):
     rep                   a 1 kb random unit repeated 16 times
     rep_subj              the unit, mutated copies and random flanks
     shorts                subjects of lengths 1..40 (copies of E. coli bits)
+    trN                   chr21 slices with tandem repeats, N runs and IUPAC
+                          codes inserted (DUST draws, restarts), some lower case
+    locmix                chr21 slices of 50, 120, 2400, 3000 and 5000 bp (for
+                          -query_loc: dropped, short, cut records)
     """
     p = os.path.join(SCRATCH, name + '.fa')
     if os.path.exists(p):
@@ -102,6 +106,29 @@ def fixture(name):
                 u[i] = rng.choice('ACGT')
             parts.append(''.join(rng.choice('ACGT') for _ in range(300)) + ''.join(u))
         write_fasta(p, [('rs', ''.join(parts))])
+    elif name == 'trN':
+        c = src('chr21')
+        recs = []
+        for k in range(6):
+            base = list(c[200_000 + k * 7000:200_000 + k * 7000 + 6000])
+            for j in range(4):
+                at = rng.randint(0, len(base) - 400)
+                unit = ''.join(rng.choice('ACGT') for _ in range(rng.randint(1, 6)))
+                base[at:at + 200] = list((unit * 200)[:200])
+            for j in range(5):
+                at = rng.randint(0, len(base) - 60)
+                base[at:at + rng.randint(1, 50)] = 'N' * rng.randint(1, 50)
+            for j in range(0, len(base), 211):
+                base[j] = rng.choice('NRYKMSWN')
+            sq = ''.join(base)
+            if k % 2:
+                a = rng.randint(0, len(sq) - 300)
+                sq = sq[:a] + sq[a:a + 250].lower() + sq[a + 250:]
+            recs.append((f'trN{k}', sq))
+        write_fasta(p, recs)
+    elif name == 'locmix':
+        c = src('chr21')
+        write_fasta(p, [(f'L{n}', c[300_000 + 13 * n:300_000 + 13 * n + n]) for n in (50, 120, 2400, 3000, 5000)])
     elif name == 'shorts':
         g = src('ecoli')
         write_fasta(p, [(f'l{n}', g[3_000_000 + 37 * n:3_000_000 + 37 * n + n]) for n in range(1, 41)])
@@ -263,6 +290,34 @@ MASK_CASES = [
 ]
 CASES += MASK_CASES
 
+# the query layer (src/blastn/query_layer.rs): DUST, -query_loc, hard
+# masking, with -strand and lower case
+D = ['-dust', 'yes']
+QL_CASES = [
+    ('ql_dust_sn', 'blastn', None, 'c3000@100000', 'chr21', D),
+    ('ql_dust_trN', 'blastn', None, 'trN', 'chr21', D),
+    ('ql_dust_trN12', 'blastn', None, 'trN', 'chr21', ['-dust', '12 32 3']),
+    ('ql_dust_mega', 'megablast', None, 'trN', 'chr21', D),
+    ('ql_dust_dc', 'dc-megablast', None, 'trN', 'chr21', D),
+    ('ql_dust_short', 'blastn-short', None, 'trN', 'chr21', D),
+    ('ql_dust_lc', 'blastn', None, 'trN', 'chr21', D + LC),
+    ('ql_dust_minus', 'blastn', None, 'trN', 'chr21', D + ['-strand', 'minus']),
+    ('ql_dust_plus', 'megablast', None, 'trN', 'chr21', D + ['-strand', 'plus']),
+    ('ql_dust_lcmix', 'blastn', None, 'lcmix', 'chr21', D + LC),
+    ('ql_loc', 'blastn', None, 'locmix', 'chr21', D + ['-query_loc', '101-2500']),
+    ('ql_loc_minus', 'blastn', None, 'locmix', 'chr21', D + ['-query_loc', '37-900', '-strand', 'minus']),
+    ('ql_loc_end', 'megablast', None, 'locmix', 'chr21', ['-query_loc', '50-200']),
+    ('ql_loc_lc', 'blastn', None, 'trN', 'chr21', D + LC + ['-query_loc', '1001-5200']),
+    ('ql_hard', 'blastn', None, 'trN', 'chr21', D + ['-soft_masking', 'false']),
+    ('ql_hard_lc', 'blastn', None, 'trN', 'chr21', D + LC + ['-soft_masking', 'false']),
+    ('ql_hard_minus', 'blastn', None, 'trN', 'chr21', D + LC + ['-soft_masking', 'false', '-strand', 'minus']),
+    ('ql_hard_mega', 'megablast', None, 'trN', 'chr21', D + ['-soft_masking', 'false']),
+    ('ql_hard_dc', 'dc-megablast', None, 'trN', 'chr21', D + LC + ['-soft_masking', 'false']),
+    ('ql_hard_lcmix', 'blastn', None, 'lcmix', 'chr21', LC + ['-soft_masking', 'false', '-dust', 'no']),
+    ('ql_hard_loc', 'blastn', None, 'trN', 'chr21', D + ['-soft_masking', 'false', '-query_loc', '501-4000']),
+]
+CASES += QL_CASES
+
 # scale: NCBI's 16S database (27,618 subjects)
 CASES += [
     ('db16S_bn', 'blastn', None, '16S', '16S', []),
@@ -305,7 +360,7 @@ EXPECTED = {
 
 def command(task, ws, qfx, target, extra):
     q = EXTRA_Q.get(qfx) or fixture(qfx)
-    a = ['-task', task, '-query', q, '-dust', 'no', '-outfmt', '6']
+    a = ['-task', task, '-query', q] + ([] if '-dust' in extra else ['-dust', 'no']) + ['-outfmt', '6']
     if ws is not None:
         a += ['-word_size', str(ws)]
     if target.startswith('subj:'):
@@ -334,7 +389,8 @@ def blast(args):
 
 def ours(args):
     t = time.time()
-    r = subprocess.run([SEEDSCAN] + args, capture_output=True, text=True)
+    # -warts-and-all: BLAST's own DUST merge (blast-rs corrects it by default)
+    r = subprocess.run([SEEDSCAN] + args + ['-warts-and-all'], capture_output=True, text=True)
     el = time.time() - t
     if r.returncode != 0:
         return None, None, r.stderr.strip(), el

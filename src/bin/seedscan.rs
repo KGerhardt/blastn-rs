@@ -11,16 +11,18 @@
 //! stderr: timing.
 //!
 //! Scope (docs/seed_scan_findings.md): the query file as one batch (run
-//! BLAST with BATCH_SIZE large), no query splitting, -dust no; -strand,
-//! -lcase_masking (query masks and -subject soft masking) are handled.
-//! DUST, -query_loc and -soft_masking false are refused.
+//! BLAST with BATCH_SIZE large), no query splitting. The query comes from
+//! the query layer (src/blastn/query_layer.rs): -strand, -query_loc, DUST
+//! and the other maskers, -lcase_masking, -soft_masking false; -subject
+//! soft masking too.
 
 use blast_rs::{
-    blastn::frontend::{self, Strand, Target},
+    blastn::frontend::{self, Target},
     digest::mix,
     fasta,
-    query::{Query, encode},
-    scan::{Lookup, Template, lookup_segments},
+    blastn::query_layer,
+    query::Query,
+    scan::{Lookup, Template},
     seed::CompressedQuery,
     seqdb::{SeqDb, chunks},
     subjects,
@@ -36,20 +38,14 @@ fn main() {
     let argv: Vec<String> = env::args().skip(1).collect();
     let res = frontend::resolve(&argv).unwrap_or_else(|r| die(r.msg));
     let o = &res.core;
-    if o.dust.is_some() || res.query_loc.is_some() || !o.mask_at_hash {
-        die("DUST, -query_loc and -soft_masking false are not in scope (use -dust no)");
-    }
-
-    // the query batch: every record; -strand; lower-case runs as masks on
-    // both strands (-lcase_masking)
-    let raw = fasta::read_file(res.query.as_ref()).unwrap_or_else(|e| die(e));
-    let mut rep = subjects::ReadReport::default();
-    let recs = subjects::ncbi_nucleotide(&raw, &mut rep).unwrap_or_else(|e| die(e));
-    let seqs: Vec<Vec<u8>> = recs.iter().map(|r| r.residues.iter().map(|&c| encode(c)).collect()).collect();
-    let q = Query::from_seqs_strands(&seqs, res.strand != Strand::Minus, res.strand != Strand::Plus);
-    let masks: Vec<Vec<(u32, u32)>> =
-        recs.iter().map(|r| if res.lcase_masking { r.masks.clone() } else { Vec::new() }).collect();
-    let segs = lookup_segments(&q, &masks);
+    // the query batch: every record, through the query layer (-strand,
+    // -query_loc, DUST and the other maskers, -lcase_masking, hard masking)
+    let (recs, mut rep) = query_layer::read(&res.query, res.query_loc).unwrap_or_else(|e| die(e));
+    let lo = query_layer::LayerOptions::from_resolved(&res);
+    let kept: Vec<&query_layer::QueryRecord> = recs.iter().filter(|r| r.range.is_some()).collect();
+    let batch = query_layer::build(&kept, &lo).unwrap_or_else(|e| die(e));
+    let q = batch.query;
+    let segs = batch.segments;
 
     let t0 = Instant::now();
     let ws = o.word_size as usize;
