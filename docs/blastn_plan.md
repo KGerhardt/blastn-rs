@@ -539,8 +539,39 @@ The same gate now compares the `efflen` lines, over database totals from
 (`-dbsize 1e15` gives the same negative search space as BLAST): still
 9,639/9,639.
 
-Next: cutoffs and X-drops (oracle: the digest's P/G/EP lines, plus the
-proposed K/KS lines), then e-values.
+Step 5 done (2026-11-09): cutoffs and X-drops, in **one derivation for
+every task and both scoring systems** (`params::derive_batch`). It covers:
+- context validity and the Karlin blocks;
+- effective lengths;
+- hit-saving cutoffs (`BLAST_Cutoffs` over the effective search space,
+  or `-min_raw_gapped_score`);
+- the ungapped cutoff (gap trigger, or `BLAST_Cutoffs` at E = 0.05 for
+  `-ungapped`), its X-drop from bits, and `reduced_nucl_cutoff_score`;
+- gapped X-drops from bits over the batch's smallest gapped λ.
+
+How the modes differ:
+- **Reward/penalty** fills the derivation from `blastn::stats`.
+- **RMBlast's `-matrix`** fills it from RMBlast's table: modes 1–3,
+  including `-matrix_lambda` etc. Its X-drops are raw and its
+  `cutoff_score_max` is `min_raw_gapped_score / 2`.
+
+rmblastn's engine (`search.rs`, `perf.rs`) now takes its parameters from
+`derive_batch`. The old matrix-only `derive` / `derive_traceback` are gone,
+and `kacheck` reads its effective lengths through the same function.
+- **Gate:** `tests/blastn/params_gate.py`, 36/36 cases. `paramcheck` is
+  compared with the first batch's P / E / EP / G digest lines across:
+  - every task;
+  - reward/penalty pairs (gcd, non-affine, infinite domain);
+  - `-evalue`, `-ungapped` and `-min_raw_gapped_score`;
+  - all three X-drops;
+  - `-dbsize`, `-searchsp` and the overflow under `-warts-and-all`;
+  - `-strand`.
+- **Regressions:** the rmblastn 646-call regression is byte-identical, and
+  the KA gate is still 9,639/9,639.
+- **Not yet supported:** `-ungapped` with `-matrix` (it needs the
+  matrix's ungapped block; it is refused).
+
+Next: step 6, e-values and bit scores.
 
 1. **Reward/penalty matrices** as `BlastScoreBlkNuclMatrixCreate` builds
    them, with the ambiguity-code rows.

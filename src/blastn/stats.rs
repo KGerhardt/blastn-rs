@@ -163,10 +163,12 @@ impl ScoreFreq {
 /// `Blast_ResFreqString` + `Blast_ResFreqResComp` for a blastna context:
 /// counts with N and gap zeroed, then `count / sum`.
 pub fn residue_freqs(residues: &[u8]) -> [f64; BLASTNA_SIZE] {
-    let mut comp = [0i32; BLASTNA_SIZE];
-    for &c in residues {
-        comp[(c & 0x0f) as usize] += 1;
-    }
+    residue_freqs_counts(&crate::params::residue_counts(residues))
+}
+
+/// `residue_freqs` from the context's residue counts.
+pub fn residue_freqs_counts(counts: &[u64; BLASTNA_SIZE]) -> [f64; BLASTNA_SIZE] {
+    let mut comp = *counts;
     comp[14] = 0; // N
     comp[15] = 0; // gap
     let mut sum = 0.0f64;
@@ -429,14 +431,8 @@ pub fn lh_to_k(sf: &ScoreFreq, lambda: f64, h: f64) -> f64 {
     -(-2.0 * outer_sum).exp() / (first_term * expm1(-lambda))
 }
 
-/// A Karlin-Altschul block.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Karlin {
-    pub lambda: f64,
-    pub k: f64,
-    pub log_k: f64,
-    pub h: f64,
-}
+/// A Karlin-Altschul block (the engine's).
+pub use crate::traceback::Karlin;
 
 /// `Blast_KarlinBlkUngappedCalc`: `None` where BLAST fails (the context
 /// becomes invalid).
@@ -569,23 +565,22 @@ pub struct EffLen {
 /// One context as `BLAST_CalcEffLengths` sees it.
 pub struct EffLenContext<'a> {
     pub query_length: i32,
-    /// the ungapped block (`kbp_std`); `None`: invalid context
-    pub ungapped: Option<&'a Karlin>,
-    /// the gapped block (`kbp_gap_std`), for gapped searches
-    pub gapped: Option<&'a Karlin>,
+    /// the block the lengths use (`kbp_gap_std` for gapped searches,
+    /// `kbp_std` otherwise); `None`: invalid context
+    pub kbp: Option<&'a Karlin>,
+    /// (alpha, beta) for this context (`Blast_GetNuclAlphaBeta`, or
+    /// RMBlast's matrix modes); `None`: BLAST leaves the previous values
+    pub alpha_beta: Option<(f64, f64)>,
 }
 
-/// `BLAST_CalcEffLengths` for blastn (reward/penalty scoring).
-/// `db_length` / `num_seqs`: the totals the search uses
-/// (`seqdb::Totals::used_*`); `dbsize` (`-dbsize`) overrides the length,
-/// `searchsp` (`-searchsp`, 0 = unset) replaces every context's space.
-/// `warts_and_all`: reproduce BLAST's 64-bit wrap of the search space
-/// (docs/decisions.md, "Warts-and-all mode").
-#[allow(clippy::too_many_arguments)]
-pub fn eff_lengths(reward: i32, penalty: i32, gap_open: i32, gap_extend: i32, gapped_calculation: bool,
-                   contexts: &[EffLenContext], db_length: i64, num_seqs: i32, dbsize: i64, searchsp: i64,
-                   warts_and_all: bool)
-    -> Vec<EffLen> {
+/// `BLAST_CalcEffLengths` for blastn. `db_length` / `num_seqs`: the
+/// totals the search uses (`seqdb::Totals::used_*`); `dbsize` (`-dbsize`)
+/// overrides the length, `searchsp` (`-searchsp`, 0 = unset) replaces
+/// every context's space. A block with lambda <= 0 (RMBlast's mode-3
+/// sentinel) gets no adjustment. `warts_and_all`: reproduce BLAST's 64-bit
+/// wrap of the search space (docs/decisions.md, "Warts-and-all mode").
+pub fn eff_lengths(contexts: &[EffLenContext], db_length: i64, num_seqs: i32, dbsize: i64, searchsp: i64,
+                   warts_and_all: bool) -> Vec<EffLen> {
     let db_length = if dbsize > 0 { dbsize } else { db_length };
     let mut out = vec![EffLen { length_adjustment: 0, searchsp: searchsp as i128 }; contexts.len()];
     if db_length == 0 && searchsp == 0 {
@@ -593,14 +588,16 @@ pub fn eff_lengths(reward: i32, penalty: i32, gap_open: i32, gap_extend: i32, ga
     }
     let (mut alpha, mut beta) = (0.0f64, 0.0f64);
     for (c, ctx) in contexts.iter().enumerate() {
-        let kbp = if gapped_calculation { ctx.gapped } else { ctx.ungapped };
-        let (Some(ungapped), Some(kbp)) = (ctx.ungapped, kbp) else { continue };
+        let Some(kbp) = ctx.kbp else { continue };
         if ctx.query_length <= 0 {
             continue;
         }
-        if let Some((a, b)) = alpha_beta(reward, penalty, gap_open, gap_extend, ungapped, gapped_calculation) {
+        if let Some((a, b)) = ctx.alpha_beta {
             alpha = a;
             beta = b;
+        }
+        if kbp.lambda <= 0.0 {
+            continue;
         }
         let adj = crate::params::length_adjustment_for(kbp.k, kbp.log_k, alpha / kbp.lambda, beta,
                                                          ctx.query_length, db_length, num_seqs);

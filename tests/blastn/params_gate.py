@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""M3 step 5 gate: a batch's derived search parameters (cutoffs, X-drops,
+hit-saving cutoffs, effective lengths) against BLAST's, for blastn.
+
+    python3 -I tests/blastn/params_gate.py [--filter REGEX]
+
+Oracle: the instrumented blastn (blastn.digest, RMB_DIGEST) on a query and
+a -subject that it hits, so every stage runs. From the digest, the first
+batch's lines (docs/scoring_stats.md §4, §6):
+  P   per context: ungapped cutoff, X-drop      (BlastInitialWordParameters)
+  E   per context: search space, adjustment, valid, hit cutoff, gapped block
+  EP  gap_x_dropoff_final, round_down           (traceback)
+  G   gap_x_dropoff, hit cutoffs min/max        (gapped stage)
+normalised to `paramcheck`'s form. A case passes when every line BLAST
+prints is identical to blast-rs's (lines BLAST doesn't print, e.g. G/EP of
+an ungapped search, aren't compared). Options in OURS_ONLY go to blast-rs
+alone (-warts-and-all).
+"""
+import os
+import random
+import re
+import subprocess
+import sys
+
+HOME = os.path.expanduser('~')
+DIGEST = f'{HOME}/rmfast-work/tools/rmblast-src/blastn.digest'
+PARAMCHECK = os.environ.get('PARAMCHECK', f'{HOME}/rmfast-work/build/blast_rs-target/release/paramcheck')
+SCRATCH = os.environ.get('SCRATCH', '/tmp/claude-1000/params_gate')
+OURS_ONLY = {'-warts-and-all'}
+filt = re.compile(sys.argv[sys.argv.index('--filter') + 1]) if '--filter' in sys.argv else None
+rng = random.Random(5)
+
+
+def seq(n, weights=(1, 1, 1, 1)):
+    return ''.join(rng.choices('ACGT', weights=weights, k=n))
+
+
+def mutate(s, rate):
+    return ''.join(rng.choice('ACGT') if rng.random() < rate else c for c in s)
+
+
+def fasta(name, recs):
+    p = os.path.join(SCRATCH, name + '.fa')
+    with open(p, 'w') as f:
+        for i, s in enumerate(recs):
+            f.write(f'>{name}{i}\n')
+            for j in range(0, len(s), 70):
+                f.write(s[j:j + 70] + '\n')
+    return p
+
+
+def fixtures():
+    os.makedirs(SCRATCH, exist_ok=True)
+    q = {
+        'uni': seq(400),
+        'at': seq(400, (5, 1, 1, 5)),
+        'gc': seq(600, (1, 4, 4, 1)),
+        'nrun': seq(150) + 'N' * 60 + seq(150),
+        'short': seq(28),
+        'long': seq(3000),
+    }
+    paths = {}
+    for k, s in q.items():
+        # subjects: the query (lightly mutated) in random flanks, and filler
+        subj = [seq(300) + mutate(s, 0.03) + seq(500), seq(2000), seq(120) + s[: max(20, len(s) // 2)] + seq(90)]
+        paths[k] = (fasta('q_' + k, [s]), fasta('s_' + k, subj))
+    return paths
+
+
+# (label, query fixture, options)
+CASES = [
+    ('mb_default', 'uni', ['-task', 'megablast']),
+    ('blastn_default', 'uni', ['-task', 'blastn']),
+    ('short_default', 'short', ['-task', 'blastn-short']),
+    ('dcmb_default', 'uni', ['-task', 'dc-megablast']),
+    ('mb_at', 'at', ['-task', 'megablast']),
+    ('blastn_gc', 'gc', ['-task', 'blastn']),
+    ('blastn_nrun', 'nrun', ['-task', 'blastn']),
+    ('blastn_long', 'long', ['-task', 'blastn']),
+    ('rp_1_2', 'uni', ['-task', 'blastn', '-reward', '1', '-penalty', '-2']),
+    ('rp_2_3_5_2', 'uni', ['-task', 'blastn', '-reward', '2', '-penalty', '-3', '-gapopen', '5', '-gapextend', '2']),
+    ('rp_4_5', 'gc', ['-task', 'blastn', '-reward', '4', '-penalty', '-5', '-gapopen', '12', '-gapextend', '8']),
+    ('rp_1_1', 'at', ['-task', 'blastn', '-reward', '1', '-penalty', '-1', '-gapopen', '3', '-gapextend', '2']),
+    ('rp_1_4', 'uni', ['-task', 'megablast', '-reward', '1', '-penalty', '-4', '-gapopen', '1', '-gapextend', '2']),
+    ('rp_2_4_gcd', 'uni', ['-task', 'blastn', '-reward', '2', '-penalty', '-4', '-gapopen', '4', '-gapextend', '4']),
+    ('linear_1_2', 'uni', ['-task', 'megablast', '-reward', '1', '-penalty', '-2', '-gapopen', '0', '-gapextend', '0']),
+    ('infinite_1_2', 'at', ['-task', 'blastn', '-reward', '1', '-penalty', '-2', '-gapopen', '3', '-gapextend', '3']),
+    ('infinite_short', 'short', ['-task', 'blastn-short', '-gapopen', '9', '-gapextend', '9']),
+    ('evalue_low', 'uni', ['-task', 'blastn', '-evalue', '1e-10']),
+    ('evalue_high', 'uni', ['-task', 'blastn', '-evalue', '1000']),
+    ('mb_evalue_high', 'uni', ['-task', 'megablast', '-evalue', '1000']),
+    ('ungapped', 'uni', ['-task', 'blastn', '-ungapped']),
+    ('ungapped_e', 'uni', ['-task', 'blastn', '-ungapped', '-evalue', '1e-10']),
+    ('mb_ungapped', 'at', ['-task', 'megablast', '-ungapped']),
+    ('minraw_5', 'uni', ['-task', 'blastn', '-min_raw_gapped_score', '5']),
+    ('minraw_50', 'uni', ['-task', 'blastn', '-min_raw_gapped_score', '50']),
+    ('mb_minraw_30', 'uni', ['-task', 'megablast', '-min_raw_gapped_score', '30']),
+    ('xdrop_ungap_0', 'uni', ['-task', 'blastn', '-xdrop_ungap', '0']),
+    ('xdrop_ungap_frac', 'uni', ['-task', 'blastn', '-xdrop_ungap', '10.5']),
+    ('xdrop_gap', 'uni', ['-task', 'blastn', '-xdrop_gap', '50', '-xdrop_gap_final', '200']),
+    ('xdrop_final_low', 'uni', ['-task', 'blastn', '-xdrop_gap', '40', '-xdrop_gap_final', '5']),
+    ('dbsize', 'uni', ['-task', 'blastn', '-dbsize', '1000000000']),
+    ('mb_dbsize', 'long', ['-task', 'megablast', '-dbsize', '3000000000']),
+    ('searchsp', 'uni', ['-task', 'blastn', '-searchsp', '1000000000000']),
+    ('overflow_warts', 'long', ['-task', 'megablast', '-dbsize', '1000000000000000', '-warts-and-all']),
+    ('strand_plus', 'uni', ['-task', 'blastn', '-strand', 'plus']),
+    ('strand_minus', 'gc', ['-task', 'megablast', '-strand', 'minus']),
+]
+
+
+def blast(q, s, opts):
+    dg = os.path.join(SCRATCH, 'gate.dg')
+    open(dg, 'w').close()
+    env = dict(os.environ, RMB_DIGEST=dg)
+    r = subprocess.run([DIGEST, '-query', q, '-subject', s, '-outfmt', '6', '-dust', 'no']
+                       + [o for o in opts if o not in OURS_ONLY], env=env, capture_output=True)
+    if r.returncode != 0:
+        return None, r.stderr.decode(errors='replace').strip().splitlines()[-1:]
+    out, seen, first_batch, in_ep = [], set(), None, False
+    for line in open(dg):
+        f = line.rstrip('\n').split('\t')
+        if f[0] == 'P':
+            first_batch = f[1] if first_batch is None else first_batch
+            if f[1] == first_batch:
+                out.append('\t'.join(['P', f[2], f[3], f[4], f[6]]))
+        if f[0] == 'E' and in_ep:   # the first EP's E lines
+            out.append('\t'.join(['E', f[1]] + f[3:]))
+            continue
+        in_ep = False
+        if f[0] == 'EP' and 'EP' not in seen:
+            out.append('\t'.join(['EP', f[1], f[4]]))
+            seen.add('EP')
+            in_ep = True
+        elif f[0] == 'G' and 'G' not in seen:
+            out.append('\t'.join(['G', f[8], f[13], f[14]]))
+            seen.add('G')
+    return out, None
+
+
+def ours(q, s, opts):
+    r = subprocess.run([PARAMCHECK, '-query', q, '-subject', s, '-outfmt', '6', '-dust', 'no'] + opts,
+                       capture_output=True)
+    if r.returncode != 0:
+        return None, r.stderr.decode(errors='replace').strip().splitlines()[-1:]
+    return r.stdout.decode().splitlines(), None
+
+
+def main():
+    paths = fixtures()
+    bad = 0
+    for label, qname, opts in CASES:
+        if filt and not filt.search(label):
+            continue
+        q, s = paths[qname]
+        b, berr = blast(q, s, opts)
+        o, oerr = ours(q, s, opts)
+        if b is None or o is None:
+            if b is None and o is None:
+                print(f'ok      {label:18} both refuse')
+                continue
+            bad += 1
+            print(f'DIFFER  {label:18} blast: {berr or "ok"}  ours: {oerr or "ok"}')
+            continue
+        kinds = {l.split('\t')[0] for l in b}
+        mine = [l for l in o if l.split('\t')[0] in kinds]
+        if 'P' not in kinds:
+            bad += 1
+            print(f'NOHITS  {label:18} BLAST printed no P line (fixture too weak)')
+        elif sorted(b) == sorted(mine):
+            print(f'ok      {label:18} {len(b)} lines ({"/".join(sorted(kinds))})')
+        else:
+            bad += 1
+            print(f'DIFFER  {label:18}')
+            for x in sorted(set(b) - set(mine))[:4]:
+                print(f'          blast: {x}')
+            for x in sorted(set(mine) - set(b))[:4]:
+                print(f'          ours:  {x}')
+    print(f'{bad} case(s) differ')
+    sys.exit(1 if bad else 0)
+
+
+if __name__ == '__main__':
+    main()

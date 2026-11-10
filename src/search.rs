@@ -20,7 +20,7 @@ use crate::{
     gapped_simd,
     matrix::NuclMatrix,
     output::{self, HitList},
-    params::{self, ContextParams, Scoring, TracebackParams},
+    params::{self, BatchParams, ContextParams, ScoreMode, Scoring, SearchSpace, TracebackParams},
     query::{BLASTNA_COMPLEMENT, Query},
     seed::{self, Hit, LibIndex, SeedParams},
     traceback::{self, TbHsp, TbParams, TbTry},
@@ -60,11 +60,6 @@ impl Library {
     /// Total bases in the library.
     pub fn total_len(&self) -> i64 {
         self.total_len
-    }
-
-    /// The average subject length, truncated (the ungapped cutoffs use it).
-    pub(crate) fn avg_len(&self) -> i64 {
-        self.total_len / self.db.num_seqs().max(1) as i64
     }
 }
 
@@ -186,13 +181,29 @@ impl SearchParams {
 
     pub(crate) fn scoring(&self) -> Scoring<'_> {
         Scoring {
-            matrix_name: &self.matrix_name,
-            matrix: &self.matrix,
+            mode: ScoreMode::Matrix { name: &self.matrix_name, matrix: &self.matrix, user_ka: None },
             gap_open: self.gap_open,
             gap_extend: self.gap_extend,
-            xdrop_ungap: self.xdrop_ungap,
+            gapped: true,
+            xdrop_ungap: self.xdrop_ungap as f64,
+            xdrop_gap: self.xdrop_gap as f64,
+            xdrop_gap_final: self.xdrop_gap_final as f64,
+            gap_trigger: 27.0,
             min_raw_gapped_score: self.min_raw_gapped_score,
+            expect: self.expect,
         }
+    }
+
+    /// The batch's derived parameters for these query contexts.
+    pub(crate) fn batch_params(&self, lib: &Library, contexts: &[params::ContextIn]) -> BatchParams {
+        let space = SearchSpace::new(lib.total_len, lib.db.num_seqs() as i32);
+        params::derive_batch(&self.scoring(), contexts, &space).expect("matrix scoring derives its parameters")
+    }
+
+    /// The gapped stage's parameters for a batch.
+    pub(crate) fn gapped_params(&self, bp: &BatchParams) -> GappedParams {
+        GappedParams { cutoff: bp.hit_cutoff.clone(),
+                       ..GappedParams::new(&self.matrix.m, self.gap_open, self.gap_extend, bp.gap_x_dropoff, 0, 0) }
     }
 }
 
@@ -259,7 +270,6 @@ pub fn search_call_with<O: Observer>(lib: &Library, p: &SearchParams, seqs: &[&[
                                      obs: &mut O) -> Vec<Vec<HitList>> {
     let mut out: Vec<Vec<HitList>> = seqs.iter().map(|_| Vec::new()).collect();
     let lens: Vec<usize> = seqs.iter().map(|s| s.len()).collect();
-    let sc = p.scoring();
     let db = &lib.db;
     let mut mixer = BatchSizeMixer::for_db(lib.total_len);
     let mut size = mixer.batch_size(None);
@@ -268,15 +278,14 @@ pub fn search_call_with<O: Observer>(lib: &Library, p: &SearchParams, seqs: &[&[
         let first = next;
         next += take_batch(&lens[next..], size);
         let q = Query::from_seqs(&seqs[first..next]);
-        let nctx = q.contexts.len();
         let sp = SeedParams::for_query(&q, p.word_size);
-        let cp = params::derive(&sc, &q, lib.avg_len());
-        let up = UngappedParams { matrix: p.matrix.m, x_dropoff: cp.x_dropoff.clone(), cutoff: cp.cutoff.clone() };
-        let gp = GappedParams::new(&up.matrix, p.gap_open, p.gap_extend, p.xdrop_gap, p.min_raw_gapped_score, nctx);
-        let stats = params::derive_traceback(&sc, &q, &cp.valid, lib.total_len, db.num_seqs() as i32);
-        let tp = traceback_params(p, &gp, nctx, &stats);
-        obs.batch(&BatchInfo { first, query: &q, seed: &sp, context: &cp, ungapped: &up, gapped: &gp,
-                               traceback: &tp, stats: &stats });
+        let bp = p.batch_params(lib, &params::query_contexts(&q));
+        let up = UngappedParams { matrix: p.matrix.m, x_dropoff: bp.context.x_dropoff.clone(),
+                                  cutoff: bp.context.cutoff.clone() };
+        let gp = p.gapped_params(&bp);
+        let tp = traceback_params(p, &gp, &bp);
+        obs.batch(&BatchInfo { first, query: &q, seed: &sp, context: &bp.context, ungapped: &up, gapped: &gp,
+                               traceback: &tp, stats: &bp.stats });
 
         // seeding and the ungapped stage, one block of subjects at a time;
         // only the saved extensions are kept
@@ -369,14 +378,15 @@ pub fn search_call_with<O: Observer>(lib: &Library, p: &SearchParams, seqs: &[&[
     out
 }
 
-/// Traceback's parameters for a batch with `nctx` contexts.
-pub(crate) fn traceback_params(p: &SearchParams, gp: &GappedParams, nctx: usize, stats: &TracebackParams) -> TbParams {
+/// Traceback's parameters for a batch.
+pub(crate) fn traceback_params(p: &SearchParams, gp: &GappedParams, bp: &BatchParams) -> TbParams {
+    let stats: &TracebackParams = &bp.stats;
     TbParams {
         m: p.matrix.m,
         gap_open: p.gap_open,
         gap_extend: p.gap_extend,
-        x_dropoff: p.xdrop_gap_final,
-        cutoff: vec![p.min_raw_gapped_score; nctx],
+        x_dropoff: bp.gap_x_dropoff_final,
+        cutoff: bp.hit_cutoff.clone(),
         min_diag_separation: gp.min_diag_separation,
         complexity: p.complexity,
         reward: 0,

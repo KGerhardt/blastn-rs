@@ -390,7 +390,7 @@ is `kbp_gap` when gapped, else `sbp->kbp` (ungapped).
   cutoff_score_max = value` for **every** context (invalid ones too), and
   `cutoff_score_min = value`.
 - **Otherwise:**
-  - per valid context: `BLAST_Cutoffs(&s, E = -evalue, kbp_array[c],
+  - per valid context: `BLAST_Cutoffs(&s, E = evalue, kbp_array[c],
     eff_searchsp[c], FALSE, 0)`, then `cutoff_score = cutoff_score_max = s`;
   - invalid contexts get `INT4_MAX`;
   - the sum-statistics refinement (`link_hsp_params && gapped`) never

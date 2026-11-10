@@ -13,6 +13,7 @@
 
 use blast_rs::blastn::options::fmt_g17 as g;
 use blast_rs::blastn::stats::*;
+use blast_rs::params;
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -101,26 +102,30 @@ fn main() {
     if let Some(k) = ideal {
         println!("ideal {} {} {} {}", g(k.lambda), g(k.k), g(k.log_k), g(k.h));
     }
-    // gapped blocks per context, for the effective lengths
-    let gap_blocks: Vec<Option<Karlin>> = (0..2)
-        .map(|c| {
-            gap_lines.iter().find(|l| l.starts_with(&format!("gapped {c} "))).and_then(|l| {
-                let f: Vec<f64> = l.split(' ').skip(2).map(|x| x.parse().unwrap()).collect();
-                (f[0] != 0.0).then(|| Karlin { lambda: f[0], k: f[1], log_k: f[2], h: f[3] })
-            })
-        })
-        .collect();
+    // effective lengths through the engine's derivation (params::derive_batch)
     let dblen: i64 = a.get(6).map_or(1_000_000, |x| x.parse().unwrap());
     let nseqs: i32 = a.get(7).map_or(1, |x| x.parse().unwrap());
     let env_i64 = |k: &str| std::env::var(k).ok().map_or(0, |v| v.parse::<i64>().unwrap());
-    let ctxs: Vec<EffLenContext> = (0..2)
-        .map(|c| EffLenContext { query_length: contexts[c].len() as i32, ungapped: kbp[c].as_ref(),
-                                 gapped: gap_blocks[c].as_ref() })
+    let sc = params::Scoring {
+        mode: params::ScoreMode::RewardPenalty { reward, penalty },
+        gap_open: go,
+        gap_extend: ge,
+        gapped,
+        xdrop_ungap: 20.0,
+        xdrop_gap: 30.0,
+        xdrop_gap_final: 100.0,
+        gap_trigger: 27.0,
+        min_raw_gapped_score: 0,
+        expect: 10.0,
+    };
+    let space = params::SearchSpace { dbsize: env_i64("DBSIZE"), searchsp: env_i64("SEARCHSP"),
+                                      warts_and_all: std::env::var("WARTS").is_ok(),
+                                      ..params::SearchSpace::new(dblen, nseqs) };
+    let ctx: Vec<params::ContextIn> = contexts.iter()
+        .map(|s| params::ContextIn { counts: params::residue_counts(s), len: s.len() })
         .collect();
     // the harness computes effective lengths only when setup succeeded
-    let eff = (status == 0 || !gapped).then(|| eff_lengths(reward, penalty, go, ge, gapped, &ctxs, dblen, nseqs,
-                                                           env_i64("DBSIZE"), env_i64("SEARCHSP"),
-                                                           std::env::var("WARTS").is_ok()));
+    let eff = params::derive_batch(&sc, &ctx, &space).ok().filter(|_| status == 0 || !gapped);
     for c in 0..2 {
         if let Some(sf) = &sfp[c] {
             println!("sfp {c} avg {} obs {}..{}", g(sf.score_avg), sf.obs_min, sf.obs_max);
@@ -139,9 +144,9 @@ fn main() {
             }
         }
     }
-    if let Some(e) = eff {
-        for (c, x) in e.iter().enumerate() {
-            println!("efflen {c} adj {} searchsp {}", x.length_adjustment, x.searchsp);
+    if let Some(bp) = eff {
+        for c in 0..2 {
+            println!("efflen {c} adj {} searchsp {}", bp.stats.length_adjustment[c], bp.stats.eff_searchsp[c]);
         }
     }
 }

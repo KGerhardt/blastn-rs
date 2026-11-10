@@ -268,15 +268,13 @@ impl StrandParams {
 
     /// From the sequence's residue counts (blastna codes) and length.
     pub fn from_counts(lib: &Library, p: &SearchParams, plus: [u64; 16], len: usize) -> Self {
-        let sc = p.scoring();
-        let ka = params::table_ka(sc.matrix_name, sc.gap_open, sc.gap_extend);
-        let cutoff_max = sc.min_raw_gapped_score / 2;
         let mut minus = [0u64; 16];
         for (c, &n) in plus.iter().enumerate() {
             minus[BLASTNA_COMPLEMENT[c] as usize] += n;
         }
-        let s = [plus, minus].map(|c| params::context_params(&sc, ka, cutoff_max, &c, len as i64, lib.avg_len()));
-        StrandParams { x_dropoff: [s[0].1, s[1].1], cutoff: [s[0].2, s[1].2] }
+        let ctx = [plus, minus].map(|counts| params::ContextIn { counts, len });
+        let cp = p.batch_params(lib, &ctx).context;
+        StrandParams { x_dropoff: [cp.x_dropoff[0], cp.x_dropoff[1]], cutoff: [cp.cutoff[0], cp.cutoff[1]] }
     }
 }
 
@@ -466,11 +464,9 @@ impl SeqSearch {
     fn new(lib: &Library, p: &SearchParams, seq: &Arc<PackedSeq>) -> Self {
         // the query reads the packed sequence itself (no byte copy)
         let q = Query::from_packed(seq.clone());
-        let sc = p.scoring();
-        let cp = params::derive(&sc, &q, lib.avg_len());
-        let gp = GappedParams::new(&p.matrix().m, p.gap_open, p.gap_extend, p.xdrop_gap, p.min_raw_gapped_score, 2);
-        let stats = params::derive_traceback(&sc, &q, &cp.valid, lib.total_len(), lib.db.num_seqs() as i32);
-        let tp = search::traceback_params(p, &gp, 2, &stats);
+        let bp = p.batch_params(lib, &params::query_contexts(&q));
+        let gp = p.gapped_params(&bp);
+        let tp = search::traceback_params(p, &gp, &bp);
         SeqSearch { len: seq.len(), sp: StrandParams::new(lib, p, seq), q, gp, tp }
     }
 

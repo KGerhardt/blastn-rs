@@ -129,7 +129,7 @@ impl Observer for Check<'_> {
                 let kb = st.karlin[c].map_or((0, 0, 0, 0), |k| (k.lambda.to_bits(), k.k.to_bits(), k.log_k.to_bits(), k.h.to_bits()));
                 let theirs = (e.lambda.to_bits(), e.k.to_bits(), e.log_k.to_bits(), e.h.to_bits());
                 if (kb, st.eff_searchsp[c], st.length_adjustment[c], st.karlin[c].is_some(), tp.cutoff[c])
-                    != (theirs, e.eff_searchsp, e.length_adjustment, e.valid, e.cutoff)
+                    != (theirs, e.eff_searchsp as i128, e.length_adjustment, e.valid, e.cutoff)
                 {
                     self.param_diff(format!("batch {b} context {c}: derived traceback stats {:?} searchsp {} adj {} cutoff {}, BLAST {:?} {} {} {}",
                                             st.karlin[c], st.eff_searchsp[c], st.length_adjustment[c], tp.cutoff[c],

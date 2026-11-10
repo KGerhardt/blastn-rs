@@ -695,7 +695,7 @@ pub struct TbParams {
     /// per context: gapped Karlin block (None: no parameters) and effective
     /// search space
     pub karlin: Vec<Option<Karlin>>,
-    pub eff_searchsp: Vec<i64>,
+    pub eff_searchsp: Vec<i128>,
 }
 
 /// An HSP through traceback (the `BlastHSP` fields that matter here).
