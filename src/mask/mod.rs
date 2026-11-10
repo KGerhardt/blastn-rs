@@ -14,6 +14,7 @@ pub mod dust;
 pub mod longdust;
 pub mod tantan;
 pub mod ultra;
+pub mod winmask;
 
 use std::ops::Range;
 

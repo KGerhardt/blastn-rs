@@ -11,15 +11,17 @@ docs/decisions.md "Query masking modes beyond BLAST's DUST").
   it is **ported to Rust**, not linked. §2 is the port plan.
 
 `[verified]` marks things run for this document (2026-11-09, niced, ≤ 4
-jobs). Scratch files are in `/tmp/claude-1000/mask_scope/`: `ultra/` holds
-the build, shim and driver; `wm/` holds the counts files and oracle runs.
+jobs). The original scratch files in `/tmp/claude-1000/mask_scope/` are
+gone (/tmp was cleared). WindowMasker's are rebuilt persistently (2026-11-10):
+sources in `~/rmfast-work/ref/winmask_src/`, counts files in
+`~/rmfast-work/winmask-oracle/` (README there).
 
 Source paths:
 - `ULTRA/` = `~/rmfast-work/ref/maskers/ULTRA` (HEAD 99418b9, version
   string 1.2.2).
-- `NCBI/` = `ncbi-blast-2.17.0+-src/c++/`. The winmask files were extracted
+- `NCBI/` = `ncbi-blast-2.17.0+-src/c++/`. The winmask files are extracted
   from `~/rmfast-work/ref/ncbi-blast-2.17.0+-src.tar.gz` into
-  `/tmp/claude-1000/mask_scope/` because they are missing from
+  `~/rmfast-work/ref/winmask_src/` because they are missing from
   `blastsrc_full`.
 - Stock binaries: `~/rmfast-work/tools/ncbi-blast-2.17.0/ncbi-blast-2.17.0+/bin`.
 
@@ -562,6 +564,64 @@ documented mode.
 - `-query_loc` and minus-strand queries: the masker sees the plus strand
   of the sub-range.
 - The replacement wart: §2.5.
+
+### 2.6 Status: port done (2026-11-10, branch `winmask`)
+
+Code:
+- `src/mask/winmask.rs`: `WmStats` (all four counts formats: obinary v1/v2,
+  binary, ascii, oascii; v3 binary headers, header-less files, `##` text
+  metadata; blastn's thresholds) and `WindowMasker` (`DoMask` with blastn's
+  settings). `taxid_to_db` (env `WINDOW_MASKER_PATH`, `.ncbirc`
+  `[WINDOW_MASKER]`, cwd). The cache-boost bit array is skipped, not used:
+  every window it skips scores below `t_extend`, so the interval logic is
+  unchanged (gated: v1 and divisor-0 files give the same masks).
+- API: `WindowMasker::load(path)`, `mask(seq) -> Vec<Range<u32>>` (upper-case
+  IUPAC, U as T), `mask_query(seq, loc)` (plus strand of the range; the
+  corrected behaviour), `mask_query_blast(seq, loc, minus_only)` (blastn
+  exactly, wart below), `stats().format().blastn_accepts()` +
+  `BLASTN_FORMAT_REFUSAL` for blastn's type check.
+- `src/bin/winmaskcheck.rs`, `tests/blastn/winmask_gate.py`.
+
+Gate: **193/193 identical** (~8 s at 4 jobs): `windowmasker -ustat
+-outfmt interval` over 25 counts files (4 genomes × 4 formats, unit sizes
+1, 2, 3, 4, 6, 9/10, 12, metadata, header-less, v1, no bit array) × chr21
+2 Mb, 40 chr21 contigs, Salmonella 500 kb, P. aeruginosa 300 kb, 60 chr21
+pieces with N/IUPAC/lower case/U, 120 short records; `blastn
+-window_masker_db -outfmt 11` with `-query_loc`, `-strand`, default DUST
+and `-lcase_masking`; refusal of ascii/oascii; `-window_masker_taxid` via
+env and cwd. ~118 k intervals compared.
+
+Speed: same as stock `windowmasker` (chr21 2 Mb 0.06 s, 6.3 Mb genome
+0.21 s, incl. FASTA reading); blastn's whole run is 0.38 / 0.95 s.
+
+**New BLAST defect found [verified] (wart candidate, not yet decided):**
+with `-strand minus` the query Seq-loc is on the minus strand, so the
+`CSeqVector` (`eNa_strand_plus` relative to the loc) yields the reverse
+complement of the range, but `s_BuildMaskedRanges` adds the positions to
+the range start without flipping them. The masks land mirrored inside the
+range: on 40 chr21 contigs every query differs from the plus-strand masks.
+`mask_query_blast(.., true)` reproduces it (gate: contigs and syn, with and
+without `-query_loc`); `mask_query` gives the plus-strand masks, which is
+what `-strand plus/both` use (WindowMasker's masks are meant to be
+strand-independent; DUST, by contrast, flips its minus-strand intervals back).
+
+**Second wart candidate [verified], not decided:** the replacement (§2.5)
+happens even when WindowMasker finds nothing. `query.SetMaskedRegions(mqr)`
+is called with an empty list, so the query ends up with no masks at all: the
+DUST masks of a CA-repeat query (`-dust "4 16 1"`: 2 intervals, 4–12 and
+18–102) vanish with a Salmonella counts file that masks nothing. It is a
+case of the already-registered replacement wart; the register entry should
+say that it covers the empty result too (decision for the user).
+
+Open:
+- front-end wiring (`-window_masker_db`/`-taxid`, exclusivity with
+  `-filtering_db`, type check, NOT_PORTED_EARLY), composition with the other
+  maskers (union; replacement and the minus mirror under `-warts-and-all`);
+- query splitting: whether chunks re-run WindowMasker (`x_CalculateMasks`
+  per chunk, as for DUST) is unverified;
+- unit 16 counts (`unit_mask = 0xFFFFFFFF`) and NCBI's pre-built
+  `wmasker.obinary` (human, unit 15) not gated (files of 128–512 MB);
+- `windowmasker -mk_counts` port (§2.4, later).
 
 ---
 
