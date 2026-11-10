@@ -117,5 +117,16 @@ Expected result:
 - the zebra finch genome reaches parity with the scan at best;
 - FM should clearly win on nt-scale databases with modest query sets (one scan pass of 1.5 Tbp is ~800 s);
 - move-r-style locate only for highly redundant collections. The exact order key `(OID, chunk, ⌈s_off/step⌉, diagonal)` and the gate (tests/blastn/seed_fm_gate.sh) stay valid for any index. |
-| Query masking modes beyond BLAST's DUST (superset) | M2 | **Proposed** (docs/lowcomplexity_research.md); user to confirm. Default: the exact DUST port. Add `-mask-algo LIST`, a union of maskers (`dust` = BLAST's, the default; `sdust` = DUST without random draws, which resets at N; `longdust` for long low-complexity regions, as `dust,longdust` with `-longdust "k w t"`; `tantan` only as a clean-room implementation or by calling the binary, since tantan is GPL-3). Add `-mask-out FILE`, a BED of the final masks. The same maskers could run at database build time, stored as BLAST mask algorithms 100–254, which `-db_soft_mask` can already read. |
+| Query masking modes beyond BLAST's DUST (superset) | M2 | **Decided (user, 2026-11-09):**
+- **`dust`:** a faithful port of BLAST's DUST, the default.
+- **`sdust`:** Heng Li's SDUST.
+  - It gives the same intervals as NCBI DUST on sequence without N, at default settings.
+  - It differs around N and ambiguity codes, where it resets instead of drawing random bases.
+  - It has no linker setting and no restart passes.
+  - It is deterministic.
+- **`longdust`:** an additional algorithm, for long low-complexity regions.
+- **`tantan`:** through FFI, behind an optional Cargo feature that is off by default. tantan is GPL-3, and linking it brings a distributed binary under the GPL.
+- **Composition:** each masker yields per-sequence interval lists, combined by union with the lower-case masks, so `-mask-algo dust,longdust` stacks them, with per-algorithm parameter options.
+- **`-mask-out FILE`:** a BED of the final masks.
+- **Databases:** the same maskers available at database build time. |
 
