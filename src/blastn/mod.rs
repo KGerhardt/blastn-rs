@@ -7,3 +7,4 @@ pub mod args;
 pub mod cli;
 pub mod frontend;
 pub mod options;
+pub mod stats;

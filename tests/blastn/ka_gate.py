@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""M3 gate (steps 1-3): blast-rs's scoring matrix and Karlin-Altschul
+statistics against BLAST's own, bit for bit.
+
+    python3 -I tests/blastn/ka_gate.py [--quick]
+
+Oracle: ~/rmfast-work/build/ka_harness/ka, a C harness that calls BLAST's
+BlastSetup_ScoreBlkInit and Blast_GetNuclAlphaBeta from the instrumented
+build's libblast and prints the matrix, the ideal / ungapped / gapped KA
+blocks per strand, alpha and beta with %.17g (docs/scoring_stats.md §6).
+blast-rs: the `kacheck` binary, same output. Every line must be identical,
+except alphabeta lines for pairs BLAST can't look up (the harness then
+prints uninitialised memory; kacheck prints "unsupported").
+"""
+import os
+import random
+import subprocess
+import sys
+
+HOME = os.path.expanduser('~')
+KA = os.environ.get('KA', f'{HOME}/rmfast-work/build/ka_harness/ka')
+KACHECK = os.environ.get('KACHECK', f'{HOME}/rmfast-work/build/blast_rs-target/release/kacheck')
+SCRATCH = os.environ.get('SCRATCH', '/tmp/claude-1000/ka_gate')
+quick = '--quick' in sys.argv
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tools'))
+
+# (reward, penalty) -> table rows (open, extend), from tools/gen_nucl_ka.py's source
+TABLE_ROWS = {
+    (1, 5): [(0, 0), (3, 3)], (1, 4): [(0, 0), (1, 2), (0, 2), (2, 1), (1, 1)],
+    (2, 7): [(0, 0), (2, 4), (0, 4), (4, 2), (2, 2)],
+    (1, 3): [(0, 0), (2, 2), (1, 2), (0, 2), (2, 1), (1, 1)],
+    (2, 5): [(0, 0), (2, 4), (0, 4), (4, 2), (2, 2)],
+    (1, 2): [(0, 0), (2, 2), (1, 2), (0, 2), (3, 1), (2, 1), (1, 1)],
+    (2, 3): [(0, 0), (4, 4), (2, 4), (0, 4), (3, 3), (6, 2), (5, 2), (4, 2), (2, 2)],
+    (3, 4): [(6, 3), (5, 3), (4, 3), (6, 2), (5, 2), (4, 2)],
+    (4, 5): [(0, 0), (6, 5), (5, 5), (4, 5), (3, 5)],
+    (1, 1): [(3, 2), (2, 2), (1, 2), (0, 2), (4, 1), (3, 1), (2, 1)],
+    (3, 2): [(5, 5)], (5, 4): [(10, 6), (8, 6)],
+}
+MAXGAP = {(1, 5): (3, 3), (1, 4): (2, 2), (2, 7): (4, 4), (1, 3): (2, 2), (2, 5): (4, 4), (1, 2): (2, 2),
+          (2, 3): (6, 4), (3, 4): (6, 3), (1, 1): (4, 2), (3, 2): (5, 5), (4, 5): (12, 8), (5, 4): (25, 10)}
+
+
+def gcd(a, b):
+    while b:
+        a, b = b, a % b
+    return a
+
+
+def settings():
+    """(reward, penalty, gap_open, gap_extend, gapped)"""
+    out = []
+    pairs = list(TABLE_ROWS) + [(2, 4), (3, 3), (4, 6), (4, 8), (10, 15)]
+    for r, p in pairs:
+        d = gcd(r, p)
+        rows = TABLE_ROWS[(r // d, p // d)]
+        gm = MAXGAP[(r // d, p // d)]
+        gaps = [(o * d, e * d) for o, e in rows]
+        gaps += [(gm[0] * d, gm[1] * d), (gm[0] * d + 1, gm[1] * d + 3)]   # infinite domain
+        # Gap costs BLAST refuses are not tested here: setup stops before
+        # statistics (the front end refuses them too, frontend.rs
+        # check_gapped_scoring), and the harness crashes on them.
+        if quick:
+            gaps = gaps[:2] + gaps[-2:]
+        for go, ge in gaps:
+            out.append((r, -p, go, ge, 1))
+        out.append((r, -p, 5, 2, 0))   # ungapped
+    for r, p in [(3, 5), (7, 11), (2, 9)]:   # unsupported pairs: only ungapped searches accept them
+        out.append((r, -p, 5, 2, 0))
+    return out
+
+
+def sequences(rng):
+    seqs = {}
+    seqs['one'] = 'A'
+    seqs['two'] = 'AC'
+    seqs['three'] = 'ACG'
+    seqs['all_n'] = 'N' * 50
+    seqs['poly_a'] = 'A' * 200
+    seqs['dinuc'] = 'AT' * 150
+    seqs['iupac_only'] = ''.join(rng.choice('RYSWKMBDHV') for _ in range(300))
+    seqs['ssww'] = 'SSSWWW' * 20
+    for n in ([10, 50, 200, 1000, 5000, 30000] if not quick else [50, 1000]):
+        for bias in ['uniform', 'gc', 'at']:
+            w = {'uniform': [1, 1, 1, 1], 'gc': [1, 4, 4, 1], 'at': [5, 1, 1, 5]}[bias]
+            for amb in [0.0, 0.01, 0.2]:
+                s = ''.join(rng.choices('ACGT', weights=w, k=n))
+                if amb:
+                    s = ''.join(rng.choice('RYSWKMBDHVN') if rng.random() < amb else c for c in s)
+                seqs[f'r{n}_{bias}_{amb}'] = s
+    seqs['n_runs'] = ''.join(rng.choice('ACGT') if (i // 40) % 3 else 'N' for i in range(3000))
+    return seqs
+
+
+def run(cmd):
+    r = subprocess.run(cmd, capture_output=True, text=True, env=dict(os.environ, MATRIX='1'))
+    return [l for l in r.stdout.splitlines() if not l.startswith(('efflen', 'msg'))]
+
+
+def main():
+    os.makedirs(SCRATCH, exist_ok=True)
+    rng = random.Random(17)
+    seqs = sequences(rng)
+    paths = {}
+    for name, s in seqs.items():
+        p = os.path.join(SCRATCH, name + '.fa')
+        with open(p, 'w') as f:
+            f.write('>' + name + '\n' + s + '\n')
+        paths[name] = p
+    bad = total = 0
+    for r, p, go, ge, gapped in settings():
+        supported = (r // gcd(r, -p), -p // gcd(r, -p)) in TABLE_ROWS
+        for name, path in paths.items():
+            args = [str(r), str(p), str(go), str(ge), str(gapped), path]
+            a, b = run([KA] + args), run([KACHECK] + args)
+            if not supported:
+                a = [l for l in a if not l.startswith('alphabeta')]
+                b = [l for l in b if not l.startswith('alphabeta')]
+            total += 1
+            if a != b:
+                bad += 1
+                if bad <= 10:
+                    print(f'DIFFER  {r}/{p} gap {go}/{ge} gapped={gapped} {name}')
+                    for x, y in [(x, y) for x, y in zip(a, b) if x != y][:3]:
+                        print(f'   blast: {x}\n   ours:  {y}')
+                    if len(a) != len(b):
+                        print(f'   {len(a)} vs {len(b)} lines')
+    print(f'{total - bad}/{total} identical')
+    sys.exit(1 if bad else 0)
+
+
+if __name__ == '__main__':
+    main()

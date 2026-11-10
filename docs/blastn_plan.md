@@ -497,6 +497,25 @@ seed digests with masking on and off, on split queries.
 
 ### M3. Scoring and statistics
 
+**Status (2026-11-09):** steps 1–3 done in `src/blastn/stats.rs`:
+- the reward/penalty matrix;
+- score frequencies;
+- ungapped λ, H and K (a literal port with BLAST's own `Expm1`/`Powi`,
+  including K's unscaled-array quirk);
+- the gapped table lookup (gcd scaling, non-affine row, infinite domain);
+- α/β.
+
+Gate: `tests/blastn/ka_gate.py` compares `kacheck` with the C oracle
+(`tests/blastn/ka_oracle/ka.c`, built against the instrumented libblast as
+`~/rmfast-work/build/ka_harness/ka`). 9,639/9,639 cases are bit-identical:
+- every supported pair, gcd multiples, unsupported pairs under
+  `-ungapped`;
+- table, non-affine and infinite-domain gap costs;
+- sequences of 1 base to 30 kb with IUPAC codes, N runs, all-N and
+  homopolymers.
+
+Next: effective lengths, then cutoffs and X-drops, then e-values.
+
 1. **Reward/penalty matrices** as `BlastScoreBlkNuclMatrixCreate` builds
    them, with the ambiguity-code rows.
 2. **Accepted and rejected combinations:**
