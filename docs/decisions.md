@@ -100,6 +100,10 @@ Register of warts (add each one as it is found):
 | Wart | Default (corrected) | `-warts-and-all` | Where |
 |---|---|---|---|
 | Effective search space overflow: `eff_db × (qlen − adj)` is an `Int8` multiply that wraps (negative for `-dbsize 1e15` or nt-sized databases with long queries), so the cutoff is 1 and e-values print as 0.0 | the exact product (`i128`), equal to BLAST's wherever BLAST doesn't overflow | BLAST's wrapping product | `stats::eff_lengths`; gate `ka_gate.py` (both modes) |
+| DUST back-only merge (symdust.cpp:197–198): an interval saved on a restart pass that starts before `res.back().first` only extends `.second`, so `[b.first, back.first)` is lost (~1% of 3 kb queries at `20 64 1`; dust_compat_plan.md §5). Decided (user, 2026-11-10) | proper union of all saved intervals (`DustMerge::Union`) | `DustMerge::BackOnly` | `mask::dust`; gate `dust_gate.py` (both modes) |
+| WindowMasker replaces DUST and lower-case masks (even an explicit `-lcase_masking`) when `-window_masker_db/-taxid` is given (mask_ultra_windowmasker.md §2.1, §2.5). Decided (user, 2026-11-10) | union with every other masker | BLAST's replacement | `mask::winmask` (not yet built) |
+
+Not a wart, but decided at the same time (user, 2026-11-10): the `sdust` mode uses symdust's end-of-pass flush start, not sdust.c:152's (which drops intervals), so it differs from stock sdust/minimap2 at run ends (dust_compat_plan.md §6).
 
 ## Open topics
 
