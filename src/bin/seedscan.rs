@@ -24,7 +24,7 @@ use blast_rs::{
     matrix::NuclMatrix,
     params,
     seed::LutType,
-    ungapped::{NaCutoffs, NaWordParams, WordFinder},
+    ungapped::{NaCutoffs, NaWordParams, SubjectView, WordFinder},
     query::Query,
     scan::{Lookup, Template},
     seed::CompressedQuery,
@@ -206,7 +206,7 @@ fn subject(lookup: &Lookup, wf: &mut WordFinder, q: &Query, cq: &CompressedQuery
             n += 1;
             h = mix(mix(mix(h, oid as u32), qo), so);
             // s_DgExt
-            if let Some(e) = wf.hit(s, clen, qo, so, range) {
+            if let Some(e) = wf.hit(&SubjectView::packed(s, clen), qo, so, range) {
                 let mut x = he;
                 for v in [e.q_off, e.s_off, e.saved as i32, e.q_start, e.s_start, e.length] {
                     x = mix(x, v as u32);

@@ -156,166 +156,76 @@ fn bits31(v: i32) -> i32 {
     (v << 1) >> 1
 }
 
-/// `BLAST_DiagHash`: 512 buckets of chained cells; cell 0 is the null link.
-struct DiagHash {
-    backbone: [u32; 512],
-    cells: Vec<HashCell>,
-}
-
-#[derive(Clone, Copy)]
-struct HashCell {
-    diag: i32,
-    level: i32,
-    next: u32,
-}
-
-impl DiagHash {
-    fn new() -> Self {
-        DiagHash { backbone: [0; 512], cells: vec![HashCell { diag: 0, level: 0, next: 0 }] }
-    }
-    fn clear(&mut self) {
-        self.backbone = [0; 512];
-        self.cells.truncate(1);
-    }
-    #[inline]
-    fn bucket(diag: i32) -> usize {
-        ((diag as u32).wrapping_mul(0x9E37_0001) % 512) as usize
-    }
-    /// `s_BlastDiagHashRetrieve`
-    fn get(&self, diag: i32) -> Option<i32> {
-        let mut i = self.backbone[Self::bucket(diag)];
-        while i != 0 {
-            let c = &self.cells[i as usize];
-            if c.diag == diag {
-                return Some(c.level);
-            }
-            i = c.next;
-        }
-        None
-    }
-    /// `s_BlastDiagHashInsert`: update the diagonal's cell, or take over the
-    /// first stale cell on the chain (`s_off - level > window`), or push a
-    /// new cell at the chain's head.
-    fn insert(&mut self, diag: i32, level: i32, s_off: i32, window: i32) {
-        let b = Self::bucket(diag);
-        let mut i = self.backbone[b];
-        while i != 0 {
-            let c = &mut self.cells[i as usize];
-            if c.diag == diag || s_off - c.level > window {
-                c.diag = diag;
-                c.level = bits31(level);
-                return;
-            }
-            i = c.next;
-        }
-        self.cells.push(HashCell { diag, level: bits31(level), next: self.backbone[b] });
-        self.backbone[b] = (self.cells.len() - 1) as u32;
-    }
-}
-
-enum Diagonals {
-    /// `BLAST_DiagTable`: `last_hit` per (diagonal mod length)
-    Array { last_hit: Vec<i32>, len: i32 },
-    Hash(DiagHash),
-    /// not BLAST's: every diagonal's `last_hit` kept exactly (no aliasing,
-    /// no stale-cell takeover), for measuring what BLAST's tables change
-    Exact(std::collections::HashMap<i32, i32>),
-}
-
 /// `kQueryLenForHashTable`
 const QUERY_LEN_FOR_HASH: usize = 8000;
 
-/// The query-table test behind `s_IsSeedMasked` for small tables: the
-/// `lut`-long subject word at `s_pos` is listed at query offset `q_pos`.
-fn in_query_table(q: &Query, p: &SeedParams, packed: &[u8], s_pos: usize, q_pos: usize) -> bool {
-    let c = &q.contexts[q.contexts.partition_point(|c| c.start <= q_pos) - 1];
-    if c.len < p.word_size || q_pos + p.lut > c.start + c.len {
-        return false;
-    }
-    (0..p.lut).all(|k| {
-        let b = q.at(q_pos + k);
-        b & AMBIGUOUS == 0 && b == base_at(packed, s_pos + k)
-    })
+/// rmblastn's word table: no query masks, so the lookup table holds every
+/// ambiguity-free `lut`-long word of each context at least `word_size`
+/// long; a word is listed at `q_pos` when the query bases there equal it.
+pub struct ContextWords<'a> {
+    pub q: &'a Query,
+    pub word_size: usize,
+    pub lut: usize,
 }
 
-/// `s_TypeOfWord` (single-word check) for a small table with `lut <
-/// word_size`: None if the word is rejected, else its possibly shifted
-/// (q_off, s_off) and how far its end moved.
-fn type_of_word(q: &Query, p: &SeedParams, packed: &[u8], s_len: usize,
-                q_off: usize, s_off: usize) -> Option<(usize, usize, usize)> {
-    let lut = p.lut;
-    let (mut q_off, mut s_off) = (q_off, s_off);
-    let (mut q_end, mut s_end) = (q_off + p.word_size, s_off + p.word_size);
-    let c = &q.contexts[q.contexts.partition_point(|c| c.start <= q_end) - 1];
-    let q_range = c.start + c.len;
-    if !in_query_table(q, p, packed, s_end - lut, q_end - lut) {
-        return None;
-    }
-    while !in_query_table(q, p, packed, s_off, q_off) {
-        s_off += 1;
-        q_off += 1;
-    }
-    let ext_to = p.word_size - (q_end - q_off);
-    let ext_max = (q_range as isize - q_end as isize).min(s_len as isize - s_end as isize);
-    if ext_to as isize > ext_max {
-        return None;
-    }
-    q_end += ext_to;
-    s_end += ext_to;
-    let (mut s_pos, mut q_pos) = (s_end as isize - lut as isize, q_end as isize - lut as isize);
-    while s_pos > s_off as isize {
-        if !in_query_table(q, p, packed, s_pos as usize, q_pos as usize) {
-            return None;
+impl WordTable for ContextWords<'_> {
+    fn listed(&self, code: u64, q_pos: usize) -> bool {
+        let q = self.q;
+        let c = &q.contexts[q.contexts.partition_point(|c| c.start <= q_pos) - 1];
+        if c.len < self.word_size || q_pos + self.lut > c.start + c.len {
+            return false;
         }
-        s_pos -= lut as isize;
-        q_pos -= lut as isize;
+        (0..self.lut).all(|k| {
+            let b = q.at(q_pos + k);
+            b & AMBIGUOUS == 0 && b as u64 == (code >> (2 * (self.lut - 1 - k))) & 3
+        })
     }
-    Some((q_off, s_off, ext_to))
 }
 
 /// Run the ungapped stage over one batch's hits (in BLAST's order). Returns
 /// every extension performed, in order.
 pub fn run_batch(db: &NuclDb, q: &Query, sp: &SeedParams, up: &UngappedParams, hits: &[Hit]) -> Vec<Extension> {
     let mut out = Vec::new();
-    Ungapped::new(q, sp, up).run(db, 0..db.num_seqs(), hits, &mut out);
+    let table = ContextWords { q, word_size: sp.word_size, lut: sp.lut };
+    Ungapped::new(q, sp, up, &table).run(db, 0..db.num_seqs(), hits, &mut out);
     out
 }
 
-/// The ungapped stage of one query batch, run over the library's subjects
-/// in order, a range of them at a time (the diagonal table and subject
-/// offset carry from one range to the next, as from one subject to the
-/// next).
+/// rmblastn's ungapped stage of one query batch on the shared
+/// [`WordFinder`] (one-hit, matrix-only exact extensions), run over the
+/// library's subjects in order, a range of them at a time (the diagonal
+/// state and subject offset carry from one range to the next, as from one
+/// subject to the next).
 pub struct Ungapped<'a> {
-    q: &'a Query,
-    sp: &'a SeedParams,
-    up: &'a UngappedParams,
-    diags: Diagonals,
-    offset: i32,
-    prof: Profile,
-    simd: Option<crate::xdrop_simd::SimdQuery>,
+    wf: WordFinder<'a>,
     next_oid: usize,
 }
 
 impl<'a> Ungapped<'a> {
-    pub fn new(q: &'a Query, sp: &'a SeedParams, up: &'a UngappedParams) -> Self {
-        Self::with_diagonals(q, sp, up, false)
+    pub fn new(q: &'a Query, sp: &'a SeedParams, up: &'a UngappedParams, table: &'a dyn WordTable) -> Self {
+        Self::with_diagonals(q, sp, up, table, false)
     }
 
     /// `exact`: keep every diagonal exactly instead of BLAST's table (an
     /// experiment; not rmblastn's behaviour).
-    pub fn with_diagonals(q: &'a Query, sp: &'a SeedParams, up: &'a UngappedParams, exact: bool) -> Self {
-        let qlen = q.blast_len();
-        let diags = if exact {
-            Diagonals::Exact(Default::default())
-        } else if qlen > QUERY_LEN_FOR_HASH {
-            Diagonals::Hash(DiagHash::new())
-        } else {
-            let len = (qlen as u32).max(1).next_power_of_two() as i32;
-            Diagonals::Array { last_hit: vec![0; len as usize], len }
+    pub fn with_diagonals(q: &'a Query, sp: &'a SeedParams, up: &'a UngappedParams, table: &'a dyn WordTable,
+                          exact: bool) -> Self {
+        let wp = NaWordParams {
+            word_length: sp.word_size as i32,
+            lut_word_length: sp.lut as i32,
+            window: 0,
+            scan_range: 0,
+            // rmblastn re-checks words only on small tables
+            masked_locations: sp.table == LutType::SmallNa && sp.word_size > sp.lut,
+            check_masks: sp.table == LutType::SmallNa && sp.extender != Extender::Direct,
+            exact_extension: true,
         };
-        let prof = Profile::new(q, &up.matrix);
-        let simd = crate::xdrop_simd::SimdQuery::new(&q.buf, qlen, &up.matrix, &up.x_dropoff);
-        Ungapped { q, sp, up, diags, offset: 0, prof, simd, next_oid: 0 }
+        let cut = NaCutoffs { x_dropoff: up.x_dropoff.clone(), cutoff: up.cutoff.clone(), reduced: up.cutoff.clone() };
+        let mut wf = WordFinder::new(q, table, wp, up.matrix, 0, 0, cut);
+        if exact {
+            wf.exact_diagonals();
+        }
+        Ungapped { wf, next_oid: 0 }
     }
 
     /// Extend `hits` (BLAST's order, all within `oids`), appending every
@@ -323,89 +233,30 @@ impl<'a> Ungapped<'a> {
     pub fn run(&mut self, db: &NuclDb, oids: std::ops::Range<usize>, hits: &[Hit], out: &mut Vec<Extension>) {
         assert_eq!(oids.start, self.next_oid, "subject ranges must be consecutive");
         self.next_oid = oids.end;
-        let (q, sp, up) = (self.q, self.sp, self.up);
-        let check_word = sp.table == LutType::SmallNa && sp.extender != Extender::Direct;
-        let w = sp.word_size as i32;
-        // stale-cell window of the hash insert: window_size + Delta + 1, with
-        // Delta = MIN(scan_range 0, window_size 0 - word_size)
-        let stale_window = 1 - w;
-        let context_of = |q_off: usize| q.contexts.partition_point(|c| c.start <= q_off) - 1;
-        let (diags, prof, simd) = (&mut self.diags, &self.prof, &self.simd);
-        let mut offset = self.offset;
         let mut h = 0;
         for oid in oids {
-            let (packed, s_len, sb) = (db.packed(oid), db.len(oid), db.bases(oid));
+            let s_len = db.len(oid);
+            let subj = SubjectView { packed: db.packed(oid), len: s_len, bases: Some(db.bases(oid)),
+                                     padded: Some(db.bases_padded(oid)) };
             while h < hits.len() && hits[h].oid as usize == oid {
-                let (q0, s0) = (hits[h].q_off as usize, hits[h].s_off as usize);
+                let hit = &hits[h];
                 h += 1;
-                let s_off_pos = s0 as i32 + offset;
-                let mut s_end_pos = s_off_pos + w;
-                let diag = s0 as i32 - q0 as i32;
-                let last_hit = match &*diags {
-                    Diagonals::Array { last_hit, len } => last_hit[((diag + len) & (len - 1)) as usize],
-                    Diagonals::Hash(t) => t.get(diag).unwrap_or(0),
-                    Diagonals::Exact(t) => t.get(&diag).copied().unwrap_or(0),
-                };
-                if s_off_pos < last_hit {
-                    continue;
-                }
-                let (mut q_off, mut s_off) = (q0, s0);
-                if check_word {
-                    let Some((qo, so, extended)) = type_of_word(q, sp, packed, s_len, q0, s0) else { continue };
-                    (q_off, s_off) = (qo, so);
-                    s_end_pos += extended as i32;
-                }
-                let ctx = context_of(q_off);
-                let (q_start, s_start, length, score) = match simd {
-                    Some(v) => {
-                        let (buf, s0) = db.bases_padded(oid);
-                        v.extend(buf, s0, s_len, q_off, s_off, up.x_dropoff[ctx])
-                    }
-                    None => extend_profile(prof, sb, q_off, s_off, up.x_dropoff[ctx]),
-                };
-                let saved = score >= up.cutoff[ctx];
-                if saved {
-                    s_end_pos = length + s_start + offset;
-                }
-                match diags {
-                    Diagonals::Array { last_hit, len } => {
-                        last_hit[((diag + *len) & (*len - 1)) as usize] = bits31(s_end_pos)
-                    }
-                    Diagonals::Hash(t) => t.insert(diag, s_end_pos, s_off_pos, stale_window),
-                    Diagonals::Exact(t) => {
-                        t.insert(diag, bits31(s_end_pos));
-                    }
-                }
-                out.push(Extension {
-                    oid: oid as u32,
-                    q_off: q_off as i32,
-                    s_off: s_off as i32,
-                    saved,
-                    q_start,
-                    s_start,
-                    length,
-                    score,
-                });
-            }
-            // Blast_ExtendWordExit
-            if offset >= i32::MAX / 4 {
-                offset = 0;
-                match diags {
-                    Diagonals::Array { last_hit, .. } => last_hit.fill(0),
-                    Diagonals::Hash(t) => t.clear(),
-                    Diagonals::Exact(t) => t.clear(),
-                }
-            } else {
-                offset += s_len as i32;
-                // earlier subjects' entries end before this offset and can
-                // never skip a hit again
-                if let Diagonals::Exact(t) = diags {
-                    t.clear();
+                if let Some(e) = self.wf.hit(&subj, hit.q_off, hit.s_off, s_len as u32) {
+                    out.push(Extension {
+                        oid: oid as u32,
+                        q_off: e.q_off,
+                        s_off: e.s_off,
+                        saved: e.saved,
+                        q_start: e.q_start,
+                        s_start: e.s_start,
+                        length: e.length,
+                        score: e.score,
+                    });
                 }
             }
+            self.wf.subject_done(s_len);
         }
         assert_eq!(h, hits.len(), "hits outside the subject range");
-        self.offset = offset;
     }
 }
 
@@ -413,6 +264,36 @@ impl<'a> Ungapped<'a> {
 // The general blastn word finder (M4): every task, one-hit and two-hit, both
 // diagonal containers, `s_TypeOfWord` against the real lookup table, and both
 // ungapped extensions. Seeds come from `scan::Lookup::scan` in BLAST's order.
+
+/// The lookup table as the word finder asks it (`s_IsSeedMasked`'s lookup
+/// callback): is query offset `q_pos` listed under the `lut`-long word
+/// `code`?
+pub trait WordTable {
+    fn listed(&self, code: u64, q_pos: usize) -> bool;
+}
+
+impl WordTable for crate::scan::Lookup {
+    fn listed(&self, code: u64, q_pos: usize) -> bool {
+        crate::scan::Lookup::listed(self, code, q_pos)
+    }
+}
+
+/// One subject (chunk) as the word finder reads it: always the packed 2-bit
+/// bases; when the caller has them, unpacked bases (profile kernel) and the
+/// padded unpacked buffer with its start (SIMD kernel) for exact extensions.
+pub struct SubjectView<'s> {
+    pub packed: &'s [u8],
+    pub len: usize,
+    pub bases: Option<&'s [u8]>,
+    pub padded: Option<(&'s [u8], usize)>,
+}
+
+impl<'s> SubjectView<'s> {
+    /// Packed bases only.
+    pub fn packed(packed: &'s [u8], len: usize) -> Self {
+        SubjectView { packed, len, bases: None, padded: None }
+    }
+}
 
 /// What the word finder needs from the lookup table and the options.
 #[derive(Clone, Copy, Debug)]
@@ -475,6 +356,16 @@ pub fn nucl_score_table(reward: i32, penalty: i32) -> [i32; 256] {
 pub fn extend_approx(q: &Query, packed: &[u8], s_len: usize, m: &[[i32; 16]; 16], table: &[i32; 256],
                      q_off: usize, s_match_end: usize, s_off: usize, x: i32, reduced_cutoff: i32)
                      -> (i32, i32, i32, i32) {
+    let r = extend_approx_score(q, packed, s_len, table, q_off, s_match_end, s_off, x);
+    if r.3 >= reduced_cutoff { extend_exact(q, packed, s_len, m, q_off, s_off, x) } else { r }
+}
+
+/// The approximate pass of `s_NuclUngappedExtend` alone: (q_start,
+/// s_start, length, score) as it records them when the score stays below
+/// the reduced cutoff.
+#[allow(clippy::too_many_arguments)]
+pub fn extend_approx_score(q: &Query, packed: &[u8], s_len: usize, table: &[i32; 256], q_off: usize,
+                           s_match_end: usize, s_off: usize, x: i32) -> (i32, i32, i32, i32) {
     let xneg = -x;
     let qb = |k: isize| q.buf[(k + 1) as usize] as u32; // q_off k
     let pack = |a: u32, b: u32, c: u32, d: u32| ((a << 6) | (b << 4) | (c << 2) | d) as u8;
@@ -524,12 +415,8 @@ pub fn extend_approx(q: &Query, packed: &[u8], s_len: usize, m: &[[i32; 16]; 16]
         sp += 1;
         qp += 4;
     }
-    if score >= reduced_cutoff {
-        extend_exact(q, packed, s_len, m, q_off, s_off, x)
-    } else {
-        let length = (s_match_end as i32 - s_start).max(new_q as i32 - q_start + 1);
-        (q_start, s_start, length, score)
-    }
+    let length = (s_match_end as i32 - s_start).max(new_q as i32 - q_start + 1);
+    (q_start, s_start, length, score)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -595,26 +482,34 @@ enum Diags2 {
     /// `BLAST_DiagTable`: `last_hit` (31 bits), `flag`, `hit_len` (Uint1)
     Array { last_hit: Vec<i32>, flag: Vec<bool>, hit_len: Vec<u8>, len: i32 },
     Hash(DiagHash2),
+    /// not BLAST's: every diagonal kept exactly (no aliasing, no stale-cell
+    /// takeover), cleared per subject; for measuring what BLAST's
+    /// containers change
+    Exact(std::collections::HashMap<i32, (i32, i32, bool)>),
 }
 
 /// `BlastNaWordFinder`'s diagonal stage for one query setup, subject chunk
 /// after subject chunk (the state carries over as in BLAST).
 pub struct WordFinder<'a> {
     q: &'a Query,
-    lookup: &'a crate::scan::Lookup,
+    lookup: &'a dyn WordTable,
     wp: NaWordParams,
     matrix: [[i32; 16]; 16],
     table: [i32; 256],
     cut: NaCutoffs,
     diags: Diags2,
     offset: i32,
+    /// exact-extension kernels over the query (built when extensions are
+    /// exact): SIMD when the CPU has it, else the profile
+    simd: Option<crate::xdrop_simd::SimdQuery>,
+    prof: Option<Profile>,
 }
 
 impl<'a> WordFinder<'a> {
     /// `qlen`-based container choice (`kQueryLenForHashTable`: the last
     /// context's end > 8000 → hash) and sizing (array: the power of two ≥
     /// `query->length + window`).
-    pub fn new(q: &'a Query, lookup: &'a crate::scan::Lookup, wp: NaWordParams, matrix: [[i32; 16]; 16],
+    pub fn new(q: &'a Query, lookup: &'a dyn WordTable, wp: NaWordParams, matrix: [[i32; 16]; 16],
                reward: i32, penalty: i32, cut: NaCutoffs) -> Self {
         let last = q.contexts.last().map_or(0, |c| c.start + c.len);
         let diags = if last > QUERY_LEN_FOR_HASH {
@@ -631,7 +526,32 @@ impl<'a> WordFinder<'a> {
                 len,
             }
         };
-        WordFinder { q, lookup, wp, matrix, table: nucl_score_table(reward, penalty), cut, diags, offset: wp.window }
+        let (simd, prof) = if q.packed.is_none() {
+            let simd = crate::xdrop_simd::SimdQuery::new(&q.buf, q.blast_len(), &matrix, &cut.x_dropoff);
+            let prof = simd.is_none().then(|| Profile::new(q, &matrix));
+            (simd, prof)
+        } else {
+            (None, None)
+        };
+        WordFinder { q, lookup, wp, matrix, table: nucl_score_table(reward, penalty), cut, diags, offset: wp.window,
+                     simd, prof }
+    }
+
+    /// Switch to exact per-diagonal state (an experiment, not BLAST's).
+    pub fn exact_diagonals(&mut self) {
+        self.diags = Diags2::Exact(Default::default());
+    }
+
+    /// `s_NuclUngappedExtendExact` on the fastest kernel the subject view
+    /// allows (all give the same result).
+    fn extend_exact_any(&self, subj: &SubjectView, q_off: usize, s_off: usize, x: i32) -> (i32, i32, i32, i32) {
+        if let (Some(v), Some((buf, s0))) = (&self.simd, subj.padded) {
+            return v.extend(buf, s0, subj.len, q_off, s_off, x);
+        }
+        if let (Some(p), Some(b)) = (&self.prof, subj.bases) {
+            return extend_profile(p, b, q_off, s_off, x);
+        }
+        extend_exact(self.q, subj.packed, subj.len, &self.matrix, q_off, s_off, x)
     }
 
     /// `Blast_ExtendWordExit` after a subject chunk of `s_len` bases.
@@ -644,9 +564,15 @@ impl<'a> WordFinder<'a> {
                     flag.fill(false);
                 }
                 Diags2::Hash(h) => h.clear(),
+                Diags2::Exact(t) => t.clear(),
             }
         } else {
             self.offset += s_len as i32 + self.wp.window;
+            // earlier subjects' entries end before this offset and can never
+            // matter again
+            if let Diags2::Exact(t) = &mut self.diags {
+                t.clear();
+            }
         }
     }
 
@@ -732,7 +658,8 @@ impl<'a> WordFinder<'a> {
     /// `s_BlastnDiagHashExtendInitialHit`): returns the extension it ran, if
     /// any. `packed`/`s_len`: the subject chunk; `s_range`: the scan range's
     /// open end.
-    pub fn hit(&mut self, packed: &[u8], s_len: usize, q_off: u32, s_off: u32, s_range: u32) -> Option<NaExtension> {
+    pub fn hit(&mut self, subj: &SubjectView, q_off: u32, s_off: u32, s_range: u32) -> Option<NaExtension> {
+        let (packed, s_len) = (subj.packed, subj.len);
         let wp = self.wp;
         let (mut q_off, mut s_off) = (q_off as i32, s_off as i32);
         let window = wp.window;
@@ -751,6 +678,11 @@ impl<'a> WordFinder<'a> {
             Diags2::Hash(h) => {
                 let diag = s_off - q_off;
                 let (lh, _, hs) = h.get(diag).unwrap_or((0, 0, false));
+                (lh, hs, diag)
+            }
+            Diags2::Exact(t) => {
+                let diag = s_off - q_off;
+                let (lh, _, hs) = t.get(&diag).copied().unwrap_or((0, 0, false));
                 (lh, hs, diag)
             }
         };
@@ -780,6 +712,10 @@ impl<'a> WordFinder<'a> {
                         Diags2::Hash(h) => (
                             h.get(key + delta).map(|(l, n, _)| (l, n)),
                             h.get(key - delta).map(|(l, n, _)| (l, n)),
+                        ),
+                        Diags2::Exact(t) => (
+                            t.get(&(key + delta)).map(|&(l, n, _)| (l, n)),
+                            t.get(&(key - delta)).map(|&(l, n, _)| (l, n)),
                         ),
                     };
                     if let Some((off_s_end, off_s_l)) = plus
@@ -815,10 +751,11 @@ impl<'a> WordFinder<'a> {
             let ctx = context_at(self.q, q_off as usize);
             let x = self.cut.x_dropoff[ctx];
             let (q_start, s_start, length, score) = if wp.exact_extension {
-                extend_exact(self.q, packed, s_len, &self.matrix, q_off as usize, s_off as usize, x)
+                self.extend_exact_any(subj, q_off as usize, s_off as usize, x)
             } else {
-                extend_approx(self.q, packed, s_len, &self.matrix, &self.table, q_off as usize, s_end as usize,
-                              s_off as usize, x, self.cut.reduced[ctx])
+                let r = extend_approx_score(self.q, packed, s_len, &self.table, q_off as usize, s_end as usize,
+                                            s_off as usize, x);
+                if r.3 >= self.cut.reduced[ctx] { self.extend_exact_any(subj, q_off as usize, s_off as usize, x) } else { r }
             };
             if off_found || score >= self.cut.cutoff[ctx] {
                 s_end_pos = length + s_start + self.offset;
@@ -839,6 +776,10 @@ impl<'a> WordFinder<'a> {
             Diags2::Hash(h) => {
                 let len = if hit_ready { 0 } else { s_end_pos - s_off_pos };
                 h.insert(key, s_end_pos, len, hit_ready, s_off_pos, window + delta_raw + 1);
+            }
+            Diags2::Exact(t) => {
+                let len = if hit_ready { 0 } else { s_end_pos - s_off_pos };
+                t.insert(key, (bits31(s_end_pos), len, hit_ready));
             }
         }
         ext

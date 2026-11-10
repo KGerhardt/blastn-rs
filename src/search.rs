@@ -290,7 +290,8 @@ pub fn search_call_with<O: Observer>(lib: &Library, p: &SearchParams, seqs: &[&[
         // seeding and the ungapped stage, one block of subjects at a time;
         // only the saved extensions are kept
         let words = seed::QueryWords::new(&q, &sp);
-        let mut ug = ungapped::Ungapped::with_diagonals(&q, &sp, &up, p.exact_diagonals);
+        let table = ungapped::ContextWords { q: &q, word_size: sp.word_size, lut: sp.lut };
+        let mut ug = ungapped::Ungapped::with_diagonals(&q, &sp, &up, &table, p.exact_diagonals);
         let mut by_oid: BTreeMap<u32, Vec<InitHsp>> = BTreeMap::new();
         let mut saved = 0usize;
         for block in lib.idx.blocks() {
