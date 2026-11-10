@@ -16,10 +16,11 @@
 //! An [`Observer`] sees each stage's output for the digest gates.
 //!
 //! Not yet (refused with a message): query
-//! splitting end to end, `-ungapped`,
-//! culling and best-hit.
+//! splitting end to end, `-ungapped`.
 
 use std::cmp::Ordering;
+
+mod hspfilter;
 
 use super::frontend::{Resolved, Strand, Target as CliTarget, Task};
 use super::options::GREEDY;
@@ -470,6 +471,77 @@ fn filter_list<H: ListHsp>(l: &mut List<H>, o: &super::options::CoreOptions, qle
     }
 }
 
+/// The preliminary stage's HSP writer (`CSetupFactory::CreateHspWriter`).
+enum Writer {
+    Collector(Vec<HitHeap<PHsp>>),
+    Culling(hspfilter::Culling<PHsp>),
+    BestHit(hspfilter::BestHit<PHsp>),
+}
+
+impl Writer {
+    fn new(o: &super::options::CoreOptions, num_queries: usize) -> Self {
+        let phl = prelim_hitlist_size(o.hitlist_size, o.gapped_calculation);
+        match (o.best_hit, o.culling) {
+            // best-hit with score_edge 0 drops the whole filter here
+            (Some(b), _) if b.score_edge != 0.0 => {
+                // overhang disabled in the preliminary stage
+                Writer::BestHit(hspfilter::BestHit::new(num_queries, 0.0, b.score_edge, phl))
+            }
+            (Some(_), _) => Writer::collector(num_queries, phl),
+            (None, Some(m)) => Writer::Culling(hspfilter::Culling::new(2 * num_queries, if m > 1 { m + 3 } else { m })),
+            (None, None) => Writer::collector(num_queries, phl),
+        }
+    }
+
+    fn collector(num_queries: usize, phl: usize) -> Self {
+        Writer::Collector((0..num_queries).map(|_| HitHeap::new(phl)).collect())
+    }
+
+    /// `BlastHSPStreamWrite` with one subject's list (all queries).
+    fn write(&mut self, oid: u32, list: Vec<PHsp>, qlen: &dyn Fn(i32) -> i32) {
+        match self {
+            Writer::Collector(heaps) => {
+                // s_BlastHSPCollectorRun: each query's part into its hit list
+                let mut parts: Vec<Vec<PHsp>> = (0..heaps.len()).map(|_| Vec::new()).collect();
+                for p in list {
+                    parts[p.h.context as usize / 2].push(p);
+                }
+                for (qi, part) in parts.into_iter().enumerate() {
+                    if !part.is_empty() {
+                        heaps[qi].update(oid, part);
+                    }
+                }
+            }
+            Writer::Culling(c) => c.run(oid, list, qlen),
+            Writer::BestHit(b) => b.run(oid, list, qlen),
+        }
+    }
+
+    /// `s_FinalizeWriter`: per query, its hit lists.
+    fn finish(self, num_queries: usize) -> Vec<Vec<List<PHsp>>> {
+        match self {
+            Writer::Collector(heaps) => heaps.into_iter().map(|h| h.lists).collect(),
+            Writer::Culling(c) => c.finish(num_queries),
+            Writer::BestHit(b) => b.finish(),
+        }
+    }
+}
+
+/// The traceback pipes (`CSetupFactory::CreateHspPipe`) on the traced hit
+/// lists, per query.
+fn tback_pipe(o: &super::options::CoreOptions, lists: Vec<Vec<List<TbHsp>>>, qlen: &dyn Fn(i32) -> i32)
+              -> Vec<Vec<List<TbHsp>>> {
+    let nq = lists.len();
+    if let Some(b) = o.best_hit {
+        let phl = prelim_hitlist_size(o.hitlist_size, o.gapped_calculation);
+        hspfilter::BestHit::new(nq, b.overhang, b.score_edge, phl).pipe(lists, qlen)
+    } else if let Some(m) = o.culling {
+        hspfilter::Culling::new(2 * nq, m).pipe(lists, qlen)
+    } else {
+        lists
+    }
+}
+
 /// `GetPrelimHitlistSize` (no composition-based statistics).
 fn prelim_hitlist_size(h: i32, gapped: bool) -> usize {
     let h = h.max(1);
@@ -491,9 +563,6 @@ pub fn run(r: &Resolved, opts: RunOptions, obs: &mut impl Observer) -> Result<(V
     if !opts.prelim_only {
         if !o.gapped_calculation {
             return Err("-ungapped is not implemented yet".into());
-        }
-        if o.culling.is_some() || o.best_hit.is_some() {
-            return Err("-culling_limit / -best_hit_* are not implemented yet".into());
         }
     }
     let (recs, _rep) = query_layer::read(&r.query, r.query_loc)?;
@@ -565,8 +634,7 @@ pub fn run(r: &Resolved, opts: RunOptions, obs: &mut impl Observer) -> Result<(V
             }
         };
         let mut saved_total = 0i64;
-        let mut heaps: Vec<HitHeap<PHsp>> =
-            (0..kept.len()).map(|_| HitHeap::new(prelim_hitlist_size(o.hitlist_size, o.gapped_calculation))).collect();
+        let mut writer = Writer::new(o, kept.len());
         let mut batch_bp: Option<(BatchParams, QueryBatch)> = None;
         for setup in setups {
             let q = &setup.query;
@@ -694,16 +762,7 @@ pub fn run(r: &Resolved, opts: RunOptions, obs: &mut impl Observer) -> Result<(V
                     continue;
                 }
                 obs.prelim(oid as u32, &list.iter().map(|p| p.h).collect::<Vec<_>>());
-                // the collector: each query's part into its hit list
-                let mut parts: Vec<Vec<PHsp>> = (0..kept.len()).map(|_| Vec::new()).collect();
-                for p in list {
-                    parts[p.h.context as usize / 2].push(p);
-                }
-                for (qi, part) in parts.into_iter().enumerate() {
-                    if !part.is_empty() {
-                        heaps[qi].update(oid as u32, part);
-                    }
-                }
+                writer.write(oid as u32, list, &|c| q.contexts[c as usize].len as i32);
             }
             batch_bp = Some((bp, setup));
         }
@@ -715,8 +774,8 @@ pub fn run(r: &Resolved, opts: RunOptions, obs: &mut impl Observer) -> Result<(V
         let q = &setup.query;
         // traceback in BLAST's order: OID ascending, then query descending
         let mut jobs: Vec<(u32, usize, Vec<Hsp>)> = Vec::new();
-        for (qi, h) in heaps.into_iter().enumerate() {
-            for l in h.lists {
+        for (qi, h) in writer.finish(kept.len()).into_iter().enumerate() {
+            for l in h {
                 jobs.push((l.oid, qi, l.hsps.into_iter().map(|p| p.h).collect()));
             }
         }
@@ -755,12 +814,13 @@ pub fn run(r: &Resolved, opts: RunOptions, obs: &mut impl Observer) -> Result<(V
                 fin[qi].update(oid, hsps);
             }
         }
-        // s_FilterBlastResults, then the final sort, prune, and each list
-        // by e-value
-        for (qi, h) in fin.into_iter().enumerate() {
-            let mut lists = h.lists;
+        // the traceback pipes, s_FilterBlastResults, then the final sort,
+        // prune, and each list by e-value
+        let qlen = |c: i32| q.contexts[c as usize].len as i32;
+        let traced = tback_pipe(o, fin.into_iter().map(|h| h.lists).collect(), &qlen);
+        for (qi, mut lists) in traced.into_iter().enumerate() {
             for l in lists.iter_mut() {
-                filter_list(l, o, |c| q.contexts[c as usize].len as i32);
+                filter_list(l, o, qlen);
             }
             lists.retain(|l| !l.hsps.is_empty());
             lists.sort_by(cmp_lists);

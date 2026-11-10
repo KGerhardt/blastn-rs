@@ -96,6 +96,25 @@ def cases():
                 out.append((f"{task}/{lab}/{q}/{t}", task, q, t, ex))
         for q in ["pbound", "pbound20k"]:
             out.append((f"{task}/sbh/{q}/bact", task, q, "bact", ["-subject_besthit"]))
+    # culling and best-hit: the prelim writer and the traceback pipe
+    cb = [("cull1", ["-culling_limit", "1"]), ("cull2", ["-culling_limit", "2"]),
+          ("cull5", ["-culling_limit", "5"]), ("cull1_mts3", ["-culling_limit", "1", "-max_target_seqs", "3"]),
+          ("cull2_minus", ["-culling_limit", "2", "-strand", "minus"]),
+          ("bho", ["-best_hit_overhang", "0.1"]), ("bhs", ["-best_hit_score_edge", "0.1"]),
+          ("bh25_05", ["-best_hit_overhang", "0.25", "-best_hit_score_edge", "0.05"]),
+          ("bhs0", ["-best_hit_overhang", "0.1", "-best_hit_score_edge", "0"]),
+          ("bh_mts2", ["-best_hit_overhang", "0.1", "-max_target_seqs", "2"]),
+          ("bh_plus", ["-best_hit_overhang", "0.2", "-strand", "plus"]),
+          ("cull_bh", ["-culling_limit", "2", "-best_hit_overhang", "0.1"]),
+          ("cull2_sbh_mh3", ["-culling_limit", "2", "-subject_besthit", "-max_hsps", "3"])]
+    for task in TASKS:
+        for lab, ex in cb:
+            for q, t in [("trN", "chr21"), ("16S", "16S"), ("sars2", "subj:sars1"), ("c3000", "chr21"),
+                         ("reads", "viral"), ("16S", "viral")]:
+                out.append((f"{task}/{lab}/{q}/{t}", task, q, t, ex))
+        for q in ["pbound", "pbound20k"]:
+            out.append((f"{task}/cull2/{q}/bact", task, q, "bact", ["-culling_limit", "2"]))
+            out.append((f"{task}/bho/{q}/bact", task, q, "bact", ["-best_hit_overhang", "0.1"]))
     return out
 
 
