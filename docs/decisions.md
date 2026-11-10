@@ -127,6 +127,13 @@ Expected result:
 - **`longdust`:** an additional algorithm, for long low-complexity regions.
 - **`tantan`:** through FFI, behind an optional Cargo feature that is off by default. tantan is GPL-3, and linking it brings a distributed binary under the GPL.
 - **Composition:** each masker yields per-sequence interval lists, combined by union with the lower-case masks, so `-mask-algo dust,longdust` stacks them, with per-algorithm parameter options.
+- **Implementation route for `dust`** (user, 2026-11-09): use SDUST as the core and bridge the gaps to NCBI's output:
+  - replace N with NCBI's `CRandom` draws (`c1` before `c2`) before SDUST runs;
+  - apply NCBI's linker merge afterwards;
+  - emulate the restart passes by rerunning on the tail with a fresh window.
+
+  Gate against `blastn -outfmt 11` on the masking test set. If it matches, `dust` = SDUST + the NCBI layer and `sdust` = the bare core; if not, port `CSymDustMasker` directly. Call SDUST through FFI (C, MIT) or a Rust port (pydustmasker is correct at N), whichever bridges cleanly. Flexibility is the priority.
+- **Licences:** GPL is acceptable to the user, but optional features are preferred for the freedom they leave.
 - **`-mask-out FILE`:** a BED of the final masks.
 - **Databases:** the same maskers available at database build time. |
 
