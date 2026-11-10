@@ -7,6 +7,7 @@
 //!   (docs/dust_compat_plan.md).
 
 pub mod dust;
+pub mod winmask;
 
 use std::ops::Range;
 
