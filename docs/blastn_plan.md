@@ -89,7 +89,7 @@ every milestone.
   megablast's diagonal hash reuses cells across subjects
   (`s_BlastDiagHashInsert`, docs/seed_order.md §6), so which subjects a
   thread saw before changes later extensions. blast-rs reproduces
-  single-thread BLAST for every `-num_threads`. The M8 design has to
+  single-thread BLAST for every `-num_threads`. The M9 design has to
   rebuild, or prove irrelevant, the hash state at the start of each unit
   of parallel work, rather than inherit a thread's history.
 - **One FASTA reader.** Queries, `-subject` and makeblastdb input go
@@ -215,7 +215,8 @@ The milestones follow the data's path through the program:
 5. gapped extension;
 6. traceback and hit saving;
 7. output;
-8. threads.
+8. performance (single-thread: SIMD and kernels);
+9. threads (last).
 
 BLAST's engine is shared by all tasks, so each stage is built once, for
 every task, rather than task by task.
@@ -737,7 +738,88 @@ speed (second pass, after feature completeness).
 
 **Gate:** the full corpus × options with every supported column.
 
-### M8. Threads: our own many-core design
+### M8. Performance pass (before threads; user, 2026-11-10)
+
+Order swapped with threads (user): single-thread speed first, threads
+last. SIMD templates already exist for every stage except greedy
+extension (rmblastn's ungapped SIMD kernel, the prelim DP's assembly and
+lanes, the traceback lanes); in the blastn engine the exact ungapped
+recompute and the traceback still call the scalar paths (see memory /
+engine.rs), so wiring those in is the first step.
+
+
+- Profile each task on the corpus against blastn 2.17 at equal threads.
+- Expected hot spots:
+  - megablast: the greedy aligner and the index lookups;
+  - blastn: ungapped and gapped (the SIMD kernels already exist).
+- The rule is unchanged: no speed-up that changes a row.
+
+
+**Seeding speed (measured 2026-11-09, single thread, 53 cases on ≤40 Mb
+databases; FM index build excluded, scan table build included):**
+- **Measured costs:**
+  - FM index: ~0.6 µs per seed, almost all of it locating hits;
+  - scan: ~0.07 µs per seed plus one pass over the database at ~0.5 ns
+    per base.
+- **On small databases** the scan takes 0.2–0.45× the FM time (geometric
+  mean); the FM index wins only on small queries with few seeds.
+- **Crossover:** FM is cheaper below about 1 seed per 1,000 database
+  bases. Large databases with specific queries favour FM; seed-heavy
+  searches against small libraries favour the scan. Batching queries
+  favours the scan, since one pass serves the whole batch.
+- **Keep both seeders and choose per search** from database size and
+  expected seed count.
+
+**Large genome (zebra finch bTaeGut7v0.4, 2.16 Gb, 84 sequences;
+2026-11-09; logs in `~/rmfast-work/bigtest/`):**
+
+| Case (seeds) | Scan | FM, 5 Mb packs (405) | FM, 200 Mb packs (11) | BLAST whole search |
+|---|---|---|---|---|
+| megablast, 1,000 × 150 bp reads (14.2 M) | 2.36 s, 0.55 GB | 31.6 s | 15.8 s, 11.7 GB | 112 s |
+| blastn, same reads (984 M) | 25.2 s | 186 s, **31.6 GB peak** | — | — |
+| megablast, 40 kb region (281 k) | 1.19 s | 8.0 s | 2.7 s | — |
+| blastn, 40 kb region (88.6 M) | 7.3 s | 41.1 s | — | — |
+
+- **Correctness:** the two seeders agree on seed totals in all four
+  cases, and BLAST's own digest matches the scan line for line on
+  megablast reads.
+- **Scan:** a pass over 2.16 Gb takes ~1.2 s on one thread
+  (~0.53 ns/base), as on small databases.
+- **FM layout correction:** search cost multiplies with the number of
+  indexes. 405 packs of 5 Mb did 1.14 G search steps for 246 k words;
+  11 packs of 200 Mb did 42 M. **Use large indexes** (one per volume, or
+  hundreds of Mb), with chunk-relative positions from a segment table,
+  not ~5 Mb packs.
+- **FM limits once search is fixed:**
+  - locate (~0.4 µs per occurrence at sample 32) and extend+sort;
+  - candidates are held in memory for the whole run, which reached 31 GB
+    on 984 M seeds. FM seeding must stream per chunk.
+- **Seeding is a small share of a BLAST search** (2.4 s of 112 s for
+  megablast reads), so the stages after seeding matter more for speed.
+- **Choice:** the scan is the default seeder. FM becomes competitive only
+  for specific queries against very large databases, and only once its
+  locates are cut (dedupe per conserved run: 9 occurrences per seed on
+  the 40 kb region; sample 8).
+
+Improvement directions:
+- **FM index:**
+  - locate once per conserved run, since consecutive word matches fall in
+    the same scan cell (up to step× fewer locates; 5–7 occurrences per
+    seed on 16S);
+  - a denser suffix-array sample (8–16: ~2× faster locate for ~1.5× the
+    index size);
+  - batched or cache-friendly locate.
+- **Scan:**
+  - a sparse lookup table for small queries (the dense 4^12 table is
+    64 MB and takes 50–65 ms to build);
+  - threads over OID ranges;
+  - sharing one pass across a query batch (BLAST's batching already does
+    this).
+- **Both:** seeds are independent per chunk, so they parallelise over
+  chunks, as long as the diagonal-hash state rules for thread-independent
+  output are kept (M9).
+
+### M9. Threads: our own many-core design (last; user, 2026-11-10)
 
 **Goal (user, 2026-11-10):** where BLAST's parallelism is essentially
 nonexistent, blast-rs takes `-threads N` (or `--threads N`, or BLAST's
@@ -809,79 +891,6 @@ seams, the `cores.rs` budget in MaskerAide).
 (including megablast batches over 8000 bp, where the DiagHash speculation
 is exercised); measured per-phase core use.
 
-### M9. Performance pass
-
-- Profile each task on the corpus against blastn 2.17 at equal threads.
-- Expected hot spots:
-  - megablast: the greedy aligner and the index lookups;
-  - blastn: ungapped and gapped (the SIMD kernels already exist).
-- The rule is unchanged: no speed-up that changes a row.
-
-
-**Seeding speed (measured 2026-11-09, single thread, 53 cases on ≤40 Mb
-databases; FM index build excluded, scan table build included):**
-- **Measured costs:**
-  - FM index: ~0.6 µs per seed, almost all of it locating hits;
-  - scan: ~0.07 µs per seed plus one pass over the database at ~0.5 ns
-    per base.
-- **On small databases** the scan takes 0.2–0.45× the FM time (geometric
-  mean); the FM index wins only on small queries with few seeds.
-- **Crossover:** FM is cheaper below about 1 seed per 1,000 database
-  bases. Large databases with specific queries favour FM; seed-heavy
-  searches against small libraries favour the scan. Batching queries
-  favours the scan, since one pass serves the whole batch.
-- **Keep both seeders and choose per search** from database size and
-  expected seed count.
-
-**Large genome (zebra finch bTaeGut7v0.4, 2.16 Gb, 84 sequences;
-2026-11-09; logs in `~/rmfast-work/bigtest/`):**
-
-| Case (seeds) | Scan | FM, 5 Mb packs (405) | FM, 200 Mb packs (11) | BLAST whole search |
-|---|---|---|---|---|
-| megablast, 1,000 × 150 bp reads (14.2 M) | 2.36 s, 0.55 GB | 31.6 s | 15.8 s, 11.7 GB | 112 s |
-| blastn, same reads (984 M) | 25.2 s | 186 s, **31.6 GB peak** | — | — |
-| megablast, 40 kb region (281 k) | 1.19 s | 8.0 s | 2.7 s | — |
-| blastn, 40 kb region (88.6 M) | 7.3 s | 41.1 s | — | — |
-
-- **Correctness:** the two seeders agree on seed totals in all four
-  cases, and BLAST's own digest matches the scan line for line on
-  megablast reads.
-- **Scan:** a pass over 2.16 Gb takes ~1.2 s on one thread
-  (~0.53 ns/base), as on small databases.
-- **FM layout correction:** search cost multiplies with the number of
-  indexes. 405 packs of 5 Mb did 1.14 G search steps for 246 k words;
-  11 packs of 200 Mb did 42 M. **Use large indexes** (one per volume, or
-  hundreds of Mb), with chunk-relative positions from a segment table,
-  not ~5 Mb packs.
-- **FM limits once search is fixed:**
-  - locate (~0.4 µs per occurrence at sample 32) and extend+sort;
-  - candidates are held in memory for the whole run, which reached 31 GB
-    on 984 M seeds. FM seeding must stream per chunk.
-- **Seeding is a small share of a BLAST search** (2.4 s of 112 s for
-  megablast reads), so the stages after seeding matter more for speed.
-- **Choice:** the scan is the default seeder. FM becomes competitive only
-  for specific queries against very large databases, and only once its
-  locates are cut (dedupe per conserved run: 9 occurrences per seed on
-  the 40 kb region; sample 8).
-
-Improvement directions:
-- **FM index:**
-  - locate once per conserved run, since consecutive word matches fall in
-    the same scan cell (up to step× fewer locates; 5–7 occurrences per
-    seed on 16S);
-  - a denser suffix-array sample (8–16: ~2× faster locate for ~1.5× the
-    index size);
-  - batched or cache-friendly locate.
-- **Scan:**
-  - a sparse lookup table for small queries (the dense 4^12 table is
-    64 MB and takes 50–65 ms to build);
-  - threads over OID ranges;
-  - sharing one pass across a query batch (BLAST's batching already does
-    this).
-- **Both:** seeds are independent per chunk, so they parallelise over
-  chunks, as long as the diagonal-hash state rules for thread-independent
-  output are kept (M8).
-
 ## Order and rough size
 
 | Milestone | Size | Notes |
@@ -894,8 +903,8 @@ Improvement directions:
 | M5 gapped | L | greedy is the one new algorithm |
 | M6 traceback and hit saving | L | heap pruning, culling, best-hit filters |
 | M7 output | S–M | |
-| M8 threads | M | the batching chain is the hard part |
-| M9 performance | open | |
+| M8 performance | open | SIMD templates exist except greedy |
+| M9 threads | M | the batching chain is the hard part |
 
 Usable checkpoints:
 - after **M6**: every task end to end with `-outfmt 6 std`;
@@ -922,6 +931,6 @@ Usable checkpoints:
   repetitive databases is the main performance unknown.
 - **Serial query batching.** BLAST's batch boundaries depend on the
   previous batch's extension count, and batch composition sets the lookup
-  table. M8 has to parallelise around this chain without changing it.
+  table. M9 has to parallelise around this chain without changing it.
 - **Scope creep in output.** Formats other than 6/7 are excluded; adding
   one later reuses the same HSP structs.
