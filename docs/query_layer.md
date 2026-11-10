@@ -665,3 +665,17 @@ hit list per query after the merge, for the merge gate.
   - an HSP crossing the overlap on both strands;
   - a chunk with all contexts KA-invalid (swallowed);
   - `-ungapped` (no split).
+
+---
+**Addendum (2026-11-09, docs/lowcomplexity_research.md §1):** an exact DUST
+port also needs:
+- the random-draw order for N (`c1` before `c2`);
+- the restart passes (`start += w.start()` with an empty perfect list
+  rescans the tail and masks more near the end at low levels);
+- no re-merge with lower-case masks when DUST finds nothing;
+- a whole-query mask rewritten as `[0, len-1]`;
+- non-N ambiguity codes scored as A without a draw.
+
+`dustmasker` differs from blastn's DUST on queries with N runs, so the
+reference for DUST is `blastn -outfmt 11`.
+
