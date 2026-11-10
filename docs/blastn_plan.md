@@ -102,6 +102,16 @@ every milestone.
   header line like `>?N` is a gap inside a record, so the per-use layer
   merges it back into the previous record.
 
+- **One engine for every task** (user, 2026-11-09). blastn, megablast,
+  dc-megablast, blastn-short and rmblastn run the same code with
+  different parameters. A separate path exists only where BLAST itself
+  runs different code (e.g. greedy vs DP gapped extension), and is then a
+  parameter of the shared engine. New work extends the existing modules
+  (`ungapped.rs`, `xdrop_simd.rs`, `gapped.rs`, `traceback.rs`, `seed.rs` /
+  `scan.rs`) and their parameter structs rather than adding parallel
+  ones; scoring modes (reward/penalty vs RMBlast matrix) differ only in
+  how the parameters are derived.
+
 ## Deliberate departures from BLAST
 
 **Warts:** clearly wrong but non-crashing BLAST behaviour (for example the
