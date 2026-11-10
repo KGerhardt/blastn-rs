@@ -102,7 +102,11 @@ every milestone.
   header line like `>?N` is a gap inside a record, so the per-use layer
   merges it back into the previous record.
 
+## Deliberate departures from BLAST
 
+**Warts:** clearly wrong but non-crashing BLAST behaviour (for example the
+search-space overflow) is corrected by default and reproduced exactly
+under `-warts-and-all`. The register of warts is in docs/decisions.md.
 
 Identity is owed wherever BLAST produces results. Where BLAST fails, crashes
 or imposes an arbitrary limit, blast-rs may do better, and each such
