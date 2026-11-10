@@ -317,6 +317,25 @@ impl Lookup {
         Lookup { plan, params, heads, offs, pv }
     }
 
+    /// The table's lookup callback (`s_SmallNaLookup`, `s_NaLookup`,
+    /// `s_MBLookup`) as `s_IsSeedMasked` uses it: is query offset `q_pos`
+    /// listed under the `lut`-long word `code`? (Contiguous tables.)
+    pub fn listed(&self, code: u64, q_pos: usize) -> bool {
+        let code = (code & ((1u64 << (2 * self.params.lut)) - 1)) as usize;
+        let (h, o) = (&self.heads[0], &self.offs[0]);
+        o[h[code] as usize..h[code + 1] as usize].iter().any(|&x| x as usize == q_pos)
+    }
+
+    /// The lookup table's word length and full word length
+    /// (`lut_word_length`, `word_length` as the word finder passes them;
+    /// both the template length for discontiguous tables).
+    pub fn word_lengths(&self) -> (usize, usize) {
+        match self.plan.templates.first() {
+            Some(t) => (t.length, t.length),
+            None => (self.params.lut, self.params.word_size),
+        }
+    }
+
     /// The window length a hit covers in the scan (`lut`, or the template
     /// length).
     fn window(&self) -> usize {
@@ -327,12 +346,15 @@ impl Lookup {
     /// bases) as `BlastNaWordFinder` does; `emit(q_off, s_off)` gets every
     /// hit that survives the extender, in BLAST's order.
     ///
+    /// `emit(q_off, s_off, s_range)`: `s_range` is the scan range's open end
+    /// (the chunk length when unmasked), as the word finder receives it.
+    ///
     /// `ranges`: the chunk's scan ranges when the subject is masked
     /// (`subject->mask_type` set), `None` otherwise. A masked subject is
     /// scanned per range from `left + word_length - lut` to `right - lut`,
     /// with the generic extenders and `s_range = right`.
     pub fn scan(&self, q: &Query, cq: &CompressedQuery, packed: &[u8], len: usize, ranges: Option<&[(i32, i32)]>,
-                mut emit: impl FnMut(u32, u32)) {
+                mut emit: impl FnMut(u32, u32, u32)) {
         let w = self.window();
         let p = &self.params;
         let whole = [(0i32, len as i32)];
@@ -357,14 +379,14 @@ impl Lookup {
             if self.plan.templates.is_empty() {
                 self.scan_contiguous(q, cq, packed, r0, r_end, s_range, extender, &mut emit);
             } else {
-                self.scan_discontiguous(packed, r0, r_end, &mut emit);
+                self.scan_discontiguous(packed, r0, r_end, s_range, &mut emit);
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn scan_contiguous(&self, q: &Query, cq: &CompressedQuery, packed: &[u8], r0: usize, r_end: usize, s_range: usize,
-                       extender: Extender, emit: &mut impl FnMut(u32, u32)) {
+                       extender: Extender, emit: &mut impl FnMut(u32, u32, u32)) {
         let p = &self.params;
         let (heads, offs, pv) = (&self.heads[0], &self.offs[0], &self.pv[0]);
         let lut = p.lut;
@@ -382,7 +404,7 @@ impl Lookup {
                         Extender::Small => seed::extend_small(q, cq, packed, s_range, qo, pos, p),
                     };
                     if let Some((qw, sw)) = word {
-                        emit(qw as u32, sw as u32);
+                        emit(qw as u32, sw as u32, s_range as u32);
                     }
                 }
             }
@@ -390,7 +412,8 @@ impl Lookup {
         }
     }
 
-    fn scan_discontiguous(&self, packed: &[u8], r0: usize, r_end: usize, emit: &mut impl FnMut(u32, u32)) {
+    fn scan_discontiguous(&self, packed: &[u8], r0: usize, r_end: usize, s_range: usize,
+                          emit: &mut impl FnMut(u32, u32, u32)) {
         // a rolling window of the last `w` bases, newest in the low bits,
         // as BLAST's accumulator holds them
         let w = self.window();
@@ -409,7 +432,7 @@ impl Lookup {
                 }
                 let (a, b) = (self.heads[k][key] as usize, self.heads[k][key + 1] as usize);
                 for &qo in &self.offs[k][a..b] {
-                    emit(qo, pos as u32);
+                    emit(qo, pos as u32, s_range as u32);
                 }
             }
         }

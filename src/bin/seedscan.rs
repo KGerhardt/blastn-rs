@@ -20,7 +20,11 @@ use blast_rs::{
     blastn::frontend::{self, Target},
     digest::mix,
     fasta,
-    blastn::query_layer,
+    blastn::{query_layer, stats::RpMatrix},
+    matrix::NuclMatrix,
+    params,
+    seed::LutType,
+    ungapped::{NaCutoffs, NaWordParams, WordFinder},
     query::Query,
     scan::{Lookup, Template},
     seed::CompressedQuery,
@@ -49,8 +53,10 @@ fn main() {
     let lens: Vec<usize> = kept.iter().map(|x| x.len()).collect();
     let chunk = blast_rs::batch::chunk_size(mega).unwrap_or_else(|e| die(e));
     let overlap = query_layer::overlap_size().unwrap_or_else(|e| die(e));
-    let setups = match query_layer::plan_chunks(&lens, chunk, overlap, o.gapped_calculation) {
-        None => vec![query_layer::build(&kept, &lo).unwrap_or_else(|e| die(e))],
+    let plan = query_layer::plan_chunks(&lens, chunk, overlap, o.gapped_calculation);
+    let full = query_layer::build(&kept, &lo).unwrap_or_else(|e| die(e));
+    let setups = match &plan {
+        None => vec![full],
         Some(chunks) => {
             let stored: Vec<Vec<(u32, u32)>> =
                 kept.iter().map(|x| query_layer::stored_masks(x, &lo)).collect::<Result<_, _>>().unwrap_or_else(|e| die(e));
@@ -69,6 +75,36 @@ fn main() {
             let recs = subjects::ncbi_nucleotide(&raw, &mut rep).unwrap_or_else(|e| die(e));
             Tgt::Subj(subjects::build(&recs, range.map(|r| (r.from, r.to)), res.lcase_masking).unwrap_or_else(|e| die(e)))
         }
+    };
+    // scoring and the search space, for each setup's ungapped cutoffs
+    let totals = match &tgt {
+        Tgt::Db(db) => db.totals(),
+        Tgt::Subj(subs) => subjects::totals(subs),
+    };
+    let space = params::SearchSpace {
+        avg_subject_len: totals.avg_len as i64,
+        dbsize: o.db_length,
+        searchsp: o.searchsp_eff,
+        warts_and_all: res.warts_and_all,
+        ..params::SearchSpace::new(totals.used_total_length, totals.used_num_seqs)
+    };
+    let user_matrix = o.matrix.as_ref().map(|name| {
+        let dir = env::var("BLASTMAT").unwrap_or_else(|_| ".".into());
+        (name.as_str(), NuclMatrix::read(std::path::Path::new(&dir).join(name)).unwrap_or_else(|e| die(e)))
+    });
+    let scoring = params::Scoring::from_core(o, user_matrix.as_ref().map(|(n, m)| (*n, m)));
+    let ext_matrix = match &user_matrix {
+        Some((_, m)) => m.m,
+        None => RpMatrix::new(o.reward, o.penalty).m,
+    };
+    // a split batch: every chunk reads the full batch's effective search
+    // spaces (SplitQuery_SetEffectiveSearchSpace), unless -searchsp is given
+    let chunk_searchsp: Vec<i64> = if plan.is_some() && o.searchsp_eff == 0 {
+        let full = query_layer::build(&kept, &lo).unwrap_or_else(|e| die(e));
+        let bp = params::derive_batch(&scoring, &params::query_contexts(&full.query), &space).unwrap_or_else(|e| die(e));
+        bp.stats.eff_searchsp.iter().map(|&x| x as i64).collect()
+    } else {
+        Vec::new()
     };
     let (mut t_build, mut t_scan) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
     let mut n_seeds = 0u64;
@@ -108,6 +144,24 @@ fn main() {
         }
         let cq = CompressedQuery::new(&q);
         st.qlen = q.blast_len();
+        let bp = params::derive_batch_searchsp(&scoring, &params::query_contexts(&q), &space, &chunk_searchsp)
+            .unwrap_or_else(|e| die(e));
+        let (lut_wl, wl) = lookup.word_lengths();
+        let wp = NaWordParams {
+            word_length: wl as i32,
+            lut_word_length: lut_wl as i32,
+            window: o.window_size,
+            scan_range: o.scan_range,
+            masked_locations: wl > lut_wl && (lookup.plan.table == LutType::SmallNa || o.mask_at_hash),
+            check_masks: true,
+            exact_extension: user_matrix.is_some() || wl < 11,
+        };
+        let cut = NaCutoffs {
+            x_dropoff: bp.context.x_dropoff.clone(),
+            cutoff: bp.context.cutoff.clone(),
+            reduced: bp.context.reduced_cutoff.clone(),
+        };
+        let mut wf = WordFinder::new(&q, &lookup, wp, ext_matrix, o.reward, o.penalty, cut);
         st.last_oid = i64::MAX; // a new setup starts a new digest batch
         let t1 = Instant::now();
         match &tgt {
@@ -115,12 +169,12 @@ fn main() {
                 for oid in (0..db.num_oids()).filter(|&o| db.included(o)) {
                     let (v, i) = db.locate(oid);
                     let len = v.seq_len(i);
-                    n_seeds += subject(&lookup, &q, &cq, oid, v.packed(i), len, &[], &mut st);
+                    n_seeds += subject(&lookup, &mut wf, &q, &cq, oid, v.packed(i), len, &[], &mut st);
                 }
             }
             Tgt::Subj(subs) => {
                 for (oid, s) in subs.iter().enumerate() {
-                    n_seeds += subject(&lookup, &q, &cq, oid, &s.packed, s.len(), &s.seq_ranges, &mut st);
+                    n_seeds += subject(&lookup, &mut wf, &q, &cq, oid, &s.packed, s.len(), &s.seq_ranges, &mut st);
                 }
             }
         }
@@ -139,23 +193,36 @@ struct State {
 /// digest line (`s_DgSubjectDone`). `soft`: the subject's scan ranges
 /// when it is soft-masked (empty: unmasked).
 #[allow(clippy::too_many_arguments)]
-fn subject(lookup: &Lookup, q: &Query, cq: &CompressedQuery, oid: usize, packed: &[u8], len: usize, soft: &[(i32, i32)],
-           st: &mut State) -> u64 {
+fn subject(lookup: &Lookup, wf: &mut WordFinder, q: &Query, cq: &CompressedQuery, oid: usize, packed: &[u8], len: usize,
+           soft: &[(i32, i32)], st: &mut State) -> u64 {
     let mut total = 0;
     for c in chunks(len as i32, soft) {
         let (mut n, mut h) = (0u64, 0u64);
+        let (mut ne, mut he, mut saved) = (0u64, 0u64, 0u64);
         let s = &packed[c.offset as usize / 4..];
         let ranges = (!soft.is_empty()).then_some(&c.ranges[..]);
-        lookup.scan(q, cq, s, c.length as usize, ranges, |qo, so| {
+        let clen = c.length as usize;
+        lookup.scan(q, cq, s, clen, ranges, |qo, so, range| {
             n += 1;
             h = mix(mix(mix(h, oid as u32), qo), so);
+            // s_DgExt
+            if let Some(e) = wf.hit(s, clen, qo, so, range) {
+                let mut x = he;
+                for v in [e.q_off, e.s_off, e.saved as i32, e.q_start, e.s_start, e.length] {
+                    x = mix(x, v as u32);
+                }
+                he = mix(x, e.score as u32);
+                ne += 1;
+                saved += e.saved as u64;
+            }
         });
+        wf.subject_done(clen);
         if oid as i64 <= st.last_oid || st.batch < 0 {
             st.batch += 1;
         }
         st.last_oid = oid as i64;
         if n > 0 {
-            println!("{}\t{}\t{}\t{}\t{:016x}", st.batch, st.qlen, oid, n, h);
+            println!("{}\t{}\t{}\t{}\t{:016x}\t{}\t{:016x}\t{}", st.batch, st.qlen, oid, n, h, ne, he, saved);
         }
         total += n;
     }

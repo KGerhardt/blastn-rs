@@ -580,10 +580,14 @@ pub struct EffLenContext<'a> {
 /// sentinel) gets no adjustment. `warts_and_all`: reproduce BLAST's 64-bit
 /// wrap of the search space (docs/decisions.md, "Warts-and-all mode").
 pub fn eff_lengths(contexts: &[EffLenContext], db_length: i64, num_seqs: i32, dbsize: i64, searchsp: i64,
-                   warts_and_all: bool) -> Vec<EffLen> {
+                   per_context: &[i64], warts_and_all: bool) -> Vec<EffLen> {
     let db_length = if dbsize > 0 { dbsize } else { db_length };
-    let mut out = vec![EffLen { length_adjustment: 0, searchsp: searchsp as i128 }; contexts.len()];
-    if db_length == 0 && searchsp == 0 {
+    // s_GetEffectiveSearchSpaceForContext: one value for all, or one per
+    // context index
+    let sp_for = |c: usize| if per_context.is_empty() { searchsp } else { per_context[c] };
+    let mut out: Vec<EffLen> =
+        (0..contexts.len()).map(|c| EffLen { length_adjustment: 0, searchsp: sp_for(c) as i128 }).collect();
+    if db_length == 0 && searchsp == 0 && per_context.is_empty() {
         return out;
     }
     let (mut alpha, mut beta) = (0.0f64, 0.0f64);
@@ -601,8 +605,8 @@ pub fn eff_lengths(contexts: &[EffLenContext], db_length: i64, num_seqs: i32, db
         }
         let adj = crate::params::length_adjustment_for(kbp.k, kbp.log_k, alpha / kbp.lambda, beta,
                                                          ctx.query_length, db_length, num_seqs);
-        let sp: i128 = if searchsp != 0 {
-            searchsp as i128
+        let sp: i128 = if sp_for(c) != 0 {
+            sp_for(c) as i128
         } else {
             let mut eff_db = db_length - num_seqs as i64 * adj as i64;
             if eff_db <= 0 {

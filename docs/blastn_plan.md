@@ -637,6 +637,27 @@ already has a debug printer for these.
 
 **Gate:** seed and ungapped-extension digests for every task and word size.
 
+**Status (2026-11-10): done for the prelim ungapped stage.**
+`ungapped::WordFinder` is a literal port of `s_BlastnDiagTableExtendInitialHit`
+/ `s_BlastnDiagHashExtendInitialHit` (one-hit and two-hit with off-diagonals;
+array with Uint1 `hit_len` and 31-bit `last_hit`, hash with every cell
+field), `s_TypeOfWord` against the real lookup table (`Lookup::listed`),
+`s_NuclUngappedExtend` (4-base approximation, packed query bytes with
+BLAST's ambiguity aliasing, exact recompute above the reduced cutoff) and
+the existing `extend_exact`. Cutoffs come from `params::derive_batch`; a
+split batch's chunks read the full batch's effective search spaces by chunk
+context index (`derive_batch_searchsp`). Gate: `seed_scan_gate.py` now
+compares all 8 digest columns (seeds, seed hash, extensions, extension hash,
+saved): every case identical, all 44 table/scanner/extender combinations,
+query-layer and split cases included.
+
+Open: rmblastn's `Ungapped` (SIMD, perf mode) still runs its own one-hit
+path; move it onto `WordFinder` (one engine) behind the 646-call
+regression. `matrix_only_scoring` with `-matrix` in blastn mode is wired but
+not gated. BLAST may keep the per-context search spaces set by the first
+split batch for later batches (the options object is shared); check with a
+multi-batch split case at M6.
+
 ### M5. Gapped extension
 
 1. **DP score-only:** already ported, with SIMD lanes. Check it on

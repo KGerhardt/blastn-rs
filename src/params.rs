@@ -272,6 +272,17 @@ pub fn bit_score(k: Option<&Karlin>, score: i32) -> f64 {
 /// BLAST's message (or the scoring isn't ported). A batch with no valid
 /// context is not an error here: BLAST's message for it is the caller's.
 pub fn derive_batch(sc: &Scoring, contexts: &[ContextIn], space: &SearchSpace) -> Result<BatchParams, String> {
+    derive_batch_searchsp(sc, contexts, space, &[])
+}
+
+/// [`derive_batch`] with BLAST's per-context search spaces
+/// (`searchsp_eff[]`, `num_searchspaces > 1`): a chunk of a split query
+/// reads the full batch's effective search spaces
+/// (`SplitQuery_SetEffectiveSearchSpace`) by its *chunk* context index
+/// (`s_GetEffectiveSearchSpaceForContext`). Empty = none (then `-searchsp`
+/// or the computed value).
+pub fn derive_batch_searchsp(sc: &Scoring, contexts: &[ContextIn], space: &SearchSpace, per_context: &[i64])
+                             -> Result<BatchParams, String> {
     let n = contexts.len();
     let matrix_only = matches!(sc.mode, ScoreMode::Matrix { .. });
 
@@ -340,7 +351,7 @@ pub fn derive_batch(sc: &Scoring, contexts: &[ContextIn], space: &SearchSpace) -
         .map(|c| EffLenContext { query_length: contexts[c].len as i32, kbp: karlin[c].as_ref(), alpha_beta: alpha_beta[c] })
         .collect();
     let eff = stats::eff_lengths(&eff_in, space.db_length, space.num_seqs, space.dbsize, space.searchsp,
-                                 space.warts_and_all);
+                                 per_context, space.warts_and_all);
 
     // hit saving (BlastHitSavingParametersUpdate)
     let (mut hit_cutoff, mut hit_cutoff_max) = (vec![i32::MAX; n], vec![0; n]);

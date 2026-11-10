@@ -407,7 +407,7 @@ def blast(args, extra_env=None):
     el = time.time() - t
     if r.returncode != 0:
         return None, f'blastn exit {r.returncode}: {r.stderr.strip()[:300]}', el
-    lines = [l.split('\t')[:5] for l in open(dg).read().splitlines() if l and not l[0].isalpha()]
+    lines = [l.split('\t')[:8] for l in open(dg).read().splitlines() if l and not l[0].isalpha()]
     batches = {int(l.split('\t')[1]) for l in open(dg).read().splitlines() if l.startswith('P\t')}
     return lines, batches, el
 
