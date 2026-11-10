@@ -183,8 +183,7 @@ pub struct Resolved {
 const NOT_PORTED_EARLY: &[&str] = &[
     "remote", "entrez_query", "import_search_strategy", "export_search_strategy", "gilist", "seqidlist",
     "negative_gilist", "negative_seqidlist", "taxids", "negative_taxids", "taxidlist", "negative_taxidlist",
-    "no_taxid_expansion", "db_soft_mask", "db_hard_mask", "filtering_db", "window_masker_taxid",
-    "window_masker_db", "index_name",
+    "no_taxid_expansion", "db_soft_mask", "db_hard_mask", "filtering_db", "index_name",
 ];
 
 fn refuse(class: Class, msg: impl Into<String>) -> Refusal {
@@ -620,6 +619,7 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
     if let Some(d) = a.get("dust") {
         o.dust = parse_dust(d)?;
     }
+    let winmask = window_masker(&a)?;
 
     // CRMBlastNArg (RMBlast)
     if let Some(m) = matrix {
@@ -795,7 +795,8 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
         return Err(Refusal { class: Class::NotPorted, msg, options: Some(o) });
     }
 
-    let masking = mask_config(&a, &o).map_err(|m| refuse(Class::Input, &m))?;
+    let mut masking = mask_config(&a, &o, winmask.is_some()).map_err(|m| refuse(Class::Input, &m))?;
+    masking.winmask = winmask;
 
     Ok(Resolved {
         task,
@@ -823,17 +824,54 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
     })
 }
 
+/// `-window_masker_db` / `-window_masker_taxid` (`CFilteringArgs`, after
+/// `-dust`): at most one of them and `-filtering_db`; the counts file is
+/// loaded here. Departures (docs/decisions.md): ascii and oascii counts files
+/// are accepted (stock refuses them, although its WindowMasker reads them);
+/// an unreadable file is an input error (stock: an uncaught exception, exit
+/// 255; for a taxid without a file: an engine error at search time).
+fn window_masker(a: &args::Args) -> Result<Option<std::sync::Arc<crate::mask::winmask::WindowMasker>>, Refusal> {
+    use crate::mask::winmask;
+    let n = ["filtering_db", "window_masker_taxid", "window_masker_db"].iter().filter(|x| a.given(x)).count();
+    if n > 1 {
+        return Err(refuse(
+            Class::Input,
+            "Please specify at most one of filtering_db, window_masker_taxid, or window_masker_db.",
+        ));
+    }
+    let path = if let Some(t) = a.int8("window_masker_taxid") {
+        match winmask::taxid_to_db(t) {
+            Some(p) => p,
+            None => return Err(refuse(Class::Input, format!("no WindowMasker counts file for taxid {t} (looked for <WINDOW_MASKER_PATH>/{t}/wmasker.obinary)"))),
+        }
+    } else if let Some(p) = a.get("window_masker_db") {
+        std::path::PathBuf::from(p)
+    } else {
+        return Ok(None);
+    };
+    let wm = winmask::WindowMasker::load(&path).map_err(|e| refuse(Class::Input, format!("{}: {e}", path.display())))?;
+    Ok(Some(std::sync::Arc::new(wm)))
+}
+
 /// `-mask-algo` (default `dust`) and the masker options.
 /// - `dust` is BLAST's DUST with `-dust`'s parameters. It is dropped when
 ///   DUST is off (`-dust no`, or blastn-short's default) unless `-mask-algo`
 ///   lists it, which then turns it on (with `-dust no` that is a conflict).
 /// - `sdust` takes level and window from a numeric `-dust`, else 20 64.
 /// - Each algorithm's own options require it in the list.
-fn mask_config(a: &args::Args, o: &CoreOptions) -> Result<crate::mask::MaskConfig, String> {
+fn mask_config(a: &args::Args, o: &CoreOptions, has_winmask: bool) -> Result<crate::mask::MaskConfig, String> {
     use crate::mask::{self, dust, Algo};
     let mut c = mask::MaskConfig::default();
     let listed = a.given("mask-algo");
     c.algos = mask::parse_algos(a.get("mask-algo").unwrap_or("dust"))?;
+    c.warts_and_all = a.flag("warts-and-all");
+    // a counts file implies `windowmasker`; listing it needs one
+    if has_winmask && !c.algos.contains(&Algo::WindowMasker) {
+        c.algos.push(Algo::WindowMasker);
+    }
+    if !has_winmask && c.algos.contains(&Algo::WindowMasker) {
+        return Err("-mask-algo windowmasker needs -window_masker_db or -window_masker_taxid".into());
+    }
     let has = |c: &mask::MaskConfig, x: Algo| c.algos.contains(&x);
     let d = match o.dust {
         Some(d) => Some(d),

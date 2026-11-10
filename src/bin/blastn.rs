@@ -9,7 +9,7 @@
 //! `tests/blastn/frontend.sh` compares them with BLAST.
 
 use blast_rs::blastn::{cli, frontend::{Program, Resolved, Strand}};
-use blast_rs::{fasta, mask, subjects};
+use blast_rs::{fasta, subjects};
 use std::io::{Read, Write};
 use std::{env, process::exit};
 
@@ -37,16 +37,8 @@ fn write_masks(r: &Resolved, path: &str) -> Result<(), String> {
             Some(l) => (l.from as usize).min(last)..(l.to as usize).min(last) + 1,
             None => 0..seq.len(),
         };
-        let mut m = r.masking.query_masks(seq, loc.clone(), minus)?;
-        if r.lcase_masking {
-            for &(a, b) in &rec.masks {
-                let (a, b) = ((a as usize).max(loc.start), (b as usize + 1).min(loc.end));
-                if a < b {
-                    m.push(a as u32..b as u32);
-                }
-            }
-            m = mask::merge_abutting(m);
-        }
+        let lcase = r.lcase_masking.then_some(&rec.masks[..]);
+        let m = r.masking.final_masks(seq, loc, minus, lcase)?;
         let name = rec.defline.split(|c| c.is_ascii_whitespace()).next().unwrap_or(&[]);
         let name = String::from_utf8_lossy(name);
         for x in m {

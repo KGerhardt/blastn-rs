@@ -9,6 +9,7 @@
 //! - [`longdust`]: lh3's longdust, FFI (MIT), always built.
 //! - [`tantan`]: Frith's tantan, FFI (GPL-3), `--features tantan`.
 //! - [`ultra`]: ULTRA, FFI (BSD-3, C++), `--features ultra`.
+//! - [`winmask`]: BLAST's WindowMasker, ported (`-window_masker_db/_taxid`).
 
 pub mod dust;
 pub mod longdust;
@@ -40,10 +41,11 @@ pub enum Algo {
     Longdust,
     Tantan,
     Ultra,
+    WindowMasker,
 }
 
 impl Algo {
-    pub const NAMES: &'static [&'static str] = &["dust", "sdust", "longdust", "tantan", "ultra"];
+    pub const NAMES: &'static [&'static str] = &["dust", "sdust", "longdust", "tantan", "ultra", "windowmasker"];
 
     pub fn name(self) -> &'static str {
         Self::NAMES[self as usize]
@@ -56,6 +58,7 @@ impl Algo {
             "longdust" => Algo::Longdust,
             "tantan" => Algo::Tantan,
             "ultra" => Algo::Ultra,
+            "windowmasker" => Algo::WindowMasker,
             _ => return None,
         })
     }
@@ -89,6 +92,11 @@ pub struct MaskConfig {
     pub longdust: longdust::LongdustParams,
     pub tantan: tantan::TantanParams,
     pub ultra: ultra::UltraParams,
+    /// the counts of `-window_masker_db` / `-window_masker_taxid`
+    pub winmask: Option<std::sync::Arc<winmask::WindowMasker>>,
+    /// `-warts-and-all`: BLAST's WindowMasker defects (replacement of every
+    /// other mask, mirrored minus-strand masks; docs/decisions.md)
+    pub warts_and_all: bool,
 }
 
 impl Default for MaskConfig {
@@ -100,6 +108,8 @@ impl Default for MaskConfig {
             longdust: Default::default(),
             tantan: Default::default(),
             ultra: Default::default(),
+            winmask: None,
+            warts_and_all: false,
         }
     }
 }
@@ -123,8 +133,38 @@ impl MaskConfig {
                 Algo::Longdust => all.extend(shift(longdust::mask(&self.longdust, sub))),
                 Algo::Tantan => all.extend(shift(tantan::mask(&self.tantan, sub)?)),
                 Algo::Ultra => all.extend(shift(ultra::mask(&self.ultra, sub)?)),
+                Algo::WindowMasker => {
+                    let wm = self.winmask.as_ref().ok_or("windowmasker needs -window_masker_db or -window_masker_taxid")?;
+                    all.extend(wm.mask_query_blast(seq, loc.clone(), minus && self.warts_and_all))
+                }
             }
         }
         Ok(merge_abutting(all))
+    }
+
+    /// A query's final masks: [`query_masks`](Self::query_masks) plus, when
+    /// `lcase` is given (`-lcase_masking`), the lower-case runs (inclusive
+    /// pairs) within `loc`. Under `-warts-and-all` with WindowMasker on,
+    /// BLAST's replacement: WindowMasker's masks alone, even when empty
+    /// (`SetMaskedRegions`, mask_ultra_windowmasker.md §2.1).
+    pub fn final_masks(
+        &self,
+        seq: &[u8],
+        loc: Range<usize>,
+        minus: bool,
+        lcase: Option<&[(u32, u32)]>,
+    ) -> Result<Vec<Range<u32>>, String> {
+        if self.warts_and_all && self.algos.contains(&Algo::WindowMasker) {
+            let wm = self.winmask.as_ref().ok_or("windowmasker needs a counts file")?;
+            return Ok(merge_abutting(wm.mask_query_blast(seq, loc, minus)));
+        }
+        let mut m = self.query_masks(seq, loc.clone(), minus)?;
+        for &(a, b) in lcase.unwrap_or(&[]) {
+            let (a, b) = ((a as usize).max(loc.start), (b as usize + 1).min(loc.end));
+            if a < b {
+                m.push(a as u32..b as u32);
+            }
+        }
+        Ok(merge_abutting(m))
     }
 }

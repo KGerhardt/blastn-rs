@@ -21,7 +21,9 @@ JOBS=${JOBS:-8}
 CASES=${CASES:-$HERE/frontend.tsv}
 # blastn -task rmblastn follows RMBlast's rmblastn program (BLAST's blastn
 # has no -matrix and dies on its 0/0 scores): a deliberate departure
-if [[ $(basename "$CASES") == frontend.tsv ]]; then export DEPARTURES=${DEPARTURES:--task rmblastn}; fi
+# -window_masker_taxid with no counts file: stock accepts the options and dies
+# at search time (engine error); blast-rs refuses up front (docs/decisions.md)
+if [[ $(basename "$CASES") == frontend.tsv ]]; then export DEPARTURES=${DEPARTURES:--task rmblastn|-window_masker_taxid 9606}; fi
 DIGEST_BLAST=$HOME/rmfast-work/tools/rmblast-src/blastn.digest
 OURS=${OURS:-$HOME/rmfast-work/build/blast_rs-target/release/blastn}
 
