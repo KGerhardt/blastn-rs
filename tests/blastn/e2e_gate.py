@@ -81,6 +81,21 @@ def cases():
             out.append((f"{task}/{q}/bact", task, q, "bact", []))
             out.append((f"{task}/{q}/bact/minus", task, q, "bact", ["-strand", "minus"]))
     out.append(("blastn/locmix", "blastn", "locmix", "chr21", ["-query_loc", "37-900"]))
+    # s_FilterBlastResults: -max_hsps, -qcov_hsp_perc, -subject_besthit
+    # (best-hit also runs per subject chunk in the preliminary stage)
+    filt = [("mh1", ["-max_hsps", "1"]), ("mh3", ["-max_hsps", "3"]),
+            ("qc5", ["-qcov_hsp_perc", "5"]), ("qc50", ["-qcov_hsp_perc", "50"]),
+            ("qc99", ["-qcov_hsp_perc", "99"]), ("sbh", ["-subject_besthit"]),
+            ("sbh_minus", ["-subject_besthit", "-strand", "minus"]),
+            ("sbh_mh2_qc10", ["-subject_besthit", "-max_hsps", "2", "-qcov_hsp_perc", "10"]),
+            ("qc20_mts2", ["-qcov_hsp_perc", "20", "-max_target_seqs", "2"])]
+    for task in TASKS:
+        for lab, ex in filt:
+            for q, t in [("trN", "chr21"), ("16S", "16S"), ("sars2", "subj:sars1"), ("c3000", "chr21"),
+                         ("reads", "viral")]:
+                out.append((f"{task}/{lab}/{q}/{t}", task, q, t, ex))
+        for q in ["pbound", "pbound20k"]:
+            out.append((f"{task}/sbh/{q}/bact", task, q, "bact", ["-subject_besthit"]))
     return out
 
 
