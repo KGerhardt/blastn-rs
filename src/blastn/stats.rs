@@ -559,8 +559,11 @@ mod tests {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EffLen {
     pub length_adjustment: i32,
-    /// may be negative: BLAST's `Int8` multiply wraps for huge databases
-    pub searchsp: i64,
+    /// The effective search space. By default the exact product. Under
+    /// `-warts-and-all`, BLAST's `Int8` multiply, which wraps (and can go
+    /// negative) for huge databases. Where BLAST does not overflow, the
+    /// two are equal.
+    pub searchsp: i128,
 }
 
 /// One context as `BLAST_CalcEffLengths` sees it.
@@ -576,11 +579,15 @@ pub struct EffLenContext<'a> {
 /// `db_length` / `num_seqs`: the totals the search uses
 /// (`seqdb::Totals::used_*`); `dbsize` (`-dbsize`) overrides the length,
 /// `searchsp` (`-searchsp`, 0 = unset) replaces every context's space.
+/// `warts_and_all`: reproduce BLAST's 64-bit wrap of the search space
+/// (docs/decisions.md, "Warts-and-all mode").
+#[allow(clippy::too_many_arguments)]
 pub fn eff_lengths(reward: i32, penalty: i32, gap_open: i32, gap_extend: i32, gapped_calculation: bool,
-                   contexts: &[EffLenContext], db_length: i64, num_seqs: i32, dbsize: i64, searchsp: i64)
+                   contexts: &[EffLenContext], db_length: i64, num_seqs: i32, dbsize: i64, searchsp: i64,
+                   warts_and_all: bool)
     -> Vec<EffLen> {
     let db_length = if dbsize > 0 { dbsize } else { db_length };
-    let mut out = vec![EffLen { length_adjustment: 0, searchsp }; contexts.len()];
+    let mut out = vec![EffLen { length_adjustment: 0, searchsp: searchsp as i128 }; contexts.len()];
     if db_length == 0 && searchsp == 0 {
         return out;
     }
@@ -597,14 +604,15 @@ pub fn eff_lengths(reward: i32, penalty: i32, gap_open: i32, gap_extend: i32, ga
         }
         let adj = crate::params::length_adjustment_for(kbp.k, kbp.log_k, alpha / kbp.lambda, beta,
                                                          ctx.query_length, db_length, num_seqs);
-        let sp = if searchsp != 0 {
-            searchsp
+        let sp: i128 = if searchsp != 0 {
+            searchsp as i128
         } else {
             let mut eff_db = db_length - num_seqs as i64 * adj as i64;
             if eff_db <= 0 {
                 eff_db = 1;
             }
-            eff_db.wrapping_mul((ctx.query_length - adj) as i64)
+            let q = (ctx.query_length - adj) as i64;
+            if warts_and_all { eff_db.wrapping_mul(q) as i128 } else { eff_db as i128 * q as i128 }
         };
         out[c] = EffLen { length_adjustment: adj, searchsp: sp };
     }

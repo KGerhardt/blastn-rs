@@ -8,7 +8,8 @@
 //! The sequence is read as the harness reads it (every non-space character
 //! outside `>` lines, IUPAC → blastna); context 0 is the plus strand and
 //! context 1 the reverse complement. MATRIX=1 also prints the matrix;
-//! DBSIZE and SEARCHSP stand for -dbsize and -searchsp.
+//! DBSIZE and SEARCHSP stand for -dbsize and -searchsp; WARTS=1 for
+//! -warts-and-all (BLAST's wrapping search space).
 
 use blast_rs::blastn::options::fmt_g17 as g;
 use blast_rs::blastn::stats::*;
@@ -118,7 +119,8 @@ fn main() {
         .collect();
     // the harness computes effective lengths only when setup succeeded
     let eff = (status == 0 || !gapped).then(|| eff_lengths(reward, penalty, go, ge, gapped, &ctxs, dblen, nseqs,
-                                                           env_i64("DBSIZE"), env_i64("SEARCHSP")));
+                                                           env_i64("DBSIZE"), env_i64("SEARCHSP"),
+                                                           std::env::var("WARTS").is_ok()));
     for c in 0..2 {
         if let Some(sf) = &sfp[c] {
             println!("sfp {c} avg {} obs {}..{}", g(sf.score_avg), sf.obs_min, sf.obs_max);

@@ -84,6 +84,23 @@ Parked, not rejected. Start with the cheap measurements in PLAN.md phase 0.
 - **The database format will be revised** for efficiency once the
   pipeline works. BLAST's format is read exactly in the meantime.
 
+## Warts-and-all mode (user, 2026-11-09)
+
+Clearly wrong BLAST behaviour, meaning output that is wrong rather than a
+crash or a refusal, is **corrected by default**. **`-warts-and-all`** (also
+`--warts-and-all`) reproduces it exactly, for byte-identity with BLAST.
+Where BLAST doesn't hit the defect, both modes give the same output.
+
+Crashes are not "warts": they have no output to reproduce. They stay
+departures (refused up front or handled; blastn_plan.md, "Deliberate
+departures").
+
+Register of warts (add each one as it is found):
+
+| Wart | Default (corrected) | `-warts-and-all` | Where |
+|---|---|---|---|
+| Effective search space overflow: `eff_db × (qlen − adj)` is an `Int8` multiply that wraps (negative for `-dbsize 1e15` or nt-sized databases with long queries), so the cutoff is 1 and e-values print as 0.0 | the exact product (`i128`), equal to BLAST's wherever BLAST doesn't overflow | BLAST's wrapping product | `stats::eff_lengths`; gate `ka_gate.py` (both modes) |
+
 ## Open topics
 
 Each entry: what's open, where it shows up, what decides it.
@@ -100,7 +117,7 @@ Each entry: what's open, where it shows up, what decides it.
 | Network lookups for accession-like headerless FASTA (BLAST fetches from GenBank) | M2 | Not reproduced; refuse or treat as sequence. Decide in M2. |
 | rmblastn search parameters from `CoreOptions` | M3/M4 | The front end resolves rmblastn; the search still parses its own options until the engine takes `CoreOptions`. |
 | RMBlast's extra tabular columns (`kdiv`, `cpg_kdiv`, `perc_sub`, …) in blastn mode | M7 | **Decided (superset rule):** printed in every mode, as RMBlast's blastn does. Stock ignores them as unknown names, so a command line asking for them gives more columns than stock. |
-| Effective search space overflow (64-bit multiply; `-dbsize 1e15` gives a negative space and e-values 0.0) | M3 | Reachable with nt-sized databases. Reproduce, or depart with a correct value and list it. Decide in M3. |
+| Effective search space overflow | M3 | **Decided:** corrected by default; reproduced under `-warts-and-all` (see "Warts-and-all mode"). |
 | Batches made only of empty query records (stock: fatal, exit 3, even mid-run) | M2 | Departure 1 already says empty records are skipped cleanly; this extends it. Gate on stock. |
 | Revisit the FM-index seeder | after the pipeline works | **Deferred (user, 2026-11-09): the scan is the seeder; FM later.** Our FM-index is a first prototype: ~19–40 ns per LF step is far from tuned implementations, so the 2.16 Gb result (docs/blastn_plan.md M9) measures our code more than the technique. Researched (docs/grlbwt_research.md):
 - **grlBWT** only *builds* a run-length BWT of highly repetitive collections (GPL-3). It gives no locate or text access and gains nothing on a single genome, so it isn't worth a prototype.

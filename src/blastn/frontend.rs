@@ -165,6 +165,9 @@ pub struct Resolved {
     pub old_fsc: bool,
     /// `-clean-input` (blast-rs)
     pub clean_input: bool,
+    /// `-warts-and-all` (blast-rs): reproduce BLAST's known defects
+    /// exactly (docs/decisions.md, "Warts-and-all mode")
+    pub warts_and_all: bool,
     /// warnings BLAST prints for this command line
     pub warnings: Vec<String>,
 }
@@ -806,6 +809,7 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
         mt_mode,
         old_fsc,
         clean_input: a.flag("clean-input"),
+        warts_and_all: a.flag("warts-and-all"),
         warnings,
     })
 }

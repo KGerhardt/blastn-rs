@@ -212,6 +212,7 @@ pub const OPTIONS: &[Desc] = &[
     key("matrix_beta", T::Real),
     // blast-rs's own
     flag("clean-input"),
+    flag("warts-and-all"),
 ];
 
 /// RMBlast 2.17.1's `rmblastn` options: blastn's, with task `rmblastn` by
@@ -241,6 +242,9 @@ pub fn rmblastn_options() -> &'static [Desc] {
         v
     })
 }
+
+/// blast-rs's own options (accepted as `-name` or `--name`).
+pub const OWN: &[&str] = &["clean-input", "warts-and-all"];
 
 /// Database-restricting options blast-rs has not ported.
 pub const DB_FILTER_OPTIONS: &[&str] = DBFILTERS;
@@ -483,6 +487,8 @@ pub fn parse_with<S: AsRef<str>>(table: &'static [Desc], argv: &[S]) -> Result<A
     let mut i = 0;
     while i < argv.len() {
         let a = argv[i].as_ref();
+        // blast-rs's own options also take GNU-style `--name`
+        let a = if a.starts_with("--") && desc_in(table, &a[2..]).is_some_and(|d| OWN.contains(&d.name)) { &a[1..] } else { a };
         let Some(body) = a.strip_prefix('-').filter(|b| !b.is_empty()) else {
             return Err(ArgError(format!("Too many positional arguments (1), the offending value: {a}")));
         };

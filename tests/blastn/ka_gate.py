@@ -103,6 +103,30 @@ def run(cmd, extra_env=None):
     return [l for l in r.stdout.splitlines() if not l.startswith('msg')]
 
 
+def check_exact_mode(paths):
+    """Default mode: identical to BLAST where BLAST doesn't overflow, the
+    exact product where it does."""
+    bad = 0
+    path = paths['r30000_uniform_0.0']
+    for env in [{}, {'DBSIZE': '5000000000'}, {'DBSIZE': '1000000000000000'}]:
+        args = ['1', '-2', '0', '0', '1', path, '2162893666', '84']
+        blast = [l for l in run([KA] + args, env) if l.startswith('efflen')]
+        ours = [l for l in run([KACHECK] + args, env) if l.startswith('efflen')]
+        for x, y in zip(blast, ours):
+            _, c, _, adj, _, sp_b = x.split()
+            sp_o = int(y.split()[-1])
+            if int(sp_b) >= 0:
+                ok = x == y
+            else:   # overflowed in BLAST: ours must be the exact, positive product
+                dbl = int(env.get('DBSIZE', '2162893666'))
+                ok = sp_o == (dbl - 84 * int(adj)) * (30000 - int(adj)) and sp_o > 0
+            if not ok:
+                bad += 1
+                print(f'DIFFER (exact mode) {env}: blast {x} / ours {y}')
+    print('exact-mode search spaces:', 'ok' if not bad else f'{bad} wrong')
+    return bad
+
+
 def main():
     os.makedirs(SCRATCH, exist_ok=True)
     rng = random.Random(17)
@@ -120,7 +144,9 @@ def main():
             # effective lengths: database totals, -dbsize, -searchsp, overflow
             db = DBS[total % len(DBS)]
             args = [str(r), str(p), str(go), str(ge), str(gapped), path, str(db[0]), str(db[1])]
-            a, b = run([KA] + args, db[2]), run([KACHECK] + args, db[2])
+            # BLAST is the oracle, so compare in warts-and-all mode; the
+            # default (exact search space) is checked in check_exact_mode()
+            a, b = run([KA] + args, db[2]), run([KACHECK] + args, {**db[2], 'WARTS': '1'})
             if not supported:
                 a = [l for l in a if not l.startswith('alphabeta')]
                 b = [l for l in b if not l.startswith('alphabeta')]
@@ -133,7 +159,8 @@ def main():
                         print(f'   blast: {x}\n   ours:  {y}')
                     if len(a) != len(b):
                         print(f'   {len(a)} vs {len(b)} lines')
-    print(f'{total - bad}/{total} identical')
+    print(f'{total - bad}/{total} identical (warts-and-all mode)')
+    bad += check_exact_mode(paths)
     sys.exit(1 if bad else 0)
 
 
