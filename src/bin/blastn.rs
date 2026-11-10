@@ -8,8 +8,53 @@
 //! option dump) and a verdict line `V <class> <message>`;
 //! `tests/blastn/frontend.sh` compares them with BLAST.
 
-use blast_rs::blastn::{cli, frontend::Program};
+use blast_rs::blastn::{cli, frontend::{Program, Resolved, Strand}};
+use blast_rs::{fasta, mask, subjects};
+use std::io::{Read, Write};
 use std::{env, process::exit};
+
+/// `-mask-out FILE`: one BED line per final mask interval of every query
+/// (the union of the `-mask-algo` maskers and, with `-lcase_masking`, the
+/// lower-case runs), 0-based half-open, full-query coordinates, within
+/// `-query_loc`. The name column is the defline's first word.
+fn write_masks(r: &Resolved, path: &str) -> Result<(), String> {
+    let raw = if r.query == "-" {
+        let mut b = Vec::new();
+        std::io::stdin().read_to_end(&mut b).map_err(|e| e.to_string())?;
+        fasta::read_bytes(&b)?
+    } else {
+        fasta::read_file(std::path::Path::new(&r.query))?
+    };
+    let mut rep = subjects::ReadReport::default();
+    let recs = subjects::ncbi_nucleotide(&raw, &mut rep)?;
+    let f = std::fs::File::create(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut out = std::io::BufWriter::new(f);
+    let minus = r.strand == Strand::Minus;
+    for rec in recs.iter().filter(|x| !x.residues.is_empty()) {
+        let seq = &rec.residues;
+        let last = seq.len() - 1;
+        let loc = match r.query_loc {
+            Some(l) => (l.from as usize).min(last)..(l.to as usize).min(last) + 1,
+            None => 0..seq.len(),
+        };
+        let mut m = r.masking.query_masks(seq, loc.clone(), minus)?;
+        if r.lcase_masking {
+            for &(a, b) in &rec.masks {
+                let (a, b) = ((a as usize).max(loc.start), (b as usize + 1).min(loc.end));
+                if a < b {
+                    m.push(a as u32..b as u32);
+                }
+            }
+            m = mask::merge_abutting(m);
+        }
+        let name = rec.defline.split(|c| c.is_ascii_whitespace()).next().unwrap_or(&[]);
+        let name = String::from_utf8_lossy(name);
+        for x in m {
+            writeln!(out, "{name}\t{}\t{}", x.start, x.end).map_err(|e| e.to_string())?;
+        }
+    }
+    out.flush().map_err(|e| e.to_string())
+}
 
 fn main() {
     let argv: Vec<String> = env::args().skip(1).collect();
@@ -26,6 +71,12 @@ fn main() {
     let res = cli::resolve_or_exit(Program::Blastn, &argv);
     for w in &res.warnings {
         eprintln!("Warning: [blastn] {w}");
+    }
+    if let Some(path) = &res.mask_out {
+        if let Err(e) = write_masks(&res, path) {
+            eprintln!("BLAST query/options error: {e}");
+            exit(1);
+        }
     }
     eprintln!(
         "blast-rs: blastn {} options accepted; the search engine for blastn mode is not implemented yet",

@@ -213,6 +213,18 @@ pub const OPTIONS: &[Desc] = &[
     // blast-rs's own
     flag("clean-input"),
     flag("warts-and-all"),
+    // query maskers (src/mask): a union of the listed algorithms; `dust`
+    // takes its parameters from BLAST's -dust
+    key("mask-algo", T::Str),
+    key("longdust", T::Str),
+    key("tantan-period", T::Int).c(C::IntGe(1)),
+    key("tantan-r", T::Real),
+    key("tantan-min-prob", T::Real),
+    key("ultra-period", T::Int).c(C::IntGe(1)),
+    key("ultra-indel", T::Int).c(C::IntGe(0)),
+    key("ultra-min-score", T::Real),
+    key("ultra-window", T::Int8).c(C::IntGe(1)),
+    key("mask-out", T::FileOut),
 ];
 
 /// RMBlast 2.17.1's `rmblastn` options: blastn's, with task `rmblastn` by
@@ -244,7 +256,10 @@ pub fn rmblastn_options() -> &'static [Desc] {
 }
 
 /// blast-rs's own options (accepted as `-name` or `--name`).
-pub const OWN: &[&str] = &["clean-input", "warts-and-all"];
+pub const OWN: &[&str] = &[
+    "clean-input", "warts-and-all", "mask-algo", "longdust", "tantan-period", "tantan-r", "tantan-min-prob",
+    "ultra-period", "ultra-indel", "ultra-min-score", "ultra-window", "mask-out",
+];
 
 /// Database-restricting options blast-rs has not ported.
 pub const DB_FILTER_OPTIONS: &[&str] = DBFILTERS;

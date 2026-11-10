@@ -168,6 +168,11 @@ pub struct Resolved {
     /// `-warts-and-all` (blast-rs): reproduce BLAST's known defects
     /// exactly (docs/decisions.md, "Warts-and-all mode")
     pub warts_and_all: bool,
+    /// the query maskers (`-mask-algo` and their options; `dust` from
+    /// `-dust`)
+    pub masking: crate::mask::MaskConfig,
+    /// `-mask-out` (blast-rs): a BED of every query's final masks
+    pub mask_out: Option<String>,
     /// warnings BLAST prints for this command line
     pub warnings: Vec<String>,
 }
@@ -790,6 +795,8 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
         return Err(Refusal { class: Class::NotPorted, msg, options: Some(o) });
     }
 
+    let masking = mask_config(&a, &o).map_err(|m| refuse(Class::Input, &m))?;
+
     Ok(Resolved {
         task,
         core: o,
@@ -810,8 +817,105 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
         old_fsc,
         clean_input: a.flag("clean-input"),
         warts_and_all: a.flag("warts-and-all"),
+        masking,
+        mask_out: a.get("mask-out").map(String::from),
         warnings,
     })
+}
+
+/// `-mask-algo` (default `dust`) and the masker options.
+/// - `dust` is BLAST's DUST with `-dust`'s parameters. It is dropped when
+///   DUST is off (`-dust no`, or blastn-short's default) unless `-mask-algo`
+///   lists it, which then turns it on (with `-dust no` that is a conflict).
+/// - `sdust` takes level and window from a numeric `-dust`, else 20 64.
+/// - Each algorithm's own options require it in the list.
+fn mask_config(a: &args::Args, o: &CoreOptions) -> Result<crate::mask::MaskConfig, String> {
+    use crate::mask::{self, dust, Algo};
+    let mut c = mask::MaskConfig::default();
+    let listed = a.given("mask-algo");
+    c.algos = mask::parse_algos(a.get("mask-algo").unwrap_or("dust"))?;
+    let has = |c: &mask::MaskConfig, x: Algo| c.algos.contains(&x);
+    let d = match o.dust {
+        Some(d) => Some(d),
+        None if listed && has(&c, Algo::Dust) => {
+            if a.get("dust") == Some("no") {
+                return Err("-mask-algo lists dust but -dust is no".into());
+            }
+            Some(DUST_DEFAULT)
+        }
+        None => None,
+    };
+    let u = |x: i32| u32::try_from(x).unwrap_or(0);
+    let merge = if a.flag("warts-and-all") { dust::DustMerge::BackOnly } else { dust::DustMerge::Union };
+    match d {
+        Some(d) => c.dust = dust::NcbiDust::new(u(d.level), u(d.window), u(d.linker), merge),
+        None => c.algos.retain(|&x| x != Algo::Dust),
+    }
+    if let Some(d) = o.dust.filter(|_| a.get("dust").is_some_and(|v| v != "yes")) {
+        // SDUST's own ranges: level >= 2, window >= 8 (sdust.c needs W > 3);
+        // BLAST's silent clamping does not apply to it
+        if d.level < 2 || d.window < 8 {
+            if has(&c, Algo::Sdust) {
+                return Err(format!("sdust needs level >= 2 and window >= 8 (got {} {})", d.level, d.window));
+            }
+        } else {
+            c.sdust = dust::SDust::new(d.level as u32, d.window as u32);
+        }
+    }
+    let need = |opt: &str, x: Algo| -> Result<(), String> {
+        if a.given(opt) && !c.algos.contains(&x) {
+            return Err(format!("-{opt} needs `{}` in -mask-algo", x.name()));
+        }
+        Ok(())
+    };
+    need("longdust", Algo::Longdust)?;
+    if let Some(v) = a.get("longdust") {
+        let t: Vec<&str> = v.split_ascii_whitespace().collect();
+        let bad = || format!("-longdust takes \"kmer window threshold\", got \"{v}\"");
+        if t.len() != 3 {
+            return Err(bad());
+        }
+        c.longdust.kmer = t[0].parse().map_err(|_| bad())?;
+        c.longdust.window = t[1].parse().map_err(|_| bad())?;
+        c.longdust.threshold = t[2].parse().map_err(|_| bad())?;
+    }
+    c.longdust.validate()?;
+    for (opt, x) in [("tantan-period", Algo::Tantan), ("tantan-r", Algo::Tantan), ("tantan-min-prob", Algo::Tantan)] {
+        need(opt, x)?;
+    }
+    if let Some(v) = a.int("tantan-period") {
+        c.tantan.max_period = v;
+    }
+    if let Some(v) = a.real("tantan-r") {
+        c.tantan.repeat_prob = v;
+    }
+    if let Some(v) = a.real("tantan-min-prob") {
+        c.tantan.min_mask_prob = v;
+    }
+    c.tantan.validate()?;
+    for opt in ["ultra-period", "ultra-indel", "ultra-min-score", "ultra-window"] {
+        need(opt, Algo::Ultra)?;
+    }
+    if let Some(v) = a.int("ultra-period") {
+        c.ultra.max_period = v as u32;
+    }
+    if let Some(v) = a.int("ultra-indel") {
+        c.ultra.max_indel = v as u32;
+    }
+    if let Some(v) = a.real("ultra-min-score") {
+        c.ultra.min_score = v as f32;
+    }
+    if let Some(v) = a.int8("ultra-window") {
+        c.ultra.window = v;
+    }
+    c.ultra.validate()?;
+    if has(&c, Algo::Tantan) && !mask::tantan::AVAILABLE {
+        return Err("-mask-algo tantan: this blast-rs was built without the `tantan` feature (GPL-3)".into());
+    }
+    if has(&c, Algo::Ultra) && !mask::ultra::AVAILABLE {
+        return Err("-mask-algo ultra: this blast-rs was built without the `ultra` feature".into());
+    }
+    Ok(c)
 }
 
 #[cfg(test)]

@@ -9,12 +9,20 @@ description = "Rust re-engineering of rmblastn (RepeatMasker's blastn), stage by
 # paths (ubench prints them) and the gapped lane engine's vector steps,
 # sweeps, re-centrings and evictions (the checker prints them)
 kstats = []
+# optional maskers (docs/decisions.md, "Query masking modes"): tantan is
+# GPL-3.0-or-later, so a binary built with it is distributed under the GPL;
+# ULTRA is BSD-3 but needs a C++11 toolchain. Both are off by default.
+tantan = []
+ultra = []
 
 [dependencies]
 rayon = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 memmap2 = "0.9"
 needletail = "0.7.4"
+
+[build-dependencies]
+cc = "1"
 
 [profile.release]
 debug = 1
