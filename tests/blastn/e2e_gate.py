@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""e2e_gate.py: end-to-end blastn against stock BLAST 2.17.0: the same
+command line through both, `-outfmt 6` output compared byte for byte.
+
+    e2e_gate.py [--filter REGEX] [--jobs N]
+
+Cases blast-rs refuses as not yet implemented are listed as SKIP (not a
+pass). Fixtures: the blastn corpus and the seed gate's generated queries
+(~/rmfast-work/seed_scan_gate; run seed_scan_gate.py once to create them).
+"""
+import os, re, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
+
+HOME = os.path.expanduser("~")
+C = os.environ.get("CORPUS", f"{HOME}/rmfast-work/blastn-corpus")
+SG = os.environ.get("SEEDGATE", f"{HOME}/rmfast-work/seed_scan_gate")
+STOCK = os.environ.get("BLASTN", f"{HOME}/rmfast-work/tools/ncbi-blast-2.17.0/ncbi-blast-2.17.0+/bin/blastn")
+OURS = os.environ.get("OURS", f"{HOME}/rmfast-work/build/blast_rs-target/release/blastn")
+filt = re.compile(sys.argv[sys.argv.index("--filter") + 1]) if "--filter" in sys.argv else None
+JOBS = int(sys.argv[sys.argv.index("--jobs") + 1]) if "--jobs" in sys.argv else 4
+
+Q = {
+    "sars2": f"{C}/q/sars2.fa", "sars1": f"{C}/q/sars1.fa", "16S": f"{C}/q/16S_q.fa",
+    "reads": f"{C}/q/reads_short.fa", "gator": f"{C}/q/gator_200k.fa",
+    "trN": f"{SG}/trN.fa", "locmix": f"{SG}/locmix.fa", "lcmix": f"{SG}/lcmix.fa",
+    "e9000": f"{SG}/e9000.fa", "iupac": f"{SG}/iupac5000.fa", "c3000": f"{SG}/c3000@100000.fa",
+}
+DB = {"viral": f"{C}/db/viral", "bact": f"{C}/db/bact", "chr21": f"{C}/db/chr21_sub",
+      "16S": f"{C}/db16S/16S_ribosomal_RNA"}
+
+TASKS = ["blastn", "blastn-short", "dc-megablast", "megablast"]
+
+
+def cases():
+    out = []
+    for task in TASKS:
+        for q, t in [("sars2", "viral"), ("sars2", "subj:sars1"), ("16S", "viral"), ("trN", "chr21"),
+                     ("e9000", "bact"), ("iupac", "bact"), ("c3000", "chr21"), ("reads", "viral")]:
+            out.append((f"{task}/{q}/{t}", task, q, t, []))
+    extra = [
+        ("dust_off", ["-dust", "no"]), ("dust12", ["-dust", "12 32 3"]), ("lcase", ["-lcase_masking"]),
+        ("minus", ["-strand", "minus"]), ("plus", ["-strand", "plus"]), ("loc", ["-query_loc", "101-2500"]),
+        ("evalue", ["-evalue", "1e-20"]), ("evalue_hi", ["-evalue", "100"]), ("mts1", ["-max_target_seqs", "1"]),
+        ("mts3", ["-max_target_seqs", "3"]), ("ws9", ["-word_size", "9"]), ("rp", ["-reward", "1", "-penalty", "-3"]),
+        ("gaps", ["-gapopen", "4", "-gapextend", "2"]), ("gaps_bad", ["-gapopen", "3", "-gapextend", "2"]),
+        ("xdrop", ["-xdrop_gap_final", "50"]),
+        ("nogreedy", ["-no_greedy", "-gapopen", "2", "-gapextend", "1"]),
+        ("warts", ["-warts-and-all"]),
+    ]
+    for task in ["blastn", "dc-megablast"]:
+        for lab, ex in extra:
+            for q, t in [("trN", "chr21"), ("16S", "viral")]:
+                out.append((f"{task}/{lab}/{q}/{t}", task, q, t, ex))
+    for lab, ex in extra:
+        out.append((f"megablast/{lab}/lcmix/chr21", "megablast", "lcmix", "chr21", ex))
+    out.append(("blastn/16Sdb", "blastn", "16S", "16S", []))
+    out.append(("blastn/locmix", "blastn", "locmix", "chr21", ["-query_loc", "37-900"]))
+    return out
+
+
+def args_of(task, q, t, extra):
+    a = ["-task", task, "-query", Q[q], "-outfmt", "6"]
+    a += ["-subject", Q[t[5:]]] if t.startswith("subj:") else ["-db", DB[t]]
+    return a + extra
+
+
+def run_case(c):
+    label, task, q, t, extra = c
+    a = args_of(task, q, t, extra)
+    ours = subprocess.run([OURS] + a, capture_output=True)
+    err = ours.stderr.decode(errors="replace")
+    if ours.returncode != 0:
+        if "not implemented" in err:
+            return c, "SKIP", err.strip().splitlines()[-1][:120]
+    sa = [x for x in a if x != "-warts-and-all"]
+    stock = subprocess.run(["nice", STOCK] + sa, capture_output=True)
+    if stock.returncode != 0 or ours.returncode != 0:
+        if stock.returncode != 0 and ours.returncode != 0:
+            return c, "PASS", "both refuse"
+        if ours.returncode != 0:
+            return c, "OURS-ERR", err.strip()[:200]
+        return c, "STOCK-ERR", stock.stderr.decode(errors="replace").strip()[:200]
+    if stock.stdout == ours.stdout:
+        return c, "PASS", f"{stock.stdout.count(b'\n')} rows"
+    b, o = stock.stdout.decode().splitlines(), ours.stdout.decode().splitlines()
+    i = next((i for i, (x, y) in enumerate(zip(b, o)) if x != y), min(len(b), len(o)))
+    return c, "FAIL", f"rows {len(b)} vs {len(o)}; first diff at {i}: blast {b[i] if i < len(b) else '-'} | ours {o[i] if i < len(o) else '-'}"
+
+
+def main():
+    cs = [c for c in cases() if not filt or filt.search(c[0])]
+    n = {"PASS": 0, "FAIL": 0, "SKIP": 0}
+    with ThreadPoolExecutor(JOBS) as ex:
+        for c, st, msg in ex.map(run_case, cs):
+            n[st] = n.get(st, 0) + 1
+            if st != "PASS" or "-v" in sys.argv:
+                print(f"{st:9} {c[0]:36} {msg}"[:400])
+    print(f"{n.get('PASS', 0)} identical, {n.get('FAIL', 0)} differ, {n.get('SKIP', 0)} not yet implemented, "
+          f"{len(cs) - sum(n.get(k, 0) for k in ('PASS', 'FAIL', 'SKIP'))} errors (of {len(cs)})")
+    sys.exit(0 if n.get("FAIL", 0) == 0 and sum(n.values()) == n.get("PASS", 0) + n.get("SKIP", 0) else 1)
+
+
+if __name__ == "__main__":
+    main()

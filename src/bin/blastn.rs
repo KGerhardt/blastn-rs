@@ -8,6 +8,7 @@
 //! option dump) and a verdict line `V <class> <message>`;
 //! `tests/blastn/frontend.sh` compares them with BLAST.
 
+use blast_rs::blastn::engine::{self, RunOptions};
 use blast_rs::blastn::{cli, frontend::{Program, Resolved}, query_layer};
 use rayon::prelude::*;
 use std::io::Write;
@@ -64,9 +65,37 @@ fn main() {
             exit(1);
         }
     }
-    eprintln!(
-        "blast-rs: blastn {} options accepted; the search engine for blastn mode is not implemented yet",
-        res.task.name()
-    );
-    exit(1);
+    // the front-end gate (BLAST_RS_DIGEST) only needs the resolved options
+    if env::var_os("BLAST_RS_DIGEST").is_some() {
+        exit(1);
+    }
+    if let Err(e) = search(&res) {
+        eprintln!("BLAST engine error: {e}");
+        exit(3);
+    }
+}
+
+/// The search and its tabular output (`-outfmt 6`, default columns so far).
+fn search(res: &Resolved) -> Result<(), String> {
+    let cols = &res.outfmt.columns;
+    if res.outfmt.kind != 6 || !(cols.is_empty() || cols.iter().all(|c| c == "std")) {
+        return Err("only -outfmt 6 with the default (std) columns is implemented so far".into());
+    }
+    let (recs, hits) = engine::run(res, RunOptions::default(), &mut ())?;
+    let tgt = engine::Target::open(res)?;
+    let delim = if res.outfmt.delim.is_empty() { "\t" } else { res.outfmt.delim.as_str() };
+    let mut buf = Vec::new();
+    for qh in &hits {
+        for l in &qh.lists {
+            for h in &l.hsps {
+                engine::std_row(&mut buf, &recs[qh.record], &tgt, l.oid, h, delim);
+            }
+        }
+    }
+    let mut w: Box<dyn Write> = if res.out == "-" {
+        Box::new(std::io::stdout().lock())
+    } else {
+        Box::new(std::fs::File::create(&res.out).map_err(|e| format!("{}: {e}", res.out))?)
+    };
+    w.write_all(&buf).map_err(|e| e.to_string())
 }
