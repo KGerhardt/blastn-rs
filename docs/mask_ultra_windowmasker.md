@@ -605,10 +605,13 @@ without `-query_loc`); `mask_query` gives the plus-strand masks, which is
 what `-strand plus/both` use (WindowMasker's masks are meant to be
 strand-independent; DUST, by contrast, flips its minus-strand intervals back).
 
-Also verified for the combination rule (§2.5): the replacement happens even
-when WindowMasker finds nothing; the DUST masks of a CA-repeat query
-(`-dust "4 16 1"`: 2 intervals) vanish with a Salmonella counts file that
-masks nothing.
+**Second wart candidate [verified], not decided:** the replacement (§2.5)
+happens even when WindowMasker finds nothing. `query.SetMaskedRegions(mqr)`
+is called with an empty list, so the query ends up with no masks at all: the
+DUST masks of a CA-repeat query (`-dust "4 16 1"`: 2 intervals, 4–12 and
+18–102) vanish with a Salmonella counts file that masks nothing. It is a
+case of the already-registered replacement wart; the register entry should
+say that it covers the empty result too (decision for the user).
 
 Open:
 - front-end wiring (`-window_masker_db`/`-taxid`, exclusivity with
