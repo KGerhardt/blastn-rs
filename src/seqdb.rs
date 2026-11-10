@@ -540,6 +540,24 @@ impl SeqDb {
         s
     }
 
+    /// The sequence in blastna with its true ambiguity codes, between two
+    /// sentinels (15): what the traceback reads (`sequence_start`).
+    pub fn blastna(&self, oid: usize) -> Vec<u8> {
+        const NCBI4NA_TO_BLASTNA: [u8; 16] = [15, 0, 1, 6, 2, 4, 9, 13, 3, 8, 5, 12, 7, 11, 10, 14];
+        let (v, i) = self.locate(oid);
+        let n = v.seq_len(i);
+        let p = v.packed(i);
+        let mut s = Vec::with_capacity(n + 2);
+        s.push(15);
+        s.extend((0..n).map(|k| (p[k / 4] >> (6 - 2 * (k % 4))) & 3));
+        s.push(15);
+        for (pos, len, code) in v.ambiguities(i) {
+            let (a, b) = ((pos as usize).min(n), (pos as usize + len as usize).min(n));
+            s[a + 1..b + 1].fill(NCBI4NA_TO_BLASTNA[code as usize]);
+        }
+        s
+    }
+
     pub fn header(&self, oid: usize) -> &[u8] {
         let (v, i) = self.locate(oid);
         v.header(i)

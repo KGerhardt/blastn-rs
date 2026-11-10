@@ -5,6 +5,7 @@
 
 pub mod args;
 pub mod cli;
+pub mod engine;
 pub mod frontend;
 pub mod options;
 pub mod query_layer;

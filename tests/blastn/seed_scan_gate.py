@@ -473,7 +473,7 @@ def ours(args, extra_env=None):
     # -warts-and-all: BLAST's own DUST merge and chunk mask restriction
     # (blast-rs corrects them by default)
     r = subprocess.run([SEEDSCAN] + args + ['-warts-and-all'], capture_output=True, text=True,
-                       env=dict(os.environ, **(extra_env or {})))
+                       env=dict(os.environ, BATCH_SIZE='100000000', **(extra_env or {})))
     el = time.time() - t
     if r.returncode != 0:
         return None, None, r.stderr.strip(), el

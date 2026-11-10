@@ -1,0 +1,741 @@
+//! The blastn search engine (M2–M6): one pipeline for every task, from the
+//! resolved command line to each query's hit lists in output order.
+//!
+//! Per query batch (`batch::Batcher`, BLAST's mixer chain):
+//! 1. the setup (`query_layer::build`; split batches are prelim-only so far);
+//! 2. per subject, per 5 Mb chunk: the scan (`scan::Lookup`), the ungapped
+//!    stage (`ungapped::WordFinder`), the prelim gapped stage
+//!    (`gapped::run_subject`, DP or greedy);
+//! 3. per subject: common-endpoint purge, score sort, prelim e-values and
+//!    the e-value reap (`U`), then each query's part into its hit list
+//!    (`HitHeap`, BLAST's `Blast_HitListUpdate`);
+//! 4. traceback per (subject, query) list in BLAST's order (OID ascending,
+//!    queries descending; `T`), the second hit-list heap, the final sort and
+//!    prune, each list sorted by e-value.
+//!
+//! An [`Observer`] sees each stage's output for the digest gates.
+//!
+//! Not yet (refused with a message): greedy traceback (megablast), query
+//! splitting end to end, subjects over 5 Mb end to end, `-ungapped`,
+//! culling and best-hit, `-max_hsps` / `-qcov_hsp_perc` /
+//! `-subject_besthit`, `-perc_identity`, hard masking end to end.
+
+use std::cmp::Ordering;
+
+use super::frontend::{Resolved, Strand, Target as CliTarget, Task};
+use super::options::GREEDY;
+use super::query_layer::{self, LayerOptions, QueryBatch, QueryRecord};
+use super::stats::RpMatrix;
+use crate::batch::{Batcher, take_batch};
+use crate::digest::mix;
+use crate::gapped::{self, GappedParams, Hsp, InitHsp};
+use crate::greedy::GreedyScoring;
+use crate::matrix::NuclMatrix;
+use crate::output::HitList;
+use crate::params::{self, BatchParams};
+use crate::scan::{Lookup, Template};
+use crate::seed::{CompressedQuery, LutType};
+use crate::seqdb::{SeqDb, Totals, chunks};
+use crate::subjects::{self, Subject};
+use crate::traceback::{self, TbHsp, TbParams, TbTry};
+use crate::ungapped::{NaCutoffs, NaWordParams, SubjectView, WordFinder};
+
+/// What the engine searches: a database or a `-subject` set.
+pub enum Target {
+    Db(SeqDb),
+    Subjects(Vec<Subject>),
+}
+
+impl Target {
+    pub fn open(r: &Resolved) -> Result<Self, String> {
+        Ok(match &r.target {
+            CliTarget::Db(name) => Target::Db(SeqDb::open(name).map_err(|e| e.to_string())?),
+            CliTarget::Subject { path, range } => {
+                let raw = crate::fasta::read_file(std::path::Path::new(path))?;
+                let mut rep = subjects::ReadReport::default();
+                let recs = subjects::ncbi_nucleotide(&raw, &mut rep)?;
+                Target::Subjects(subjects::build(&recs, range.map(|x| (x.from, x.to)), r.lcase_masking)?)
+            }
+        })
+    }
+
+    pub fn oids(&self) -> Vec<usize> {
+        match self {
+            Target::Db(db) => (0..db.num_oids()).filter(|&o| db.included(o)).collect(),
+            Target::Subjects(s) => (0..s.len()).collect(),
+        }
+    }
+
+    pub fn len(&self, oid: usize) -> usize {
+        match self {
+            Target::Db(db) => db.seq_len(oid),
+            Target::Subjects(s) => s[oid].len(),
+        }
+    }
+
+    pub fn is_empty(&self, oid: usize) -> bool {
+        self.len(oid) == 0
+    }
+
+    pub fn packed(&self, oid: usize) -> &[u8] {
+        match self {
+            Target::Db(db) => {
+                let (v, i) = db.locate(oid);
+                v.packed(i)
+            }
+            Target::Subjects(s) => &s[oid].packed,
+        }
+    }
+
+    /// The subject's scan ranges when it is soft-masked (empty: unmasked).
+    pub fn soft(&self, oid: usize) -> &[(i32, i32)] {
+        match self {
+            Target::Db(_) => &[],
+            Target::Subjects(s) => &s[oid].seq_ranges,
+        }
+    }
+
+    /// blastna with the true ambiguity codes, between two sentinels.
+    pub fn blastna(&self, oid: usize) -> Vec<u8> {
+        match self {
+            Target::Db(db) => db.blastna(oid),
+            Target::Subjects(s) => {
+                let mut v = Vec::with_capacity(s[oid].blastna.len() + 2);
+                v.push(15);
+                v.extend_from_slice(&s[oid].blastna);
+                v.push(15);
+                v
+            }
+        }
+    }
+
+    pub fn totals(&self) -> Totals {
+        match self {
+            Target::Db(db) => db.totals(),
+            Target::Subjects(s) => subjects::totals(s),
+        }
+    }
+
+    /// The searched range's offset in the full subject (`-subject_loc`).
+    pub fn offset(&self, oid: usize) -> i32 {
+        match self {
+            Target::Db(_) => 0,
+            Target::Subjects(s) => s[oid].offset as i32,
+        }
+    }
+
+    /// `saccver` (docs/traceback_output.md §3.5).
+    pub fn saccver(&self, oid: usize) -> String {
+        match self {
+            Target::Subjects(s) => {
+                let tok = crate::output::first_token(&s[oid].defline);
+                if tok.is_empty() { format!("Subject_{}", oid + 1) } else { String::from_utf8_lossy(tok).into_owned() }
+            }
+            Target::Db(db) => db_saccver(db, oid),
+        }
+    }
+}
+
+/// A database subject's accession.version: a `-parse_seqids` database's
+/// chosen id (first gi of any defline, else the first defline's first id;
+/// the label of the best id by Score in the defline holding it); a plain
+/// database's local id made of the cleaned title's first token, or
+/// `BL_ORD_ID:<oid>`.
+fn db_saccver(db: &SeqDb, oid: usize) -> String {
+    use crate::defline::{SeqId, worst_rank};
+    let Ok(dls) = db.deflines(oid) else { return format!("BL_ORD_ID:{oid}") };
+    let plain = dls.iter().all(|d| {
+        d.seqids.iter().all(|s| matches!(s, SeqId::General { db, .. } if db == "BL_ORD_ID"))
+    });
+    if plain {
+        let title = dls.first().and_then(|d| d.title.clone()).unwrap_or_default();
+        let t = clean_title(&title);
+        let tok = t.split(|&c| c == b' ').find(|x| !x.is_empty()).unwrap_or(&[]);
+        return if tok.is_empty() { format!("BL_ORD_ID:{oid}") } else { String::from_utf8_lossy(tok).into_owned() };
+    }
+    let gi_def = dls.iter().position(|d| d.seqids.iter().any(|s| matches!(s, SeqId::Gi(_))));
+    let d = &dls[gi_def.unwrap_or(0)];
+    match worst_rank(&d.seqids) {
+        Some(id) => id.label_content(true),
+        None => format!("BL_ORD_ID:{oid}"),
+    }
+}
+
+/// `CDeflineGenerator`'s cleanup as far as the first token needs it:
+/// trailing `.,;~ `, the TPA-style prefixes, leading spaces, HTML entities.
+fn clean_title(t: &[u8]) -> Vec<u8> {
+    let s = String::from_utf8_lossy(t).into_owned();
+    let mut s = s.trim_end_matches(['.', ',', ';', '~', ' ']).to_string();
+    let lower = s.to_ascii_lowercase();
+    for p in ["mag ", "mag:", "multispecies:", "tls:", "tpa:", "tsa:"] {
+        if lower.starts_with(p) {
+            s = s[p.len()..].to_string();
+            break;
+        }
+    }
+    for p in ["tpa_", "unverified_"] {
+        if lower.starts_with(p) {
+            if let Some(k) = s.find(':') {
+                s = s[k + 1..].to_string();
+            }
+            break;
+        }
+    }
+    let s = s.trim_start_matches(' ');
+    let s = s.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"");
+    s.trim_end_matches([',', ';', '~', ' ']).as_bytes().to_vec()
+}
+
+/// One subject chunk's word-finder digest (the RMB_DIGEST subject line).
+#[derive(Clone, Debug)]
+pub struct ChunkDigest {
+    pub batch: i64,
+    pub qlen: usize,
+    pub oid: usize,
+    pub seeds: u64,
+    pub seed_hash: u64,
+    pub exts: u64,
+    pub ext_hash: u64,
+    pub saved: u64,
+}
+
+/// Stage outputs for the digest gates.
+#[allow(unused_variables)]
+pub trait Observer {
+    /// a setup's lookup table (per batch, or per chunk of a split batch)
+    fn lookup(&mut self, plan: &crate::scan::Plan) {}
+    fn chunk(&mut self, d: &ChunkDigest) {}
+    /// the prelim gapped stage of one subject chunk: inits sorted, tries,
+    /// HSPs, and the parameters
+    fn gapped(&mut self, oid: usize, inits: &[InitHsp], tries: &[gapped::Try], hsps: &[Hsp], gp: &GappedParams,
+              cut: (i32, i32, u64)) {
+    }
+    /// a subject's prelim list as written to the hit-list stream (`U`)
+    fn prelim(&mut self, oid: u32, list: &[Hsp]) {}
+    fn traced(&mut self, oid: u32, query: u32, tries: &[TbTry], hsps: &[TbHsp]) {}
+}
+
+impl Observer for () {}
+
+/// One query's results in output order, and its record.
+pub struct QueryHits {
+    pub record: usize,
+    pub lists: Vec<HitList>,
+}
+
+/// Engine options outside the command line.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RunOptions {
+    /// stop after the prelim gapped stage (digest gates; allows the paths
+    /// whose later stages aren't ported)
+    pub prelim_only: bool,
+}
+
+// ---------------------------------------------------------------------------
+// hit lists (blast_hits.c)
+
+/// `s_EvalueComp`
+fn evalue_cmp(a: f64, b: f64) -> Ordering {
+    const EPS: f64 = 1.0e-180;
+    if a < EPS && b < EPS {
+        return Ordering::Equal;
+    }
+    a.partial_cmp(&b).unwrap_or(Ordering::Equal)
+}
+
+/// An HSP in a hit list: what the comparators read.
+trait ListHsp {
+    fn score(&self) -> i32;
+    fn evalue(&self) -> f64;
+    fn coords(&self) -> Hsp;
+}
+
+#[derive(Clone, Debug)]
+struct PHsp {
+    h: Hsp,
+    evalue: f64,
+}
+
+impl ListHsp for PHsp {
+    fn score(&self) -> i32 {
+        self.h.score
+    }
+    fn evalue(&self) -> f64 {
+        self.evalue
+    }
+    fn coords(&self) -> Hsp {
+        self.h
+    }
+}
+
+impl ListHsp for TbHsp {
+    fn score(&self) -> i32 {
+        self.score
+    }
+    fn evalue(&self) -> f64 {
+        self.evalue
+    }
+    fn coords(&self) -> Hsp {
+        Hsp { context: self.context, score: self.score, q_off: self.q_off, q_end: self.q_end, s_off: self.s_off,
+              s_end: self.s_end, q_gapped_start: self.q_gs, s_gapped_start: self.s_gs }
+    }
+}
+
+/// `s_EvalueCompareHSPs`: e-value, then `ScoreCompareHSPs`.
+fn cmp_hsp_evalue<H: ListHsp>(a: &H, b: &H) -> Ordering {
+    evalue_cmp(a.evalue(), b.evalue()).then_with(|| gapped::cmp_score(&a.coords(), &b.coords()))
+}
+
+/// `Blast_HSPListSortByEvalue`: only if not already sorted; glibc's qsort
+/// is a stable merge sort here.
+fn sort_by_evalue<H: ListHsp>(v: &mut [H]) {
+    if v.windows(2).any(|w| cmp_hsp_evalue(&w[0], &w[1]) == Ordering::Greater) {
+        v.sort_by(cmp_hsp_evalue);
+    }
+}
+
+struct List<H> {
+    oid: u32,
+    hsps: Vec<H>,
+    best_evalue: f64,
+}
+
+/// `s_BlastGetBestEvalue`
+fn best_evalue<H: ListHsp>(v: &[H]) -> f64 {
+    v.iter().map(|h| h.evalue()).fold(i32::MAX as f64, f64::min)
+}
+
+/// `s_EvalueCompareHSPLists`: < 0 when `a` is better.
+fn cmp_lists<H: ListHsp>(a: &List<H>, b: &List<H>) -> Ordering {
+    match (a.hsps.is_empty(), b.hsps.is_empty()) {
+        (true, true) => return Ordering::Equal,
+        (true, false) => return Ordering::Greater,
+        (false, true) => return Ordering::Less,
+        _ => {}
+    }
+    evalue_cmp(a.best_evalue, b.best_evalue)
+        .then(b.hsps[0].score().cmp(&a.hsps[0].score()))
+        .then(b.oid.cmp(&a.oid))
+}
+
+/// BLAST's `BlastHitList` with `Blast_HitListUpdate`: append until full,
+/// then a heap (root = worst) where a new list replaces the root unless
+/// the root is better.
+struct HitHeap<H> {
+    max: usize,
+    lists: Vec<List<H>>,
+    heapified: bool,
+}
+
+impl<H: ListHsp> HitHeap<H> {
+    fn new(max: usize) -> Self {
+        HitHeap { max, lists: Vec::new(), heapified: false }
+    }
+
+    /// `s_Heapify` (ncbimisc.c) on indices: sift `base` down; `lim` is the
+    /// last index with a child, `last` the last element.
+    fn heapify(v: &mut [List<H>], mut base: usize, lim: usize, last: usize) {
+        let mut left = 2 * base + 1;
+        while base <= lim {
+            let large = if left == last {
+                left
+            } else if cmp_lists(&v[left], &v[left + 1]) != Ordering::Less {
+                // compar(left, right) >= 0 (the larger, i.e. worse, son)
+                left
+            } else {
+                left + 1
+            };
+            if cmp_lists(&v[base], &v[large]) == Ordering::Less {
+                v.swap(base, large);
+                base = large;
+                left = 2 * base + 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// `s_CreateHeap`
+    fn create_heap(v: &mut [List<H>]) {
+        let n = v.len();
+        if n < 2 {
+            return;
+        }
+        let (lim, last) = ((n - 2) / 2, n - 1);
+        let mut i = n / 2;
+        while i > 0 {
+            Self::heapify(v, i - 1, lim, last);
+            i -= 1;
+        }
+    }
+
+    fn update(&mut self, oid: u32, mut hsps: Vec<H>) {
+        let be = best_evalue(&hsps);
+        if self.lists.len() < self.max {
+            self.lists.push(List { oid, hsps, best_evalue: be });
+            return;
+        }
+        if !self.heapified {
+            for l in self.lists.iter_mut() {
+                sort_by_evalue(&mut l.hsps);
+                l.best_evalue = best_evalue(&l.hsps);
+            }
+            Self::create_heap(&mut self.lists);
+            self.heapified = true;
+        }
+        sort_by_evalue(&mut hsps);
+        let new = List { oid, best_evalue: best_evalue(&hsps), hsps };
+        if self.lists.is_empty() {
+            return;
+        }
+        if cmp_lists(&self.lists[0], &new) == Ordering::Less {
+            return; // the root is better: discard
+        }
+        self.lists[0] = new;
+        let n = self.lists.len();
+        if n >= 2 {
+            Self::heapify(&mut self.lists, 0, n / 2 - 1, n - 1);
+        }
+    }
+}
+
+/// `GetPrelimHitlistSize` (no composition-based statistics).
+fn prelim_hitlist_size(h: i32, gapped: bool) -> usize {
+    let h = h.max(1);
+    (if gapped { (2 * h).max(10).min(h + 50) } else { h }) as usize
+}
+
+// ---------------------------------------------------------------------------
+// the search
+
+struct GapSetup {
+    gp: GappedParams,
+    cut: (i32, i32, u64),
+}
+
+/// Runs the search. Returns the query records and, per kept record, its hit
+/// lists in output order (records without hits get none).
+pub fn run(r: &Resolved, opts: RunOptions, obs: &mut impl Observer) -> Result<(Vec<QueryRecord>, Vec<QueryHits>), String> {
+    let o = &r.core;
+    if !opts.prelim_only {
+        if o.tback_ext == GREEDY && o.gapped_calculation {
+            return Err("greedy traceback (megablast) is not implemented yet; use -no_greedy or another task".into());
+        }
+        if !o.gapped_calculation {
+            return Err("-ungapped is not implemented yet".into());
+        }
+        if o.culling.is_some() || o.best_hit.is_some() {
+            return Err("-culling_limit / -best_hit_* are not implemented yet".into());
+        }
+        if o.max_hsps_per_subject > 0 || o.subject_besthit.is_some() || r.core.percent_identity > 0.0 {
+            return Err("-max_hsps / -subject_besthit / -perc_identity are not implemented yet".into());
+        }
+        if !o.mask_at_hash {
+            return Err("-soft_masking false is not implemented end to end yet".into());
+        }
+    }
+    let (recs, _rep) = query_layer::read(&r.query, r.query_loc)?;
+    let lo = LayerOptions::from_resolved(r);
+    let tgt = Target::open(r)?;
+    let totals = tgt.totals();
+    let space = params::SearchSpace {
+        avg_subject_len: totals.avg_len as i64,
+        dbsize: o.db_length,
+        searchsp: o.searchsp_eff,
+        warts_and_all: r.warts_and_all,
+        ..params::SearchSpace::new(totals.used_total_length, totals.used_num_seqs)
+    };
+    let user_matrix = match &o.matrix {
+        Some(name) if !name.is_empty() => {
+            let dir = std::env::var("BLASTMAT").unwrap_or_else(|_| ".".into());
+            Some((name.clone(), NuclMatrix::read(std::path::Path::new(&dir).join(name)).map_err(|e| e.to_string())?))
+        }
+        _ => None,
+    };
+    let scoring = params::Scoring::from_core(o, user_matrix.as_ref().map(|(n, m)| (n.as_str(), m)));
+    let matrix = match &user_matrix {
+        Some((_, m)) => m.m,
+        None => RpMatrix::new(o.reward, o.penalty).m,
+    };
+    let mega = matches!(r.task, Task::Megablast | Task::DcMegablast);
+    // GetDbTotalLength: the -subject set's is cast to int
+    let db_total = match &tgt {
+        Target::Db(_) => totals.total_length,
+        Target::Subjects(_) => totals.total_length as i32 as i64,
+    };
+    let mut batcher = Batcher::new(mega, db_total)?;
+    let chunk = crate::batch::chunk_size(mega)?;
+    let overlap = query_layer::overlap_size()?;
+    let lens: Vec<usize> = recs.iter().map(|x| if x.range.is_some() { x.residues.len() } else { 0 }).collect();
+    let oids = tgt.oids();
+    let mut results: Vec<QueryHits> = Vec::new();
+    let mut digest_batch: i64 = -1;
+    let mut last_oid: i64 = -1;
+    let mut size = batcher.first();
+    let mut at = 0usize;
+    while at < recs.len() {
+        let n = take_batch(&lens[at..], size);
+        if n == 0 {
+            return Err("a query batch size that reads nothing (CHUNK_SIZE 1000?)".into());
+        }
+        let idx: Vec<usize> = (at..at + n).filter(|&i| recs[i].range.is_some()).collect();
+        at += n;
+        if idx.is_empty() {
+            size = batcher.next(0);
+            continue;
+        }
+        let kept: Vec<&QueryRecord> = idx.iter().map(|&i| &recs[i]).collect();
+        let qlens: Vec<usize> = kept.iter().map(|x| x.len()).collect();
+        let plan = query_layer::plan_chunks(&qlens, chunk, overlap, o.gapped_calculation);
+        let full = query_layer::build(&kept, &lo)?;
+        let (setups, chunk_sp): (Vec<QueryBatch>, Vec<i64>) = match &plan {
+            None => (vec![full], Vec::new()),
+            Some(chunks) => {
+                if !opts.prelim_only {
+                    return Err("query splitting (a batch over the chunk size) is not implemented end to end yet".into());
+                }
+                let bp = params::derive_batch(&scoring, &params::query_contexts(&full.query), &space)?;
+                let sp = if o.searchsp_eff == 0 { bp.stats.eff_searchsp.iter().map(|&x| x as i64).collect() } else { vec![] };
+                let stored: Vec<Vec<(u32, u32)>> =
+                    kept.iter().map(|x| query_layer::stored_masks(x, &lo)).collect::<Result<_, _>>()?;
+                let s = chunks.iter().map(|c| query_layer::build_chunk(&kept, &stored, c, &lo)).collect::<Result<_, _>>()?;
+                (s, sp)
+            }
+        };
+        let mut saved_total = 0i64;
+        let mut heaps: Vec<HitHeap<PHsp>> =
+            (0..kept.len()).map(|_| HitHeap::new(prelim_hitlist_size(o.hitlist_size, o.gapped_calculation))).collect();
+        let mut batch_bp: Option<(BatchParams, QueryBatch)> = None;
+        for setup in setups {
+            let q = &setup.query;
+            let bp = params::derive_batch_searchsp(&scoring, &params::query_contexts(q), &space, &chunk_sp)?;
+            let lookup = build_lookup(q, o, &setup.segments)?;
+            obs.lookup(&lookup.plan);
+            let (lut_wl, wl) = lookup.word_lengths();
+            let wp = NaWordParams {
+                word_length: wl as i32,
+                lut_word_length: lut_wl as i32,
+                window: o.window_size,
+                scan_range: o.scan_range,
+                masked_locations: wl > lut_wl && (lookup.plan.table == LutType::SmallNa || o.mask_at_hash),
+                check_masks: true,
+                exact_extension: user_matrix.is_some() || wl < 11,
+            };
+            let cut = NaCutoffs {
+                x_dropoff: bp.context.x_dropoff.clone(),
+                cutoff: bp.context.cutoff.clone(),
+                reduced: bp.context.reduced_cutoff.clone(),
+            };
+            let mut wf = WordFinder::new(q, &lookup, wp, matrix, o.reward, o.penalty, cut);
+            let first_ctx = usize::from(r.strand == Strand::Minus);
+            let cuts = &bp.hit_cutoff[first_ctx..];
+            let gs = GapSetup {
+                gp: GappedParams {
+                    dp: matrix,
+                    gap_open: o.gap_open,
+                    gap_extend: o.gap_extend,
+                    x_dropoff: bp.gap_x_dropoff,
+                    cutoff: bp.hit_cutoff.clone(),
+                    min_diag_separation: o.min_diag_separation,
+                    greedy: (o.prelim_gap_ext == GREEDY).then_some(GreedyScoring {
+                        reward: o.reward,
+                        penalty: o.penalty,
+                        gap_open: o.gap_open,
+                        gap_extend: o.gap_extend,
+                    }),
+                },
+                cut: (*cuts.iter().min().unwrap(), *cuts.iter().max().unwrap(),
+                      cuts.iter().fold(0u64, |h, &c| mix(h, c as u32))),
+            };
+            let mut ws = gapped::Workspace::default();
+            let cq = CompressedQuery::new(q);
+            for &oid in &oids {
+                let packed = tgt.packed(oid);
+                let len = tgt.len(oid);
+                let soft = tgt.soft(oid);
+                let cks = chunks(len as i32, soft);
+                if cks.len() > 1 && !opts.prelim_only {
+                    return Err("subjects over 5 Mb are not implemented end to end yet".into());
+                }
+                let mut subject_hsps: Vec<Hsp> = Vec::new();
+                for c in cks {
+                    let s = &packed[c.offset as usize / 4..];
+                    let ranges = (!soft.is_empty()).then_some(&c.ranges[..]);
+                    let clen = c.length as usize;
+                    let (mut nseeds, mut sh, mut ne, mut eh, mut saved) = (0u64, 0u64, 0u64, 0u64, 0u64);
+                    let mut inits: Vec<InitHsp> = Vec::new();
+                    lookup.scan(q, &cq, s, clen, ranges, |qo, so, range| {
+                        nseeds += 1;
+                        sh = mix(mix(mix(sh, oid as u32), qo), so);
+                        if let Some(e) = wf.hit(&SubjectView::packed(s, clen), qo, so, range) {
+                            let mut x = eh;
+                            for v in [e.q_off, e.s_off, e.saved as i32, e.q_start, e.s_start, e.length] {
+                                x = mix(x, v as u32);
+                            }
+                            eh = mix(x, e.score as u32);
+                            ne += 1;
+                            saved += e.saved as u64;
+                            if e.saved {
+                                inits.push(InitHsp { q_off: e.q_off, s_off: e.s_off, q_start: e.q_start,
+                                                     s_start: e.s_start, length: e.length, score: e.score });
+                            }
+                        }
+                    });
+                    wf.subject_done(clen);
+                    if oid as i64 <= last_oid || digest_batch < 0 {
+                        digest_batch += 1;
+                    }
+                    last_oid = oid as i64;
+                    saved_total += saved as i64;
+                    if nseeds > 0 {
+                        obs.chunk(&ChunkDigest { batch: digest_batch, qlen: q.blast_len(), oid, seeds: nseeds,
+                                                 seed_hash: sh, exts: ne, ext_hash: eh, saved });
+                    }
+                    if o.gapped_calculation && !inits.is_empty() {
+                        let sb: Vec<u8> = (0..clen).map(|i| crate::blastdb::base_at(s, i)).collect();
+                        inits.sort_by(gapped::compare_init);
+                        let (tries, hsps) = gapped::run_subject::<false>(&mut ws, &gs.gp, q, &sb, &mut inits);
+                        obs.gapped(oid, &inits, &tries, &hsps, &gs.gp, gs.cut);
+                        subject_hsps.extend(hsps);
+                    }
+                }
+                if opts.prelim_only || subject_hsps.is_empty() {
+                    continue;
+                }
+                // s_BlastSearchEngineOneContext / Core: purge, sort, prelim
+                // e-values, the prelim e-value reap
+                gapped::purge_common_endpoints(&mut subject_hsps);
+                subject_hsps.sort_by(gapped::cmp_score);
+                let mut list: Vec<PHsp> = subject_hsps
+                    .into_iter()
+                    .map(|h| {
+                        let c = h.context as usize;
+                        let e = params::evalue(bp.stats.karlin[c].as_ref(), h.score, bp.stats.eff_searchsp[c],
+                                               bp.round_down);
+                        PHsp { h, evalue: e }
+                    })
+                    .collect();
+                list.retain(|p| !(p.evalue > o.expect_value));
+                if list.is_empty() {
+                    continue;
+                }
+                obs.prelim(oid as u32, &list.iter().map(|p| p.h).collect::<Vec<_>>());
+                // the collector: each query's part into its hit list
+                let mut parts: Vec<Vec<PHsp>> = (0..kept.len()).map(|_| Vec::new()).collect();
+                for p in list {
+                    parts[p.h.context as usize / 2].push(p);
+                }
+                for (qi, part) in parts.into_iter().enumerate() {
+                    if !part.is_empty() {
+                        heaps[qi].update(oid as u32, part);
+                    }
+                }
+            }
+            batch_bp = Some((bp, setup));
+        }
+        size = if plan.is_some() { batcher.next(0) } else { batcher.next(saved_total as i32) };
+        if opts.prelim_only {
+            continue;
+        }
+        let (bp, setup) = batch_bp.unwrap();
+        let q = &setup.query;
+        // traceback in BLAST's order: OID ascending, then query descending
+        let mut jobs: Vec<(u32, usize, Vec<Hsp>)> = Vec::new();
+        for (qi, h) in heaps.into_iter().enumerate() {
+            for l in h.lists {
+                jobs.push((l.oid, qi, l.hsps.into_iter().map(|p| p.h).collect()));
+            }
+        }
+        jobs.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+        let tp = TbParams {
+            m: matrix,
+            gap_open: o.gap_open,
+            gap_extend: o.gap_extend,
+            x_dropoff: bp.gap_x_dropoff_final,
+            cutoff: bp.hit_cutoff.clone(),
+            min_diag_separation: o.min_diag_separation,
+            complexity: None,
+            reward: if user_matrix.is_some() { 0 } else { o.reward },
+            expect: o.expect_value,
+            karlin: bp.stats.karlin.clone(),
+            eff_searchsp: bp.stats.eff_searchsp.clone(),
+            round_down: bp.round_down,
+        };
+        let mut fin: Vec<HitHeap<TbHsp>> = (0..kept.len()).map(|_| HitHeap::new(o.hitlist_size.max(1) as usize)).collect();
+        let mut sb_cache: Option<(u32, Vec<u8>)> = None;
+        for (oid, qi, list) in jobs {
+            if sb_cache.as_ref().is_none_or(|c| c.0 != oid) {
+                sb_cache = Some((oid, tgt.blastna(oid as usize)));
+            }
+            let sb = &sb_cache.as_ref().unwrap().1;
+            let (hsps, tries) = traceback::traceback_list(&tp, q, sb, &list);
+            obs.traced(oid, qi as u32, &tries, &hsps);
+            if !hsps.is_empty() {
+                fin[qi].update(oid, hsps);
+            }
+        }
+        // the final sort, prune, and each list by e-value
+        for (qi, h) in fin.into_iter().enumerate() {
+            let mut lists = h.lists;
+            lists.retain(|l| !l.hsps.is_empty());
+            lists.sort_by(cmp_lists);
+            lists.truncate(o.hitlist_size.max(1) as usize);
+            let out: Vec<HitList> = lists
+                .into_iter()
+                .map(|mut l| {
+                    sort_by_evalue(&mut l.hsps);
+                    HitList { oid: l.oid, hsps: l.hsps }
+                })
+                .collect();
+            if !out.is_empty() {
+                results.push(QueryHits { record: idx[qi], lists: out });
+            }
+        }
+    }
+    Ok((recs, results))
+}
+
+fn build_lookup(q: &crate::query::Query, o: &super::options::CoreOptions, segs: &[(i64, i64)]) -> Result<Lookup, String> {
+    let ws = o.word_size as usize;
+    Ok(if o.mb_template_length > 0 {
+        let len = o.mb_template_length as usize;
+        let ts = match o.mb_template_type {
+            2 => vec![Template::get(ws, len, 0), Template::get(ws, len, 1)],
+            t => vec![Template::get(ws, len, t as u8)],
+        };
+        let ts: Vec<Template> = ts.into_iter().collect::<Option<_>>().ok_or("no such discontiguous template")?;
+        Lookup::discontiguous(q, ws, ts, segs)
+    } else {
+        Lookup::contiguous(q, ws, segs)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// tabular output: -outfmt 6 std
+
+/// One `-outfmt 6 std` row: qaccver saccver pident length mismatch gapopen
+/// qstart qend sstart send evalue bitscore.
+pub fn std_row(out: &mut Vec<u8>, rec: &QueryRecord, tgt: &Target, oid: u32, h: &TbHsp, delim: &str) {
+    use std::io::Write;
+    let edit = h.edit.as_deref().unwrap_or(&[]);
+    let length: i32 = edit.iter().map(|e| e.1).sum();
+    let gaps: i32 = edit.iter().filter(|e| e.0 != traceback::OP_SUB).map(|e| e.1).sum();
+    let gapopen = edit.iter().filter(|e| e.0 != traceback::OP_SUB).count();
+    let mismatch = length - h.num_ident - gaps;
+    let pident = h.num_ident as f64 / length as f64 * 100.0;
+    let range = rec.range.clone().unwrap_or(0..0);
+    let (lf, ql) = (range.start as i32, range.len() as i32);
+    let minus = h.context % 2 == 1;
+    let (qs, qe) = if minus { (lf + ql - h.q_end + 1, lf + ql - h.q_off) } else { (lf + h.q_off + 1, lf + h.q_end) };
+    let so = tgt.offset(oid as usize);
+    let (ss, se) = if minus { (h.s_end + so, h.s_off + 1 + so) } else { (h.s_off + 1 + so, h.s_end + so) };
+    let d = delim;
+    let _ = write!(
+        out,
+        "{}{d}{}{d}{pident:.3}{d}{length}{d}{mismatch}{d}{gapopen}{d}{qs}{d}{qe}{d}{ss}{d}{se}{d}{}{d}{}\n",
+        rec.id(),
+        tgt.saccver(oid as usize),
+        crate::output::tabular_evalue(h.evalue),
+        crate::output::tabular_bit_score(h.bit_score)
+    );
+}
