@@ -31,6 +31,10 @@ struct Side<'a> {
     q: &'a [u8],
     s: &'a [u8],
     rev: bool,
+    /// the traceback's uncompressed subject (blastna with true codes):
+    /// a query ambiguity code never matches (`seq1 < 4` in the rem == 4
+    /// branch), so neither does a subject one
+    uncompressed: bool,
 }
 
 impl Side<'_> {
@@ -48,13 +52,20 @@ impl Side<'_> {
     fn run(&self, i: i32, j: i32) -> i32 {
         let (l1, l2) = (self.len1(), self.len2());
         let (mut a, mut b) = (i, j);
+        let u = self.uncompressed;
         if self.rev {
-            while a < l1 && b < l2 && self.q[(l1 - 1 - a) as usize] == self.s[(l2 - 1 - b) as usize] {
+            while a < l1 && b < l2 && {
+                let c = self.q[(l1 - 1 - a) as usize];
+                (!u || c < 4) && c == self.s[(l2 - 1 - b) as usize]
+            } {
                 a += 1;
                 b += 1;
             }
         } else {
-            while a < l1 && b < l2 && self.q[a as usize] == self.s[b as usize] {
+            while a < l1 && b < l2 && {
+                let c = self.q[a as usize];
+                (!u || c < 4) && c == self.s[b as usize]
+            } {
                 a += 1;
                 b += 1;
             }
@@ -64,52 +75,146 @@ impl Side<'_> {
 }
 
 /// Result of one side: the return value (distance or score), extents and
-/// the seed; `None` when not converged within `max_dist`.
+/// the seed; `None` when not converged within `max_dist`. With traceback,
+/// the prelim edit block (runs, merged when the operation repeats).
 struct SideOut {
     value: i32,
     len1: i32,
     len2: i32,
     seed: Seed,
+    edit: Vec<(u8, i32)>,
 }
 
-/// `BLAST_GreedyAlign` (non-affine; costs already doubled for odd rewards).
-fn greedy_align(side: &Side, xdrop: i32, match_cost: i32, mismatch_cost: i32, max_dist: i32) -> Option<SideOut> {
-    let (len1, len2) = (side.len1(), side.len2());
+/// `GapPrelimEditBlockAdd`
+fn edit_add(e: &mut Vec<(u8, i32)>, op: u8, n: i32) {
+    if n == 0 {
+        return;
+    }
+    match e.last_mut() {
+        Some(l) if l.0 == op => l.1 += n,
+        _ => e.push((op, n)),
+    }
+}
+
+/// The distance rows (`last_seq2_off`): the prelim reuses two rows
+/// (non-affine) or a ring of `max_penalty + 1` (affine); the traceback
+/// keeps every row, over the diagonal range it covers. Only cells the
+/// forward pass wrote are ever read, so the layouts give the same results.
+trait Rows<T: Copy> {
+    /// row `d` is about to be written for diagonals `lo..=hi`
+    fn start(&mut self, d: i32, lo: i32, hi: i32);
+    fn get(&self, d: i32, k: i32) -> T;
+    fn set(&mut self, d: i32, k: i32, v: T);
+}
+
+/// Physical rows reused cyclically: row d is `d % n` (two for the
+/// non-affine prelim, `max_penalty + 1` for the affine one).
+struct Cyclic<T> {
+    rows: Vec<Vec<T>>,
+}
+
+impl<T: Copy> Cyclic<T> {
+    fn new(n: usize, width: usize, blank: T) -> Self {
+        Cyclic { rows: vec![vec![blank; width]; n] }
+    }
+}
+
+impl<T: Copy> Rows<T> for Cyclic<T> {
+    fn start(&mut self, _: i32, _: i32, _: i32) {}
+    #[inline]
+    fn get(&self, d: i32, k: i32) -> T {
+        self.rows[d as usize % self.rows.len()][k as usize]
+    }
+    #[inline]
+    fn set(&mut self, d: i32, k: i32, v: T) {
+        let n = self.rows.len();
+        self.rows[d as usize % n][k as usize] = v;
+    }
+}
+
+/// Every row kept (traceback): row d covers `lo - 3 ..= hi + 3`.
+struct AllRows<T> {
+    rows: Vec<(i32, Vec<T>)>,
+    blank: T,
+}
+
+impl<T: Copy> Rows<T> for AllRows<T> {
+    fn start(&mut self, d: i32, lo: i32, hi: i32) {
+        let d = d as usize;
+        if self.rows.len() <= d {
+            self.rows.resize(d + 1, (0, Vec::new()));
+        }
+        // an empty range (lo > hi) is never written or read
+        self.rows[d] = (lo - 3, vec![self.blank; (hi - lo + 7).max(0) as usize]);
+    }
+    #[inline]
+    fn get(&self, d: i32, k: i32) -> T {
+        let (off, v) = &self.rows[d as usize];
+        let i = k - off;
+        if i < 0 || i as usize >= v.len() { self.blank } else { v[i as usize] }
+    }
+    #[inline]
+    fn set(&mut self, d: i32, k: i32, v: T) {
+        let (off, r) = &mut self.rows[d as usize];
+        let i = k - *off;
+        debug_assert!(i >= 0 && (i as usize) < r.len(), "greedy row write outside its range");
+        if i >= 0 && (i as usize) < r.len() {
+            r[i as usize] = v;
+        }
+    }
+}
+
+/// `BLAST_GreedyAlign` (non-affine; costs already doubled for odd rewards),
+/// with its traceback when `tb`.
+fn greedy_align(side: &Side, xdrop: i32, match_cost: i32, mismatch_cost: i32, max_dist: i32, tb: bool)
+                -> Option<SideOut> {
     let origin = max_dist + 2;
-    let width = (2 * max_dist + 6) as usize;
-    let mut rows = [vec![INVALID; width], vec![INVALID; width]];
+    if tb {
+        let mut rows = AllRows { rows: Vec::new(), blank: INVALID };
+        greedy_align_rows(side, xdrop, match_cost, mismatch_cost, max_dist, &mut rows, true, origin)
+    } else {
+        let mut rows = Cyclic::new(2, (2 * max_dist + 6) as usize, INVALID);
+        greedy_align_rows(side, xdrop, match_cost, mismatch_cost, max_dist, &mut rows, false, origin)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn greedy_align_rows(side: &Side, xdrop: i32, match_cost: i32, mismatch_cost: i32, max_dist: i32,
+                     rows: &mut impl Rows<i32>, tb: bool, origin: i32) -> Option<SideOut> {
+    let (len1, len2) = (side.len1(), side.len2());
     let xdrop_offset = (xdrop + match_cost / 2) / (match_cost + mismatch_cost) + 1;
     let index = side.run(0, 0);
-    let mut out = SideOut { value: 0, len1: index, len2: index, seed: Seed { start_q: 0, start_s: 0, match_length: index } };
+    let mut out = SideOut { value: 0, len1: index, len2: index, seed: Seed { start_q: 0, start_s: 0, match_length: index },
+                            edit: Vec::new() };
     let mut longest = index;
     if index == len1 || index == len2 {
+        if tb {
+            edit_add(&mut out.edit, OP_SUB, index);
+        }
         return Some(out);
     }
     // max_score[-xdrop_offset ..= max_dist]
     let xo = xdrop_offset as usize;
     let mut max_score = vec![0i32; xo + max_dist as usize + 1];
     let ms = |d: i32| (d + xdrop_offset) as usize;
-    rows[0][origin as usize] = index;
+    rows.start(0, origin, origin);
+    rows.set(0, origin, index);
     max_score[ms(0)] = index * match_cost;
     let (mut lo, mut hi) = (origin - 1, origin + 1);
     let (mut end1, mut end2) = (false, false);
-    let mut best_dist = 0;
+    let (mut best_dist, mut best_diag) = (0, 0);
     let mut converged = false;
     for d in 1..=max_dist {
-        let (prev, cur) = if d % 2 == 1 { (0, 1) } else { (1, 0) };
-        {
-            let p = &mut rows[prev];
-            for k in [lo - 1, lo, hi, hi + 1] {
-                p[k as usize] = INVALID;
-            }
+        for k in [lo - 1, lo, hi, hi + 1] {
+            rows.set(d - 1, k, INVALID);
         }
         let mut xs = max_score[ms(d - xdrop_offset)] + (match_cost + mismatch_cost) * d - xdrop;
         xs = (xs as f64 / (match_cost / 2) as f64).ceil() as i32;
         let (mut ext, mut ext_j, mut ext_k) = (0, 0, 0);
         let (tlo, thi) = (lo, hi);
+        rows.start(d, tlo, thi);
         for k in tlo..=thi {
-            let ku = k as usize;
-            let (a, b, c) = (rows[prev][ku + 1], rows[prev][ku], rows[prev][ku - 1]);
+            let (a, b, c) = (rows.get(d - 1, k + 1), rows.get(d - 1, k), rows.get(d - 1, k - 1));
             let mut j = a.max(b) + 1;
             j = j.max(c);
             let mut i = j + k - origin;
@@ -117,7 +222,7 @@ fn greedy_align(side: &Side, xdrop: i32, match_cost: i32, mismatch_cost: i32, ma
                 if k == lo {
                     lo += 1;
                 } else {
-                    rows[cur][ku] = INVALID;
+                    rows.set(d, k, INVALID);
                 }
                 continue;
             }
@@ -129,7 +234,7 @@ fn greedy_align(side: &Side, xdrop: i32, match_cost: i32, mismatch_cost: i32, ma
             }
             i += m;
             j += m;
-            rows[cur][ku] = j;
+            rows.set(d, k, j);
             if i + j > ext {
                 ext = i + j;
                 ext_j = j;
@@ -148,6 +253,7 @@ fn greedy_align(side: &Side, xdrop: i32, match_cost: i32, mismatch_cost: i32, ma
         if cur_score >= max_score[ms(d - 1)] {
             max_score[ms(d)] = cur_score;
             best_dist = d;
+            best_diag = ext_k;
             out.len2 = ext_j;
             out.len1 = ext_j + ext_k - origin;
         } else {
@@ -168,6 +274,40 @@ fn greedy_align(side: &Side, xdrop: i32, match_cost: i32, mismatch_cost: i32, ma
         return None;
     }
     out.value = best_dist;
+    if tb {
+        // the traceback, from the best point back to distance 0
+        let (mut d, mut diag, mut s2) = (best_dist, best_diag, out.len2);
+        while d > 0 {
+            // s_GetNextNonAffineTback
+            let (a, b, c) = (rows.get(d - 1, diag - 1), rows.get(d - 1, diag), rows.get(d - 1, diag + 1));
+            let (new_diag, new_s2) = if a > b.max(c) {
+                (diag - 1, a)
+            } else if b > c {
+                (diag, b)
+            } else {
+                (diag + 1, c)
+            };
+            if new_diag == diag {
+                if s2 - new_s2 > 0 {
+                    edit_add(&mut out.edit, OP_SUB, s2 - new_s2);
+                }
+            } else if new_diag < diag {
+                if s2 - new_s2 > 0 {
+                    edit_add(&mut out.edit, OP_SUB, s2 - new_s2);
+                }
+                edit_add(&mut out.edit, OP_INS, 1);
+            } else {
+                if s2 - new_s2 - 1 > 0 {
+                    edit_add(&mut out.edit, OP_SUB, s2 - new_s2 - 1);
+                }
+                edit_add(&mut out.edit, OP_DEL, 1);
+            }
+            d -= 1;
+            diag = new_diag;
+            s2 = new_s2;
+        }
+        edit_add(&mut out.edit, OP_SUB, rows.get(0, origin));
+    }
     Some(out)
 }
 
@@ -196,6 +336,8 @@ fn gdb3(a: &mut i32, b: &mut i32, c: &mut i32) -> i32 {
     g
 }
 
+use crate::traceback::{OP_DEL, OP_INS, OP_SUB};
+
 #[derive(Clone, Copy)]
 struct Off3 {
     insert: i32,
@@ -203,11 +345,11 @@ struct Off3 {
     delete: i32,
 }
 
-/// `BLAST_AffineGreedyAlign` (delegates to [`greedy_align`] for 0/0 gaps).
-/// `mismatch` is positive.
+/// `BLAST_AffineGreedyAlign` (delegates to [`greedy_align`] for 0/0 gaps),
+/// with its traceback when `tb`. `mismatch` is positive.
 #[allow(clippy::too_many_arguments)]
 fn affine_greedy_align(side: &Side, mut xdrop: i32, mut match_score: i32, mut mismatch: i32, mut gap_open: i32,
-                       mut gap_extend: i32, max_dist: i32) -> Option<SideOut> {
+                       mut gap_extend: i32, max_dist: i32, tb: bool) -> Option<SideOut> {
     if match_score % 2 == 1 {
         match_score *= 2;
         mismatch *= 2;
@@ -216,25 +358,53 @@ fn affine_greedy_align(side: &Side, mut xdrop: i32, mut match_score: i32, mut mi
         gap_extend *= 2;
     }
     if gap_open == 0 && gap_extend == 0 {
-        return greedy_align(side, xdrop, match_score, mismatch, max_dist);
+        return greedy_align(side, xdrop, match_score, mismatch, max_dist, tb);
     }
-    let (len1, len2) = (side.len1(), side.len2());
     let half = match_score / 2;
     let mut op = match_score + mismatch;
     let mut go = gap_open;
     let mut ge = gap_extend + half;
     let g = gdb3(&mut op, &mut go, &mut ge);
+    let max_penalty = op.max(go + ge);
+    let blank = Off3 { insert: INVALID, matched: INVALID, delete: INVALID };
+    let a = AffineCosts { half, op, go, ge, g, max_penalty, xdrop, match_score };
+    if tb {
+        let mut rows = AllRows { rows: Vec::new(), blank };
+        affine_rows(side, &a, max_dist, &mut rows, true)
+    } else {
+        let mut rows = Cyclic::new((max_penalty + 1) as usize, (2 * max_dist + 6) as usize, blank);
+        affine_rows(side, &a, max_dist, &mut rows, false)
+    }
+}
+
+/// The affine costs after the odd-reward doubling and `BLAST_Gdb3`.
+struct AffineCosts {
+    half: i32,
+    op: i32,
+    go: i32,
+    ge: i32,
+    g: i32,
+    max_penalty: i32,
+    xdrop: i32,
+    match_score: i32,
+}
+
+fn affine_rows(side: &Side, c: &AffineCosts, max_dist: i32, rows: &mut impl Rows<Off3>, tb: bool) -> Option<SideOut> {
+    let (len1, len2) = (side.len1(), side.len2());
+    let AffineCosts { half, op, go, ge, g, max_penalty, xdrop, match_score } = *c;
     let goe = go + ge;
-    let max_penalty = op.max(goe);
     let scaled_max = max_dist * ge;
     let origin = max_dist + 2;
-    let width = (2 * max_dist + 6) as usize;
     let xdrop_offset = (xdrop + half) / g + 1;
     let index = side.run(0, 0);
-    let mut out = SideOut { value: 0, len1: index, len2: index, seed: Seed { start_q: 0, start_s: 0, match_length: index } };
+    let mut out = SideOut { value: 0, len1: index, len2: index, seed: Seed { start_q: 0, start_s: 0, match_length: index },
+                            edit: Vec::new() };
     let mut longest = index;
     if index == len1 || index == len2 {
         out.value = index * match_score;
+        if tb {
+            edit_add(&mut out.edit, OP_SUB, index);
+        }
         return Some(out);
     }
     let xo = xdrop_offset as usize;
@@ -242,22 +412,18 @@ fn affine_greedy_align(side: &Side, mut xdrop: i32, mut match_score: i32, mut mi
     let ms = |d: i32| (d + xdrop_offset) as usize;
     // diag bounds for d in -max_penalty ..= scaled_max
     let mp = max_penalty as usize;
-    let mut dlo = vec![INVALID_DIAG; mp + scaled_max as usize + 1];
-    let mut dhi = vec![-INVALID_DIAG; mp + scaled_max as usize + 1];
+    let mut dlo = vec![INVALID_DIAG; mp + scaled_max as usize + 2];
+    let mut dhi = vec![-INVALID_DIAG; mp + scaled_max as usize + 2];
     let db = |d: i32| (d + max_penalty) as usize;
-    // rows: a ring of max_penalty + 1 (row d is d mod (max_penalty+1))
-    let nrows = (max_penalty + 1) as usize;
-    let blank = Off3 { insert: INVALID, matched: INVALID, delete: INVALID };
-    let mut rows = vec![vec![blank; width]; nrows];
-    let ri = |d: i32| (d as usize) % nrows;
-    rows[0][origin as usize] = Off3 { matched: index, insert: INVALID, delete: INVALID };
+    rows.start(0, origin, origin);
+    rows.set(0, origin, Off3 { matched: index, insert: INVALID, delete: INVALID });
     max_score[ms(0)] = index * match_score;
     dlo[db(0)] = origin;
     dhi[db(0)] = origin;
     let (mut clo, mut chi) = (origin - 1, origin + 1);
     let (mut end1_diag, mut end2_diag) = (0, 0);
     let mut nonempty = 1;
-    let mut best_dist = 0;
+    let (mut best_dist, mut best_diag) = (0, 0);
     let mut converged = false;
     let mut d = 1;
     while d <= scaled_max {
@@ -268,43 +434,39 @@ fn affine_greedy_align(side: &Side, mut xdrop: i32, mut match_score: i32, mut mi
         }
         let (mut ext, mut ext_j, mut ext_k) = (0, 0, 0);
         let (tlo, thi) = (clo, chi);
-        let inb = |k: i32, e: i32| e >= -max_penalty && k <= dhi[db(e)] && k >= dlo[db(e)];
+        rows.start(d, tlo, thi);
         for k in tlo..=thi {
-            let ku = k as usize;
+            let inb = |k: i32, e: i32| k <= dhi[db(e)] && k >= dlo[db(e)];
             // deletion: gap in seq1 from k+1
             let mut j = INVALID;
             if inb(k + 1, d - goe) {
-                j = rows[ri(d - goe)][ku + 1].matched;
+                j = rows.get(d - goe, k + 1).matched;
             }
-            if inb(k + 1, d - ge) && j < rows[ri(d - ge)][ku + 1].delete {
-                j = rows[ri(d - ge)][ku + 1].delete;
+            if inb(k + 1, d - ge) && j < rows.get(d - ge, k + 1).delete {
+                j = rows.get(d - ge, k + 1).delete;
             }
             let del = if j == INVALID { INVALID } else { j + 1 };
             // insertion: gap in seq2 from k-1
             let mut j = INVALID;
             if inb(k - 1, d - goe) {
-                j = rows[ri(d - goe)][ku - 1].matched;
+                j = rows.get(d - goe, k - 1).matched;
             }
-            if inb(k - 1, d - ge) && j < rows[ri(d - ge)][ku - 1].insert {
-                j = rows[ri(d - ge)][ku - 1].insert;
+            if inb(k - 1, d - ge) && j < rows.get(d - ge, k - 1).insert {
+                j = rows.get(d - ge, k - 1).insert;
             }
             let ins = j;
             let mut j = ins.max(del);
             if inb(k, d - op) {
-                j = j.max(rows[ri(d - op)][ku].matched + 1);
+                j = j.max(rows.get(d - op, k).matched + 1);
             }
-            {
-                let r = &mut rows[ri(d)][ku];
-                r.delete = del;
-                r.insert = ins;
-            }
+            rows.set(d, k, Off3 { insert: ins, matched: INVALID, delete: del });
             let mut i = j + k - origin;
             if j < 0 || i + j < xs {
                 if k == clo {
                     clo += 1;
-                } else {
-                    rows[ri(d)][ku].matched = INVALID;
                 }
+                // (the match offset stays invalid either way; BLAST leaves
+                // it unwritten on the low edge, outside the stored bounds)
                 continue;
             }
             chi = k;
@@ -315,7 +477,7 @@ fn affine_greedy_align(side: &Side, mut xdrop: i32, mut match_score: i32, mut mi
             }
             i += m;
             j += m;
-            rows[ri(d)][ku].matched = j;
+            rows.set(d, k, Off3 { insert: ins, matched: j, delete: del });
             if i + j > ext {
                 ext = i + j;
                 ext_j = j;
@@ -334,6 +496,7 @@ fn affine_greedy_align(side: &Side, mut xdrop: i32, mut match_score: i32, mut mi
         if cur_score > max_score[ms(d - 1)] {
             max_score[ms(d)] = cur_score;
             best_dist = d;
+            best_diag = ext_k;
             out.len2 = ext_j;
             out.len1 = ext_j + ext_k - origin;
         } else {
@@ -373,6 +536,59 @@ fn affine_greedy_align(side: &Side, mut xdrop: i32, mut match_score: i32, mut mi
         return None;
     }
     out.value = max_score[ms(best_dist)];
+    if tb {
+        let inb = |k: i32, e: i32| e >= -max_penalty && k <= dhi[db(e)] && k >= dlo[db(e)];
+        let (mut d, mut diag, mut s2) = (best_dist, best_diag, out.len2);
+        let mut state = OP_SUB;
+        while d > 0 {
+            if state == OP_SUB {
+                // s_GetNextAffineTbackFromMatch
+                let cur = rows.get(d, diag);
+                let mut next = None;
+                if inb(diag, d - op) {
+                    let n = rows.get(d - op, diag).matched;
+                    if n >= cur.insert.max(cur.delete) {
+                        d -= op;
+                        next = Some((OP_SUB, n));
+                    }
+                }
+                let (st, n) = next.unwrap_or(if cur.insert > cur.delete {
+                    (OP_INS, cur.insert)
+                } else {
+                    (OP_DEL, cur.delete)
+                });
+                edit_add(&mut out.edit, OP_SUB, s2 - n);
+                s2 = n;
+                state = st;
+            } else {
+                // s_GetNextAffineTbackFromIndel
+                edit_add(&mut out.edit, state, 1);
+                let new_diag = if state == OP_INS { diag - 1 } else { diag + 1 };
+                let last_d = d - ge;
+                let n = if inb(new_diag, last_d) {
+                    let r = rows.get(last_d, new_diag);
+                    if state == OP_INS { r.insert } else { r.delete }
+                } else {
+                    INVALID
+                };
+                let last_d = d - goe;
+                let was = state;
+                if inb(new_diag, last_d) && n < rows.get(last_d, new_diag).matched {
+                    d -= goe;
+                    state = OP_SUB;
+                } else {
+                    d -= ge;
+                }
+                if was == OP_INS {
+                    diag -= 1;
+                } else {
+                    diag += 1;
+                    s2 -= 1;
+                }
+            }
+        }
+        edit_add(&mut out.edit, OP_SUB, rows.get(0, origin).matched);
+    }
     Some(out)
 }
 
@@ -401,9 +617,9 @@ pub struct GreedyHit {
 
 /// One side with BLAST's retry: on non-convergence, double `max_dist` and
 /// run again (§2.1; the result does not depend on it).
-fn side_retry(side: &Side, x: i32, sc: &GreedyScoring, max_dist: &mut i32) -> SideOut {
+fn side_retry(side: &Side, x: i32, sc: &GreedyScoring, max_dist: &mut i32, tb: bool) -> SideOut {
     loop {
-        if let Some(o) = affine_greedy_align(side, x, sc.reward, -sc.penalty, sc.gap_open, sc.gap_extend, *max_dist) {
+        if let Some(o) = affine_greedy_align(side, x, sc.reward, -sc.penalty, sc.gap_open, sc.gap_extend, *max_dist, tb) {
             return o;
         }
         *max_dist *= 2;
@@ -416,10 +632,10 @@ fn side_retry(side: &Side, x: i32, sc: &GreedyScoring, max_dist: &mut i32) -> Si
 pub fn greedy_gapped_alignment(query: &[u8], subject: &[u8], sc: &GreedyScoring, x: i32, q_off: i32,
                                s_off: i32) -> GreedyHit {
     let mut max_dist = MAX_DIST0;
-    let right = Side { q: &query[q_off as usize..], s: &subject[s_off as usize..], rev: false };
-    let r = side_retry(&right, x, sc, &mut max_dist);
-    let left = Side { q: &query[..q_off as usize], s: &subject[..s_off as usize], rev: true };
-    let l = side_retry(&left, x, sc, &mut max_dist);
+    let right = Side { q: &query[q_off as usize..], s: &subject[s_off as usize..], rev: false, uncompressed: false };
+    let r = side_retry(&right, x, sc, &mut max_dist, false);
+    let left = Side { q: &query[..q_off as usize], s: &subject[..s_off as usize], rev: true, uncompressed: false };
+    let l = side_retry(&left, x, sc, &mut max_dist, false);
     let mut score = r.value + l.value;
     let (q_ext_r, s_ext_r, q_ext_l, s_ext_l) = (r.len1, r.len2, l.len1, l.len2);
     if sc.gap_open == 0 && sc.gap_extend == 0 {
@@ -446,4 +662,283 @@ pub fn greedy_gapped_alignment(query: &[u8], subject: &[u8], sc: &GreedyScoring,
     }
     let (q_seed, s_seed) = if vr > vl { (qsr + vr, ssr + vr) } else { (qsl - vl, ssl - vl) };
     GreedyHit { score, q_start: q_box_l, q_stop: q_box_r, s_start: s_box_l, s_stop: s_box_r, q_seed, s_seed }
+}
+
+/// The greedy score from both sides (`BLAST_GreedyGappedAlignment`): the
+/// non-affine distance converted to a score, or the doubled affine score
+/// halved for an odd reward.
+fn wrap_score(sc: &GreedyScoring, r: &SideOut, l: &SideOut) -> i32 {
+    let score = r.value + l.value;
+    if sc.gap_open == 0 && sc.gap_extend == 0 {
+        (r.len1 + r.len2 + l.len1 + l.len2) * sc.reward / 2 - score * (sc.reward - sc.penalty)
+    } else if sc.reward % 2 == 1 {
+        score / 2
+    } else {
+        score
+    }
+}
+
+/// `BLAST_GreedyGappedAlignment` with traceback (the traceback stage:
+/// uncompressed subject, `do_traceback`): `query` is the context (blastna,
+/// masked as the search sees it), `subject` the subject window
+/// (`AdjustSubjectRange`) in blastna with its true codes. Returns the score,
+/// the box and the edit script after `s_ReduceGaps`.
+pub fn greedy_traceback(query: &[u8], subject: &[u8], sc: &GreedyScoring, x: i32, q_off: i32, s_off: i32)
+                        -> crate::traceback::Aligned {
+    let mut max_dist = MAX_DIST0;
+    let right = Side { q: &query[q_off as usize..], s: &subject[s_off as usize..], rev: false, uncompressed: true };
+    let r = side_retry(&right, x, sc, &mut max_dist, true);
+    let left = Side { q: &query[..q_off as usize], s: &subject[..s_off as usize], rev: true, uncompressed: true };
+    let l = side_retry(&left, x, sc, &mut max_dist, true);
+    let score = wrap_score(sc, &r, &l);
+    let (q_ext_r, s_ext_r, q_ext_l, s_ext_l) = (r.len1, r.len2, l.len1, l.len2);
+    // Blast_PrelimEditBlockToGapEditScript(rev = left, fwd = right): the
+    // left block as is, the right one reversed, the two runs at the seed
+    // merged when they are the same operation
+    let mut esp: Vec<(u8, i32)> = l.edit.clone();
+    let fwd = &r.edit;
+    if !fwd.is_empty() {
+        let merge = !l.edit.is_empty() && fwd[fwd.len() - 1].0 == l.edit[l.edit.len() - 1].0;
+        let mut i = fwd.len() as isize - 1;
+        if merge {
+            esp.last_mut().unwrap().1 += fwd[fwd.len() - 1].1;
+            i -= 1;
+        }
+        while i >= 0 {
+            esp.push(fwd[i as usize]);
+            i -= 1;
+        }
+    }
+    let (q0, s0) = (q_off - q_ext_l, s_off - s_ext_l);
+    let (qf, sf) = (q_off + q_ext_r, s_off + s_ext_r);
+    let qat = |i: i32| query.get(i as usize).copied().unwrap_or(15);
+    let sat = |j: i32| subject.get(j as usize).copied().unwrap_or(15);
+    reduce_gaps(&mut esp, &qat, &sat, q0, s0, qf, sf);
+    crate::traceback::Aligned { score, q_start: q0, q_stop: qf, s_start: s0, s_stop: sf, edit: esp }
+}
+
+/// `s_UpdateEditScript`
+fn update_edit_script(esp: &mut [(u8, i32)], pos: usize, bf: i32, af: i32) {
+    let size = esp.len() as isize;
+    if bf > 0 {
+        let mut op = pos as isize;
+        let (mut qd, mut sd) = (bf, bf);
+        loop {
+            op -= 1;
+            if op < 0 {
+                return;
+            }
+            match esp[op as usize].0 {
+                OP_SUB => {
+                    qd -= esp[op as usize].1;
+                    sd -= esp[op as usize].1;
+                }
+                OP_INS => qd -= esp[op as usize].1,
+                OP_DEL => sd -= esp[op as usize].1,
+                _ => {}
+            }
+            if !(qd > 0 || sd > 0) {
+                break;
+            }
+        }
+        esp[op as usize].1 = -qd.max(sd);
+        esp[op as usize].0 = OP_SUB;
+        op += 1;
+        while op < pos as isize - 1 {
+            esp[op as usize].1 = 0;
+            op += 1;
+        }
+        esp[pos].1 += bf;
+        qd -= sd;
+        esp[pos - 1].0 = if qd > 0 { OP_DEL } else { OP_INS };
+        esp[pos - 1].1 = if qd > 0 { qd } else { -qd };
+    }
+    if af > 0 {
+        let mut op = pos as isize;
+        let (mut qd, mut sd) = (af, af);
+        loop {
+            op += 1;
+            if op >= size {
+                return;
+            }
+            match esp[op as usize].0 {
+                OP_SUB => {
+                    qd -= esp[op as usize].1;
+                    sd -= esp[op as usize].1;
+                }
+                OP_INS => qd -= esp[op as usize].1,
+                OP_DEL => sd -= esp[op as usize].1,
+                _ => {}
+            }
+            if !(qd > 0 || sd > 0) {
+                break;
+            }
+        }
+        esp[op as usize].1 = -qd.max(sd);
+        esp[op as usize].0 = OP_SUB;
+        op -= 1;
+        while op > pos as isize + 1 {
+            esp[op as usize].1 = 0;
+            op -= 1;
+        }
+        esp[pos].1 += af;
+        qd -= sd;
+        esp[pos + 1].0 = if qd > 0 { OP_DEL } else { OP_INS };
+        esp[pos + 1].1 = if qd > 0 { qd } else { -qd };
+    }
+}
+
+/// `s_RebuildEditScript`
+fn rebuild_edit_script(esp: &mut Vec<(u8, i32)>) {
+    let mut j: isize = -1;
+    for i in 0..esp.len() {
+        if esp[i].1 == 0 {
+            continue;
+        }
+        if j >= 0 && esp[i].0 == esp[j as usize].0 {
+            esp[j as usize].1 += esp[i].1;
+        } else if j == -1 || esp[i].0 == OP_SUB || esp[j as usize].0 == OP_SUB {
+            j += 1;
+            esp[j as usize] = esp[i];
+        } else {
+            let ju = j as usize;
+            let d = esp[ju].1 - esp[i].1;
+            if d > 0 {
+                esp[ju - 1].1 += esp[i].1;
+                esp[ju].1 = d;
+            } else if d < 0 {
+                if j == 0 && i as isize - j > 0 {
+                    esp[ju].0 = OP_SUB;
+                    j += 1;
+                } else {
+                    esp[ju - 1].1 += esp[ju].1;
+                }
+                let ju = j as usize;
+                esp[ju].1 = -d;
+                esp[ju].0 = esp[i].0;
+            } else {
+                esp[ju - 1].1 += esp[ju].1;
+                j -= 1;
+            }
+        }
+    }
+    esp.truncate((j + 1) as usize);
+}
+
+/// `s_ReduceGaps`: positions are indexes into the context (query) and the
+/// subject window; (q0, s0) the alignment's start, (qf, sf) its end.
+fn reduce_gaps(esp: &mut Vec<(u8, i32)>, qat: &impl Fn(i32) -> u8, sat: &impl Fn(i32) -> u8, q0: i32, s0: i32,
+               qf: i32, sf: i32) {
+    let (mut q1, mut s1) = (q0, s0);
+    let mut i = 0;
+    while i < esp.len() {
+        let (op, num) = esp[i];
+        if num == 0 {
+            i += 1;
+            continue;
+        }
+        if op == OP_SUB {
+            if num >= 12 {
+                let mut nm1 = 1;
+                if i > 0 {
+                    while q1 - nm1 >= q0 && qat(q1 - nm1) == sat(s1 - nm1) {
+                        nm1 += 1;
+                    }
+                }
+                q1 += num;
+                s1 += num;
+                let mut nm2 = 0;
+                if i < esp.len() - 1 {
+                    // while ((q1+1<qf) && (s1+1<sf) && (*(q1++) == *(s1++))) ++nm2;
+                    while q1 + 1 < qf && s1 + 1 < sf && {
+                        let eq = qat(q1) == sat(s1);
+                        q1 += 1;
+                        s1 += 1;
+                        eq
+                    } {
+                        nm2 += 1;
+                    }
+                }
+                if nm1 > 1 || nm2 > 0 {
+                    update_edit_script(esp, i, nm1 - 1, nm2);
+                }
+                q1 -= 1;
+                s1 -= 1;
+            } else {
+                q1 += num;
+                s1 += num;
+            }
+        } else if op == OP_INS {
+            q1 += num;
+        } else {
+            s1 += num;
+        }
+        i += 1;
+    }
+    rebuild_edit_script(esp);
+    let (mut q, mut s) = (q0, s0);
+    for i in 0..esp.len() {
+        if esp[i].0 == OP_SUB {
+            q += esp[i].1;
+            s += esp[i].1;
+            continue;
+        }
+        if i > 1 && esp[i].0 != esp[i - 2].0 && esp[i - 2].1 > 0 {
+            let d = esp[i].1 + esp[i - 1].1 + esp[i - 2].1;
+            if d == 3 {
+                esp[i - 2].1 = 0;
+                esp[i - 1].1 = 2;
+                esp[i].1 = 0;
+                if esp[i].0 == OP_INS {
+                    q += 1;
+                } else {
+                    s += 1;
+                }
+            } else if d < 12 {
+                let (mut nm1, mut nm2) = (0, 0);
+                let d = esp[i].1.min(esp[i - 2].1);
+                q -= esp[i - 1].1;
+                s -= esp[i - 1].1;
+                let (mut qq1, mut ss1) = (q, s);
+                if esp[i].0 == OP_INS {
+                    s -= d;
+                } else {
+                    q -= d;
+                }
+                for _ in 0..esp[i - 1].1 {
+                    if qat(qq1) == sat(ss1) {
+                        nm1 += 1;
+                    }
+                    if qat(q) == sat(s) {
+                        nm2 += 1;
+                    }
+                    qq1 += 1;
+                    ss1 += 1;
+                    q += 1;
+                    s += 1;
+                }
+                for _ in 0..d {
+                    if qat(q) == sat(s) {
+                        nm2 += 1;
+                    }
+                    q += 1;
+                    s += 1;
+                }
+                if nm2 >= nm1 - d {
+                    esp[i - 2].1 -= d;
+                    esp[i - 1].1 += d;
+                    esp[i].1 -= d;
+                } else {
+                    q = qq1;
+                    s = ss1;
+                }
+            }
+        }
+        if esp[i].0 == OP_INS {
+            q += esp[i].1;
+        } else {
+            s += esp[i].1;
+        }
+    }
+    rebuild_edit_script(esp);
 }

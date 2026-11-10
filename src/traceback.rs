@@ -560,7 +560,7 @@ mod tests {
             let x_dropoff = if round % 10 == 9 { rng.range(300, 3000) } else { rng.range(1, 200) } as i32;
             let p = TbParams { m, gap_open, gap_extend, x_dropoff, cutoff: vec![0; 2], min_diag_separation: 0,
                                complexity: None, reward: 0, expect: 10.0, karlin: vec![None; 2],
-                               eff_searchsp: vec![0; 2], round_down: false };
+                               eff_searchsp: vec![0; 2], round_down: false , greedy: None };
             // subject: random bases, a few ambiguity codes; query: a mutated
             // slice of it
             let s_len = rng.range(20, 2500) as usize;
@@ -699,6 +699,9 @@ pub struct TbParams {
     /// e-values from the score with its low bit cleared (the nucleotide
     /// table's `round_down`; gapped reward/penalty searches)
     pub round_down: bool,
+    /// greedy traceback (megablast's `eGreedyTbck`) with this scoring
+    /// instead of `ALIGN_EX`
+    pub greedy: Option<crate::greedy::GreedyScoring>,
 }
 
 /// An HSP through traceback (the `BlastHSP` fields that matter here).
@@ -955,7 +958,15 @@ fn reevaluate_with_ambiguities(h: &mut TbHsp, q: &impl Fn(i32) -> u8, q_len: i32
                                p: &TbParams) -> bool {
     let cutoff = p.cutoff[h.context as usize];
     let Some(esp) = h.edit.as_mut() else { return true };
-    let (go, ge) = (p.gap_open, p.gap_extend);
+    // non-affine (greedy 0/0 gaps): the real gap extension cost, all scores
+    // doubled when it is not an integer
+    let (go, ge, factor) = if p.gap_open == 0 && p.gap_extend == 0 {
+        let factor = if p.reward % 2 == 1 { 2 } else { 1 };
+        let penalty = p.greedy.map_or(0, |g| g.penalty);
+        (0, (p.reward - 2 * penalty) * factor / 2, factor)
+    } else {
+        (p.gap_open, p.gap_extend, 1)
+    };
     let (mut sum, mut score) = (0i32, 0i32);
     let (mut qi, mut si) = (h.q_off, h.s_off);
     let (mut best_qs, mut best_ss, mut best_qe, mut best_se) = (qi, si, qi, si);
@@ -968,7 +979,7 @@ fn reevaluate_with_ambiguities(h: &mut TbHsp, q: &impl Fn(i32) -> u8, q_len: i32
         while op_index < esp[index].1 {
             match esp[index].0 {
                 OP_SUB => {
-                    sum += p.m[(q(qi) & 0x0F) as usize][s(si) as usize];
+                    sum += factor * p.m[(q(qi) & 0x0F) as usize][s(si) as usize];
                     qi += 1;
                     si += 1;
                     op_index += 1;
@@ -1016,6 +1027,7 @@ fn reevaluate_with_ambiguities(h: &mut TbHsp, q: &impl Fn(i32) -> u8, q_len: i32
         }
         index += 1;
     }
+    score /= factor;
     if best_start < esp.len() && best_end < esp.len() {
         // extend over exact matches of A/C/G/T at both ends
         let (mut qp, mut sp, mut ext) = (best_qs, best_ss, 0);
@@ -1113,6 +1125,11 @@ pub fn traceback_list(p: &TbParams, q: &Query, sb: &[u8], list: &[Hsp]) -> (Vec<
     let plans = plan(q, sb, list, &p.m);
     traceback_list_with(p, q, sb, list, plans, |_, pl| {
         let (cs, clen) = (q.contexts[pl.h.context as usize].start as i32, q.contexts[pl.h.context as usize].len as i32);
+        if let Some(g) = &p.greedy {
+            let ctx = &q.buf[(cs + 1) as usize..(cs + 1 + clen) as usize];
+            let win = &sb[(pl.shift + 1) as usize..(pl.shift + 1 + pl.s_len) as usize];
+            return crate::greedy::greedy_traceback(ctx, win, g, p.x_dropoff, pl.q_start, pl.s_start);
+        }
         let coder = q.coder((cs + 1 + pl.h.q_off) as usize);
         let qc = |k: i32| coder.get((cs + 1 + k) as usize);
         let sadj = |k: i32| sb[(pl.shift + k + 1) as usize];
@@ -1205,7 +1222,10 @@ fn traceback_list_with(p: &TbParams, q: &Query, sb: &[u8], list: &[Hsp], mut pla
         h.score = score;
         (h.q_off, h.s_off, h.q_end, h.s_end) = (a.q_start, a.s_start, a.q_stop, a.s_stop);
         h.edit = Some(a.edit);
-        h.num_ident = identities(&h, &qc, &sadj);
+        // greedy: no identities here (Blast_HSPTest only for DP)
+        if p.greedy.is_none() {
+            h.num_ident = identities(&h, &qc, &sadj);
+        }
         // Blast_HSPTest: percent identity 0 and minimum length 0 never
         // reject; Blast_HSPAdjustSubjectOffset
         h.s_off += shift;
@@ -1218,7 +1238,11 @@ fn traceback_list_with(p: &TbParams, q: &Query, sb: &[u8], list: &[Hsp], mut pla
     hsps.retain(|h| h.is_some());
     // HSPs sharing an endpoint with a better one: trimmed to what lies
     // beyond it, then rescored with the true letters
-    let extra_start = purge_endpoints(&mut hsps, false);
+    let mut extra_start = purge_endpoints(&mut hsps, false);
+    // the low-level greedy algorithm ignores ambiguities: re-evaluate all
+    if p.greedy.is_some() {
+        extra_start = 0;
+    }
     for slot in hsps[extra_start..].iter_mut() {
         let Some(h) = slot.as_mut() else { continue };
         let (cs, clen) = ctx(h);

@@ -15,7 +15,7 @@
 //!
 //! An [`Observer`] sees each stage's output for the digest gates.
 //!
-//! Not yet (refused with a message): greedy traceback (megablast), query
+//! Not yet (refused with a message): query
 //! splitting end to end, subjects over 5 Mb end to end, `-ungapped`,
 //! culling and best-hit, `-max_hsps` / `-qcov_hsp_perc` /
 //! `-subject_besthit`, `-perc_identity`, hard masking end to end.
@@ -418,9 +418,6 @@ struct GapSetup {
 pub fn run(r: &Resolved, opts: RunOptions, obs: &mut impl Observer) -> Result<(Vec<QueryRecord>, Vec<QueryHits>), String> {
     let o = &r.core;
     if !opts.prelim_only {
-        if o.tback_ext == GREEDY && o.gapped_calculation {
-            return Err("greedy traceback (megablast) is not implemented yet; use -no_greedy or another task".into());
-        }
         if !o.gapped_calculation {
             return Err("-ungapped is not implemented yet".into());
         }
@@ -660,6 +657,12 @@ pub fn run(r: &Resolved, opts: RunOptions, obs: &mut impl Observer) -> Result<(V
             karlin: bp.stats.karlin.clone(),
             eff_searchsp: bp.stats.eff_searchsp.clone(),
             round_down: bp.round_down,
+            greedy: (o.tback_ext == GREEDY).then_some(GreedyScoring {
+                reward: o.reward,
+                penalty: o.penalty,
+                gap_open: o.gap_open,
+                gap_extend: o.gap_extend,
+            }),
         };
         let mut fin: Vec<HitHeap<TbHsp>> = (0..kept.len()).map(|_| HitHeap::new(o.hitlist_size.max(1) as usize)).collect();
         let mut sb_cache: Option<(u32, Vec<u8>)> = None;

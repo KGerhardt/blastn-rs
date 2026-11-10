@@ -24,6 +24,7 @@ Q = {
     "reads": f"{C}/q/reads_short.fa", "gator": f"{C}/q/gator_200k.fa",
     "trN": f"{SG}/trN.fa", "locmix": f"{SG}/locmix.fa", "lcmix": f"{SG}/lcmix.fa",
     "e9000": f"{SG}/e9000.fa", "iupac": f"{SG}/iupac5000.fa", "c3000": f"{SG}/c3000@100000.fa",
+    "c100k": f"{SG}/c100000@350000.fa",
 }
 DB = {"viral": f"{C}/db/viral", "bact": f"{C}/db/bact", "chr21": f"{C}/db/chr21_sub",
       "16S": f"{C}/db16S/16S_ribosomal_RNA"}
@@ -54,6 +55,14 @@ def cases():
     for lab, ex in extra:
         out.append((f"megablast/{lab}/lcmix/chr21", "megablast", "lcmix", "chr21", ex))
     out.append(("blastn/16Sdb", "blastn", "16S", "16S", []))
+    # greedy traceback under load
+    for lab, ex in [("", []), ("affine", ["-gapopen", "2", "-gapextend", "1"]),
+                    ("even", ["-reward", "2", "-penalty", "-3"]),
+                    ("even_affine", ["-reward", "2", "-penalty", "-3", "-gapopen", "5", "-gapextend", "2"]),
+                    ("minus", ["-strand", "minus"]), ("mts5", ["-max_target_seqs", "5"])]:
+        out.append((f"megablast/16Sdb/{lab}", "megablast", "16S", "16S", ex))
+        out.append((f"megablast/c100k_chr21/{lab}", "megablast", "c100k", "chr21", ex))
+    out.append(("megablast/ws16/c100k_chr21", "megablast", "c100k", "chr21", ["-word_size", "16"]))
     out.append(("blastn/locmix", "blastn", "locmix", "chr21", ["-query_loc", "37-900"]))
     return out
 
