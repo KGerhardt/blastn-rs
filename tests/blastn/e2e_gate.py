@@ -107,14 +107,17 @@ def cases():
           ("bh_plus", ["-best_hit_overhang", "0.2", "-strand", "plus"]),
           ("cull_bh", ["-culling_limit", "2", "-best_hit_overhang", "0.1"]),
           ("cull2_sbh_mh3", ["-culling_limit", "2", "-subject_besthit", "-max_hsps", "3"])]
+    # (blast-rs corrects three of BLAST's culling/best-hit shortcuts by
+    # default, decisions.md; BLAST's output is the -warts-and-all mode)
+    w = ["-warts-and-all"]
     for task in TASKS:
         for lab, ex in cb:
             for q, t in [("trN", "chr21"), ("16S", "16S"), ("sars2", "subj:sars1"), ("c3000", "chr21"),
                          ("reads", "viral"), ("16S", "viral")]:
-                out.append((f"{task}/{lab}/{q}/{t}", task, q, t, ex))
+                out.append((f"{task}/{lab}/{q}/{t}", task, q, t, ex + w))
         for q in ["pbound", "pbound20k"]:
-            out.append((f"{task}/cull2/{q}/bact", task, q, "bact", ["-culling_limit", "2"]))
-            out.append((f"{task}/bho/{q}/bact", task, q, "bact", ["-best_hit_overhang", "0.1"]))
+            out.append((f"{task}/cull2/{q}/bact", task, q, "bact", ["-culling_limit", "2"] + w))
+            out.append((f"{task}/bho/{q}/bact", task, q, "bact", ["-best_hit_overhang", "0.1"] + w))
     return out
 
 

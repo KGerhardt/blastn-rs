@@ -479,16 +479,16 @@ enum Writer {
 }
 
 impl Writer {
-    fn new(o: &super::options::CoreOptions, num_queries: usize) -> Self {
+    fn new(o: &super::options::CoreOptions, num_queries: usize, warts: bool) -> Self {
         let phl = prelim_hitlist_size(o.hitlist_size, o.gapped_calculation);
         match (o.best_hit, o.culling) {
             // best-hit with score_edge 0 drops the whole filter here
             (Some(b), _) if b.score_edge != 0.0 => {
                 // overhang disabled in the preliminary stage
-                Writer::BestHit(hspfilter::BestHit::new(num_queries, 0.0, b.score_edge, phl))
+                Writer::BestHit(hspfilter::BestHit::new(num_queries, 0.0, b.score_edge, phl, warts))
             }
             (Some(_), _) => Writer::collector(num_queries, phl),
-            (None, Some(m)) => Writer::Culling(hspfilter::Culling::new(2 * num_queries, if m > 1 { m + 3 } else { m })),
+            (None, Some(m)) => Writer::Culling(hspfilter::Culling::new(2 * num_queries, if m > 1 { m + 3 } else { m }, warts)),
             (None, None) => Writer::collector(num_queries, phl),
         }
     }
@@ -529,14 +529,14 @@ impl Writer {
 
 /// The traceback pipes (`CSetupFactory::CreateHspPipe`) on the traced hit
 /// lists, per query.
-fn tback_pipe(o: &super::options::CoreOptions, lists: Vec<Vec<List<TbHsp>>>, qlen: &dyn Fn(i32) -> i32)
-              -> Vec<Vec<List<TbHsp>>> {
+fn tback_pipe(o: &super::options::CoreOptions, warts: bool, lists: Vec<Vec<List<TbHsp>>>,
+              qlen: &dyn Fn(i32) -> i32) -> Vec<Vec<List<TbHsp>>> {
     let nq = lists.len();
     if let Some(b) = o.best_hit {
         let phl = prelim_hitlist_size(o.hitlist_size, o.gapped_calculation);
-        hspfilter::BestHit::new(nq, b.overhang, b.score_edge, phl).pipe(lists, qlen)
+        hspfilter::BestHit::new(nq, b.overhang, b.score_edge, phl, warts).pipe(lists, qlen)
     } else if let Some(m) = o.culling {
-        hspfilter::Culling::new(2 * nq, m).pipe(lists, qlen)
+        hspfilter::Culling::new(2 * nq, m, warts).pipe(lists, qlen)
     } else {
         lists
     }
@@ -634,7 +634,7 @@ pub fn run(r: &Resolved, opts: RunOptions, obs: &mut impl Observer) -> Result<(V
             }
         };
         let mut saved_total = 0i64;
-        let mut writer = Writer::new(o, kept.len());
+        let mut writer = Writer::new(o, kept.len(), r.warts_and_all);
         let mut batch_bp: Option<(BatchParams, QueryBatch)> = None;
         for setup in setups {
             let q = &setup.query;
@@ -817,7 +817,7 @@ pub fn run(r: &Resolved, opts: RunOptions, obs: &mut impl Observer) -> Result<(V
         // the traceback pipes, s_FilterBlastResults, then the final sort,
         // prune, and each list by e-value
         let qlen = |c: i32| q.contexts[c as usize].len as i32;
-        let traced = tback_pipe(o, fin.into_iter().map(|h| h.lists).collect(), &qlen);
+        let traced = tback_pipe(o, r.warts_and_all, fin.into_iter().map(|h| h.lists).collect(), &qlen);
         for (qi, mut lists) in traced.into_iter().enumerate() {
             for l in lists.iter_mut() {
                 filter_list(l, o, qlen);

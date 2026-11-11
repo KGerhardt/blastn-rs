@@ -272,19 +272,18 @@ thread: `SThreadLocalDataArrayConsolidateResults` just copies.
 - **Pipe**: `Blast_HSPResultsSortByEvalue` first, then Run per list, then Final.
 
 **Ported** (src/blastn/engine/hspfilter.rs, prelim `Writer` and `tback_pipe`
-in engine.rs; e2e gate cull*/bh* cases identical). Behaviour reproduced as is,
-each a candidate wart (not yet decided):
-- Best-hit "is A bad" scan first skips entries while `end < A.end`, although
-  the list is sorted by `begin`, so it can start past entries that would
-  have rejected A.
-- Best-hit export/re-import (when the count passes `max_hsps`) rebuilds
-  entries without the `len*overhang` widening, so re-imported hits are
-  narrower than ones inserted directly (removal then sees overhang 0).
-- Culling: an HSP that covers a whole tree node decrements the merit of
-  every HSP in that subtree (`s_MarkDownCTree`) without a domination test.
-- Which HSPs are compared depends on the tree shape (only nodes on the
-  descent path and overlapping subtrees), so forking at 20 HSPs changes
-  results (ablation: 25 gate cases differ without it).
+in engine.rs). Three BLAST shortcuts are corrected by default and reproduced
+under `-warts-and-all` (decisions.md warts register): the best-hit rebuild,
+culling's missed dominators (tree shape), culling's subtree markdown. The
+default culling compares each new HSP with every stored HSP overlapping it.
+Gate: e2e cull*/bh* cases run ours with `-warts-and-all` (byte-identical);
+the default departs in 46 of 280 cases (blastn-short mostly): of 475,065
+BLAST rows 4,175 dropped, 477 added.
+- (Not a defect, on review: the best-hit "is A bad" scan skips entries
+  while `end < A.end` before scanning `begin <= A.begin`; every skipped
+  entry fails containment, and the list is sorted by `begin`, so no
+  candidate is missed. blast-rs starts the scan at `A.end - widest span`,
+  the same verdict.)
 - `-best_hit_score_edge 0` is rejected by the CLI, so the prelim
   "score_edge == 0 → collector" branch is unreachable from blastn.
 
