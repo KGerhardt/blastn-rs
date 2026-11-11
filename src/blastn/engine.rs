@@ -53,6 +53,9 @@ impl Target {
             CliTarget::Db(name) => Target::Db(SeqDb::open(name).map_err(|e| e.to_string())?),
             CliTarget::Subject { path, range } => {
                 let raw = crate::fasta::read_file(std::path::Path::new(path))?;
+                if raw.is_empty() {
+                    return Err(format!("{path}: the -subject file holds no sequences"));
+                }
                 let mut rep = subjects::ReadReport::default();
                 let recs = subjects::ncbi_nucleotide(&raw, &mut rep)?;
                 Target::Subjects(subjects::build(&recs, range.map(|x| (x.from, x.to)), r.lcase_masking)?)

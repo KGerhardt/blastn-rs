@@ -1,4 +1,5 @@
-//! The one FASTA reader (docs/blastn_plan.md, "Design rules"): records as
+//! The one FASTA/FASTQ reader (docs/blastn_plan.md, "Design rules"; input
+//! it cannot parse is refused, docs/decisions.md): records as
 //! `needletail` emits them, with their line structure kept, for the per-use
 //! transforms (BLAST queries and subjects: [`crate::subjects`]; later
 //! makeblastdb input) to apply their own rules to.
@@ -13,10 +14,10 @@ pub struct RawRecord {
     pub lines: Vec<Vec<u8>>,
 }
 
-fn collect<'a>(mut r: Box<dyn needletail::FastxReader + 'a>) -> Result<Vec<RawRecord>, String> {
+fn collect<'a>(mut r: Box<dyn needletail::FastxReader + 'a>, what: &str) -> Result<Vec<RawRecord>, String> {
     let mut out = Vec::new();
     while let Some(rec) = r.next() {
-        let rec = rec.map_err(|e| e.to_string())?;
+        let rec = rec.map_err(|e| malformed(what, e))?;
         let lines = if rec.raw_seq().is_empty() {
             Vec::new()
         } else {
@@ -30,20 +31,28 @@ fn collect<'a>(mut r: Box<dyn needletail::FastxReader + 'a>) -> Result<Vec<RawRe
     Ok(out)
 }
 
-/// Every record of a FASTA file (compressed files are read too).
+/// A parse error: malformed input is the user's to fix.
+fn malformed(what: &str, e: impl std::fmt::Display) -> String {
+    format!("{what} is not valid FASTA/FASTQ ({e}). Please fix the input and try again.")
+}
+
+/// Every record of a FASTA file (compressed files are read too). Read
+/// whole first, so pipes, FIFOs and `/dev/stdin` work like regular files.
 pub fn read_file(path: &Path) -> Result<Vec<RawRecord>, String> {
-    if std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.len() == 0 {
-        return Ok(Vec::new());
-    }
-    collect(needletail::parse_fastx_file(path).map_err(|e| format!("{}: {e}", path.display()))?)
+    let b = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    read_named(&b, &path.display().to_string())
 }
 
 /// Every record of FASTA text.
 pub fn read_bytes(text: &[u8]) -> Result<Vec<RawRecord>, String> {
+    read_named(text, "the input")
+}
+
+fn read_named(text: &[u8], what: &str) -> Result<Vec<RawRecord>, String> {
     if text.is_empty() {
         return Ok(Vec::new());
     }
-    collect(needletail::parse_fastx_reader(text).map_err(|e| e.to_string())?)
+    collect(needletail::parse_fastx_reader(text).map_err(|e| malformed(what, e))?, what)
 }
 
 #[cfg(test)]
@@ -58,5 +67,11 @@ mod tests {
         assert_eq!(r[0].lines, vec![b"ACGT".to_vec(), b"ac;x".to_vec(), b"; c".to_vec(), b"GG".to_vec()]);
         assert!(r[2].lines.is_empty());
         assert_eq!(r[3].lines, vec![b"AC".to_vec(), b"GT".to_vec()]);
+    }
+
+    #[test]
+    fn malformed_input_says_fix_it() {
+        let e = read_bytes(b"ACGT\n").unwrap_err();
+        assert!(e.contains("not valid FASTA/FASTQ") && e.contains("fix the input"), "{e}");
     }
 }

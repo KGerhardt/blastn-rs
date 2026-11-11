@@ -178,11 +178,19 @@ tabular_plan.md, architecture_audit.md):
   (M9), not interleaved with the identity milestones.
 - The remaining small topics take the recommended defaults (user has no
   preference): stderr text is not matched, exit codes are (and the gate
-  compares them); FASTQ input is refused, gzip input is a documented extra;
+  compares them); input formats: see the next item;
   build the taxonomy database reader; port `-parse_deflines` partly (typed ids,
   bare accessions refused); add CSV `-outfmt 10`; stock's crash on gi-list ids
   (`ids_ps`) is a departure, not reproduced. Search strategies and the
   non-tabular formats stay untargeted until asked for.
+- **Malformed input is the user's to fix (user, 2026-11-11).** needletail
+  stays the FASTA/FASTQ reader; FASTQ and gzip input are read as it reads
+  them (documented extras). Input it can't parse (headerless text, a
+  trailing empty record, …) is refused with a message naming the file and
+  asking the user to fix it; stock BLAST's lenient handling of such files is
+  not reproduced (a departure, not a wart, and not gated). Pipes and FIFOs
+  are read like files (fixed: they read as empty). An empty `-subject` file
+  is an error, as in stock.
 - **Algorithmic choices are not warts (user, 2026-11-11).** Behaviour that is
   BLAST's design rather than a clear bug or defect, but arguably undesirable
   (query chunking and its chunk-size dependence, the merge rules D1–D6,
