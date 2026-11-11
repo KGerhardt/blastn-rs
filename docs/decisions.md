@@ -147,8 +147,8 @@ tabular_plan.md, architecture_audit.md):
 - **One search engine** for every search: the rmblastn program and MaskerAide
   API converge onto `engine::run` (this is M8, together with wiring the SIMD
   kernels in). Performance mode (whole sequences unsplit, exact diagonal
-  tracking) becomes the engine's default (wartless) mode; BLAST's query
-  chunking and diagonal aliasing live under `-warts-and-all`.
+  tracking) becomes a mode of that engine. *Superseded for query splitting by
+  the follow-up below: long queries are chunked as BLAST does by default.*
 - **Tabular warts** (tabular_plan.md §4): W1 qcovus range corruption, W2
   `-query_loc` past the query end, W3 `-subject` + `-parse_deflines` with a
   `Subject_*` id are warts (corrected by default, reproduced under
@@ -164,6 +164,25 @@ tabular_plan.md, architecture_audit.md):
 - **Packaging:** blast-rs ships everything it needs to build (build.rs and
   vendor/); MaskerAide's `tools/update_blast_rs.sh` copies both.
 - Reorganisation: architecture_audit.md §3–4 is the target and order.
+
+### Follow-up (user, 2026-11-11)
+
+- **Long queries are split as BLAST splits them, in the default mode.**
+  Chunking and the chunk merge are BLAST's design, not a wart, so the default
+  output matches stock for any query length. Individual merge defects
+  (query_split_plan.md D1–D6) still follow the warts rule: corrected by default
+  only once shown to be bugs (evidence of inconsistency), reproduced under
+  `-warts-and-all`. Searching whole queries unsplit stays performance mode,
+  opt-in.
+- **The structural refactor** (architecture_audit.md) is done before threading
+  (M9), not interleaved with the identity milestones.
+- The remaining small topics take the recommended defaults (user has no
+  preference): stderr text is not matched, exit codes are (and the gate
+  compares them); FASTQ input is refused, gzip input is a documented extra;
+  build the taxonomy database reader; port `-parse_deflines` partly (typed ids,
+  bare accessions refused); add CSV `-outfmt 10`; stock's crash on gi-list ids
+  (`ids_ps`) is a departure, not reproduced. Search strategies and the
+  non-tabular formats stay untargeted until asked for.
 
 ## Open topics
 
