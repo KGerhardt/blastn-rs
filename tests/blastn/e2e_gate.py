@@ -28,6 +28,8 @@ Q = {
     "e9000": f"{SG}/e9000.fa", "iupac": f"{SG}/iupac5000.fa", "c3000": f"{SG}/c3000@100000.fa",
     "c100k": f"{SG}/c100000@350000.fa",
     "pbound": f"{SG}/p3000@4998500.fa", "pbound20k": f"{SG}/p20000@4990000.fa",
+    "r3000": f"{SG}/r3000@100000.fa", "mixlen": f"{SG}/mixlen.fa", "nrun": f"{SG}/nrun.fa",
+    "inovl": f"{SG}/inovl.fa", "ecoli": f"{C}/q/ecoli.fa", "paeru": f"{C}/q/paeru_6M.fa",
 }
 DB = {"viral": f"{C}/db/viral", "bact": f"{C}/db/bact", "chr21": f"{C}/db/chr21_sub",
       "16S": f"{C}/db16S/16S_ribosomal_RNA"}
@@ -154,6 +156,71 @@ def cases():
         for q in ["pbound", "pbound20k"]:
             out.append((f"{task}/cull2/{q}/bact", task, q, "bact", ["-culling_limit", "2"] + w))
             out.append((f"{task}/bho/{q}/bact", task, q, "bact", ["-best_hit_overhang", "0.1"] + w))
+    out += split_cases()
+    return out
+
+
+def split_cases():
+    """Query splitting (docs/query_split_plan.md §3): batches over the chunk
+    size, forced small with BLAST's CHUNK_SIZE / BATCH_SIZE /
+    OVERLAP_CHUNK_SIZE (passed to both programs)."""
+    out = []
+    def add(label, task, q, t, extra, **env):
+        out.append((f"split/{label}", task, q, t, extra, {k: str(v) for k, v in env.items()}))
+    for cs in [3300, 5000]:
+        for task in TASKS:
+            add(f"{task}/e9000/bact/{cs}", task, "e9000", "bact", [], CHUNK_SIZE=cs)
+    for cs in [1200, 2000, 2900]:
+        for st in ["both", "plus", "minus"]:
+            add(f"c3000/chr21/{cs}/{st}", "blastn", "c3000", "chr21", ["-strand", st], CHUNK_SIZE=cs)
+            add(f"r3000/subj_c3000/{cs}/{st}", "blastn", "r3000", "subj:c3000", ["-strand", st], CHUNK_SIZE=cs)
+            add(f"mega/r3000/subj_c3000/{cs}/{st}", "megablast", "r3000", "subj:c3000", ["-strand", st],
+                CHUNK_SIZE=cs)
+    for cs in [20000, 60000]:
+        for task in ["megablast", "blastn"]:
+            add(f"{task}/gator/subj_gator/{cs}", task, "gator", "subj:gator", [], CHUNK_SIZE=cs)
+    for cs in [20000, 30000]:
+        add(f"megablast/c100k/chr21/{cs}", "megablast", "c100k", "chr21", [], CHUNK_SIZE=cs)
+    for cs in [5000, 8000]:
+        for q in ["pbound", "pbound20k"]:
+            for task in ["blastn", "megablast"]:
+                add(f"{task}/{q}/bact/{cs}", task, q, "bact", [], CHUNK_SIZE=cs)
+    opts = [("", []), ("dust_off", ["-dust", "no"]), ("lcase", ["-lcase_masking"]),
+            ("hard", ["-soft_masking", "false"]), ("plus", ["-strand", "plus"]), ("minus", ["-strand", "minus"]),
+            ("loc", ["-query_loc", "1001-5200"]), ("e20", ["-evalue", "1e-20"])]
+    for cs in [5000, 2500, 1200]:
+        for lab, ex in opts:
+            for task in ["blastn", "dc-megablast", "megablast"]:
+                add(f"{task}/trN/chr21/{cs}/{lab}", task, "trN", "chr21", ex, CHUNK_SIZE=cs, BATCH_SIZE=100000)
+    for cs in [1200, 2000]:
+        for m in [1, 5, 100]:
+            add(f"16S/16S/{cs}/mts{m}", "blastn", "16S", "16S", ["-max_target_seqs", str(m)], CHUNK_SIZE=cs)
+    for cs in [300, 450, 700]:
+        add(f"reads/viral/{cs}", "blastn", "reads", "viral", [], CHUNK_SIZE=cs)
+        add(f"inovl/chr21/{cs}", "blastn", "inovl", "chr21", [], CHUNK_SIZE=cs)
+        add(f"mega/inovl/chr21/{cs}", "megablast", "inovl", "chr21", [], CHUNK_SIZE=cs)
+    for task in ["blastn", "megablast"]:
+        add(f"{task}/mixlen/viral", task, "mixlen", "viral", [], CHUNK_SIZE=5000)
+        add(f"{task}/mixlen/viral/2000", task, "mixlen", "viral", [], CHUNK_SIZE=2000)
+        add(f"{task}/nrun/chr21", task, "nrun", "chr21", [], CHUNK_SIZE=3000)
+    for ov in [50, 300]:
+        add(f"trN/chr21/ov{ov}", "blastn", "trN", "chr21", [], CHUNK_SIZE=2500, BATCH_SIZE=100000,
+            OVERLAP_CHUNK_SIZE=ov)
+    filt = [("cull1", ["-culling_limit", "1"]), ("cull2", ["-culling_limit", "2"]),
+            ("bho", ["-best_hit_overhang", "0.1"]), ("bhs", ["-best_hit_score_edge", "0.1"]),
+            ("sbh", ["-subject_besthit"]), ("mh1", ["-max_hsps", "1"]), ("qc50", ["-qcov_hsp_perc", "50"])]
+    for lab, ex in filt:
+        add(f"trN/chr21/{lab}", "blastn", "trN", "chr21", ex, CHUNK_SIZE=2500, BATCH_SIZE=100000)
+        add(f"16S/16S/{lab}", "blastn", "16S", "16S", ex, CHUNK_SIZE=1200)
+    # chunk-count boundary: T = 2(C - 100) +- 1 for the 9000 bp query
+    for cs in [4599, 4600, 4601]:
+        add(f"e9000/bact/n2/{cs}", "blastn", "e9000", "bact", [], CHUNK_SIZE=cs)
+    for task in ["blastn", "megablast"]:
+        add(f"ug/{task}/e9000/bact", task, "e9000", "bact", ["-ungapped"], CHUNK_SIZE=3300)
+    if os.environ.get("SLOW"):
+        for q in ["ecoli", "paeru"]:
+            for task in ["blastn", "dc-megablast"]:
+                add(f"slow/{task}/{q}/bact", task, q, "bact", [])
     return out
 
 
@@ -164,15 +231,17 @@ def args_of(task, q, t, extra):
 
 
 def run_case(c):
-    label, task, q, t, extra = c
+    label, task, q, t, extra = c[:5]
+    env = {**os.environ, **(c[5] if len(c) > 5 else {})}
     a = args_of(task, q, t, extra)
-    ours = subprocess.run([OURS] + a + ([] if "-warts-and-all" in a else ["-warts-and-all"]), capture_output=True)
+    ours = subprocess.run([OURS] + a + ([] if "-warts-and-all" in a else ["-warts-and-all"]), capture_output=True,
+                          env=env)
     err = ours.stderr.decode(errors="replace")
     if ours.returncode != 0:
         if "not implemented" in err:
             return c, "SKIP", err.strip().splitlines()[-1][:120]
     sa = [x for x in a if x != "-warts-and-all"]
-    stock = subprocess.run(["nice", STOCK] + sa, capture_output=True)
+    stock = subprocess.run(["nice", STOCK] + sa, capture_output=True, env=env)
     if stock.returncode != 0 or ours.returncode != 0:
         if stock.returncode != 0 and ours.returncode != 0:
             return c, "PASS", "both refuse"

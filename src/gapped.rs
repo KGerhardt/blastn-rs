@@ -1316,15 +1316,45 @@ fn merge_two(a: &mut Hsp, b: &Hsp, allow_gap: bool) -> bool {
     true
 }
 
-/// A subject chunk's HSP list (already purged, sorted, and shifted to
-/// subject coordinates) merged into the running list (`Blast_HSPListsMerge`
-/// for a split subject, `kHspNumMax`): HSPs in the overlap strip are moved
-/// to the front of both lists, pairs of one context whose end and start
-/// diagonals are within 10 are merged, the rest appended, and the list
-/// re-sorted by score. `split`: the chunk's offset; `overlap`: 0 for the
-/// first chunk, else 100.
-pub fn merge_subject_chunk(combined: &mut Option<Vec<Hsp>>, mut new: Vec<Hsp>, split: i32, overlap: i32,
-                           allow_gap: bool) {
+/// What carries an [`Hsp`] through the list merges: the bare HSP, or the
+/// engine's HSP with its preliminary e-value (which a merge leaves as is).
+pub trait HspCarrier {
+    fn hsp(&self) -> &Hsp;
+    fn hsp_mut(&mut self) -> &mut Hsp;
+}
+
+impl HspCarrier for Hsp {
+    fn hsp(&self) -> &Hsp {
+        self
+    }
+    fn hsp_mut(&mut self) -> &mut Hsp {
+        self
+    }
+}
+
+/// Which sequence was split (`Blast_HSPListsMerge`'s `contexts_per_query`).
+#[derive(Clone, Copy, Debug)]
+pub enum Split {
+    /// a subject chunk starting at `split`; `overlap` 0 for the first chunk,
+    /// else 100
+    Subject { split: i32, overlap: i32 },
+    /// a query chunk: per strand (`context % 2`) the split point, −1 when
+    /// that strand has none; the chunk overlap
+    Query { sp: [i32; 2], overlap: i32 },
+}
+
+/// `Blast_HSPListsMerge` with `hsp_num_max` unlimited: HSPs in the overlap
+/// strip are moved to the front of both lists (swap partition, not
+/// stable), pairs of one context whose end and start diagonals are within
+/// 10 are merged into the old HSP (`s_BlastMergeTwoHSPs`), the surviving
+/// new HSPs appended, and the list re-sorted by score when unsorted.
+///
+/// A split query's strip depends on the strand: old plus HSPs ending past
+/// the split point, old minus ones starting before split + overlap, and the
+/// reverse for the new list; on the minus strand the new HSP's end diagonal
+/// meets the old one's start diagonal.
+pub fn merge_hsp_lists<T: HspCarrier>(combined: &mut Option<Vec<T>>, mut new: Vec<T>, split: Split,
+                                      allow_gap: bool) {
     if new.is_empty() {
         return;
     }
@@ -1332,30 +1362,50 @@ pub fn merge_subject_chunk(combined: &mut Option<Vec<Hsp>>, mut new: Vec<Hsp>, s
         *combined = Some(new);
         return;
     };
+    let (old_in, new_in): (Box<dyn Fn(&Hsp) -> bool>, Box<dyn Fn(&Hsp) -> bool>) = match split {
+        Split::Subject { split, overlap } => {
+            (Box::new(move |h| h.s_end > split), Box::new(move |h| h.s_off < split + overlap))
+        }
+        Split::Query { sp, overlap } => (
+            Box::new(move |h| {
+                let p = sp[(h.context % 2) as usize];
+                p >= 0 && if h.context % 2 == 0 { h.q_end > p } else { h.q_off < p + overlap }
+            }),
+            Box::new(move |h| {
+                let p = sp[(h.context % 2) as usize];
+                p >= 0 && if h.context % 2 == 1 { h.q_end > p } else { h.q_off < p + overlap }
+            }),
+        ),
+    };
     let mut n1 = 0;
     for i in 0..comb.len() {
-        if comb[i].s_end > split {
+        if old_in(comb[i].hsp()) {
             comb.swap(n1, i);
             n1 += 1;
         }
     }
     let mut n2 = 0;
     for i in 0..new.len() {
-        if new[i].s_off < split + overlap {
+        if new_in(new[i].hsp()) {
             new.swap(n2, i);
             n2 += 1;
         }
     }
     if n1 > 0 && n2 > 0 {
+        let minus_swaps = matches!(split, Split::Query { .. });
         let mut alive = vec![true; new.len()];
         for i in 0..n1 {
             for j in 0..n2 {
-                if !alive[j] || comb[i].context != new[j].context {
+                let (a, b) = (*comb[i].hsp(), *new[j].hsp());
+                if !alive[j] || a.context != b.context {
                     continue;
                 }
-                let end_diag = comb[i].q_end - comb[i].s_end;
-                let start_diag = new[j].q_off - new[j].s_off;
-                if (end_diag - start_diag).abs() < 10 && merge_two(&mut comb[i], &new[j].clone(), allow_gap) {
+                let (end_diag, start_diag) = if minus_swaps && a.context % 2 == 1 {
+                    (b.q_end - b.s_end, a.q_off - a.s_off)
+                } else {
+                    (a.q_end - a.s_end, b.q_off - b.s_off)
+                };
+                if (end_diag - start_diag).abs() < 10 && merge_two(comb[i].hsp_mut(), &b, allow_gap) {
                     alive[j] = false;
                 }
             }
@@ -1363,9 +1413,23 @@ pub fn merge_subject_chunk(combined: &mut Option<Vec<Hsp>>, mut new: Vec<Hsp>, s
         let mut k = alive.iter();
         new.retain(|_| *k.next().unwrap());
     }
-    // s_BlastHSPListsCombineByScore (everything kept): append, sort
+    append_hsp_lists(comb, new);
+}
+
+/// `s_BlastHSPListsCombineByScore` with everything kept (as
+/// `Blast_HSPListAppend` and the merge end): append, then a stable score
+/// sort when unsorted.
+pub fn append_hsp_lists<T: HspCarrier>(comb: &mut Vec<T>, new: Vec<T>) {
     comb.extend(new);
-    if comb.windows(2).any(|w| cmp_score(&w[0], &w[1]) == Ordering::Greater) {
-        comb.sort_by(cmp_score);
+    if comb.windows(2).any(|w| cmp_score(w[0].hsp(), w[1].hsp()) == Ordering::Greater) {
+        comb.sort_by(|a, b| cmp_score(a.hsp(), b.hsp()));
     }
+}
+
+/// A subject chunk's HSP list (already purged, sorted, and shifted to
+/// subject coordinates) merged into the running list: [`merge_hsp_lists`]
+/// for a split subject.
+pub fn merge_subject_chunk(combined: &mut Option<Vec<Hsp>>, new: Vec<Hsp>, split: i32, overlap: i32,
+                           allow_gap: bool) {
+    merge_hsp_lists(combined, new, Split::Subject { split, overlap }, allow_gap);
 }

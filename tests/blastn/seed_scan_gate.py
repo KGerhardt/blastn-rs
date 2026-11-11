@@ -74,6 +74,13 @@ def fixture(name):
                           codes inserted (DUST draws, restarts), some lower case
     locmix                chr21 slices of 50, 120, 2400, 3000 and 5000 bp (for
                           -query_loc: dropped, short, cut records)
+    r<len>@<start>        the reverse complement of c<len>@<start>
+    mixlen                the 26 short reads, then sars2 (query splitting:
+                          chunks after the first start mid-batch)
+    nrun                  6 kb chr21, 5 kb of N, 6 kb chr21 (a split chunk
+                          with no valid context)
+    inovl                 40 chr21 queries of 60-150 bp (queries inside the
+                          chunk overlaps)
     """
     p = os.path.join(SCRATCH, name + '.fa')
     if os.path.exists(p):
@@ -150,6 +157,30 @@ def fixture(name):
             for i in range(a, min(b, len(g))):
                 g[i] = g[i].lower()
         write_fasta(p, [('pa_lc', ''.join(g))])
+    elif re.fullmatch(r'r\d+@\d+', name):
+        fwd = genome(fixture('c' + name[1:]))
+        comp = str.maketrans('ACGTNacgtnRYKMSWBDHVrykmswbdhv', 'TGCANtgcanYRMKSWVHDByrmkswvhdb')
+        write_fasta(p, [(name, fwd.translate(comp)[::-1])])
+    elif name == 'mixlen':
+        recs, cur = [], None
+        for line in open(f'{C}/q/reads_short.fa'):
+            if line.startswith('>'):
+                cur = [line[1:].split()[0], '']
+                recs.append(cur)
+            else:
+                cur[1] += line.strip()
+        write_fasta(p, [tuple(r) for r in recs] + [('sars2', src('sars2'))])
+    elif name == 'nrun':
+        c = src('chr21')
+        write_fasta(p, [('nrun', c[600_000:606_000] + 'N' * 5000 + c[700_000:706_000])])
+    elif name == 'inovl':
+        c = src('chr21')
+        recs, at = [], 400_000
+        for k in range(40):
+            n = rng.randint(60, 150)
+            recs.append((f'o{k}', c[at:at + n]))
+            at += n + 500
+        write_fasta(p, recs)
     elif name == 'shorts_q':
         write_fasta(p, [('q', src('ecoli')[3_000_000:3_002_000])])
     else:

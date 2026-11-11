@@ -276,6 +276,71 @@ pub fn plan_chunks(lens: &[usize], chunk_size: i64, overlap: i64, gapped: bool) 
     Some(chunks)
 }
 
+/// Per chunk, per chunk-local context (`2·part + strand`): the absolute
+/// context in the full batch and the offset that maps the chunk context's
+/// coordinates onto it, or `None` for a strand not searched
+/// (`x_ComputeQueryContextsForChunks` with
+/// `x_ComputeContextOffsets_NonTranslatedQueries`, split_query_cxx.cpp).
+/// `lens`: the batch queries' searched lengths. The arithmetic is BLAST's
+/// (`size_t`, the result cast to `int`):
+/// - plus: `Σ_{c=k}^{SC+1} clen(c−1) − min(min(O, clen(c)), clen(c−1))`;
+/// - minus: `L − Σ_{c=k}^{SC} clen(c) − min(min(O, clen(c)), clen(c−1))`,
+///
+/// with `SC` the first of the consecutive chunks holding the context before
+/// `k`, `clen(c)` its length in chunk `c` (0 when absent).
+pub fn chunk_contexts(chunks: &[Chunk], lens: &[usize], strand: Strand, overlap: i64)
+                      -> Vec<Vec<Option<(i32, i32)>>> {
+    let o = overlap as u64;
+    // chunk -> query -> its part's length
+    let clen = |c: isize, q: usize| -> u64 {
+        if c < 0 {
+            return 0;
+        }
+        chunks[c as usize].parts.iter().find(|p| p.query == q).map_or(0, |p| (p.to - p.from + 1) as u64)
+    };
+    let holds = |c: usize, q: usize| chunks[c].parts.iter().any(|p| p.query == q);
+    chunks
+        .iter()
+        .enumerate()
+        .map(|(k, ch)| {
+            let mut v = Vec::with_capacity(2 * ch.parts.len());
+            for p in &ch.parts {
+                for j in 0..2 {
+                    let searched = if j == 0 { strand != Strand::Minus } else { strand != Strand::Plus };
+                    if !searched {
+                        v.push(None);
+                        continue;
+                    }
+                    let q = p.query;
+                    let mut sc = k;
+                    while sc > 0 && holds(sc - 1, q) {
+                        sc -= 1;
+                    }
+                    let corr = if j == 0 {
+                        let mut corr = 0u64;
+                        for c in (sc + 1..=k).rev() {
+                            let (prev, curr) = (clen(c as isize - 1, q), clen(c as isize, q));
+                            let ov = o.min(curr);
+                            corr = corr.wrapping_add(prev - ov.min(prev));
+                        }
+                        corr
+                    } else {
+                        let mut sub = 0u64;
+                        for c in (sc..=k).rev() {
+                            let (prev, curr) = (clen(c as isize - 1, q), clen(c as isize, q));
+                            let ov = o.min(curr);
+                            sub = sub.wrapping_add(curr - ov.min(prev));
+                        }
+                        (lens[q] as u64).wrapping_sub(sub)
+                    };
+                    v.push(Some((2 * q as i32 + j, corr as i32)));
+                }
+            }
+            v
+        })
+        .collect()
+}
+
 /// The masks BLAST stores in the query vector after the full setup (DUST
 /// and the other maskers, with lower case), full-record coordinates,
 /// inclusive.
@@ -436,6 +501,33 @@ mod tests {
         assert!(c[0].parts.iter().all(|p| p.query != 1));
         assert_eq!(c[0].parts[0], ChunkPart { query: 0, from: 0, to: 999 });
         assert_eq!(c[0].parts[1].query, 2);
+    }
+
+    #[test]
+    fn context_offsets() {
+        // T=3000, C=1200: chunk 0 [0,1551), chunk 1 [1451,3000)
+        let c = plan_chunks(&[3000], 1200, 100, true).unwrap();
+        let x = chunk_contexts(&c, &[3000], Strand::Both, 100);
+        assert_eq!(x[0], vec![Some((0, 0)), Some((1, 1449))]);
+        assert_eq!(x[1], vec![Some((0, 1451)), Some((1, 0))]);
+        let x = chunk_contexts(&c, &[3000], Strand::Plus, 100);
+        assert_eq!(x[1], vec![Some((0, 1451)), None]);
+        // three chunks: the minus offset is the chunk's start from the right
+        let c = plan_chunks(&[5000], 1800, 100, true).unwrap();
+        let x = chunk_contexts(&c, &[5000], Strand::Minus, 100);
+        for (k, ch) in c.iter().enumerate() {
+            let p = ch.parts[0];
+            assert_eq!(x[k][0], None);
+            assert_eq!(x[k][1], Some((1, (5000 - 1 - p.to) as i32)));
+        }
+        // a query whose earlier-chunk part lies inside the overlap
+        let c = plan_chunks(&[1500, 50, 1500], 1200, 100, true).unwrap();
+        let k = c.iter().position(|ch| ch.parts.iter().any(|p| p.query == 1)).unwrap();
+        if k + 1 < c.len() && c[k + 1].parts.iter().any(|p| p.query == 1) {
+            let x = chunk_contexts(&c, &[1500, 50, 1500], Strand::Both, 100);
+            let i = c[k + 1].parts.iter().position(|p| p.query == 1).unwrap();
+            assert_eq!(x[k + 1][2 * i], Some((2, 0)));
+        }
     }
 
     #[test]

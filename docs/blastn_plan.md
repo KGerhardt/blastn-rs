@@ -1,8 +1,10 @@
 # Plan: blast-rs as a general `blastn` replacement
 
 Written 2026-11-09; milestones reordered the same day into functional
-order (database first). Status: **M0 done** (harness,
-oracle check, blastn digest oracle, front end). Next: M1.
+order (database first). Status (2026-11-11): M0–M6 done; query
+splitting done end to end (gated identical). Next: FASTA reader fixes and
+empty query records, then M7 tabular output. See docs/decisions.md for the
+order (M8 convergence + SIMD, structural refactor, M9 threads).
 
 ## Goal
 

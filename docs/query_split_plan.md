@@ -1,6 +1,12 @@
 # Query splitting end to end (gapped blastn): plan
 
-Written 2026-11-11 by a planning agent; nothing was edited or built. BLAST sources are cited relative to `~/rmfast-work/build/rmblast-instr/c++/src/algo/blast/`. Results of stock and instrumented runs (under `nice`, with `RMB_DIGEST=/dev/stderr`) are marked **[run]**.
+Written 2026-11-11 by a planning agent; nothing was edited or built.
+
+**Status (2026-11-11, later):** steps 0–6 and 9 done; the split grid (163
+cases in `e2e_gate.py --filter ^split/`, plus `SLOW=1` natural splits) is
+byte-identical to stock on the first run, so step 7's extra digests weren't
+needed. The default mode splits as BLAST does (user decision); step 8 (D1–D6
+as warts) waits on evidence per decisions.md. BLAST sources are cited relative to `~/rmfast-work/build/rmblast-instr/c++/src/algo/blast/`. Results of stock and instrumented runs (under `nice`, with `RMB_DIGEST=/dev/stderr`) are marked **[run]**.
 
 ## 1. What BLAST does with a split batch
 

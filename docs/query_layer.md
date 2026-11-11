@@ -522,6 +522,22 @@ invalid: INT4_MAX
       `density = (s1+s2)/(qlen1+qlen2)`.
   - **Then** `s_BlastHSPListsCombineByScore` up to `hsp_max`, and at the end
     `Blast_HSPListSortByScore` on every list.
+- **Details found in the port (2026-11-11, gated identical, 163 cases):**
+  - the merge goes through a **fresh hit-list heap** of the chunk's size
+    (`prelim_hitlist_size`): the only place a split batch loses whole
+    subjects, ranked by the stored preliminary e-values;
+  - a merged HSP **keeps the old HSP's preliminary e-value** (D2 in
+    query_split_plan.md);
+  - the **minus split point** is the new chunk's minus offset, 0 in the
+    query's last chunk (D1);
+  - each chunk has its own HSP writer (collector, culling or best-hit);
+    the full stream's writer never receives an HSP;
+  - a chunk with no valid context is skipped (no merge);
+  - the traceback runs on the full setup: full masks, KA, search spaces.
+
+  Implemented in `blastn/engine.rs` (`stream_merge`),
+  `gapped::merge_hsp_lists` (`Split::Query`) and
+  `query_layer::chunk_contexts`.
 
 ### Whole-query vs per-chunk statistics
 - **Whole query:**

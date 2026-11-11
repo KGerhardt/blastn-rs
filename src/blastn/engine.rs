@@ -2,21 +2,22 @@
 //! resolved command line to each query's hit lists in output order.
 //!
 //! Per query batch (`batch::Batcher`, BLAST's mixer chain):
-//! 1. the setup (`query_layer::build`; split batches are prelim-only so far);
+//! 1. the setup (`query_layer::build`); a batch over the chunk size is
+//!    split (`query_layer::plan_chunks`) and each chunk set up and searched
+//!    on its own, with its own HSP writer;
 //! 2. per subject, per 5 Mb chunk: the scan (`scan::Lookup`), the ungapped
 //!    stage (`ungapped::WordFinder`), the prelim gapped stage
 //!    (`gapped::run_subject`, DP or greedy);
 //! 3. per subject: common-endpoint purge, score sort, prelim e-values and
 //!    the e-value reap (`U`), then each query's part into its hit list
-//!    (`HitHeap`, BLAST's `Blast_HitListUpdate`);
-//! 4. traceback per (subject, query) list in BLAST's order (OID ascending,
+//!    (`HitHeap`, BLAST's `Blast_HitListUpdate`); a split batch's chunk
+//!    results are mapped onto the full query and merged
+//!    (`BlastHSPStreamMerge`, [`stream_merge`]);
+//! 4. traceback on the full query per (subject, query) list in BLAST's order (OID ascending,
 //!    queries descending; `T`), the second hit-list heap, the final sort and
 //!    prune, each list sorted by e-value.
 //!
 //! An [`Observer`] sees each stage's output for the digest gates.
-//!
-//! Not yet (refused with a message): query
-//! splitting end to end.
 
 use std::cmp::Ordering;
 
@@ -256,6 +257,15 @@ struct PHsp {
     evalue: f64,
     /// ungapped searches: identities from the re-evaluation (gapped: 0)
     num_ident: i32,
+}
+
+impl gapped::HspCarrier for PHsp {
+    fn hsp(&self) -> &Hsp {
+        &self.h
+    }
+    fn hsp_mut(&mut self) -> &mut Hsp {
+        &mut self.h
+    }
 }
 
 impl ListHsp for PHsp {
@@ -544,6 +554,93 @@ fn tback_pipe(o: &super::options::CoreOptions, warts: bool, lists: Vec<Vec<List<
     }
 }
 
+/// `BlastHSPStreamMerge`: one chunk's finished writer output (per chunk
+/// query, its hit lists) into the full batch's results (`global`, per batch
+/// query; empty = no hit list). Each HSP is mapped to its absolute context
+/// and full-query coordinates (`ctx`: per chunk context, from
+/// [`query_layer::chunk_contexts`]); then `Blast_HitListMerge`: a query
+/// without results takes the chunk's lists as they are, otherwise both are
+/// ordered by OID and walked into a fresh hit-list heap of the chunk's size
+/// (`prelim_hitlist_size`), lists of one subject merged
+/// (`Blast_HSPListsMerge`, when the query is split: a split point > 0) or
+/// appended. Last, every list of every query is sorted by score when
+/// unsorted.
+fn stream_merge(global: &mut [Vec<List<PHsp>>], chunk: Vec<Vec<List<PHsp>>>, parts: &[query_layer::ChunkPart],
+                ctx: &[Option<(i32, i32)>], overlap: i32, phl: usize) {
+    for (i, mut lists) in chunk.into_iter().enumerate() {
+        if lists.is_empty() {
+            continue;
+        }
+        let mut sp = [-1i32; 2];
+        for j in 0..2 {
+            if let Some((abs, off)) = ctx[2 * i + j] {
+                sp[(abs % 2) as usize] = off;
+            }
+        }
+        for l in lists.iter_mut() {
+            for p in l.hsps.iter_mut() {
+                let (abs, off) = ctx[p.h.context as usize].expect("an HSP on a strand not searched");
+                p.h.context = abs;
+                p.h.q_off += off;
+                p.h.q_end += off;
+                p.h.q_gapped_start += off;
+            }
+        }
+        let gq = parts[i].query;
+        if global[gq].is_empty() {
+            global[gq] = lists;
+            continue;
+        }
+        let split = sp.iter().any(|&x| x > 0);
+        let mut old = std::mem::take(&mut global[gq]);
+        // qsort by OID (one list per OID in each)
+        lists.sort_by_key(|l| l.oid);
+        old.sort_by_key(|l| l.oid);
+        let mut heap: HitHeap<PHsp> = HitHeap::new(phl);
+        let (mut a, mut b) = (lists.into_iter().peekable(), old.into_iter().peekable());
+        loop {
+            let take_new = match (a.peek(), b.peek()) {
+                (None, None) => break,
+                (Some(_), None) => Some(true),
+                (None, Some(_)) => Some(false),
+                (Some(x), Some(y)) => match x.oid.cmp(&y.oid) {
+                    Ordering::Less => Some(true),
+                    Ordering::Greater => Some(false),
+                    Ordering::Equal => None,
+                },
+            };
+            match take_new {
+                Some(true) => {
+                    let l = a.next().unwrap();
+                    heap.update(l.oid, l.hsps);
+                }
+                Some(false) => {
+                    let l = b.next().unwrap();
+                    heap.update(l.oid, l.hsps);
+                }
+                None => {
+                    let (n, o) = (a.next().unwrap(), b.next().unwrap());
+                    let mut comb = Some(o.hsps);
+                    if split {
+                        gapped::merge_hsp_lists(&mut comb, n.hsps, gapped::Split::Query { sp, overlap }, true);
+                    } else if !n.hsps.is_empty() {
+                        gapped::append_hsp_lists(comb.as_mut().unwrap(), n.hsps);
+                    }
+                    heap.update(o.oid, comb.unwrap());
+                }
+            }
+        }
+        global[gq] = heap.lists;
+    }
+    for lists in global.iter_mut() {
+        for l in lists.iter_mut() {
+            if l.hsps.windows(2).any(|w| gapped::cmp_score(&w[0].h, &w[1].h) == Ordering::Greater) {
+                l.hsps.sort_by(|x, y| gapped::cmp_score(&x.h, &y.h));
+            }
+        }
+    }
+}
+
 /// `GetPrelimHitlistSize` (no composition-based statistics).
 fn prelim_hitlist_size(h: i32, gapped: bool) -> usize {
     let h = h.max(1);
@@ -616,26 +713,35 @@ pub fn run(r: &Resolved, opts: RunOptions, obs: &mut impl Observer) -> Result<(V
         let qlens: Vec<usize> = kept.iter().map(|x| x.len()).collect();
         let plan = query_layer::plan_chunks(&qlens, chunk, overlap, o.gapped_calculation);
         let full = query_layer::build(&kept, &lo)?;
-        let (setups, chunk_sp): (Vec<QueryBatch>, Vec<i64>) = match &plan {
-            None => (vec![full], Vec::new()),
+        // a split batch: the full setup (traceback, statistics), then each
+        // chunk's own (prelim_stage.cpp CBlastPrelimSearch::Run)
+        let (setups, chunk_sp, full_setup, ctxs): (Vec<QueryBatch>, Vec<i64>, Option<(BatchParams, QueryBatch)>,
+                                                   Vec<Vec<Option<(i32, i32)>>>) = match &plan {
+            None => (vec![full], Vec::new(), None, Vec::new()),
             Some(chunks) => {
-                if !opts.prelim_only {
-                    return Err("query splitting (a batch over the chunk size) is not implemented end to end yet".into());
-                }
                 let bp = params::derive_batch(&scoring, &params::query_contexts(&full.query), &space)?;
                 let sp = if o.searchsp_eff == 0 { bp.stats.eff_searchsp.iter().map(|&x| x as i64).collect() } else { vec![] };
                 let stored: Vec<Vec<(u32, u32)>> =
                     kept.iter().map(|x| query_layer::stored_masks(x, &lo)).collect::<Result<_, _>>()?;
                 let s = chunks.iter().map(|c| query_layer::build_chunk(&kept, &stored, c, &lo)).collect::<Result<_, _>>()?;
-                (s, sp)
+                let ctxs = query_layer::chunk_contexts(chunks, &qlens, r.strand, overlap);
+                (s, sp, Some((bp, full)), ctxs)
             }
         };
+        let phl = prelim_hitlist_size(o.hitlist_size, o.gapped_calculation);
         let mut saved_total = 0i64;
-        let mut writer = Writer::new(o, kept.len(), r.warts_and_all);
-        let mut batch_bp: Option<(BatchParams, QueryBatch)> = None;
-        for setup in setups {
+        let mut global: Vec<Vec<List<PHsp>>> = (0..kept.len()).map(|_| Vec::new()).collect();
+        let mut batch_bp: Option<(BatchParams, QueryBatch)> = full_setup;
+        for (ci, setup) in setups.into_iter().enumerate() {
             let q = &setup.query;
             let bp = params::derive_batch_searchsp(&scoring, &params::query_contexts(q), &space, &chunk_sp)?;
+            if plan.is_some() && !bp.context.valid.iter().any(|&v| v) {
+                // "search cannot proceed due to errors in all contexts":
+                // BLAST skips the chunk
+                continue;
+            }
+            let nq = setup.records.len();
+            let mut writer = Writer::new(o, nq, r.warts_and_all);
             let lookup = build_lookup(q, o, &setup.segments)?;
             obs.lookup(&lookup.plan);
             let (lut_wl, wl) = lookup.word_lengths();
@@ -799,17 +905,27 @@ pub fn run(r: &Resolved, opts: RunOptions, obs: &mut impl Observer) -> Result<(V
                 obs.prelim(oid as u32, &list.iter().map(|p| p.h).collect::<Vec<_>>());
                 writer.write(oid as u32, list, &|c| q.contexts[c as usize].len as i32);
             }
-            batch_bp = Some((bp, setup));
+            if opts.prelim_only {
+                continue;
+            }
+            let lists = writer.finish(nq);
+            match &plan {
+                None => {
+                    global = lists;
+                    batch_bp = Some((bp, setup));
+                }
+                Some(chunks) => stream_merge(&mut global, lists, &chunks[ci].parts, &ctxs[ci], overlap as i32, phl),
+            }
         }
         size = if plan.is_some() { batcher.next(0) } else { batcher.next(saved_total as i32) };
         if opts.prelim_only {
             continue;
         }
-        let (bp, setup) = batch_bp.unwrap();
+        let Some((bp, setup)) = batch_bp else { continue };
         let q = &setup.query;
         // traceback in BLAST's order: OID ascending, then query descending
         let mut jobs: Vec<(u32, usize, Vec<PHsp>)> = Vec::new();
-        for (qi, h) in writer.finish(kept.len()).into_iter().enumerate() {
+        for (qi, h) in global.into_iter().enumerate() {
             for l in h {
                 jobs.push((l.oid, qi, l.hsps));
             }
