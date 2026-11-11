@@ -5,7 +5,9 @@ command line through both, `-outfmt 6` output compared byte for byte.
     e2e_gate.py [--filter REGEX] [--jobs N]
 
 Cases blast-rs refuses as not yet implemented are listed as SKIP (not a
-pass). Fixtures: the blastn corpus and the seed gate's generated queries
+pass). blast-rs always runs with `-warts-and-all` here, so stock BLAST stays
+the oracle for every stage, including those where the default corrects a
+BLAST defect (docs/decisions.md); the flag is never passed to stock. Fixtures: the blastn corpus and the seed gate's generated queries
 (~/rmfast-work/seed_scan_gate; run seed_scan_gate.py once to create them).
 """
 import os, re, subprocess, sys
@@ -81,6 +83,40 @@ def cases():
             out.append((f"{task}/{q}/bact", task, q, "bact", []))
             out.append((f"{task}/{q}/bact/minus", task, q, "bact", ["-strand", "minus"]))
     out.append(("blastn/locmix", "blastn", "locmix", "chr21", ["-query_loc", "37-900"]))
+    # -ungapped (docs/ungapped_plan.md): re-evaluation with ambiguities, no
+    # sum statistics, prelim qcov reap, no traceback
+    u = ["-ungapped"]
+    for task in TASKS:
+        for q, t in [("sars2", "viral"), ("sars2", "subj:sars1"), ("16S", "viral"), ("trN", "chr21"),
+                     ("e9000", "bact"), ("iupac", "bact"), ("c3000", "chr21"), ("reads", "viral"),
+                     ("gator", "chr21"), ("16S", "16S")]:
+            out.append((f"ug/{task}/{q}/{t}", task, q, t, u))
+    uopt = [("plus", ["-strand", "plus"]), ("minus", ["-strand", "minus"]), ("e20", ["-evalue", "1e-20"]),
+            ("e100", ["-evalue", "100"]), ("e1000", ["-evalue", "1000"]), ("mts1", ["-max_target_seqs", "1"]),
+            ("mts3", ["-max_target_seqs", "3"]), ("mts5", ["-max_target_seqs", "5"]),
+            ("pid80", ["-perc_identity", "80"]), ("pid95", ["-perc_identity", "95"]),
+            ("pid100", ["-perc_identity", "100"]), ("hard", ["-soft_masking", "false"]),
+            ("hard_lc", ["-soft_masking", "false", "-lcase_masking"]), ("lcase", ["-lcase_masking"]),
+            ("dust_off", ["-dust", "no"]), ("loc", ["-query_loc", "101-2500"]), ("ws9", ["-word_size", "9"]),
+            ("rp13", ["-reward", "1", "-penalty", "-3"]), ("rp23", ["-reward", "2", "-penalty", "-3"]),
+            ("xu10", ["-xdrop_ungap", "10"]), ("xu40", ["-xdrop_ungap", "40"]), ("dbsize", ["-dbsize", "1e9"])]
+    for task in ["blastn", "dc-megablast", "megablast"]:
+        for lab, ex in uopt:
+            for q, t in [("trN", "chr21"), ("16S", "viral"), ("lcmix", "chr21")]:
+                out.append((f"ug/{task}/{lab}/{q}/{t}", task, q, t, u + ex))
+    ufilt = [("mh1", ["-max_hsps", "1"]), ("mh3", ["-max_hsps", "3"]), ("qc5", ["-qcov_hsp_perc", "5"]),
+             ("qc50", ["-qcov_hsp_perc", "50"]), ("qc99", ["-qcov_hsp_perc", "99"]), ("sbh", ["-subject_besthit"]),
+             ("sbh_minus", ["-subject_besthit", "-strand", "minus"]), ("cull1", ["-culling_limit", "1"]),
+             ("cull2", ["-culling_limit", "2"]), ("bho", ["-best_hit_overhang", "0.1"]),
+             ("bhs", ["-best_hit_score_edge", "0.1"]), ("qc20_mts2", ["-qcov_hsp_perc", "20", "-max_target_seqs", "2"])]
+    for task in TASKS:
+        for lab, ex in ufilt:
+            for q, t in [("trN", "chr21"), ("16S", "16S"), ("sars2", "subj:sars1"), ("reads", "viral")]:
+                out.append((f"ug/{task}/{lab}/{q}/{t}", task, q, t, u + ex))
+        for q in ["pbound", "pbound20k"]:
+            for lab, ex in [("", []), ("minus", ["-strand", "minus"]), ("sbh", ["-subject_besthit"]),
+                            ("cull2", ["-culling_limit", "2"])]:
+                out.append((f"ug/{task}/{q}/bact/{lab}", task, q, "bact", u + ex))
     # s_FilterBlastResults: -max_hsps, -qcov_hsp_perc, -subject_besthit
     # (best-hit also runs per subject chunk in the preliminary stage)
     filt = [("mh1", ["-max_hsps", "1"]), ("mh3", ["-max_hsps", "3"]),
@@ -130,7 +166,7 @@ def args_of(task, q, t, extra):
 def run_case(c):
     label, task, q, t, extra = c
     a = args_of(task, q, t, extra)
-    ours = subprocess.run([OURS] + a, capture_output=True)
+    ours = subprocess.run([OURS] + a + ([] if "-warts-and-all" in a else ["-warts-and-all"]), capture_output=True)
     err = ours.stderr.decode(errors="replace")
     if ours.returncode != 0:
         if "not implemented" in err:

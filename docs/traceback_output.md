@@ -130,18 +130,16 @@ No `link_hsp_params` for gapped blastn, so:
 `traceback.rs traceback_list_with` already does 1–4 without `round_down`.
 
 ### 1.6 Ungapped (`-ungapped`)
-No traceback (`perform_traceback = gapped_calculation = FALSE`). In the prelim
-engine, per subject (`blast_engine.c` ~1515):
-`Blast_HSPListReevaluateUngapped` → `BLAST_LinkHsps` (sum statistics,
-`link_hsps.c`; `do_sum_stats` is on for ungapped) → prelim e-value reap →
-`Blast_HSPListReapByQueryCoverage` → `Blast_HSPListGetBitScores(kbp ungapped)`.
-The traceback driver only recomputes bit scores, then stages 5–8 apply.
-- Linked HSPs carry `hsp->num > 1`: the Seq-align gets `sum_n` and `sum_e` in
-  place of `e_value`; tabular reads either.
-- E-value order is not score order here, so the e-value sorts in §2.3/§2.9
-  really reorder HSPs.
-- Formatting goes through `CDisplaySeqalign::PrepareBlastUngappedSeqalign`
-  (Dense-diag → Dense-seg).
+**Corrected 2026-11-11** (docs/ungapped_plan.md §0; implemented in the
+engine): blastn `-ungapped` does **not** link HSPs. The C++ API never sets
+`do_sum_stats` for blastn (`hit.do_sum_stats=0` in the options digest), so
+`link_hsp_params` is NULL, e-values are plain `Blast_HSPListGetEvalues` with
+the ungapped blocks and no round-down, and `sum_n` never appears. Per subject:
+`BLAST_GetUngappedHSPList` → chunk merge (`allow_gap` false) →
+`Blast_HSPListReevaluateUngapped` (ambiguity rescan with the word cutoff,
+identities on the unmasked query, `s_HSPTest`) → e-values → e-value reap →
+query-coverage reap → bit scores. The traceback stage only recomputes bit
+scores. Full flow: ungapped_plan.md §1.
 
 ### 1.7 Other traceback facts
 - Lists are traced per OID batch, OIDs ascending; within one OID, query
@@ -203,8 +201,9 @@ The traceback driver only recomputes bit scores, then stages 5–8 apply.
      3, then 3,1, then 3,1,0, in that output order; the same holds for
      `-subject`. (Correction: an earlier note said lower OID wins.)
 - `heapify` re-sorts **within** a list by e-value only on the heap path. That
-  is a no-op for gapped lists (e-value order = score order), not for linked
-  ungapped lists.
+  is a no-op for gapped lists (e-value order = score order); for ungapped
+  lists only within a context (each strand has its own ungapped block, so
+  equal scores on opposite strands can differ in e-value).
 - `-max_target_seqs` < 5: stderr warning `Warning: [blastn] Examining 5 or more
   matches is recommended` **[verified]**.
 
@@ -651,9 +650,8 @@ Proposed additions (same hash, same file):
    context score offsets num_ident evalue bits)`. Pins §2.5–2.8 (second heap,
    pipes, filters, sort, prune).
 3. **N** — the ungapped path (`blast_engine.c` after
-   `Blast_HSPListGetBitScores`): per subject list, the T hash plus `num`
-   (linked-set size) and `evalue`. Pins `link_hsps.c` before end-to-end rows
-   exist.
+   `Blast_HSPListGetBitScores`): per subject list, the T hash. (No linking
+   for blastn, §1.6; not needed: the ungapped path matched end to end.)
 4. **C** (optional) — after `Blast_HSPListSortByEvalue` in
    `BlastHitList2SeqAlign_OMF`: per list the HSP order. Only matters for
    ungapped lists and strand ties; end-to-end rows also catch it.

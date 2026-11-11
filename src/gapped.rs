@@ -1093,6 +1093,25 @@ fn start_of(q: &Query, ih: &InitHsp, greedy: bool) -> Start {
     Start { context, cs, clen, tmp, q_off, s_off }
 }
 
+/// `BLAST_GetUngappedHSPList`: each initial HSP (sorted by
+/// `compare_init`) as an HSP in its context (`BSearchContextInfo` on the
+/// seed offset), the seed as its gapped start; stably sorted by score.
+pub fn ungapped_hsps(q: &Query, inits: &[InitHsp]) -> Vec<Hsp> {
+    let mut out: Vec<Hsp> = inits
+        .iter()
+        .map(|ih| {
+            let context = q.contexts.partition_point(|c| c.start as i32 <= ih.q_off) - 1;
+            let cs = q.contexts[context].start as i32;
+            let q_start = ih.q_start - cs;
+            Hsp { context: context as i32, score: ih.score, q_off: q_start, q_end: q_start + ih.length,
+                  s_off: ih.s_start, s_end: ih.s_start + ih.length, q_gapped_start: ih.q_off - cs,
+                  s_gapped_start: ih.s_off }
+        })
+        .collect();
+    out.sort_by(cmp_score);
+    out
+}
+
 /// The tree logic of `BLAST_GetGappedScore` over sorted initial HSPs, with
 /// each gapped extension's result from `dp(index, start)`: (score, q_start,
 /// q_stop, s_start, s_stop), and the start the try records and the HSP keeps

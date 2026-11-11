@@ -1,5 +1,9 @@
 # `-ungapped` end to end in the blastn engine: plan
 
+**Status (2026-11-11): implemented** (steps 0–7; `gapped::ungapped_hsps`,
+`traceback::reevaluate_ungapped_list`, engine hooks). One correction to the
+flow below: §1.2b.
+
 Written 2026-11-11 from the RMBlast 2.17 tree. `core/` means `~/rmfast-work/build/rmblast-instr/c++/src/algo/blast/core`; `api/`, `fmt/` and `af/` are its siblings (`af/` = `src/objtools/align_format`). Line numbers are from that instrumented tree, so stock lines are off by the digest inserts (about 15 to 30 lines in `blast_engine.c`).
 
 Three cheap checks were run under `nice`:
@@ -56,6 +60,19 @@ Two lines in §2.3 need the same fix: "heapify re-sorts within a list by e-value
    - a merged HSP gets the union of the extents and the synthetic score `max((int)(density*len), max score)`. Re-evaluation recomputes it later.
    - `s_BlastHSPListsCombineByScore` appends and re-sorts by score.
 8. `-subject_besthit`: `Blast_HSPListSubjectBestHit` on the combined list after every chunk (`:602-607`). It sees the pre-re-evaluation scores.
+
+### 1.2b Per subject, end of `s_BlastSearchEngineCore` (added 2026-11-11)
+**Missed in the first draft of this plan, found by the e2e gate.** After the
+per-chunk loop, `s_BlastSearchEngineCore` (`blast_engine.c:~895-925`) runs
+`Blast_HSPListGetEvalues` (round-down only when gapped) and
+`s_Blast_HSPListReapByPrelimEvalue` for **every** search, ungapped included,
+on the word finder's scores (2-bit, ambiguities as their random stand-ins).
+So an ungapped HSP whose e-value is over `-evalue` *before* re-evaluation is
+gone even when re-evaluation would raise its score (an N scores −2 against a
+base with reward 2/penalty −3, where the random stand-in was a −3 mismatch).
+Case: 16S query vs the 16S database, NR_112163.1 (OID 3569), q 843–866: 2-bit
+score 33 (e-value just over 10), re-evaluated 35. Located with temporary
+`RMB_UGDBG` prints in the instrumented tree (removed afterwards).
 
 ### 1.3 Per subject, after all chunks (`s_BlastSearchEngine`, `blast_engine.c:1529-1592`)
 The branch runs only if `hsp_list->hspcnt > 0`.
