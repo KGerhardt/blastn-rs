@@ -133,6 +133,38 @@ WindowMasker departures (not warts; stock refuses or crashes, so there is no out
 
 Not a wart, but decided at the same time (user, 2026-11-10): the `sdust` mode uses symdust's end-of-pass flush start, not sdust.c:152's (which drops intervals), so it differs from stock sdust/minimap2 at run ends (dust_compat_plan.md §6).
 
+## Completion scope and organisation (user, 2026-11-11)
+
+From the four planning reports (completion_audit.md, query_split_plan.md,
+tabular_plan.md, architecture_audit.md):
+
+- **Default output is tabular.** Without `-outfmt`, blastn writes `-outfmt 6`
+  (std columns) instead of BLAST's pairwise report; the search itself (hit-list
+  size from `-num_descriptions`/`-num_alignments`) follows BLAST's default
+  format. A deliberate departure. Pairwise `-outfmt 0`–`4` is not targeted;
+  the other output formats and search strategies are undecided.
+- **No network options**, ever (`-remote`, `-entrez_query`).
+- **One search engine** for every search: the rmblastn program and MaskerAide
+  API converge onto `engine::run` (this is M8, together with wiring the SIMD
+  kernels in). Performance mode (whole sequences unsplit, exact diagonal
+  tracking) becomes the engine's default (wartless) mode; BLAST's query
+  chunking and diagonal aliasing live under `-warts-and-all`.
+- **Tabular warts** (tabular_plan.md §4): W1 qcovus range corruption, W2
+  `-query_loc` past the query end, W3 `-subject` + `-parse_deflines` with a
+  `Subject_*` id are warts (corrected by default, reproduced under
+  `-warts-and-all`). **W4** (gb/emb/dbj type in sseqid depending on ids seen
+  earlier in the run) is not reproduced in either mode.
+- **RMBlast's columns** (kdiv, cpg_kdiv, transi, …) are allowed in both
+  programs (superset), since they are computed from the alignment alone.
+- Until ported, the blastn program refuses `-parse_deflines`, `-mask_level`,
+  `-mask_level_algo` and `-complexity_adjust` (they were accepted and silently
+  ignored).
+- **Experiments** (grouped DP/traceback, exact-diagonal flag, FM seeder) stay,
+  behind feature flags.
+- **Packaging:** blast-rs ships everything it needs to build (build.rs and
+  vendor/); MaskerAide's `tools/update_blast_rs.sh` copies both.
+- Reorganisation: architecture_audit.md §3–4 is the target and order.
+
 ## Open topics
 
 Each entry: what's open, where it shows up, what decides it.

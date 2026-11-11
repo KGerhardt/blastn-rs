@@ -808,13 +808,27 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
         }
     }
 
+    // Departure (docs/decisions.md, user 2026-11-11): without -outfmt the
+    // output is tabular (-outfmt 6), not BLAST's pairwise report. The search
+    // itself (hit-list size from -num_descriptions/-num_alignments) still
+    // follows BLAST's default format.
+    let kind = if a.given("outfmt") { fmt } else { 6 };
+
     // outside blast-rs's scope, though BLAST accepts them
-    let late = if !matches!(fmt, 6 | 7) {
+    let late = if !matches!(kind, 6 | 7) {
         Some(format!("-outfmt {fmt} is not supported by blast-rs (only 6 and 7)"))
     } else if a.flag("html") {
         Some("-html is not supported by blast-rs".into())
     } else if a.flag("show_gis") {
         Some("-show_gis is not supported by blast-rs".into())
+    } else if a.flag("parse_deflines") && program == Program::Blastn {
+        Some("-parse_deflines is not implemented yet".into())
+    } else if program == Program::Blastn && (a.given("mask_level") || a.given("mask_level_algo")) {
+        // RMBlast's options in the blastn program: accepted until now but
+        // not wired into the engine (docs/completion_audit.md §2.2)
+        Some("-mask_level is not implemented in the blastn program yet".into())
+    } else if program == Program::Blastn && a.flag("complexity_adjust") {
+        Some("-complexity_adjust is not implemented in the blastn program yet".into())
     } else {
         None
     };
@@ -836,7 +850,7 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
         lcase_masking: a.flag("lcase_masking"),
         parse_deflines: a.flag("parse_deflines"),
         outfmt: OutFmt {
-            kind: fmt,
+            kind,
             columns: spec.split(' ').filter(|c| !c.is_empty()).map(String::from).collect(),
             delim,
         },
