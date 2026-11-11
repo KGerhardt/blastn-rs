@@ -127,67 +127,6 @@ impl Target {
             Target::Subjects(s) => s[oid].offset as i32,
         }
     }
-
-    /// `saccver` (docs/traceback_output.md §3.5).
-    pub fn saccver(&self, oid: usize) -> String {
-        match self {
-            Target::Subjects(s) => {
-                let tok = crate::output::first_token(&s[oid].defline);
-                if tok.is_empty() { format!("Subject_{}", oid + 1) } else { String::from_utf8_lossy(tok).into_owned() }
-            }
-            Target::Db(db) => db_saccver(db, oid),
-        }
-    }
-}
-
-/// A database subject's accession.version: a `-parse_seqids` database's
-/// chosen id (first gi of any defline, else the first defline's first id;
-/// the label of the best id by Score in the defline holding it); a plain
-/// database's local id made of the cleaned title's first token, or
-/// `BL_ORD_ID:<oid>`.
-fn db_saccver(db: &SeqDb, oid: usize) -> String {
-    use crate::defline::{SeqId, worst_rank};
-    let Ok(dls) = db.deflines(oid) else { return format!("BL_ORD_ID:{oid}") };
-    let plain = dls.iter().all(|d| {
-        d.seqids.iter().all(|s| matches!(s, SeqId::General { db, .. } if db == "BL_ORD_ID"))
-    });
-    if plain {
-        let title = dls.first().and_then(|d| d.title.clone()).unwrap_or_default();
-        let t = clean_title(&title);
-        let tok = t.split(|&c| c == b' ').find(|x| !x.is_empty()).unwrap_or(&[]);
-        return if tok.is_empty() { format!("BL_ORD_ID:{oid}") } else { String::from_utf8_lossy(tok).into_owned() };
-    }
-    let gi_def = dls.iter().position(|d| d.seqids.iter().any(|s| matches!(s, SeqId::Gi(_))));
-    let d = &dls[gi_def.unwrap_or(0)];
-    match worst_rank(&d.seqids) {
-        Some(id) => id.label_content(true),
-        None => format!("BL_ORD_ID:{oid}"),
-    }
-}
-
-/// `CDeflineGenerator`'s cleanup as far as the first token needs it:
-/// trailing `.,;~ `, the TPA-style prefixes, leading spaces, HTML entities.
-fn clean_title(t: &[u8]) -> Vec<u8> {
-    let s = String::from_utf8_lossy(t).into_owned();
-    let mut s = s.trim_end_matches(['.', ',', ';', '~', ' ']).to_string();
-    let lower = s.to_ascii_lowercase();
-    for p in ["mag ", "mag:", "multispecies:", "tls:", "tpa:", "tsa:"] {
-        if lower.starts_with(p) {
-            s = s[p.len()..].to_string();
-            break;
-        }
-    }
-    for p in ["tpa_", "unverified_"] {
-        if lower.starts_with(p) {
-            if let Some(k) = s.find(':') {
-                s = s[k + 1..].to_string();
-            }
-            break;
-        }
-    }
-    let s = s.trim_start_matches(' ');
-    let s = s.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"");
-    s.trim_end_matches([',', ';', '~', ' ']).as_bytes().to_vec()
 }
 
 /// One subject chunk's word-finder digest (the RMB_DIGEST subject line).
@@ -1024,34 +963,4 @@ fn build_lookup(q: &crate::query::Query, o: &super::options::CoreOptions, segs: 
     } else {
         Lookup::contiguous(q, ws, segs)
     })
-}
-
-// ---------------------------------------------------------------------------
-// tabular output: -outfmt 6 std
-
-/// One `-outfmt 6 std` row: qaccver saccver pident length mismatch gapopen
-/// qstart qend sstart send evalue bitscore.
-pub fn std_row(out: &mut Vec<u8>, rec: &QueryRecord, tgt: &Target, oid: u32, h: &TbHsp, delim: &str) {
-    use std::io::Write;
-    let edit = h.edit.as_deref().unwrap_or(&[]);
-    let length: i32 = edit.iter().map(|e| e.1).sum();
-    let gaps: i32 = edit.iter().filter(|e| e.0 != traceback::OP_SUB).map(|e| e.1).sum();
-    let gapopen = edit.iter().filter(|e| e.0 != traceback::OP_SUB).count();
-    let mismatch = length - h.num_ident - gaps;
-    let pident = h.num_ident as f64 / length as f64 * 100.0;
-    let range = rec.range.clone().unwrap_or(0..0);
-    let (lf, ql) = (range.start as i32, range.len() as i32);
-    let minus = h.context % 2 == 1;
-    let (qs, qe) = if minus { (lf + ql - h.q_end + 1, lf + ql - h.q_off) } else { (lf + h.q_off + 1, lf + h.q_end) };
-    let so = tgt.offset(oid as usize);
-    let (ss, se) = if minus { (h.s_end + so, h.s_off + 1 + so) } else { (h.s_off + 1 + so, h.s_end + so) };
-    let d = delim;
-    let _ = write!(
-        out,
-        "{}{d}{}{d}{pident:.3}{d}{length}{d}{mismatch}{d}{gapopen}{d}{qs}{d}{qe}{d}{ss}{d}{se}{d}{}{d}{}\n",
-        rec.id(),
-        tgt.saccver(oid as usize),
-        crate::output::tabular_evalue(h.evalue),
-        crate::output::tabular_bit_score(h.bit_score)
-    );
 }

@@ -263,6 +263,93 @@ pub fn search_path() -> Vec<PathBuf> {
     v
 }
 
+/// The taxonomy name database (`taxdb.bti` / `.btd`), found on the search
+/// path (`SeqDB_ResolveDbPath`; the database's own directory is not
+/// searched).
+pub struct TaxDb {
+    /// (taxid, offset into the data file)
+    index: Vec<(i64, u32)>,
+    data: Vec<u8>,
+}
+
+/// One taxid's names: scientific, common, BLAST name, super kingdom.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaxNames {
+    pub sci: String,
+    pub common: String,
+    pub blast: String,
+    pub kingdom: String,
+}
+
+impl TaxDb {
+    /// `CTaxDBFileInfo`: `None` when missing or invalid.
+    pub fn open() -> Option<TaxDb> {
+        let bti = search_path().into_iter().map(|d| d.join("taxdb.bti")).find(|p| p.is_file())?;
+        let btd = bti.with_extension("btd");
+        let idx = std::fs::read(&bti).ok()?;
+        let data = std::fs::read(&btd).ok()?;
+        let be = |o: usize| u32::from_be_bytes(idx[o..o + 4].try_into().unwrap());
+        if idx.len() < 24 + 8 || be(0) != 0x8739 {
+            return None;
+        }
+        let count = be(4) as usize;
+        if (idx.len() - 24) / 8 != count {
+            return None;
+        }
+        let index = (0..count).map(|k| (be(24 + 8 * k) as i64, be(28 + 8 * k))).collect();
+        Some(TaxDb { index, data })
+    }
+
+    /// `CSeqDBTaxInfo::GetTaxNames` (its search; a record ends where the
+    /// next begins, the last at the data file's end).
+    pub fn names(&self, taxid: i64) -> Option<TaxNames> {
+        let n = self.index.len();
+        if n == 0 {
+            return None;
+        }
+        let (mut lo, mut hi) = (0usize, n - 1);
+        if taxid < self.index[lo].0 || taxid > self.index[hi].0 {
+            return None;
+        }
+        let mut new = (lo + hi) / 2;
+        let mut old = new;
+        loop {
+            let cur = self.index[new].0;
+            if taxid < cur {
+                hi = new;
+            } else if taxid > cur {
+                lo = new;
+            } else {
+                break;
+            }
+            new = (lo + hi) / 2;
+            if new == old {
+                if taxid > cur {
+                    new += 1;
+                }
+                break;
+            }
+            old = new;
+        }
+        if self.index[new].0 != taxid {
+            return None;
+        }
+        let begin = self.index[new].1 as usize;
+        let end = if new + 1 == n { self.data.len() } else { self.index[new + 1].1 as usize };
+        if end < begin || end > self.data.len() {
+            return None;
+        }
+        let rec = &self.data[begin..end];
+        let mut parts = rec.splitn(4, |&c| c == b'\t');
+        let (sci, com, blast, king) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+        if king.is_empty() {
+            return None;
+        }
+        let s = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        Some(TaxNames { sci: s(sci), common: s(com), blast: s(blast), kingdom: s(king) })
+    }
+}
+
 /// `BLASTDB` from the `[BLAST]` section of `.ncbirc` (current directory,
 /// then `$NCBI`, then the home directory).
 fn ncbirc_blastdb() -> Option<String> {

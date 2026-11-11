@@ -128,6 +128,8 @@ Register of warts (add each one as it is found):
 | Culling misses dominators (hspfilter_culling.c `s_SaveHSP`): a new HSP is tested only against HSPs on its descent path, not those stored below the node where it stops, though they can overlap it heavily; so results depend on the tree shape (split at 20 HSPs per leaf). Decided (user, 2026-11-11) | exact: every stored HSP overlapping the new one is tested, both directions, with `s_DominateTest` (interval index by length class; unit test vs an all-pairs reference) | BLAST's tree | `engine::hspfilter::Culling`; same gate |
 | Culling subtree markdown (`s_ProcessCTree` → `s_MarkDownCTree`): an HSP covering a node's whole range takes one merit from every HSP in that subtree without the dominance test, a speed shortcut; on the gate data 7 of ~3,100 markdowns hit HSPs it doesn't dominate, 5 of which dominate it (none fatal there). Decided (user, 2026-11-11) | the dominance test for each (part of the exact mode above) | BLAST's markdown | same |
 | `-subject_besthit` early pass (blast_engine.c, after each subject chunk's `Blast_HSPListsMerge`): best-hit deconfliction runs on preliminary scores and extents (gapped: before traceback; ungapped: 2-bit scores before ambiguity re-evaluation), so an HSP can be removed by one that later shrinks, loses score or is deleted. Heuristically defensible but breaks the deconfliction rule: choose the best hit by the best evaluation available. Decided (user, 2026-11-11); measured on the gate's 108 best-hit cases: 20 change, 76 rows lost and 308 gained of 152,722 | best-hit only in the final pass (`s_FilterBlastResults`), on final scores | BLAST's per-chunk pass as well | `engine::run` chunk tail; e2e sbh cases (ours `-warts-and-all`) |
+| qcovus range corruption (W1; align_format_util.cpp `GetUniqSeqCoverage`): a leftover subject piece whose end column is a query gap maps to query position −1 (`0xFFFFFFFF` in a `CRange<TSeqPos>`), and the bad range breaks the `CRangeCollection`'s sort order, whose binary-search merges then lose or invent coverage; values above 100 and above qcovs appear (conformance c0266: 116 on 43 rows). Decided (user, 2026-11-11) | each piece maps to the query residues aligned inside its columns, in a proper interval set (c0266: 89 on those rows) | BLAST's range collection, verbatim (`tabular::rangecoll`) | `blastn::tabular::qcovus`; conformance.sh (ours `-warts-and-all`) |
+| qlen and qcovs with `-query_loc` past the query's end (W2): they use the argument's length while qcovhsp uses the searched length (a 600-base query with `-query_loc 501-800`: qlen 300, qcovs 33, qcovhsp 100). Decided (user, 2026-11-11) | the searched length for all three | the argument's length | `blastn::tabular::write` |
 
 WindowMasker departures (not warts; stock refuses or crashes, so there is no output to reproduce): ascii and oascii counts files are accepted (stock refuses them with "Only optimized binary windowmasker stat files are supported", although its WindowMasker reads them; superset principle); an unreadable `-window_masker_db` is an input error (stock: uncaught exception, exit 255); a `-window_masker_taxid` without a file is an input error up front (stock: engine error at search time, exit 3).
 
@@ -191,6 +193,16 @@ tabular_plan.md, architecture_audit.md):
   not reproduced (a departure, not a wart, and not gated). Pipes and FIFOs
   are read like files (fixed: they read as empty). An empty `-subject` file
   is an error, as in stock.
+- **CIGAR columns (user, 2026-11-11)**, a blast-rs extension for
+  interoperability (tabular → PAF/SAM, viewable alignments): `cigar` (with
+  `M`) and `cigar_eqx` (with `=`/`X`), PAF/SAM style. The query is the read
+  and the subject the reference; operations run along the subject's
+  forward strand (minus-strand hits have the query reverse-complemented),
+  `I` = query bases missing from the subject, `D` = subject bases missing
+  from the query, no clipping (the coordinate columns give it), as
+  minimap2's `cg:Z`. Not BLAST's `-outfmt 17` convention, which treats the
+  query as the reference and the subject as the read. Stock BLAST ignores
+  these names, so it prints fewer columns for the same command line.
 - **Algorithmic choices are not warts (user, 2026-11-11).** Behaviour that is
   BLAST's design rather than a clear bug or defect, but arguably undesirable
   (query chunking and its chunk-size dependence, the merge rules D1–D6,

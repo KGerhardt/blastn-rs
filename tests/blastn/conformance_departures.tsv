@@ -1,0 +1,4 @@
+c0275	stock crashes (SIGSEGV) on -reward 3 -penalty -1; blast-rs refuses scoring without Karlin-Altschul statistics (front end)
+c0276	stock crashes (SIGSEGV) on scoring without Karlin-Altschul statistics; blast-rs refuses it (front end)
+c0289	stock warns per query and prints nothing for -reward 0; blast-rs refuses the scoring up front (front end)
+c0290	stock warns per query and prints nothing for -reward 0; blast-rs refuses the scoring up front (front end)

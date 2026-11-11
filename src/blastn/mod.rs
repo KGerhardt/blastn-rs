@@ -10,3 +10,4 @@ pub mod frontend;
 pub mod options;
 pub mod query_layer;
 pub mod stats;
+pub mod tabular;

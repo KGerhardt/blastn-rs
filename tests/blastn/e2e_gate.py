@@ -157,6 +157,54 @@ def cases():
             out.append((f"{task}/cull2/{q}/bact", task, q, "bact", ["-culling_limit", "2"] + w))
             out.append((f"{task}/bho/{q}/bact", task, q, "bact", ["-best_hit_overhang", "0.1"] + w))
     out += split_cases()
+    out += tabular_cases()
+    return out
+
+
+ALL40 = ("qseqid qgi qacc qaccver qlen sseqid sallseqid sgi sallgi sacc saccver sallacc slen qstart qend sstart "
+         "send qseq sseq evalue bitscore score length pident nident mismatch positive gapopen gaps ppos frames "
+         "qframe sframe btop stitle salltitles sstrand qcovs qcovhsp qcovus")
+TAX10 = "staxid ssciname scomname sblastname sskingdom staxids sscinames scomnames sblastnames sskingdoms"
+
+
+def tabular_cases():
+    """M7 (docs/tabular_plan.md): every column, -outfmt 7, taxonomy names
+    (taxdb found through BLASTDB, or missing), delimiters, column lists."""
+    out = []
+    def add(label, task, q, t, extra, **env):
+        out.append((f"tab/{label}", task, q, t, extra, {k: str(v) for k, v in env.items()}))
+    targets = [("sars2", "viral"), ("e9000", "bact"), ("trN", "chr21"), ("16S", "16S"), ("sars2", "subj:sars1"),
+               ("reads", "viral"), ("locmix", "chr21"), ("mixlen", "viral")]
+    for task in TASKS:
+        for q, t in targets:
+            for fmt in ["6", "7"]:
+                add(f"{task}/{fmt}/{q}/{t}", task, q, t, ["-outfmt", f"{fmt} {ALL40}"])
+        add(f"{task}/7std/16S", task, "16S", "16S", ["-outfmt", "7"])
+        add(f"{task}/minus/trN", task, "trN", "chr21", ["-outfmt", f"6 {ALL40}", "-strand", "minus"])
+    for task in ["blastn", "megablast"]:
+        add(f"{task}/loc/locmix", task, "locmix", "chr21", ["-outfmt", f"7 {ALL40}", "-query_loc", "101-2500"])
+        add(f"{task}/ug/trN", task, "trN", "chr21", ["-outfmt", f"7 {ALL40}", "-ungapped"])
+        add(f"{task}/hard/lcmix", task, "lcmix", "chr21", ["-outfmt", f"6 {ALL40}", "-soft_masking", "false",
+                                                           "-lcase_masking"])
+        add(f"{task}/iupac/bact", task, "iupac", "bact", ["-outfmt", f"6 {ALL40}"])
+        add(f"{task}/mh3/16S", task, "16S", "16S", ["-outfmt", f"6 {ALL40}", "-max_hsps", "3"])
+    cdb = os.path.dirname(DB["16S"])
+    for task in ["blastn", "megablast"]:
+        for lab, env in [("taxdb", {"BLASTDB": cdb}), ("notaxdb", {"BLASTDB": "/nonexistent"})]:
+            for cols in [TAX10, "qseqid sseqid staxids sscinames sskingdoms", "qseqid ssciname sblastname sskingdom"]:
+                add(f"{task}/tax/{lab}/{cols.split()[1]}/16S", task, "16S", "16S",
+                    ["-outfmt", f"6 {cols}", "-max_target_seqs", "50"], **env)
+            add(f"{task}/tax/{lab}/viral", task, "sars2", "viral", ["-outfmt", f"6 qseqid {TAX10}"], **env)
+            add(f"{task}/tax/{lab}/subj", task, "sars2", "subj:sars1", ["-outfmt", f"6 qseqid {TAX10}"], **env)
+    for lab, spec in [("delim_comma", "6 delim=, std"), ("delim_empty", "6 delim= std"), ("delim_dd", "6 delim=,, std"),
+                      ("delim_eq", "6 delim=a=b qseqid sseqid"), ("delimX", "6 delimX=, qseqid evalue"),
+                      ("delim_late", "6 qseqid delim=, sseqid"), ("tab_tok", "6 qseqid\tsseqid"),
+                      ("minus_only", "6 -qseqid"), ("std_minus_std", "6 std -std"),
+                      ("sub_minus", "7 sseqid -qseqid"), ("spaces", "6  qseqid   sseqid "),
+                      ("dup", "6 qseqid qseqid sseqid std"), ("std_minus", "7 std -evalue qlen slen"),
+                      ("unknown", "6 qseqid Sseqid foo evalue"), ("show_gis", "6 qseqid qgi sgi")]:
+        extra = ["-outfmt", spec.replace("\\t", "\t")] + (["-show_gis"] if lab == "show_gis" else [])
+        add(f"cols/{lab}", "blastn", "trN", "chr21", extra)
     return out
 
 
@@ -225,7 +273,7 @@ def split_cases():
 
 
 def args_of(task, q, t, extra):
-    a = ["-task", task, "-query", Q[q], "-outfmt", "6"]
+    a = ["-task", task, "-query", Q[q]] + ([] if "-outfmt" in extra else ["-outfmt", "6"])
     a += ["-subject", Q[t[5:]]] if t.startswith("subj:") else ["-db", DB[t]]
     return a + extra
 

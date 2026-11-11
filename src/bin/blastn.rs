@@ -9,7 +9,7 @@
 //! `tests/blastn/frontend.sh` compares them with BLAST.
 
 use blast_rs::blastn::engine::{self, RunOptions};
-use blast_rs::blastn::{cli, frontend::{Program, Resolved}, query_layer};
+use blast_rs::blastn::{cli, frontend::{Program, Resolved, Target}, query_layer, tabular};
 use rayon::prelude::*;
 use std::io::Write;
 use std::{env, process::exit};
@@ -75,23 +75,16 @@ fn main() {
     }
 }
 
-/// The search and its tabular output (`-outfmt 6`, default columns so far).
+/// The search and its tabular output (`-outfmt 6` / `7`).
 fn search(res: &Resolved) -> Result<(), String> {
-    let cols = &res.outfmt.columns;
-    if res.outfmt.kind != 6 || !(cols.is_empty() || cols.iter().all(|c| c == "std")) {
-        return Err("only -outfmt 6 with the default (std) columns is implemented so far".into());
-    }
     let (recs, hits) = engine::run(res, RunOptions::default(), &mut ())?;
     let tgt = engine::Target::open(res)?;
-    let delim = if res.outfmt.delim.is_empty() { "\t" } else { res.outfmt.delim.as_str() };
+    let db_arg = match &res.target {
+        Target::Db(name) => name.trim().to_string(),
+        Target::Subject { path, .. } => format!("User specified sequence set (Input: {path})"),
+    };
     let mut buf = Vec::new();
-    for qh in &hits {
-        for l in &qh.lists {
-            for h in &l.hsps {
-                engine::std_row(&mut buf, &recs[qh.record], &tgt, l.oid, h, delim);
-            }
-        }
-    }
+    tabular::write(&mut buf, res, &recs, &hits, &tgt, &db_arg);
     let mut w: Box<dyn Write> = if res.out == "-" {
         Box::new(std::io::stdout().lock())
     } else {

@@ -14,16 +14,18 @@
 # DIGEST (1: each case also writes <id>.dg, the RMB_DIGEST stage digests),
 # NORMALIZE_VERSION (1: ignore the version in outfmt 7's "# BLASTN x" line).
 #
-# A case matches when stdout is byte-identical, the exit status is the same,
-# and the stderr class is the same: "error" (non-zero exit), "warning"
-# (exit 0, something on stderr) or "ok". Exact stderr text is compared too,
-# and reported, but is not part of the verdict (BLAST's message wording is
-# not a goal for blast-rs).
+# A case matches when stdout is byte-identical and the exit status is the
+# same. stderr is compared and reported, but is not part of the verdict
+# (docs/decisions.md: stderr text is not matched). A case listed in
+# $DEPARTURES with identical stdout counts as a registered departure.
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 export CORPUS=${CORPUS:-$HOME/rmfast-work/blastn-corpus}
 OUT=${OUT:-$HOME/rmfast-work/blastn-conformance}
 MATRIX=${MATRIX:-$HERE/matrix.tsv}
+# cases whose exit status differs by a registered departure (stdout must
+# still match): id <tab> reason
+DEPARTURES=${DEPARTURES:-$HERE/conformance_departures.tsv}
 JOBS=${JOBS:-8}
 STOCK=$HOME/rmfast-work/tools/ncbi-blast-2.17.0/ncbi-blast-2.17.0+/bin/blastn
 RMB=$HOME/rmfast-work/tools/rmblast-2.17.1/bin/blastn
@@ -50,21 +52,30 @@ norm() {  # <file>: stdout as compared
 
 cmp_runs() {
   local a=$OUT/$1 b=$OUT/$2 report=$OUT/cmp_$1_$2.tsv
-  local same=0 diff=0 missing=0 errsame=0 stderrdiff=0
+  local same=0 diff=0 missing=0 errsame=0 stderrdiff=0 departures=0
   : > "$report"
   while IFS=$'\x1f' read -r id task query target outfmt args tag; do
     if [[ ! -f $a/$id.rc || ! -f $b/$id.rc ]]; then
       missing=$((missing + 1)); printf '%s\tmissing\n' "$id" >> "$report"; continue
     fi
     local ca cb; ca=$(stderr_class "$a" "$id"); cb=$(stderr_class "$b" "$id")
-    local ok=1 why=""
-    if [[ $ca != "$cb" ]]; then ok=0; why="class $ca vs $cb"; fi
+    local ok=1 why="" ra rb
+    read -r ra _ < "$a/$id.rc"; read -r rb _ < "$b/$id.rc"
+    # the exit status is compared; stderr is reported but not part of the
+    # verdict (docs/decisions.md: stderr text is not matched)
+    if [[ $ra != "$rb" ]]; then ok=0; why="exit $ra vs $rb"; fi
     if ! cmp -s <(norm "$a/$id.out") <(norm "$b/$id.out"); then
       ok=0
       local na nb; na=$(wc -l < "$a/$id.out"); nb=$(wc -l < "$b/$id.out")
       why="${why:+$why; }stdout differs ($na vs $nb lines)"
     fi
     if ! cmp -s "$a/$id.err" "$b/$id.err"; then stderrdiff=$((stderrdiff + 1)); fi
+    local dep; dep=$(awk -F'\t' -v id="$id" '$1 == id {print $2}' "$DEPARTURES" 2>/dev/null)
+    if [[ $ok == 0 && -n $dep ]] && cmp -s <(norm "$a/$id.out") <(norm "$b/$id.out"); then
+      departures=$((departures + 1))
+      printf '%s\tdeparture\t%s\t%s\n' "$id" "$why: $dep" "$tag" >> "$report"
+      continue
+    fi
     if [[ $ok == 1 ]]; then
       same=$((same + 1)); [[ $ca == error* ]] && errsame=$((errsame + 1))
       printf '%s\tsame\t%s\t%s\n' "$id" "$ca" "$tag" >> "$report"
@@ -76,7 +87,8 @@ cmp_runs() {
       if [[ $ca != "$cb" ]]; then head -c 300 "$a/$id.err"; head -c 300 "$b/$id.err"; fi
     fi
   done < <(cases | tr '\t' '\037')
-  echo "summary $1 vs $2: $same same ($errsame of them refused by both), $diff different, $missing missing;" \
+  echo "summary $1 vs $2: $same same ($errsame of them refused by both), $departures registered departures," \
+       "$diff different, $missing missing;" \
        "stderr text differs in $stderrdiff cases; per-case report: $report"
   [[ $diff == 0 && $missing == 0 ]]
 }

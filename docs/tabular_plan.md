@@ -1,6 +1,8 @@
 # M7 plan: complete tabular output (`-outfmt 6` / `7`) for blastn
 
-Written 2026-11-11 by a planning agent (read-only). This builds on `docs/traceback_output.md` §3 ("TO §3.x"), whose verified tables still hold. **[verified]** = run with stock 2.17.0.
+Written 2026-11-11 by a planning agent (read-only).
+
+**Status (2026-11-11, later):** steps 1–8 and 10 done in `src/blastn/tabular.rs` (taxdb reader `seqdb::TaxDb`): conformance.sh 445 identical + 4 registered departures of 449 (stdout identical in all), e2e `tab/` 117/117 (every column, `-outfmt 7`, taxonomy with and without taxdb, delimiters, column lists). W1 and W2 registered as warts. The taxdb search's end-of-record quirk (§ seqdbtax.cpp) cannot fire (proved over the 2.3 M-entry 16S taxdb). Plus blast-rs's `cigar` / `cigar_eqx` columns (decisions.md). Step 9 (`-parse_deflines`) is next. This builds on `docs/traceback_output.md` §3 ("TO §3.x"), whose verified tables still hold. **[verified]** = run with stock 2.17.0.
 
 Databases used:
 - `db16S/16S_ribosomal_RNA`: gis, taxids, 324 multi-defline OIDs, `taxdb.bti/.btd` alongside;
