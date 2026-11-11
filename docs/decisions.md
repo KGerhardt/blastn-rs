@@ -183,6 +183,12 @@ tabular_plan.md, architecture_audit.md):
   bare accessions refused); add CSV `-outfmt 10`; stock's crash on gi-list ids
   (`ids_ps`) is a departure, not reproduced. Search strategies and the
   non-tabular formats stay untargeted until asked for.
+- **Algorithmic choices are not warts (user, 2026-11-11).** Behaviour that is
+  BLAST's design rather than a clear bug or defect, but arguably undesirable
+  (query chunking and its chunk-size dependence, the merge rules D1–D6,
+  X-drop rather than optimal local alignment, …), stays BLAST's in the
+  default mode. Alternatives become a set of separate, non-default flags,
+  addressed later. `-warts-and-all` stays for demonstrated defects only.
 
 ## Open topics
 
