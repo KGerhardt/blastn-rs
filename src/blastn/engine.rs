@@ -743,7 +743,12 @@ pub fn run(r: &Resolved, opts: RunOptions, obs: &mut impl Observer) -> Result<(V
                         }
                         let overlap = if c.offset == 0 { 0 } else { 100 };
                         gapped::merge_subject_chunk(&mut combined, chunk_hsps, c.offset, overlap, o.gapped_calculation);
-                        if let (Some(rd), Some(v)) = (o.subject_besthit, combined.as_mut()) {
+                        // per-chunk Blast_HSPListSubjectBestHit on preliminary
+                        // scores and extents: BLAST's, only under
+                        // -warts-and-all (decisions.md); by default best-hit
+                        // runs once, on final scores (s_FilterBlastResults)
+                        let early = o.subject_besthit.filter(|_| r.warts_and_all);
+                        if let (Some(rd), Some(v)) = (early, combined.as_mut()) {
                             subject_besthit(v, rd as i32, |h| (h.context, h.q_off, h.q_end),
                                             |c| q.contexts[c as usize].len as i32);
                         }
