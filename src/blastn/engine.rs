@@ -833,129 +833,217 @@ pub fn run_on(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOptio
             };
             let mut ws = gapped::Workspace::default();
             let cq = CompressedQuery::new(q);
-            for &oid in &oids {
-                let packed = tgt.packed(oid);
-                let (cks, masked) = tgt.subject_chunks(oid);
-                // the merged prelim list over the subject's chunks
-                let mut combined: Option<Vec<Hsp>> = None;
-                for (c, overlap) in cks {
-                    let s = &packed[c.offset as usize / 4..];
-                    let ranges = masked.then_some(&c.ranges[..]);
-                    // a hard-masked stretch can be empty (or, with
-                    // overlapping masks, of negative length)
-                    let clen = c.length.max(0) as usize;
-                    let (mut nseeds, mut sh, mut ne, mut eh, mut saved) = (0u64, 0u64, 0u64, 0u64, 0u64);
-                    let mut inits: Vec<InitHsp> = Vec::new();
-                    if clen > 0 {
-                        lookup.scan(q, &cq, s, clen, ranges, |qo, so, range| {
-                            nseeds += 1;
-                            sh = mix(mix(mix(sh, oid as u32), qo), so);
-                            if let Some(e) = wf.hit(&SubjectView::packed(s, clen), qo, so, range) {
-                                let mut x = eh;
-                                for v in [e.q_off, e.s_off, e.saved as i32, e.q_start, e.s_start, e.length] {
-                                    x = mix(x, v as u32);
+            // Subjects run in groups: phase A scans each subject in order
+            // (the word finder's diagonal state carries over), keeping each
+            // chunk's seeds digest, initial HSPs and unpacked bases; phase B
+            // runs the group's gapped DPs (in SIMD lanes when they are DPs,
+            // gapped::run_subjects_simd, identical by construction), then
+            // each subject's chunk merge and tail in the same order as one
+            // subject at a time (observer events too).
+            let lanes = o.gapped_calculation && gs.gp.greedy.is_none() && !opts.prelim_only;
+            // Lanes run every initial HSP's DP up front, but BLAST skips
+            // those contained in an earlier HSP of their subject: chunks
+            // with many initial HSPs (similar sequences, e.g. 16S, where
+            // most are skipped) stay on the scalar DP, which skips them.
+            // PROVISIONAL: 8 was measured on two workloads (it keeps 16S at
+            // its scalar speed and gains on RepeatMasker's calls), which
+            // makes it a data feature baked in as a constant, against
+            // decisions.md "Kernel selection". To be replaced by the wave
+            // scheduler (one pending DP per subject per round, no waste)
+            // and a rule from the run's own skip rate.
+            const LANE_MAX: usize = 8;
+            let lane_max = LANE_MAX;
+            let mut lane_engine = crate::gapped_simd::Engine::default();
+            const GROUP_BYTES: usize = 64 << 20;
+            const GROUP_SUBJECTS: usize = 4096;
+            let mut next_oid = 0usize;
+            loop {
+                let mut group: Vec<(usize, Vec<ChunkWork>)> = Vec::new();
+                let mut group_bytes = 0usize;
+                while next_oid < oids.len() && group_bytes < GROUP_BYTES && group.len() < GROUP_SUBJECTS {
+                    let oid = oids[next_oid];
+                    next_oid += 1;
+                    let packed = tgt.packed(oid);
+                    let (cks, masked) = tgt.subject_chunks(oid);
+                    let mut works = Vec::with_capacity(cks.len());
+                    for (c, overlap) in cks {
+                        let s = &packed[c.offset as usize / 4..];
+                        let ranges = masked.then_some(&c.ranges[..]);
+                        // a hard-masked stretch can be empty (or, with
+                        // overlapping masks, of negative length)
+                        let clen = c.length.max(0) as usize;
+                        let (mut nseeds, mut sh, mut ne, mut eh, mut saved) = (0u64, 0u64, 0u64, 0u64, 0u64);
+                        let mut inits: Vec<InitHsp> = Vec::new();
+                        // the chunk unpacked and padded (PAD readable bytes
+                        // each side), made on its first seed when the word
+                        // finder extends exactly (the SIMD kernel reads it),
+                        // and reused by the gapped stage
+                        let mut unpacked: Option<Vec<u8>> = None;
+                        if clen > 0 {
+                            lookup.scan(q, &cq, s, clen, ranges, |qo, so, range| {
+                                nseeds += 1;
+                                sh = mix(mix(mix(sh, oid as u32), qo), so);
+                                let view = if wp.exact_extension {
+                                    let b = unpacked.get_or_insert_with(|| unpack_padded(s, clen));
+                                    SubjectView { packed: s, len: clen, bases: Some(&b[PAD..PAD + clen]),
+                                                  padded: Some((&b[..], PAD)) }
+                                } else {
+                                    SubjectView::packed(s, clen)
+                                };
+                                if let Some(e) = wf.hit(&view, qo, so, range) {
+                                    let mut x = eh;
+                                    for v in [e.q_off, e.s_off, e.saved as i32, e.q_start, e.s_start, e.length] {
+                                        x = mix(x, v as u32);
+                                    }
+                                    eh = mix(x, e.score as u32);
+                                    ne += 1;
+                                    saved += e.saved as u64;
+                                    if e.saved {
+                                        inits.push(InitHsp { q_off: e.q_off, s_off: e.s_off, q_start: e.q_start,
+                                                             s_start: e.s_start, length: e.length, score: e.score });
+                                    }
                                 }
-                                eh = mix(x, e.score as u32);
-                                ne += 1;
-                                saved += e.saved as u64;
-                                if e.saved {
-                                    inits.push(InitHsp { q_off: e.q_off, s_off: e.s_off, q_start: e.q_start,
-                                                         s_start: e.s_start, length: e.length, score: e.score });
-                                }
+                            });
+                        }
+                        wf.subject_done_len(c.length);
+                        if oid as i64 <= last_oid || digest_batch < 0 {
+                            digest_batch += 1;
+                        }
+                        last_oid = oid as i64;
+                        saved_total += saved as i64;
+                        let digest = (nseeds > 0).then(|| ChunkDigest { batch: digest_batch, qlen: q.blast_len(), oid,
+                                                                        seeds: nseeds, seed_hash: sh, exts: ne,
+                                                                        ext_hash: eh, saved });
+                        if o.gapped_calculation && !inits.is_empty() && unpacked.is_none() {
+                            unpacked = Some(unpack_padded(s, clen));
+                        }
+                        group_bytes += unpacked.as_ref().map_or(0, |b| b.len());
+                        let had_inits = !inits.is_empty();
+                        works.push(ChunkWork { offset: c.offset, overlap, clen, unpacked, inits, digest, had_inits, in_lanes: false });
+                    }
+                    group.push((oid, works));
+                }
+                if group.is_empty() {
+                    break;
+                }
+                // phase B: the group's DPs in lanes, in subject/chunk order
+                let mut lane_results = if lanes {
+                    let mut subjects: Vec<(&[u8], Vec<InitHsp>)> = Vec::new();
+                    for (_, works) in group.iter_mut() {
+                        for w in works.iter_mut().filter(|w| w.had_inits && w.inits.len() <= lane_max) {
+                            let b = w.unpacked.as_ref().unwrap();
+                            subjects.push((&b[PAD..PAD + w.clen], std::mem::take(&mut w.inits)));
+                        }
+                    }
+                    let res = gapped::run_subjects_simd(&mut lane_engine, &mut ws, &gs.gp, q, &mut subjects);
+                    // the sorted initial HSPs go back to their chunks
+                    let back: Vec<Vec<InitHsp>> = subjects.into_iter().map(|(_, v)| v).collect();
+                    let mut back = back.into_iter();
+                    for (_, works) in group.iter_mut() {
+                        for w in works.iter_mut().filter(|w| w.had_inits && w.inits.is_empty()) {
+                            w.inits = back.next().unwrap();
+                            w.in_lanes = true;
+                        }
+                    }
+                    res.into_iter()
+                } else {
+                    Vec::new().into_iter()
+                };
+                for (oid, works) in group {
+                    // the merged prelim list over the subject's chunks
+                    let mut combined: Option<Vec<Hsp>> = None;
+                    for mut w in works {
+                        if let Some(d) = &w.digest {
+                            obs.chunk(d);
+                        }
+                        // s_BlastSearchEngineOneContext, per chunk: the
+                        // chunk's HSP list (gapped: purged and sorted;
+                        // ungapped: BLAST_GetUngappedHSPList), shifted to
+                        // subject coordinates and merged
+                        let mut chunk_hsps: Vec<Hsp> = Vec::new();
+                        if o.gapped_calculation && !w.inits.is_empty() {
+                            let (tries, mut hsps) = if w.in_lanes {
+                                lane_results.next().unwrap()
+                            } else {
+                                let b = w.unpacked.as_ref().unwrap();
+                                w.inits.sort_by(gapped::compare_init);
+                                gapped::run_subject::<false>(&mut ws, &gs.gp, q, &b[PAD..PAD + w.clen], &mut w.inits)
+                            };
+                            obs.gapped(oid, &w.inits, &tries, &hsps, &gs.gp, gs.cut);
+                            if !opts.prelim_only && !hsps.is_empty() {
+                                gapped::purge_common_endpoints(&mut hsps);
+                                hsps.sort_by(gapped::cmp_score);
+                                chunk_hsps = hsps;
                             }
+                        } else if !o.gapped_calculation && !w.inits.is_empty() && !opts.prelim_only {
+                            w.inits.sort_by(gapped::compare_init);
+                            chunk_hsps = gapped::ungapped_hsps(q, &w.inits);
+                        }
+                        if !chunk_hsps.is_empty() {
+                            for h in chunk_hsps.iter_mut() {
+                                h.s_off += w.offset;
+                                h.s_end += w.offset;
+                                h.s_gapped_start += w.offset;
+                            }
+                            gapped::merge_subject_chunk(&mut combined, chunk_hsps, w.offset, w.overlap,
+                                                        o.gapped_calculation);
+                            // per-chunk Blast_HSPListSubjectBestHit on
+                            // preliminary scores and extents: BLAST's, only
+                            // under -warts-and-all (decisions.md); by default
+                            // best-hit runs once, on final scores
+                            // (s_FilterBlastResults)
+                            let early = o.subject_besthit.filter(|_| r.warts_and_all);
+                            if let (Some(rd), Some(v)) = (early, combined.as_mut()) {
+                                subject_besthit(v, rd as i32, |h| (h.context, h.q_off, h.q_end),
+                                                |c| q.contexts[c as usize].len as i32);
+                            }
+                        }
+                    }
+                    let Some(subject_hsps) = combined else { continue };
+                    if opts.prelim_only || subject_hsps.is_empty() {
+                        continue;
+                    }
+                    // s_BlastSearchEngineCore: prelim e-values (round-down only
+                    // when gapped) and the e-value reap, on the preliminary
+                    // scores, ungapped searches included
+                    let prelim_e = |h: &Hsp| {
+                        let c = h.context as usize;
+                        params::evalue(bp.stats.karlin[c].as_ref(), h.score, bp.stats.eff_searchsp[c],
+                                       o.gapped_calculation && bp.round_down)
+                    };
+                    let mut list: Vec<PHsp> = subject_hsps
+                        .into_iter()
+                        .map(|h| PHsp { evalue: prelim_e(&h), h, num_ident: 0 })
+                        .filter(|p| !(p.evalue > o.expect_value))
+                        .collect();
+                    if !o.gapped_calculation && !list.is_empty() {
+                        // s_BlastSearchEngine, ungapped: re-evaluation with
+                        // ambiguities on the whole subject, e-values again
+                        let sb = tgt.blastna_search(oid as usize);
+                        let hsps: Vec<Hsp> = list.iter().map(|p| p.h).collect();
+                        list = traceback::reevaluate_ungapped_list(&matrix, &bp.context.cutoff, o.percent_identity, q,
+                                                                   setup.nomask.as_deref(), &sb, &hsps)
+                            .into_iter()
+                            .map(|t| {
+                                let h = t.coords();
+                                PHsp { evalue: prelim_e(&h), h, num_ident: t.num_ident }
+                            })
+                            .collect();
+                    }
+                    list.retain(|p| !(p.evalue > o.expect_value));
+                    if !o.gapped_calculation && o.query_cov_hsp_perc > 0.0 {
+                        // Blast_HSPListReapByQueryCoverage (ungapped: here too)
+                        list.retain(|p| {
+                            let ql = q.contexts[p.h.context as usize].len as i32;
+                            !(query_coverage(p.h.q_off, p.h.q_end, ql) < o.query_cov_hsp_perc)
                         });
                     }
-                    wf.subject_done_len(c.length);
-                    if oid as i64 <= last_oid || digest_batch < 0 {
-                        digest_batch += 1;
+                    if list.is_empty() {
+                        continue;
                     }
-                    last_oid = oid as i64;
-                    saved_total += saved as i64;
-                    if nseeds > 0 {
-                        obs.chunk(&ChunkDigest { batch: digest_batch, qlen: q.blast_len(), oid, seeds: nseeds,
-                                                 seed_hash: sh, exts: ne, ext_hash: eh, saved });
-                    }
-                    // s_BlastSearchEngineOneContext, per chunk: the chunk's
-                    // HSP list (gapped: purged and sorted; ungapped:
-                    // BLAST_GetUngappedHSPList), shifted to subject
-                    // coordinates and merged
-                    let mut chunk_hsps: Vec<Hsp> = Vec::new();
-                    if o.gapped_calculation && !inits.is_empty() {
-                        let sb: Vec<u8> = (0..clen).map(|i| crate::blastdb::base_at(s, i)).collect();
-                        inits.sort_by(gapped::compare_init);
-                        let (tries, mut hsps) = gapped::run_subject::<false>(&mut ws, &gs.gp, q, &sb, &mut inits);
-                        obs.gapped(oid, &inits, &tries, &hsps, &gs.gp, gs.cut);
-                        if !opts.prelim_only && !hsps.is_empty() {
-                            gapped::purge_common_endpoints(&mut hsps);
-                            hsps.sort_by(gapped::cmp_score);
-                            chunk_hsps = hsps;
-                        }
-                    } else if !o.gapped_calculation && !inits.is_empty() && !opts.prelim_only {
-                        inits.sort_by(gapped::compare_init);
-                        chunk_hsps = gapped::ungapped_hsps(q, &inits);
-                    }
-                    if !chunk_hsps.is_empty() {
-                        for h in chunk_hsps.iter_mut() {
-                            h.s_off += c.offset;
-                            h.s_end += c.offset;
-                            h.s_gapped_start += c.offset;
-                        }
-                        gapped::merge_subject_chunk(&mut combined, chunk_hsps, c.offset, overlap, o.gapped_calculation);
-                        // per-chunk Blast_HSPListSubjectBestHit on preliminary
-                        // scores and extents: BLAST's, only under
-                        // -warts-and-all (decisions.md); by default best-hit
-                        // runs once, on final scores (s_FilterBlastResults)
-                        let early = o.subject_besthit.filter(|_| r.warts_and_all);
-                        if let (Some(rd), Some(v)) = (early, combined.as_mut()) {
-                            subject_besthit(v, rd as i32, |h| (h.context, h.q_off, h.q_end),
-                                            |c| q.contexts[c as usize].len as i32);
-                        }
-                    }
+                    obs.prelim(oid as u32, &list.iter().map(|p| p.h).collect::<Vec<_>>());
+                    writer.write(oid as u32, list, &|c| q.contexts[c as usize].len as i32);
                 }
-                let Some(subject_hsps) = combined else { continue };
-                if opts.prelim_only || subject_hsps.is_empty() {
-                    continue;
-                }
-                // s_BlastSearchEngineCore: prelim e-values (round-down only
-                // when gapped) and the e-value reap, on the preliminary
-                // scores, ungapped searches included
-                let prelim_e = |h: &Hsp| {
-                    let c = h.context as usize;
-                    params::evalue(bp.stats.karlin[c].as_ref(), h.score, bp.stats.eff_searchsp[c],
-                                   o.gapped_calculation && bp.round_down)
-                };
-                let mut list: Vec<PHsp> = subject_hsps
-                    .into_iter()
-                    .map(|h| PHsp { evalue: prelim_e(&h), h, num_ident: 0 })
-                    .filter(|p| !(p.evalue > o.expect_value))
-                    .collect();
-                if !o.gapped_calculation && !list.is_empty() {
-                    // s_BlastSearchEngine, ungapped: re-evaluation with
-                    // ambiguities on the whole subject, e-values again
-                    let sb = tgt.blastna_search(oid as usize);
-                    let hsps: Vec<Hsp> = list.iter().map(|p| p.h).collect();
-                    list = traceback::reevaluate_ungapped_list(&matrix, &bp.context.cutoff, o.percent_identity, q,
-                                                               setup.nomask.as_deref(), &sb, &hsps)
-                        .into_iter()
-                        .map(|t| {
-                            let h = t.coords();
-                            PHsp { evalue: prelim_e(&h), h, num_ident: t.num_ident }
-                        })
-                        .collect();
-                }
-                list.retain(|p| !(p.evalue > o.expect_value));
-                if !o.gapped_calculation && o.query_cov_hsp_perc > 0.0 {
-                    // Blast_HSPListReapByQueryCoverage (ungapped: here too)
-                    list.retain(|p| {
-                        let ql = q.contexts[p.h.context as usize].len as i32;
-                        !(query_coverage(p.h.q_off, p.h.q_end, ql) < o.query_cov_hsp_perc)
-                    });
-                }
-                if list.is_empty() {
-                    continue;
-                }
-                obs.prelim(oid as u32, &list.iter().map(|p| p.h).collect::<Vec<_>>());
-                writer.write(oid as u32, list, &|c| q.contexts[c as usize].len as i32);
             }
             if opts.prelim_only {
                 continue;
@@ -1068,6 +1156,33 @@ pub fn run_on(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOptio
         sink(tgt, &recs, first..at, results)?;
     }
     Ok(recs)
+}
+
+/// One subject chunk between the two phases of a group (`run_on`).
+struct ChunkWork {
+    offset: i32,
+    overlap: i32,
+    clen: usize,
+    unpacked: Option<Vec<u8>>,
+    inits: Vec<InitHsp>,
+    digest: Option<ChunkDigest>,
+    had_inits: bool,
+    /// the gapped DPs ran in the group's lanes
+    in_lanes: bool,
+}
+
+/// Readable padding around an unpacked subject chunk (the SIMD ungapped
+/// kernel reads fixed-width blocks past both ends).
+const PAD: usize = crate::blastdb::PAD;
+
+/// A subject chunk's 2-bit bases unpacked to one byte each, with `PAD`
+/// zero bytes before and after.
+fn unpack_padded(packed: &[u8], len: usize) -> Vec<u8> {
+    let mut v = Vec::with_capacity(len + 2 * PAD);
+    v.resize(PAD, 0);
+    v.extend((0..len).map(|i| crate::blastdb::base_at(packed, i)));
+    v.resize(len + 2 * PAD, 0);
+    v
 }
 
 fn build_lookup(q: &crate::query::Query, o: &super::options::CoreOptions, segs: &[(i64, i64)]) -> Result<Lookup, String> {
