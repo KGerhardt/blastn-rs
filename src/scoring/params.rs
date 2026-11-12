@@ -27,7 +27,7 @@ use crate::blastn::stats::{self, EffLenContext, RpMatrix};
 use crate::matrix::{NuclMatrix, SCORE_MIN};
 use crate::query::Query;
 use crate::rmblast_ka::RMBLAST_KA;
-pub use crate::traceback::Karlin;
+pub use crate::scoring::ka::Karlin;
 
 /// `NCBIMATH_LN2`
 const LN2: f64 = 0.693_147_180_559_945_3;

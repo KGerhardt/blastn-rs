@@ -3,6 +3,7 @@
 //! BLAST's tables), and the per-batch parameter derivation (`params`:
 //! cutoffs, X-drops, effective lengths, e-values, bit scores).
 
+pub mod complexity;
 pub mod ka;
 pub mod matrix;
 pub mod nucl_ka;

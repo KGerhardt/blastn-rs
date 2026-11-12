@@ -369,8 +369,14 @@ pub fn lh_to_k(sf: &ScoreFreq, lambda: f64, h: f64) -> f64 {
     -(-2.0 * outer_sum).exp() / (first_term * expm1(-lambda))
 }
 
-/// A Karlin-Altschul block (the engine's).
-pub use crate::traceback::Karlin;
+/// Karlin-Altschul block of a context (`Blast_KarlinBlk`, gapped).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Karlin {
+    pub lambda: f64,
+    pub k: f64,
+    pub log_k: f64,
+    pub h: f64,
+}
 
 /// `Blast_KarlinBlkUngappedCalc`: `None` where BLAST fails (the context
 /// becomes invalid).
