@@ -10,7 +10,7 @@
 
 use std::ops::Range;
 
-use super::frontend::{self, Strand};
+use crate::blastn::frontend::{self, Strand};
 use crate::mask::MaskConfig;
 use crate::query::{BLASTNA_COMPLEMENT, Query, encode};
 use crate::{fasta, scan, subjects};
@@ -252,7 +252,7 @@ fn hard_mask(q: &mut Query, masks: &[Vec<(u32, u32)>]) {
 /// `SplitQuery_GetOverlapChunkSize`: `$OVERLAP_CHUNK_SIZE` or 100.
 pub fn overlap_size() -> Result<i64, String> {
     match std::env::var("OVERLAP_CHUNK_SIZE") {
-        Ok(v) if !v.trim().is_empty() => super::args::parse_decimal(&v)
+        Ok(v) if !v.trim().is_empty() => crate::seq::cmath::parse_decimal(&v)
             .and_then(|x| i32::try_from(x).ok())
             .map(|x| x as i64)
             .ok_or_else(|| format!("OVERLAP_CHUNK_SIZE: not an integer: {v:?}")),

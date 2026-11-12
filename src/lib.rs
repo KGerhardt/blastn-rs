@@ -7,14 +7,12 @@
 //! [`makeblastdb::run`].
 
 pub mod alnfmt;
-pub mod batch;
 pub mod blastn;
 pub mod db;
 pub mod digest;
 pub mod gapped;
 pub mod gapped_simd;
 pub mod greedy;
-pub mod mask;
 pub mod matrix;
 pub mod nucl_ka;
 pub mod output;
@@ -35,3 +33,4 @@ pub use db::makeblastdb;
 // old paths, until the path sweep (docs/reorg_moves.md S1-S6)
 pub use db::{defline, filter as dbfilter, mask as dbmask, seqdb, subjects};
 pub use seq::{crandom, fasta, packed};
+pub use query::{batch, mask};
