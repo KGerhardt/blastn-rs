@@ -78,6 +78,11 @@ other RMBlast programs your RepeatMasker configuration checks for).
 `rmblastn -version` reports 2.17.1+, and the matrix is read from `$BLASTMAT`
 as rmblastn does.
 
+The gate checkers (`dbcheck`, `dustcheck`, `kacheck`, `paramcheck`,
+`qlayercheck`, `seedscan`, `winmaskcheck`) are built only with
+`cargo build --release --features devtools`; the gates in `tests/blastn/`
+need that build.
+
 ## makeblastdb
 
 `makeblastdb -dbtype nucl -in <fasta> [-out <prefix>] [-title <title>]`

@@ -14,6 +14,37 @@ kstats = []
 # ULTRA is BSD-3 but needs a C++11 toolchain. Both are off by default.
 tantan = []
 ultra = []
+# the gate checkers (tests/blastn/*_gate.py run them): not part of a normal
+# build; `cargo build --release --features devtools` for the gates
+devtools = []
+
+[[bin]]
+name = "dbcheck"
+required-features = ["devtools"]
+
+[[bin]]
+name = "dustcheck"
+required-features = ["devtools"]
+
+[[bin]]
+name = "kacheck"
+required-features = ["devtools"]
+
+[[bin]]
+name = "paramcheck"
+required-features = ["devtools"]
+
+[[bin]]
+name = "qlayercheck"
+required-features = ["devtools"]
+
+[[bin]]
+name = "seedscan"
+required-features = ["devtools"]
+
+[[bin]]
+name = "winmaskcheck"
+required-features = ["devtools"]
 
 [dependencies]
 rayon = "1"
