@@ -56,14 +56,43 @@ impl Target {
         Ok(match &r.target {
             CliTarget::Db(name) => {
                 let mut db = SeqDb::open_filtered(name).map_err(|e| format!("{DB_ERROR}{e}"))?;
-                let user = match &r.id_list {
+                // the database filters (crate::dbfilter)
+                let ids = match &r.id_list {
                     Some(l) => Some(
                         crate::seqdb::IdFilter::read(&l.path, l.kind, l.negative, r.warts_and_all)
                             .map_err(|e| format!("{DB_ERROR}{e}"))?,
                     ),
                     None => None,
                 };
-                db.apply_filters(user.as_ref(), r.warts_and_all).map_err(|e| format!("{DB_ERROR}{e}"))?;
+                let tax = match &r.tax {
+                    Some(t) => {
+                        if db.volumes.iter().any(|v| v.version == 4) {
+                            return Err(format!("{DB_ERROR}Taxonomy filtering is not supported in v4 BLAST dbs"));
+                        }
+                        let list: Vec<String> = match &t.ids {
+                            super::frontend::TaxIds::Inline(v) => {
+                                v.split(',').filter(|x| !x.is_empty()).map(String::from).collect()
+                            }
+                            super::frontend::TaxIds::File(p) => crate::dbfilter::TaxFilter::read_list(p)?,
+                        };
+                        Some(crate::dbfilter::TaxFilter::new(&list, t.negative, t.exact, r.warts_and_all)?)
+                    }
+                    None => None,
+                };
+                let mut user: Vec<&dyn crate::seqdb::DeflineFilter> = Vec::new();
+                if let Some(f) = &ids {
+                    user.push(f);
+                }
+                if let Some(f) = &tax {
+                    user.push(f);
+                }
+                db.apply_filters(&user, r.warts_and_all).map_err(|e| format!("{DB_ERROR}{e}"))?;
+                // TaxIdsToOids: a positive taxonomy list matching no sequence
+                // is an error (a negative one only warns)
+                if tax.as_ref().is_some_and(|t| !t.taxids.is_empty() && !t.negative) && db.totals().num_seqs == 0 {
+                    let base = name.rsplit('/').next().unwrap_or(name);
+                    return Err(format!("{DB_ERROR}Taxonomy ID(s) not found in the {base} database."));
+                }
                 if let Some(m) = &r.db_mask {
                     db.masks = crate::dbmask::DbMasks::open(&db, m)?;
                 }

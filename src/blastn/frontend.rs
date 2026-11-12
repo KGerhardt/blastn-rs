@@ -135,6 +135,23 @@ pub enum Target {
     Subject { path: String, range: Option<Range> },
 }
 
+/// `-taxids` / `-taxidlist` / `-negative_taxids` / `-negative_taxidlist`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TaxIds {
+    /// the comma-separated `-taxids` value
+    Inline(String),
+    /// a `-taxidlist` file
+    File(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TaxArg {
+    pub ids: TaxIds,
+    pub negative: bool,
+    /// `-no_taxid_expansion`
+    pub exact: bool,
+}
+
 /// A `-gilist` / `-seqidlist` / `-negative_gilist` / `-negative_seqidlist`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct IdListArg {
@@ -167,6 +184,8 @@ pub struct Resolved {
     pub parse_deflines: bool,
     /// a database id list (at most one: BLAST's argument exclusions)
     pub id_list: Option<IdListArg>,
+    /// a taxonomy filter (excludes the id lists)
+    pub tax: Option<TaxArg>,
     /// `-db_soft_mask` / `-db_hard_mask` (at most one)
     pub db_mask: Option<crate::dbmask::DbMaskArg>,
     pub outfmt: OutFmt,
@@ -198,9 +217,7 @@ pub struct Resolved {
 /// database sequences are searched, need remote services or other data
 /// sources, or replace the command line.
 const NOT_PORTED_EARLY: &[&str] = &[
-    "remote", "entrez_query", "import_search_strategy", "export_search_strategy",
-    "taxids", "negative_taxids", "taxidlist", "negative_taxidlist",
-    "no_taxid_expansion", "filtering_db",
+    "remote", "entrez_query", "import_search_strategy", "export_search_strategy", "filtering_db",
 ];
 
 fn refuse(class: Class, msg: impl Into<String>) -> Refusal {
@@ -888,6 +905,16 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
                   ("negative_seqidlist", crate::seqdb::IdListKind::Seqid, true)]
             .into_iter()
             .find_map(|(n, kind, negative)| a.get(n).map(|p| IdListArg { kind, negative, path: p.to_string() })),
+        tax: [("taxids", false, false), ("taxidlist", false, true), ("negative_taxids", true, false),
+              ("negative_taxidlist", true, true)]
+            .into_iter()
+            .find_map(|(n, negative, file)| {
+                a.get(n).map(|v| TaxArg {
+                    ids: if file { TaxIds::File(v.to_string()) } else { TaxIds::Inline(v.to_string()) },
+                    negative,
+                    exact: a.flag("no_taxid_expansion"),
+                })
+            }),
         db_mask: [("db_soft_mask", false), ("db_hard_mask", true)]
             .into_iter()
             .find_map(|(n, hard)| a.get(n).map(|x| crate::dbmask::DbMaskArg { algo: x.to_string(), hard })),

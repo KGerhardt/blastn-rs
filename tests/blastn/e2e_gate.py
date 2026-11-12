@@ -231,6 +231,23 @@ def filter_cases():
                     ["-outfmt", cols, "-seqidlist", os.path.join(d, "seq3.txt")]))
         out.append((f"flt/alias/{task}/sub_seq-neg", task, "16S", "alias_sub_seq",
                     ["-outfmt", cols, "-negative_seqidlist", os.path.join(d, "seq3.txt")]))
+    # taxonomy filters (expansion through taxonomy4blast.sqlite3 on BLASTDB;
+    # without it, stock drops every taxid: ours reproduces it under
+    # -warts-and-all)
+    tx = os.path.join(d, "tax.txt")
+    if not os.path.exists(tx):
+        open(tx, "w").write("224325\n2\n")
+    cdb = os.path.dirname(DB["16S"])
+    tcols = "6 qseqid sseqid sallacc staxid staxids evalue bitscore"
+    for task in ["blastn", "megablast"]:
+        for env_lab, env in [("taxdb", cdb), ("notaxdb", "/nonexistent")]:
+            for lab, ex in [("t224325", ["-taxids", "224325"]), ("t2157", ["-taxids", "2157"]),
+                            ("t2157_exact", ["-taxids", "2157", "-no_taxid_expansion"]),
+                            ("t224325_exact", ["-taxids", "224325", "-no_taxid_expansion"]),
+                            ("neg", ["-negative_taxids", "224325,2157"]), ("list", ["-taxidlist", tx]),
+                            ("neglist", ["-negative_taxidlist", tx])]:
+                out.append((f"flt/tax/{task}/{env_lab}/{lab}", task, "16S", "16S",
+                            ["-outfmt", tcols, "-max_target_seqs", "20"] + ex, {"BLASTDB": env}))
     for opt, f in [("seqidlist", "seq3.txt"), ("negative_gilist", "gi3.txt")]:
         out.append((f"flt/ug/{opt}/{f}", "blastn", "16S", "16S", ["-outfmt", cols, f"-{opt}", os.path.join(d, f), "-ungapped"]))
         out.append((f"flt/7/{opt}/{f}", "megablast", "16S", "16S", ["-outfmt", "7 std staxids", f"-{opt}", os.path.join(d, f)]))
