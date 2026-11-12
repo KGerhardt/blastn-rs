@@ -69,26 +69,44 @@ fn main() {
     if env::var_os("BLAST_RS_DIGEST").is_some() {
         exit(1);
     }
-    if let Err(e) = search(&res) {
+    // -out is opened before the search, as BLAST's argument check does
+    let out: Box<dyn Write> = if res.out == "-" {
+        Box::new(std::io::stdout())
+    } else {
+        match std::fs::File::create(&res.out) {
+            Ok(f) => Box::new(std::io::BufWriter::new(f)),
+            Err(_) => {
+                eprintln!("Command line argument error: Argument \"out\". File is not accessible:  `{}'", res.out);
+                exit(1);
+            }
+        }
+    };
+    if let Err(e) = search(&res, out) {
+        if e.starts_with(engine::DB_ERROR) {
+            eprintln!("{e}");
+            exit(2);
+        }
         eprintln!("BLAST engine error: {e}");
         exit(3);
     }
 }
 
 /// The search and its tabular output (`-outfmt 6` / `7`).
-fn search(res: &Resolved) -> Result<(), String> {
-    let (recs, hits) = engine::run(res, RunOptions::default(), &mut ())?;
-    let tgt = engine::Target::open(res)?;
+fn search(res: &Resolved, mut w: Box<dyn Write>) -> Result<(), String> {
     let db_arg = match &res.target {
         Target::Db(name) => name.trim().to_string(),
         Target::Subject { path, .. } => format!("User specified sequence set (Input: {path})"),
     };
+    let mut tw = tabular::TabularWriter::new(res, &db_arg);
     let mut buf = Vec::new();
-    tabular::write(&mut buf, res, &recs, &hits, &tgt, &db_arg)?;
-    let mut w: Box<dyn Write> = if res.out == "-" {
-        Box::new(std::io::stdout().lock())
-    } else {
-        Box::new(std::fs::File::create(&res.out).map_err(|e| format!("{}: {e}", res.out))?)
-    };
-    w.write_all(&buf).map_err(|e| e.to_string())
+    tw.start(&mut buf);
+    // each batch is written as soon as it is done
+    engine::run_with(res, RunOptions::default(), &mut (), &mut |tgt, recs, range, hits| {
+        tw.batch(&mut buf, tgt, recs, range, &hits)?;
+        w.write_all(&buf).and_then(|_| w.flush()).map_err(|e| e.to_string())?;
+        buf.clear();
+        Ok(())
+    })?;
+    tw.finish(&mut buf);
+    w.write_all(&buf).and_then(|_| w.flush()).map_err(|e| e.to_string())
 }

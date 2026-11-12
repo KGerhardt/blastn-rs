@@ -41,6 +41,10 @@ use crate::subjects::{self, Subject};
 use crate::traceback::{self, TbHsp, TbParams, TbTry};
 use crate::ungapped::{NaCutoffs, NaWordParams, SubjectView, WordFinder};
 
+/// The prefix of a database error (BLAST's `BLAST Database error: `, exit
+/// status 2).
+pub const DB_ERROR: &str = "BLAST Database error: ";
+
 /// What the engine searches: a database or a `-subject` set.
 pub enum Target {
     Db(SeqDb),
@@ -50,7 +54,7 @@ pub enum Target {
 impl Target {
     pub fn open(r: &Resolved) -> Result<Self, String> {
         Ok(match &r.target {
-            CliTarget::Db(name) => Target::Db(SeqDb::open(name).map_err(|e| e.to_string())?),
+            CliTarget::Db(name) => Target::Db(SeqDb::open(name).map_err(|e| format!("{DB_ERROR}{e}"))?),
             CliTarget::Subject { path, range } => {
                 let raw = crate::fasta::read_file(std::path::Path::new(path))?;
                 if raw.is_empty() {
@@ -606,9 +610,26 @@ struct GapSetup {
     cut: (i32, i32, u64),
 }
 
+/// What [`run_with`] hands each finished query batch to: the target, every
+/// query record of the run, the batch's record range, and its records' hit
+/// lists (records without hits get none).
+pub type BatchSink<'s> = dyn FnMut(&Target, &[QueryRecord], std::ops::Range<usize>, Vec<QueryHits>) -> Result<(), String> + 's;
+
 /// Runs the search. Returns the query records and, per kept record, its hit
 /// lists in output order (records without hits get none).
 pub fn run(r: &Resolved, opts: RunOptions, obs: &mut impl Observer) -> Result<(Vec<QueryRecord>, Vec<QueryHits>), String> {
+    let mut all = Vec::new();
+    let recs = run_with(r, opts, obs, &mut |_, _, _, h| {
+        all.extend(h);
+        Ok(())
+    })?;
+    Ok((recs, all))
+}
+
+/// Runs the search, handing each query batch's results to `sink` as soon
+/// as the batch is done (streamed output). Returns the query records.
+pub fn run_with(r: &Resolved, opts: RunOptions, obs: &mut impl Observer, sink: &mut BatchSink)
+                -> Result<Vec<QueryRecord>, String> {
     let o = &r.core;
     let (recs, _rep) = query_layer::read(&r.query, r.query_loc)?;
     if r.parse_deflines {
@@ -648,7 +669,6 @@ pub fn run(r: &Resolved, opts: RunOptions, obs: &mut impl Observer) -> Result<(V
     let overlap = query_layer::overlap_size()?;
     let lens: Vec<usize> = recs.iter().map(|x| if x.range.is_some() { x.residues.len() } else { 0 }).collect();
     let oids = tgt.oids();
-    let mut results: Vec<QueryHits> = Vec::new();
     let mut digest_batch: i64 = -1;
     let mut last_oid: i64 = -1;
     let mut size = batcher.first();
@@ -659,9 +679,12 @@ pub fn run(r: &Resolved, opts: RunOptions, obs: &mut impl Observer) -> Result<(V
             return Err("a query batch size that reads nothing (CHUNK_SIZE 1000?)".into());
         }
         let idx: Vec<usize> = (at..at + n).filter(|&i| recs[i].range.is_some()).collect();
+        let first = at;
         at += n;
+        let mut results: Vec<QueryHits> = Vec::new();
         if idx.is_empty() {
             size = batcher.next(0);
+            sink(&tgt, &recs, first..at, results)?;
             continue;
         }
         let kept: Vec<&QueryRecord> = idx.iter().map(|&i| &recs[i]).collect();
@@ -876,7 +899,10 @@ pub fn run(r: &Resolved, opts: RunOptions, obs: &mut impl Observer) -> Result<(V
         if opts.prelim_only {
             continue;
         }
-        let Some((bp, setup)) = batch_bp else { continue };
+        let Some((bp, setup)) = batch_bp else {
+            sink(&tgt, &recs, first..at, results)?;
+            continue;
+        };
         let q = &setup.query;
         // traceback in BLAST's order: OID ascending, then query descending
         let mut jobs: Vec<(u32, usize, Vec<PHsp>)> = Vec::new();
@@ -959,8 +985,9 @@ pub fn run(r: &Resolved, opts: RunOptions, obs: &mut impl Observer) -> Result<(V
                 results.push(QueryHits { record: idx[qi], lists: out });
             }
         }
+        sink(&tgt, &recs, first..at, results)?;
     }
-    Ok((recs, results))
+    Ok(recs)
 }
 
 fn build_lookup(q: &crate::query::Query, o: &super::options::CoreOptions, segs: &[(i64, i64)]) -> Result<Lookup, String> {

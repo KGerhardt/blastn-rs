@@ -183,6 +183,13 @@ The id formatting belongs to M7. The duplicate-id sequence substitution is searc
 
 ## 3. Remaining work, ranked (excluding query splitting and M7)
 
+**Status (2026-11-11, later):** done: 1 (FASTA reader, with the user's
+malformed-input rule), 3 (`-parse_deflines`, partial), 4 (exit codes: database
+errors exit 2, `-out` checked first), 5 (`-use_index`/`-index_name`/`-html`
+accepted as stock does), 6 (CSV 10/20), 13 (output streamed per batch). Next:
+9 (docs/db_filters_plan.md), 10, 11, 12. Item 2 is M8 (rmblastn into the
+engine).
+
 1. **FASTA reader** (S).
    - Fixes:
      - stream FIFOs, pipes and `/dev/stdin`;

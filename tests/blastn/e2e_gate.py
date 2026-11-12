@@ -205,6 +205,17 @@ def tabular_cases():
                       ("unknown", "6 qseqid Sseqid foo evalue"), ("show_gis", "6 qseqid qgi sgi")]:
         extra = ["-outfmt", spec.replace("\\t", "\t")] + (["-show_gis"] if lab == "show_gis" else [])
         add(f"cols/{lab}", "blastn", "trN", "chr21", extra)
+    # CSV (-outfmt 10, 20 with a header), quoted taxonomy names, clashing
+    # delimiters (refused by both), batches written as they finish
+    cdb2 = os.path.dirname(DB["16S"])
+    for lab, spec in [("10", "10"), ("20", "20"), ("10tax", f"10 qseqid sseqid stitle {TAX10} evalue"),
+                      ("20tax", f"20 qseqid {TAX10}"), ("6comma", f"6 delim=, qseqid {TAX10}"),
+                      ("20pipe", "20 delim=| std qlen"), ("clash_semi", "10 delim=; qseqid staxids"),
+                      ("clash_slash", "6 delim=/ qseqid frames"), ("clash_titles", "6 delim=<> salltitles")]:
+        add(f"csv/{lab}/16S", "blastn", "16S", "16S", ["-outfmt", spec, "-max_target_seqs", "5"], BLASTDB=cdb2)
+    add("csv/20/nohits", "blastn", "locmix", "viral", ["-outfmt", "20 std"])
+    add("csv/10/multibatch", "megablast", "trN", "chr21", ["-outfmt", f"10 {ALL40}"], BATCH_SIZE=7000)
+    add("tab/7/multibatch", "megablast", "trN", "chr21", ["-outfmt", f"7 {ALL40}"], BATCH_SIZE=7000)
     # -parse_deflines: typed query and subject ids (bare accessions other
     # than RefSeq are refused, so the fixtures type them)
     pd = ["-parse_deflines"]

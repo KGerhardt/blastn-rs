@@ -824,14 +824,30 @@ fn qcovus(rows: &[&Row], lf: usize, warts: bool) -> i32 {
 /// `-` or `unclassified` count as missing; a failed lookup leaves `N/A`
 /// fillers in the name lists only when `staxids` is shown too.
 struct TaxCols {
+    /// the singular names as BLAST holds them (empty: none)
     sci: String,
     com: String,
     blast: String,
     king: String,
+    /// the plural lists, joined with `;` (`N/A` when empty)
     scis: String,
     coms: String,
     blasts: String,
     kings: String,
+}
+
+/// `NStr::Quote`: double quotes, `"` and `\` escaped with `\`.
+fn quote(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    o.push('"');
+    for c in s.chars() {
+        if c == '"' || c == '\\' {
+            o.push('\\');
+        }
+        o.push(c);
+    }
+    o.push('"');
+    o
 }
 
 impl TaxCols {
@@ -883,15 +899,31 @@ impl TaxCols {
         }
         let join = |v: Vec<String>| na(v.join(";"));
         TaxCols {
-            sci: na(sci),
-            com: na(com),
-            blast: na(blast),
-            king: na(king),
+            sci,
+            com,
+            blast,
+            king,
             scis: join(scis),
             coms: join(coms),
             blasts: join(blasts.into_iter().collect()),
             kings: join(kings.into_iter().collect()),
         }
+    }
+
+    /// A singular name as printed: `N/A` when empty; quoted in CSV.
+    fn one(s: &str, csv: bool) -> String {
+        if s.is_empty() {
+            "N/A".into()
+        } else if csv {
+            quote(s)
+        } else {
+            s.into()
+        }
+    }
+
+    /// A plural list as printed: quoted in CSV (`"N/A"` too).
+    fn list(s: &str, csv: bool) -> String {
+        if csv { quote(s) } else { s.into() }
     }
 }
 
@@ -902,28 +934,90 @@ fn na_int(v: i32) -> String {
     if v < 0 { "N/A".into() } else { v.to_string() }
 }
 
-/// Writes the search results as `-outfmt 6` or `7`.
-pub fn write(out: &mut Vec<u8>, r: &Resolved, recs: &[QueryRecord], hits: &[QueryHits], tgt: &Target,
-             db_arg: &str) -> Result<(), String> {
-    let cols = parse_columns(&r.outfmt.columns);
-    let qids = QueryIds::all(recs, r.parse_deflines)?;
-    let comments = r.outfmt.kind == 7;
-    let delim = if r.outfmt.delim.is_empty() { "\t" } else { r.outfmt.delim.as_str() };
-    let need_seq = cols.iter().any(|c| matches!(c, Col::Qseq | Col::Sseq | Col::Positive | Col::Ppos | Col::Btop));
-    let mut subjects: HashMap<u32, SubjectInfo> = HashMap::new();
-    let taxdb = cols
-        .iter()
-        .any(|c| matches!(c, Col::Ssciname | Col::Scomname | Col::Sblastname | Col::Sskingdom | Col::Sscinames
-                              | Col::Scomnames | Col::Sblastnames | Col::Sskingdoms))
-        .then(crate::seqdb::TaxDb::open)
-        .flatten();
-    let mut names: HashMap<u32, TaxCols> = HashMap::new();
-    let mut sblastna: HashMap<u32, Vec<u8>> = HashMap::new();
-    let by_record: HashMap<usize, &QueryHits> = hits.iter().map(|h| (h.record, h)).collect();
-    let mut processed = 0;
-    for rec in recs {
+/// The tabular writer (`-outfmt 6`, `7`, `10`, `20`), fed one query batch
+/// at a time as the engine finishes it.
+pub struct TabularWriter<'a> {
+    r: &'a Resolved,
+    cols: Vec<Col>,
+    comments: bool,
+    delim: String,
+    csv: bool,
+    need_seq: bool,
+    db_arg: String,
+    subjects: HashMap<u32, SubjectInfo>,
+    names: HashMap<u32, TaxCols>,
+    taxdb: Option<crate::seqdb::TaxDb>,
+    qids: Option<Vec<QueryIds>>,
+    processed: usize,
+}
+
+impl<'a> TabularWriter<'a> {
+    /// `db_arg`: the `# Database:` text.
+    pub fn new(r: &'a Resolved, db_arg: &str) -> Self {
+        let cols = parse_columns(&r.outfmt.columns);
+        // -outfmt 10 and 20 are CSV (20 with a header line of column names)
+        let delim = if !r.outfmt.delim.is_empty() {
+            r.outfmt.delim.clone()
+        } else if matches!(r.outfmt.kind, 10 | 20) {
+            ",".into()
+        } else {
+            "\t".into()
+        };
+        let need_seq = cols.iter().any(|c| matches!(c, Col::Qseq | Col::Sseq | Col::Positive | Col::Ppos | Col::Btop));
+        let taxdb = cols
+            .iter()
+            .any(|c| matches!(c, Col::Ssciname | Col::Scomname | Col::Sblastname | Col::Sskingdom | Col::Sscinames
+                                  | Col::Scomnames | Col::Sblastnames | Col::Sskingdoms))
+            .then(crate::seqdb::TaxDb::open)
+            .flatten();
+        TabularWriter {
+            r,
+            comments: r.outfmt.kind == 7,
+            csv: delim == ",",
+            delim,
+            need_seq,
+            db_arg: db_arg.to_string(),
+            subjects: HashMap::new(),
+            names: HashMap::new(),
+            taxdb,
+            qids: None,
+            processed: 0,
+            cols,
+        }
+    }
+
+    /// Before any batch: `-outfmt 20`'s header line.
+    pub fn start(&self, out: &mut Vec<u8>) {
+        if self.r.outfmt.kind == 20 {
+            let names: Vec<&str> = self.cols.iter().map(|&c| SPECS.iter().find(|s| s.2 == c).unwrap().0).collect();
+            out.extend_from_slice(names.join(&self.delim).as_bytes());
+            out.push(b'\n');
+        }
+    }
+
+    /// After the last batch: `-outfmt 7`'s footer.
+    pub fn finish(&self, out: &mut Vec<u8>) {
+        if self.comments {
+            let _ = writeln!(out, "# BLAST processed {} queries", self.processed);
+        }
+    }
+
+    /// One batch: the records `range` of `recs` (all records of the run)
+    /// and their hit lists.
+    pub fn batch(&mut self, out: &mut Vec<u8>, tgt: &Target, recs: &[QueryRecord], range: std::ops::Range<usize>,
+                 hits: &[QueryHits]) -> Result<(), String> {
+        if self.qids.is_none() {
+            self.qids = Some(QueryIds::all(recs, self.r.parse_deflines)?);
+        }
+        let TabularWriter { r, cols, comments, delim, csv, need_seq, db_arg, subjects, names, taxdb, qids, processed } =
+            self;
+        let (r, comments, csv, need_seq, delim) = (*r, *comments, *csv, *need_seq, delim.as_str());
+        let qids = qids.as_ref().unwrap();
+        let mut sblastna: HashMap<u32, Vec<u8>> = HashMap::new();
+        let by_record: HashMap<usize, &QueryHits> = hits.iter().map(|h| (h.record, h)).collect();
+        for rec in &recs[range] {
         let Some(range) = rec.range.clone() else { continue }; // dropped by -query_loc
-        processed += 1;
+        *processed += 1;
         let qh = by_record.get(&(rec.n - 1)).copied();
         let qi = &qids[rec.n - 1];
         let nrows: usize = qh.map_or(0, |h| h.lists.iter().map(|l| l.hsps.len()).sum());
@@ -949,7 +1043,7 @@ pub fn write(out: &mut Vec<u8>, r: &Resolved, recs: &[QueryRecord], hits: &[Quer
         };
         for l in &qh.lists {
             let si = subjects.entry(l.oid).or_insert_with(|| SubjectInfo::new(tgt, l.oid as usize, r.parse_deflines, r.warts_and_all));
-            let tx = names.entry(l.oid).or_insert_with(|| TaxCols::new(si, taxdb.as_ref(), &cols));
+            let tx = names.entry(l.oid).or_insert_with(|| TaxCols::new(si, taxdb.as_ref(), cols));
             let s = sblastna.entry(l.oid).or_insert_with(|| tgt.blastna(l.oid as usize));
             let so = tgt.offset(l.oid as usize);
             let rows: Vec<Row> = l.hsps.iter().map(|h| Row::new(h, &rec.residues, lf, ql, s, so)).collect();
@@ -1034,13 +1128,15 @@ pub fn write(out: &mut Vec<u8>, r: &Resolved, recs: &[QueryRecord], hits: &[Quer
                                 si.taxids.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(";")
                             }
                         }
-                        Col::Ssciname => tx.sci.clone(),
-                        Col::Scomname => tx.com.clone(),
-                        Col::Sblastname => tx.blast.clone(),
-                        Col::Sskingdom => tx.king.clone(),
-                        Col::Sscinames => tx.scis.clone(),
-                        Col::Scomnames => tx.coms.clone(),
-                        Col::Sblastnames => tx.blasts.clone(),
+                        // BLAST quotes these in CSV (a "," delimiter), not the
+                        // super kingdoms
+                        Col::Ssciname => TaxCols::one(&tx.sci, csv),
+                        Col::Scomname => TaxCols::one(&tx.com, csv),
+                        Col::Sblastname => TaxCols::one(&tx.blast, csv),
+                        Col::Sskingdom => TaxCols::one(&tx.king, false),
+                        Col::Sscinames => TaxCols::list(&tx.scis, csv),
+                        Col::Scomnames => TaxCols::list(&tx.coms, csv),
+                        Col::Sblastnames => TaxCols::list(&tx.blasts, csv),
                         Col::Sskingdoms => tx.kings.clone(),
                         Col::Kdiv => format!("{:.2}", stats().0),
                         Col::CpgKdiv => format!("{:.2}", stats().1),
@@ -1058,10 +1154,8 @@ pub fn write(out: &mut Vec<u8>, r: &Resolved, recs: &[QueryRecord], hits: &[Quer
             }
         }
     }
-    if comments {
-        let _ = writeln!(out, "# BLAST processed {processed} queries");
-    }
     Ok(())
+    }
 }
 
 #[cfg(test)]

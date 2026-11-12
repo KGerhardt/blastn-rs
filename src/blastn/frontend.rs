@@ -188,7 +188,7 @@ pub struct Resolved {
 const NOT_PORTED_EARLY: &[&str] = &[
     "remote", "entrez_query", "import_search_strategy", "export_search_strategy", "gilist", "seqidlist",
     "negative_gilist", "negative_seqidlist", "taxids", "negative_taxids", "taxidlist", "negative_taxidlist",
-    "no_taxid_expansion", "db_soft_mask", "db_hard_mask", "filtering_db", "index_name",
+    "no_taxid_expansion", "db_soft_mask", "db_hard_mask", "filtering_db",
 ];
 
 fn refuse(class: Class, msg: impl Into<String>) -> Refusal {
@@ -386,6 +386,26 @@ fn parse_outfmt(v: &str) -> Result<(i32, String, String), Refusal> {
             _ => {}
         }
     }
+    // s_ValidateCustomDelim: a delimiter a multi-value column uses itself
+    // (substring tests on the spec, as BLAST's)
+    let sp = spec.trim_matches(|c: char| c.is_ascii_whitespace());
+    if !sp.is_empty() {
+        let clash = match delim.as_str() {
+            ";" => ["sallseqid", "staxids", "sscinames", "scomnames", "sblastnames", "sskingdoms"]
+                .into_iter()
+                .find(|f| sp.contains(f)),
+            "/" => Some("frames").filter(|f| sp.contains(f)),
+            "<>" => Some("salltitles").filter(|f| sp.contains(f)),
+            _ => None,
+        };
+        if let Some(f) = clash {
+            return Err(refuse(
+                Class::Input,
+                format!("Your custom record separator ({delim}) is also used by the format specifier ({f}) to separate multiple \
+                         entries. Please use a different record separator (delim keyword)."),
+            ));
+        }
+    }
     Ok((val, spec, delim))
 }
 
@@ -499,8 +519,16 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
     if let Some(n) = NOT_PORTED_EARLY.iter().find(|n| a.given(n)) {
         return Err(refuse(Class::NotPorted, format!("-{n} is not supported by blast-rs")));
     }
+    // -use_index true: stock warns and searches normally when the database
+    // has no megablast index; with one it would search through the index
+    // (not ported). -index_name alone changes nothing.
     if a.boolean("use_index") == Some(true) && a.given("use_index") {
-        return Err(refuse(Class::NotPorted, "-use_index true (megablast database indices) is not supported by blast-rs"));
+        let base = a.get("index_name").or(a.get("db")).unwrap_or("");
+        let has_index = std::path::Path::new(&format!("{}.00.idx", base.trim())).exists()
+            || std::path::Path::new(&format!("{}.shd", base.trim())).exists();
+        if has_index {
+            return Err(refuse(Class::NotPorted, "-use_index true with a megablast database index is not supported by blast-rs"));
+        }
     }
     let mut warnings = Vec::new();
     let task = match a.get("task").unwrap() {
@@ -815,10 +843,8 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
     let kind = if a.given("outfmt") { fmt } else { 6 };
 
     // outside blast-rs's scope, though BLAST accepts them
-    let late = if !matches!(kind, 6 | 7) {
-        Some(format!("-outfmt {fmt} is not supported by blast-rs (only 6 and 7)"))
-    } else if a.flag("html") {
-        Some("-html is not supported by blast-rs".into())
+    let late = if !matches!(kind, 6 | 7 | 10 | 20) {
+        Some(format!("-outfmt {fmt} is not supported by blast-rs (only 6, 7, 10 and 20)"))
     } else if program == Program::Blastn && (a.given("mask_level") || a.given("mask_level_algo")) {
         // RMBlast's options in the blastn program: accepted until now but
         // not wired into the engine (docs/completion_audit.md §2.2)
