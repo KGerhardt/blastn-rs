@@ -486,7 +486,90 @@ enum Diags2 {
     /// not BLAST's: every diagonal kept exactly (no aliasing, no stale-cell
     /// takeover), cleared per subject; for measuring what BLAST's
     /// containers change
-    Exact(std::collections::HashMap<i32, (i32, i32, bool)>),
+    Exact(ExactDiags),
+}
+
+/// Exact per-diagonal state (perf mode): open addressing on the diagonal,
+/// a multiplicative hash, linear probing, and a generation stamp per slot
+/// so `clear` (after every subject) costs nothing.
+#[derive(Default)]
+pub(crate) struct ExactDiags {
+    keys: Vec<i32>,
+    vals: Vec<(i32, i32, bool)>,
+    stamp: Vec<u32>,
+    generation: u32,
+    used: usize,
+}
+
+impl ExactDiags {
+    #[inline]
+    fn slot(&self, k: i32) -> usize {
+        ((k as u32).wrapping_mul(0x9E37_79B9) as usize) & (self.keys.len() - 1)
+    }
+
+    #[inline]
+    fn get(&self, k: &i32) -> Option<&(i32, i32, bool)> {
+        if self.used == 0 {
+            return None;
+        }
+        let mask = self.keys.len() - 1;
+        let mut i = self.slot(*k);
+        while self.stamp[i] == self.generation {
+            if self.keys[i] == *k {
+                return Some(&self.vals[i]);
+            }
+            i = (i + 1) & mask;
+        }
+        None
+    }
+
+    fn insert(&mut self, k: i32, v: (i32, i32, bool)) {
+        if (self.used + 1) * 2 > self.keys.len() {
+            self.grow();
+        }
+        let mask = self.keys.len() - 1;
+        let mut i = self.slot(k);
+        while self.stamp[i] == self.generation {
+            if self.keys[i] == k {
+                self.vals[i] = v;
+                return;
+            }
+            i = (i + 1) & mask;
+        }
+        self.stamp[i] = self.generation;
+        self.keys[i] = k;
+        self.vals[i] = v;
+        self.used += 1;
+    }
+
+    fn grow(&mut self) {
+        let old: Vec<(i32, (i32, i32, bool))> = (0..self.keys.len())
+            .filter(|&i| self.stamp[i] == self.generation && self.used > 0)
+            .map(|i| (self.keys[i], self.vals[i]))
+            .collect();
+        let n = (self.keys.len() * 2).max(1024);
+        self.keys = vec![0; n];
+        self.vals = vec![(0, 0, false); n];
+        self.stamp = vec![0; n];
+        self.generation = 1;
+        self.used = 0;
+        for (k, v) in old {
+            self.insert(k, v);
+        }
+    }
+
+    fn clear(&mut self) {
+        if self.used == 0 {
+            return;
+        }
+        self.used = 0;
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            // stamps wrapped: start over
+            self.stamp.fill(0);
+            self.generation = 1;
+        }
+    }
 }
 
 /// `BlastNaWordFinder`'s diagonal stage for one query setup, subject chunk

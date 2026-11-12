@@ -210,6 +210,10 @@ pub struct Resolved {
     /// `-warts-and-all` (blast-rs): reproduce BLAST's known defects
     /// exactly (docs/decisions.md, "Warts-and-all mode")
     pub warts_and_all: bool,
+    /// `-perf-mode` (blast-rs): each query searched alone and whole (no
+    /// query splitting), with exact per-diagonal state in the word finder
+    /// (docs/performance_mode.md; a departure, decisions.md)
+    pub perf_mode: bool,
     /// the query maskers (`-mask-algo` and their options; `dust` from
     /// `-dust`)
     pub masking: crate::mask::MaskConfig,
@@ -937,6 +941,7 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
         old_fsc,
         clean_input: a.flag("clean-input"),
         warts_and_all: a.flag("warts-and-all"),
+        perf_mode: a.flag("perf-mode"),
         masking,
         mask_out: a.get("mask-out").map(String::from),
         warnings,

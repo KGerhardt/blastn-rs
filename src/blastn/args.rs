@@ -213,6 +213,9 @@ pub const OPTIONS: &[Desc] = &[
     // blast-rs's own
     flag("clean-input"),
     flag("warts-and-all"),
+    // performance mode: each query searched alone and whole (no BLAST
+    // query splitting), exact per-diagonal state (docs/performance_mode.md)
+    flag("perf-mode"),
     // query maskers (src/mask): a union of the listed algorithms; `dust`
     // takes its parameters from BLAST's -dust
     key("mask-algo", T::Str),
@@ -259,7 +262,7 @@ pub fn rmblastn_options() -> &'static [Desc] {
 
 /// blast-rs's own options (accepted as `-name` or `--name`).
 pub const OWN: &[&str] = &[
-    "clean-input", "warts-and-all", "mask-algo", "longdust", "tantan-period", "tantan-r", "tantan-min-prob",
+    "clean-input", "warts-and-all", "perf-mode", "mask-algo", "longdust", "tantan-period", "tantan-r", "tantan-min-prob",
     "ultra-period", "ultra-indel", "ultra-min-score", "ultra-window", "mask-out", "threads",
 ];
 

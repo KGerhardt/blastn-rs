@@ -242,6 +242,19 @@ tabular_plan.md, architecture_audit.md):
   default mode. Alternatives become a set of separate, non-default flags,
   addressed later. `-warts-and-all` stays for demonstrated defects only.
 
+## Performance mode in the engine (user, 2026-11-12)
+
+`-perf-mode` (blast-rs option, off by default) is a departure: each query is
+searched alone and whole (no BLAST query splitting), and the word finder
+keeps exact per-diagonal state instead of BLAST's diagonal array/hash
+(which alias diagonals and take over stale cells). Diagonal keys stay
+BLAST's, over the query's concatenated strands. Evidence that it matches
+BLAST given each sequence alone is empirical (all 646 captured RepeatMasker
+calls identical; the old perf pipeline, 670 calls), not a proof, hence
+opt-in. M8 adds the library-indexed seeder (perf.rs `WordIndex`) as a
+second seeder for this mode, chosen by input sizes and gated identical to
+the scan seeder; region streaming (warm-up windows) waits for M9 threads.
+
 ## Open topics
 
 Each entry: what's open, where it shows up, what decides it.

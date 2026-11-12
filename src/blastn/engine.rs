@@ -755,7 +755,8 @@ pub fn run_on(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOptio
     let mut size = batcher.first();
     let mut at = 0usize;
     while at < recs.len() {
-        let n = take_batch(&lens[at..], size);
+        // perf mode: every query is its own batch
+        let n = if r.perf_mode { 1 } else { take_batch(&lens[at..], size) };
         if n == 0 {
             return Err("a query batch size that reads nothing (CHUNK_SIZE 1000?)".into());
         }
@@ -770,7 +771,7 @@ pub fn run_on(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOptio
         }
         let kept: Vec<&QueryRecord> = idx.iter().map(|&i| &recs[i]).collect();
         let qlens: Vec<usize> = kept.iter().map(|x| x.len()).collect();
-        let plan = query_layer::plan_chunks(&qlens, chunk, overlap, o.gapped_calculation);
+        let plan = if r.perf_mode { None } else { query_layer::plan_chunks(&qlens, chunk, overlap, o.gapped_calculation) };
         let full = query_layer::build(&kept, &lo)?;
         // a split batch: the full setup (traceback, statistics), then each
         // chunk's own (prelim_stage.cpp CBlastPrelimSearch::Run)
@@ -819,6 +820,9 @@ pub fn run_on(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOptio
                 reduced: bp.context.reduced_cutoff.clone(),
             };
             let mut wf = WordFinder::new(q, &lookup, wp, matrix, o.reward, o.penalty, cut);
+            if r.perf_mode {
+                wf.exact_diagonals();
+            }
             let first_ctx = usize::from(r.strand == Strand::Minus);
             let cuts = &bp.hit_cutoff[first_ctx..];
             let gs = GapSetup {
