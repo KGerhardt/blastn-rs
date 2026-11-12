@@ -162,7 +162,7 @@ fn matches_right(x: u8) -> usize {
 }
 
 fn context_of(q: &Query, q_off: usize) -> &Context {
-    &q.contexts[q.contexts.partition_point(|c| c.start <= q_off) - 1]
+    &q.contexts[q.context_at(q_off)]
 }
 
 /// `s_BlastSmallNaExtendAlignedOneByte`: the hit starts on a byte boundary in

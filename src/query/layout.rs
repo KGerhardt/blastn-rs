@@ -101,6 +101,12 @@ impl Query {
         Query { buf, contexts }
     }
 
+    /// The context holding query offset `q_off` (`BSearchContextInfo`).
+    #[inline]
+    pub fn context_at(&self, q_off: usize) -> usize {
+        self.contexts.partition_point(|c| c.start <= q_off) - 1
+    }
+
     /// BLAST's `query->length`: the contexts and the sentinels between them
     pub fn blast_len(&self) -> usize {
         self.buf.len() - 2

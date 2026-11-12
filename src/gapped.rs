@@ -1015,7 +1015,7 @@ struct Start {
 }
 
 fn start_of(q: &Query, ih: &InitHsp, greedy: bool) -> Start {
-    let context = q.contexts.partition_point(|c| c.start as i32 <= ih.q_off) - 1;
+    let context = q.context_at(ih.q_off as usize);
     let cs = q.contexts[context].start as i32;
     let clen = q.contexts[context].len as i32;
     let (mut q_off, mut s_off) = (ih.q_off - cs, ih.s_off);
@@ -1040,7 +1040,7 @@ pub fn ungapped_hsps(q: &Query, inits: &[InitHsp]) -> Vec<Hsp> {
     let mut out: Vec<Hsp> = inits
         .iter()
         .map(|ih| {
-            let context = q.contexts.partition_point(|c| c.start as i32 <= ih.q_off) - 1;
+            let context = q.context_at(ih.q_off as usize);
             let cs = q.contexts[context].start as i32;
             let q_start = ih.q_start - cs;
             Hsp { context: context as i32, score: ih.score, q_off: q_start, q_end: q_start + ih.length,

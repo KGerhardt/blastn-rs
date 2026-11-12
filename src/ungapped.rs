@@ -854,5 +854,5 @@ impl<'a> WordFinder<'a> {
 /// at or before it, so an empty context sharing an offset loses).
 #[inline]
 fn context_at(q: &Query, q_off: usize) -> usize {
-    q.contexts.partition_point(|c| c.start <= q_off) - 1
+    q.context_at(q_off)
 }
