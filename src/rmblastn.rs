@@ -1,8 +1,13 @@
 //! One rmblastn call as RepeatMasker makes it, in process: its argument
 //! vector and query FASTA in, its standard output (tabular rows) out,
-//! byte-identical to RMBlast's `rmblastn`. The `rmblastn` binary is this
-//! plus process plumbing; callers that run many searches (MaskerAide)
-//! call it directly and keep opened libraries in a [`Libraries`] cache.
+//! byte-identical to RMBlast's `rmblastn`. Callers that run many searches
+//! (MaskerAide, a separate tool) call it directly and keep opened
+//! libraries in a [`Libraries`] cache.
+//!
+//! The search is the one engine (`blastn::engine`, task rmblastn) with
+//! BLAST's front end; `BLAST_RS_LEGACY=1` selects the previous pipeline
+//! (`search.rs`) while the two are compared (M8), with the support list
+//! below.
 //!
 //! Supported: the options RepeatMasker passes (`-db -query -matrix -gapopen
 //! -gapextend -word_size -xdrop_ungap -xdrop_gap -xdrop_gap_final
@@ -15,6 +20,7 @@
 //! call fails on every retry.
 
 use crate::{
+    blastn::{engine::Target, frontend::Resolved},
     output::first_token,
     query::parse_fasta,
     search::{self, Library, SearchParams, Workspace},
@@ -42,15 +48,33 @@ const COLUMNS: &str = "6 score perc_sub perc_query_gap perc_db_gap qseqid qstart
 #[derive(Default)]
 pub struct Libraries {
     open: Mutex<HashMap<(PathBuf, Option<(u64, std::time::SystemTime)>), Arc<Library>>>,
+    targets: Mutex<HashMap<(String, Option<(u64, std::time::SystemTime)>), Arc<Target>>>,
+}
+
+fn stamp(prefix: &Path) -> Option<(u64, std::time::SystemTime)> {
+    let mut nsq = prefix.as_os_str().to_owned();
+    nsq.push(".nsq");
+    std::fs::metadata(&nsq).ok().and_then(|m| Some((m.len(), m.modified().ok()?)))
 }
 
 impl Libraries {
+    /// The engine's target for this call's `-db`, opened on first use.
+    fn target(&self, r: &Resolved) -> Result<Arc<Target>, String> {
+        let name = match &r.target {
+            crate::blastn::frontend::Target::Db(n) => n.clone(),
+            _ => return Err("-db is required".into()),
+        };
+        let key = (name.clone(), stamp(Path::new(&name)));
+        if let Some(t) = self.targets.lock().unwrap().get(&key) {
+            return Ok(t.clone());
+        }
+        let t = Arc::new(Target::open(r)?);
+        Ok(self.targets.lock().unwrap().entry(key).or_insert(t).clone())
+    }
+
     /// The library at `prefix`, opened and indexed on first use.
     pub fn get(&self, prefix: &Path) -> std::io::Result<Arc<Library>> {
-        let mut nsq = prefix.as_os_str().to_owned();
-        nsq.push(".nsq");
-        let stamp = std::fs::metadata(&nsq).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
-        let key = (prefix.to_path_buf(), stamp);
+        let key = (prefix.to_path_buf(), stamp(prefix));
         if let Some(l) = self.open.lock().unwrap().get(&key) {
             return Ok(l.clone());
         }
@@ -94,6 +118,30 @@ pub fn query_path(args: &[String]) -> Option<&str> {
 /// matrix directory (`$BLASTMAT`), and the query FASTA text. Returns the
 /// tabular rows, or the error rmblastn would exit on.
 pub fn call(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries) -> Result<Vec<u8>, String> {
+    if std::env::var_os("BLAST_RS_LEGACY").is_some() {
+        return call_legacy(args, matrix_dir, query, libs);
+    }
+    use crate::blastn::{engine, frontend, query_layer, tabular};
+    let mut r = frontend::resolve_program(frontend::Program::Rmblastn, args).map_err(|e| e.msg)?;
+    r.matrix_dir = Some(matrix_dir.to_string_lossy().into_owned());
+    let tgt = libs.target(&r)?;
+    let recs = query_layer::read_bytes_rmblast(query, r.query_loc);
+    let db_arg = match &r.target {
+        frontend::Target::Db(n) => n.trim().to_string(),
+        frontend::Target::Subject { path, .. } => format!("User specified sequence set (Input: {path})"),
+    };
+    let mut tw = tabular::TabularWriter::new(&r, &db_arg);
+    let mut out = Vec::new();
+    tw.start(&mut out);
+    engine::run_on(&r, recs, &tgt, engine::RunOptions::default(), &mut (), &mut |t, recs, range, hits| {
+        tw.batch(&mut out, t, recs, range, &hits)
+    })?;
+    tw.finish(&mut out);
+    Ok(out)
+}
+
+/// The previous pipeline (`search.rs`), for comparison until it is deleted.
+pub fn call_legacy(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries) -> Result<Vec<u8>, String> {
     let p = SearchParams::from_rmblastn_args(args, matrix_dir)?;
     let db = opt(args, "-db").ok_or("-db is required")?;
     let lib = libs.get(Path::new(db)).map_err(|e| format!("cannot open database {db}: {e}"))?;

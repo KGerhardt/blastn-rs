@@ -80,8 +80,72 @@ pub fn read(path: &str, loc: Option<frontend::Range>) -> Result<(Vec<QueryRecord
     } else {
         fasta::read_file(std::path::Path::new(path))?
     };
+    records(&raw, loc)
+}
+
+/// [`read`] on FASTA text already in memory.
+pub fn read_bytes(text: &[u8], loc: Option<frontend::Range>) -> Result<(Vec<QueryRecord>, subjects::ReadReport), String> {
+    records(&fasta::read_bytes(text)?, loc)
+}
+
+/// RMBlast's rmblastn query reader: every non-white-space character of a
+/// sequence line is a residue, `U` read as `T` and anything outside the
+/// IUPAC codes as `N` (`x`, `*`, digits, `-`: verified against rmblastn
+/// 2.17.1), unlike blastn's FASTA reader, which drops invalid residues.
+/// Lower case is kept as the record's lower-case runs.
+pub fn read_bytes_rmblast(text: &[u8], loc: Option<frontend::Range>) -> Vec<QueryRecord> {
+    let mut out: Vec<QueryRecord> = Vec::new();
+    for line in text.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if let Some(t) = line.strip_prefix(b">") {
+            out.push(QueryRecord { n: out.len() + 1, title: t.to_vec(), residues: Vec::new(), lcase: Vec::new(),
+                                   range: None });
+            continue;
+        }
+        let Some(r) = out.last_mut() else { continue };
+        for &c in line.iter().filter(|c| !c.is_ascii_whitespace()) {
+            let at = r.residues.len() as u32;
+            if c.is_ascii_lowercase() {
+                match r.lcase.last_mut() {
+                    Some(m) if m.1 + 1 == at => m.1 = at,
+                    _ => r.lcase.push((at, at)),
+                }
+            }
+            let u = match c.to_ascii_uppercase() {
+                b'U' => b'T',
+                x if b"ACGTRYMKWSBDHVN".contains(&x) => x,
+                _ => b'N',
+            };
+            r.residues.push(u);
+        }
+    }
+    for r in &mut out {
+        r.range = cut(r.residues.len(), loc);
+    }
+    out
+}
+
+/// The query records of a run: RMBlast's reader for the rmblastn program,
+/// else blastn's.
+pub fn read_for(r: &frontend::Resolved) -> Result<Vec<QueryRecord>, String> {
+    if r.program == frontend::Program::Rmblastn {
+        let raw = if r.query == "-" {
+            use std::io::Read;
+            let mut b = Vec::new();
+            std::io::stdin().read_to_end(&mut b).map_err(|e| e.to_string())?;
+            b
+        } else {
+            std::fs::read(&r.query).map_err(|e| format!("{}: {e}", r.query))?
+        };
+        return Ok(read_bytes_rmblast(&raw, r.query_loc));
+    }
+    Ok(read(&r.query, r.query_loc)?.0)
+}
+
+fn records(raw: &[fasta::RawRecord], loc: Option<frontend::Range>)
+           -> Result<(Vec<QueryRecord>, subjects::ReadReport), String> {
     let mut rep = subjects::ReadReport::default();
-    let recs = subjects::ncbi_nucleotide(&raw, &mut rep)?;
+    let recs = subjects::ncbi_nucleotide(raw, &mut rep)?;
     let out = recs
         .into_iter()
         .enumerate()

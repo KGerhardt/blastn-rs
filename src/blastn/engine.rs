@@ -695,14 +695,22 @@ pub fn run(r: &Resolved, opts: RunOptions, obs: &mut impl Observer) -> Result<(V
 /// as the batch is done (streamed output). Returns the query records.
 pub fn run_with(r: &Resolved, opts: RunOptions, obs: &mut impl Observer, sink: &mut BatchSink)
                 -> Result<Vec<QueryRecord>, String> {
+    let recs = query_layer::read_for(r)?;
+    let tgt = Target::open(r)?;
+    run_on(r, recs, &tgt, opts, obs, sink)
+}
+
+/// [`run_with`] on query records already read and a target already opened
+/// (the rmblastn library API: the query comes as text, and the opened
+/// libraries are kept across calls).
+pub fn run_on(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOptions, obs: &mut impl Observer,
+              sink: &mut BatchSink) -> Result<Vec<QueryRecord>, String> {
     let o = &r.core;
-    let (recs, _rep) = query_layer::read(&r.query, r.query_loc)?;
     if r.parse_deflines {
         // refuse ids -parse_deflines can't read before searching
         super::tabular::QueryIds::all(&recs, true)?;
     }
     let lo = LayerOptions::from_resolved(r);
-    let tgt = Target::open(r)?;
     let totals = tgt.totals();
     let space = params::SearchSpace {
         avg_subject_len: totals.avg_len as i64,
@@ -713,7 +721,7 @@ pub fn run_with(r: &Resolved, opts: RunOptions, obs: &mut impl Observer, sink: &
     };
     let user_matrix = match &o.matrix {
         Some(name) if !name.is_empty() => {
-            let dir = std::env::var("BLASTMAT").unwrap_or_else(|_| ".".into());
+            let dir = r.matrix_dir.clone().or_else(|| std::env::var("BLASTMAT").ok()).unwrap_or_else(|| ".".into());
             Some((name.clone(), NuclMatrix::read(std::path::Path::new(&dir).join(name)).map_err(|e| e.to_string())?))
         }
         _ => None,
@@ -725,7 +733,7 @@ pub fn run_with(r: &Resolved, opts: RunOptions, obs: &mut impl Observer, sink: &
     };
     let mega = matches!(r.task, Task::Megablast | Task::DcMegablast);
     // GetDbTotalLength: the -subject set's is cast to int
-    let db_total = match &tgt {
+    let db_total = match tgt {
         Target::Db(_) => totals.total_length,
         Target::Subjects(_) => totals.total_length as i32 as i64,
     };
@@ -749,7 +757,7 @@ pub fn run_with(r: &Resolved, opts: RunOptions, obs: &mut impl Observer, sink: &
         let mut results: Vec<QueryHits> = Vec::new();
         if idx.is_empty() {
             size = batcher.next(0);
-            sink(&tgt, &recs, first..at, results)?;
+            sink(tgt, &recs, first..at, results)?;
             continue;
         }
         let kept: Vec<&QueryRecord> = idx.iter().map(|&i| &recs[i]).collect();
@@ -966,7 +974,7 @@ pub fn run_with(r: &Resolved, opts: RunOptions, obs: &mut impl Observer, sink: &
             continue;
         }
         let Some((bp, setup)) = batch_bp else {
-            sink(&tgt, &recs, first..at, results)?;
+            sink(tgt, &recs, first..at, results)?;
             continue;
         };
         let q = &setup.query;
@@ -985,7 +993,13 @@ pub fn run_with(r: &Resolved, opts: RunOptions, obs: &mut impl Observer, sink: &
             x_dropoff: bp.gap_x_dropoff_final,
             cutoff: bp.hit_cutoff.clone(),
             min_diag_separation: o.min_diag_separation,
-            complexity: None,
+            // -complexity_adjust (task rmblastn): the matrix's lambda and
+            // base frequencies
+            complexity: if o.complexity_adjusted_scoring {
+                user_matrix.as_ref().map(|(_, m)| (traceback::complexity_lambda(&m.m, &m.freqs), m.freqs))
+            } else {
+                None
+            },
             reward: if user_matrix.is_some() { 0 } else { o.reward },
             expect: o.expect_value,
             karlin: bp.stats.karlin.clone(),
@@ -1051,7 +1065,7 @@ pub fn run_with(r: &Resolved, opts: RunOptions, obs: &mut impl Observer, sink: &
                 results.push(QueryHits { record: idx[qi], lists: out });
             }
         }
-        sink(&tgt, &recs, first..at, results)?;
+        sink(tgt, &recs, first..at, results)?;
     }
     Ok(recs)
 }

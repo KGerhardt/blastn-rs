@@ -171,6 +171,9 @@ pub struct OutFmt {
 
 #[derive(Clone, Debug)]
 pub struct Resolved {
+    /// blastn, or RMBlast's rmblastn (whose query reader keeps every
+    /// character)
+    pub program: Program,
     pub task: Task,
     pub core: CoreOptions,
     /// `-query` (`-` is standard input)
@@ -186,6 +189,9 @@ pub struct Resolved {
     pub id_list: Option<IdListArg>,
     /// a taxonomy filter (excludes the id lists)
     pub tax: Option<TaxArg>,
+    /// where `-matrix` files are read: `None` = `$BLASTMAT` (else the
+    /// working directory); the rmblastn library API sets it
+    pub matrix_dir: Option<String>,
     /// `-db_soft_mask` / `-db_hard_mask` (at most one)
     pub db_mask: Option<crate::dbmask::DbMaskArg>,
     pub outfmt: OutFmt,
@@ -891,6 +897,7 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
     masking.winmask = winmask;
 
     Ok(Resolved {
+        program,
         task,
         core: o,
         query: a.get("query").unwrap().to_string(),
@@ -905,6 +912,7 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
                   ("negative_seqidlist", crate::seqdb::IdListKind::Seqid, true)]
             .into_iter()
             .find_map(|(n, kind, negative)| a.get(n).map(|p| IdListArg { kind, negative, path: p.to_string() })),
+        matrix_dir: None,
         tax: [("taxids", false, false), ("taxidlist", false, true), ("negative_taxids", true, false),
               ("negative_taxidlist", true, true)]
             .into_iter()
