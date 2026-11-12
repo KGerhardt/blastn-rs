@@ -29,9 +29,18 @@ Q = {
     "c100k": f"{SG}/c100000@350000.fa",
     "pbound": f"{SG}/p3000@4998500.fa", "pbound20k": f"{SG}/p20000@4990000.fa",
     "r3000": f"{SG}/r3000@100000.fa", "mixlen": f"{SG}/mixlen.fa", "nrun": f"{SG}/nrun.fa",
+    "viral_q": f"{C}/q/viral_q.fa", "reads_long": f"{C}/q/reads_long.fa",
+    "short": f"{C}/q/short.fa", "adv": f"{C}/q/adversarial.fa", "chr1p2M": f"{C}/q/chr21_1p2M.fa",
+    "corona": f"{C}/q/corona_subjects.fa",
     "inovl": f"{SG}/inovl.fa", "typedq": f"{SG}/typedq.fa", "typeds": f"{SG}/typeds.fa", "ecoli": f"{C}/q/ecoli.fa", "paeru": f"{C}/q/paeru_6M.fa",
 }
 DB = {"viral": f"{C}/db/viral", "bact": f"{C}/db/bact", "chr21": f"{C}/db/chr21_sub",
+      "bact_mv": f"{C}/db/bact_mv", "bact_mv_ps": f"{C}/db_m1/bact_mv_ps", "bact3_v4": f"{C}/db_m1/bact3_v4",
+      "viral_v4": f"{C}/db_m1/viral_v4", "viral_ps": f"{C}/db/viral_ps", "adv_db": f"{C}/db_m1/adv",
+      "bact3": f"{C}/db/bact3", "edta": f"{C}/db/edta", "alias_two": f"{C}/db_alias/two",
+      "alias_range": f"{C}/db_alias/range", "alias_stats": f"{C}/db_alias/stats",
+      "alias_counts": f"{C}/db_alias/counts", "alias_nested": f"{C}/db_alias/nested_sum",
+      "two_names": f"{C}/db/viral {C}/db/bact3",
       "16S": f"{C}/db16S/16S_ribosomal_RNA"}
 DM = f"{C}/db_mask"
 DB.update({"dm_chr": f"{DM}/chr_masked", "dm_multi": f"{DM}/chr8_multi", "dm_v4": f"{DM}/chr8_v4",
@@ -164,6 +173,47 @@ def cases():
     out += tabular_cases()
     out += filter_cases()
     out += dbmask_cases()
+    out += spot_cases()
+    return out
+
+
+def spot_cases():
+    """The completion audit's spot checks (item 15) as gate cases: options
+    and inputs so far checked by hand."""
+    out = []
+    cols = ["-outfmt", "6 std qlen slen sstrand btop"]
+    opts = [("subject_loc", "sars2", "subj:sars1", ["-subject_loc", "2001-15000"]),
+            ("min_raw", "trN", "chr21", ["-min_raw_gapped_score", "60"]),
+            ("window", "trN", "chr21", ["-window_size", "20"]),
+            ("offdiag", "trN", "chr21", ["-off_diagonal_range", "5"]),
+            ("xdrop_gap", "trN", "chr21", ["-xdrop_gap", "20"]),
+            ("searchsp", "16S", "viral", ["-searchsp", "1000000000"]),
+            ("dbsize", "trN", "chr21", ["-dbsize", "3000000000"]),
+            ("num_al", "16S", "16S", ["-num_alignments", "7"]),
+            ("num_desc", "16S", "16S", ["-num_descriptions", "3", "-num_alignments", "3"]),
+            ("threads", "trN", "chr21", ["-num_threads", "4"]),
+            ("mt_mode", "trN", "chr21", ["-num_threads", "2", "-mt_mode", "1"])]
+    for task in TASKS:
+        for lab, q, t, ex in opts:
+            out.append((f"spot/{task}/{lab}", task, q, t, cols + ex))
+    for tl, tt in [("16", "coding"), ("18", "optimal"), ("21", "coding_and_optimal")]:
+        out.append((f"spot/dc/template_{tl}_{tt}", "dc-megablast", "trN", "chr21",
+                    cols + ["-template_length", tl, "-template_type", tt]))
+    inputs = [("viral_q", "viral"), ("reads_long", "bact"), ("short", "viral"), ("adv", "viral"),
+              ("adv", "adv_db"), ("sars2", "bact_mv"), ("e9000", "bact_mv"), ("e9000", "bact_mv_ps"),
+              ("e9000", "bact3_v4"), ("sars2", "viral_v4"), ("sars2", "viral_ps"), ("sars2", "two_names"),
+              ("sars2", "alias_two"), ("sars2", "alias_range"), ("sars2", "alias_stats"),
+              ("sars2", "alias_counts"), ("e9000", "alias_nested"), ("corona", "viral")]
+    for task in TASKS:
+        for q, t in inputs:
+            out.append((f"spot/{task}/{q}/{t}", task, q, t, cols))
+    for task in ["blastn", "megablast"]:
+        out.append((f"spot/{task}/viral_q/batch", task, "viral_q", "viral", cols, {"BATCH_SIZE": "20000"}))
+    out.append(("spot/megablast/chr1p2M/chr21", "megablast", "chr1p2M", "chr21", cols))
+    for c in ["small", "small_u3"]:
+        wm = os.path.expanduser(f"~/rmfast-work/winmask-oracle/{c}.obinary")
+        out.append((f"spot/blastn/winmask/{c}", "blastn", "trN", "chr21", cols + ["-window_masker_db", wm]))
+        out.append((f"spot/megablast/winmask/{c}", "megablast", "trN", "chr21", cols + ["-window_masker_db", wm]))
     return out
 
 
