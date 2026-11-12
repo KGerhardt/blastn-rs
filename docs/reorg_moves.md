@@ -59,6 +59,27 @@ T2 runs these, sequentially, never in parallel with another heavy job:
 
 **Targeted gates.** Some commits add a gate on top of their tier: the gate named in that commit's row (for example `ka_gate` for scoring commits).
 
+### A0 baseline (2026-11-12, at 8262f1e-equivalent code; sequential, niced, 4 jobs)
+
+| Gate | Result | Wall |
+|---|---|---|
+| cargo test (integration) | ok | 36 s |
+| qlayer | 94/94 | 201 s |
+| params | 0 differ | 43 s |
+| ka | 9639/9639 | 18 s |
+| db | 0 differ | 44 s |
+| subject | 0 differ | 29 s |
+| dust | 337/337 | 158 s |
+| mask (fx build) | 243/243 | 196 s |
+| winmask | 193/193 | 8 s |
+| frontend | 365 match, 17 departure, 17 not-ported | 31 s |
+| conformance | run ours through `~/rmfast-work/build/blastrs-warts.sh` (`-warts-and-all`; plain blastn differs on 9 DUST cases by the corrected merge, as decided) | 36 s run |
+| seed_scan | PASS | 225 s |
+| e2e (stock cached) | 1938/1938 | 398 s |
+| check_cli | 106 + 216 + 324 identical | 108 + 28 + 45 s |
+
+Full T2 is about 27 min sequentially (not the estimated 1 h).
+
 ## 1. File mapping (every src file)
 
 Legend:
