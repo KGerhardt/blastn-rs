@@ -1,6 +1,7 @@
 //! blast_rs: a Rust re-engineering of rmblastn, one stage at a time.
 //! See PLAN.md and docs/.
 
+pub mod alnfmt;
 pub mod batch;
 pub mod blastdb;
 pub mod blastn;
