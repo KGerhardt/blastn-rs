@@ -375,19 +375,19 @@ pub(crate) fn plan(q: &Query, sb: &[u8], list: &[Hsp], m: &[[i32; 16]; 16]) -> V
 }
 
 /// `Blast_TracebackFromHSPList` and `s_HSPListPostTracebackUpdate` for one
-/// (query, subject) HSP list, sorted by score. `sb` is the subject as
-/// `NuclDb::blastna` gives it (sentinel at 0). Returns the final list and
-/// every attempt, in order.
-pub fn traceback_list(p: &TbParams, q: &Query, sb: &[u8], list: &[Hsp]) -> (Vec<TbHsp>, Vec<TbTry>) {
-    traceback_list_nomask(p, q, None, sb, list)
-}
-
-/// [`traceback_list`] with the query's unmasked buffer (hard masking:
-/// identities count against `sequence_nomask`).
-pub fn traceback_list_nomask(p: &TbParams, q: &Query, nomask: Option<&[u8]>, sb: &[u8], list: &[Hsp])
-                             -> (Vec<TbHsp>, Vec<TbTry>) {
-    let plans = plan(q, sb, list, &p.m);
-    traceback_list_with_nomask(p, q, nomask, sb, list, plans, |_, pl| align_scalar(p, q, sb, pl))
+/// (query, subject) HSP list, sorted by score, one alignment at a time on
+/// the scalar code (the reference for [`traceback_waves`]). `sb` is the
+/// subject in blastna with sentinels; `nomask`, the query's unmasked buffer
+/// under hard masking (identities count against it). Returns the final list
+/// and every attempt, in order.
+pub fn traceback_list(p: &TbParams, q: &Query, nomask: Option<&[u8]>, sb: &[u8], list: &[Hsp])
+                      -> (Vec<TbHsp>, Vec<TbTry>) {
+    let mut r = TbReplay::new(q, sb, list, plan(q, sb, list, &p.m));
+    while let Some((index, pl)) = r.next(p, q) {
+        let a = align_scalar(p, q, sb, &pl);
+        r.record(p, q, nomask, sb, index, pl, a);
+    }
+    r.finish(p, q, nomask, sb)
 }
 
 /// One planned HSP's traceback alignment on the scalar code (`ALIGN_EX`,
@@ -483,18 +483,6 @@ pub fn traceback_waves(eng: &mut Engine, p: &TbParams, q: &Query, nomask: Option
         x.fetch_add(v, Relaxed);
     }
     reps.into_iter().zip(jobs).map(|(r, (sb, _))| r.finish(p, q, nomask, sb)).collect()
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn traceback_list_with_nomask(p: &TbParams, q: &Query, nomask: Option<&[u8]>, sb: &[u8], list: &[Hsp],
-                              plans: Vec<Option<Planned>>, mut align: impl FnMut(usize, &Planned) -> Aligned)
-                              -> (Vec<TbHsp>, Vec<TbTry>) {
-    let mut r = TbReplay::new(q, sb, list, plans);
-    while let Some((index, pl)) = r.next(p, q) {
-        let a = align(index, &pl);
-        r.record(p, q, nomask, sb, index, pl, a);
-    }
-    r.finish(p, q, nomask, sb)
 }
 
 /// `Blast_TracebackFromHSPList`'s loop over one list, resumable: `next`
