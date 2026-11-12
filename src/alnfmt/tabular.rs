@@ -8,7 +8,7 @@ use super::{err, Alignment, Result, Strand};
 /// Column names and `# Fields:` labels. Copied from blast-rs
 /// src/blastn/tabular.rs `SPECS` (itself BLAST's `sc_FieldNames` /
 /// descriptions); keep in step.
-pub const COLUMNS: [(&str, &str); 60] = [
+pub const COLUMNS: [(&str, &str); 63] = [
     ("qseqid", "query id"),
     ("qgi", "query gi"),
     ("qacc", "query acc."),
@@ -71,6 +71,11 @@ pub const COLUMNS: [(&str, &str); 60] = [
     // blast-rs extensions: PAF/SAM-style CIGAR
     ("cigar", "CIGAR"),
     ("cigar_eqx", "CIGAR (=/X)"),
+    // converter columns (not blastn's; docs/alignment_formats.md): edit
+    // distances and identity under explicit names
+    ("NM_S", "NM_S"),
+    ("NM_B", "NM_B"),
+    ("PI_B", "PI_B"),
 ];
 
 /// `kDfltArgTabularOutputFmt`
@@ -195,8 +200,8 @@ pub fn derive(r: &Alignment, col: &str) -> Option<String> {
         "qend" => r.qend.to_string(),
         "sstart" => if minus { r.send } else { r.sstart + 1 }.to_string(),
         "send" => if minus { r.sstart + 1 } else { r.send }.to_string(),
-        "qseq" => strings::aligned_strings(r).ok()?.0,
-        "sseq" => strings::aligned_strings(r).ok()?.1,
+        "qseq" => strings::aligned_one(r, true).ok()?,
+        "sseq" => strings::aligned_one(r, false).ok()?,
         "evalue" => r.evalue.clone()?,
         "bitscore" => r.bitscore.clone()?,
         "score" => r.score?.to_string(),
@@ -215,6 +220,15 @@ pub fn derive(r: &Alignment, col: &str) -> Option<String> {
         "btop" => strings::btop(r).ok()?,
         "cigar" => strings::cigar(r, false).ok()?,
         "cigar_eqx" => strings::cigar(r, true).ok()?,
+        // SAM's NM: mismatches + gap bases
+        "NM_S" => (r.mismatches()? + r.gaps()?).to_string(),
+        // stock BLAST -outfmt 17's NM: gap columns only
+        "NM_B" => r.gaps()?.to_string(),
+        // stock BLAST -outfmt 17's PI: identities over non-gap columns
+        "PI_B" => {
+            let (n, a) = (r.identities()?, r.length()? - r.gaps()?);
+            if a > 0 { format!("{:.2}", n as f64 / a as f64 * 100.0) } else { "0".into() }
+        }
         _ => return None,
     })
 }
@@ -229,16 +243,16 @@ fn missing(r: &Alignment, col: &str) -> super::Error {
     let why = match col {
         "qlen" => "the query length is not known (give a qlen column, PAF/SAM input, or --query-fasta)".to_string(),
         "slen" => "the subject length is not known (give an slen column, PAF/SAM input, or --subject-fasta)".to_string(),
-        "qseq" | "sseq" => strings::aligned_strings(r).unwrap_err().0,
+        "qseq" | "sseq" => strings::aligned_one(r, col == "qseq").unwrap_err().0,
         "btop" => strings::btop(r).unwrap_err().0,
         "cigar" => strings::cigar(r, false).unwrap_err().0,
-        "cigar_eqx" | "nident" | "positive" | "mismatch" | "pident" | "ppos" => {
+        "cigar_eqx" | "nident" | "positive" | "mismatch" | "pident" | "ppos" | "NM_S" | "PI_B" => {
             match strings::cigar(r, true) {
                 Err(e) => e.0,
                 Ok(_) => "not known".into(),
             }
         }
-        "length" | "gapopen" | "gaps" => strings::cigar(r, false).err().map_or("not known".into(), |e| e.0),
+        "length" | "gapopen" | "gaps" | "NM_B" => strings::cigar(r, false).err().map_or("not known".into(), |e| e.0),
         "evalue" | "bitscore" | "score" => "the input has no such value".into(),
         _ => "the input has no such value (it is not derivable from an alignment)".into(),
     };

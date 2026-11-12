@@ -252,20 +252,14 @@ impl Alignment {
         if self.qstart > self.qend || self.sstart > self.send {
             return err(format!("{}: start after end", self.who()));
         }
-        if let Some(l) = self.qlen {
-            if self.qend > l {
-                return err(format!("{}: query end {} beyond query length {l}", self.who(), self.qend));
-            }
+        if let Some(l) = self.qlen && self.qend > l {
+            return err(format!("{}: query end {} beyond query length {l}", self.who(), self.qend));
         }
-        if let Some(l) = self.slen {
-            if self.send > l {
-                return err(format!("{}: subject end {} beyond subject length {l}", self.who(), self.send));
-            }
+        if let Some(l) = self.slen && self.send > l {
+            return err(format!("{}: subject end {} beyond subject length {l}", self.who(), self.send));
         }
-        if let Some(q) = &self.query {
-            if Some(q.len() as u64) != self.qlen {
-                return err(format!("{}: query sequence length {} is not the query length", self.who(), q.len()));
-            }
+        if let Some(q) = &self.query && Some(q.len() as u64) != self.qlen {
+            return err(format!("{}: query sequence length {} is not the query length", self.who(), q.len()));
         }
         if let Some(e) = &self.edits {
             for x in e {
@@ -302,10 +296,8 @@ impl Alignment {
     /// [`Self::resolve`]. Letters are compared case-insensitively.
     pub fn add_query_sequence(&mut self, seq: Arc<Vec<u8>>) -> Result<()> {
         let n = seq.len() as u64;
-        if let Some(l) = self.qlen {
-            if l != n {
-                return err(format!("{}: query length is {l} but the query sequence has {n} bases", self.who()));
-            }
+        if let Some(l) = self.qlen && l != n {
+            return err(format!("{}: query length is {l} but the query sequence has {n} bases", self.who()));
         }
         if self.qend > n {
             return err(format!("{}: query end {} beyond the query sequence ({n} bases)", self.who(), self.qend));
@@ -328,10 +320,8 @@ impl Alignment {
     /// fills/checks the edit script's subject letters; then [`Self::resolve`].
     pub fn add_subject_sequence(&mut self, seq: &[u8]) -> Result<()> {
         let n = seq.len() as u64;
-        if let Some(l) = self.slen {
-            if l != n {
-                return err(format!("{}: subject length is {l} but the subject sequence has {n} bases", self.who()));
-            }
+        if let Some(l) = self.slen && l != n {
+            return err(format!("{}: subject length is {l} but the subject sequence has {n} bases", self.who()));
         }
         if self.send > n {
             return err(format!("{}: subject end {} beyond the subject sequence ({n} bases)", self.who(), self.send));
@@ -535,7 +525,12 @@ pub fn write(fmt: &Format, recs: &[Alignment]) -> Result<String> {
 /// produced) is read back and compared with `recs`. Returns each kind of
 /// loss with the number of records it affects.
 pub fn losses(fmt: &Format, recs: &[Alignment], output: &str) -> Result<Vec<(String, usize)>> {
-    let (back, _) = read(fmt, output)?;
+    // output that cannot be read back (e.g. tabular without ids or
+    // coordinates) has lost what reading needs
+    let back = match read(fmt, output) {
+        Ok((b, _)) => b,
+        Err(e) => return Ok(vec![(format!("information needed to read it back ({e})"), recs.len())]),
+    };
     if back.len() != recs.len() {
         return err(format!("internal: {} records written, {} read back", recs.len(), back.len()));
     }

@@ -2,12 +2,13 @@
 //! (docs/alignment_formats.md).
 //!
 //! alnconvert --from <fmt> --to <fmt> [--fields "<spec>"] [--out-fields "<spec>"]
-//!            [--query-fasta f] [--subject-fasta f] [--strict] < in > out
+//!            [--query-fasta f] [--subject-fasta f] [--keep-case] [--strict] < in > out
 //!
 //! Formats: tabular (6), tabular7 (7, comment lines), paf, sam, blast-sam
 //! (stock BLAST -outfmt 17, input only); output only: cigar, cigar_eqx,
 //! btop (one string per alignment). What the target cannot carry is
-//! listed on stderr (with --strict it is an error).
+//! listed on stderr (with --strict it is an error). FASTA letters are
+//! upper-cased (as BLAST prints them) unless --keep-case.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -20,21 +21,24 @@ use blast_rs::fasta;
 
 const USAGE: &str = "usage: alnconvert --from <tabular|tabular7|paf|sam|blast-sam> \
 --to <tabular|tabular7|paf|sam|cigar|cigar_eqx|btop> [--fields \"6 qseqid sseqid ...\"] \
-[--out-fields \"...\"] [--query-fasta f] [--subject-fasta f] [--strict] < in > out";
+[--out-fields \"...\"] [--query-fasta f] [--subject-fasta f] [--keep-case] [--strict] < in > out";
 
 fn die(m: impl std::fmt::Display) -> ! {
     eprintln!("alnconvert: {m}");
     exit(1)
 }
 
-/// FASTA records by id (first word of the defline), upper case.
-fn load(path: &str) -> HashMap<String, Arc<Vec<u8>>> {
+/// FASTA records by id (first word of the defline); upper case unless
+/// `keep_case` (soft-masking kept).
+fn load(path: &str, keep_case: bool) -> HashMap<String, Arc<Vec<u8>>> {
     let recs = fasta::read_file(Path::new(path)).unwrap_or_else(|e| die(e));
     let mut m = HashMap::new();
     for r in recs {
         let d = String::from_utf8_lossy(&r.defline).into_owned();
         let id = d.split_whitespace().next().unwrap_or("").to_string();
-        let seq: Vec<u8> = r.lines.concat().iter().filter(|c| !c.is_ascii_whitespace()).map(|c| c.to_ascii_uppercase()).collect();
+        let seq: Vec<u8> = r.lines.concat().iter().filter(|c| !c.is_ascii_whitespace())
+            .map(|&c| if keep_case { c } else { c.to_ascii_uppercase() })
+            .collect();
         m.insert(id, Arc::new(seq));
     }
     m
@@ -60,11 +64,13 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut opt: HashMap<&str, String> = HashMap::new();
     let mut strict = false;
+    let mut keep_case = false;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
         match a {
             "--strict" => strict = true,
+            "--keep-case" => keep_case = true,
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return;
@@ -95,14 +101,14 @@ fn main() {
         eprintln!("alnconvert: note: {n}");
     }
     if let Some(p) = opt.get("--query-fasta") {
-        let m = load(p);
+        let m = load(p, keep_case);
         for r in recs.iter_mut() {
             let s = find(&m, &r.qname).unwrap_or_else(|| die(format!("query {} is not in {p}", r.qname))).clone();
             r.add_query_sequence(s).unwrap_or_else(|e| die(e));
         }
     }
     if let Some(p) = opt.get("--subject-fasta") {
-        let m = load(p);
+        let m = load(p, keep_case);
         for r in recs.iter_mut() {
             let s = find(&m, &r.sname).unwrap_or_else(|| die(format!("subject {} is not in {p}", r.sname))).clone();
             r.add_subject_sequence(&s).unwrap_or_else(|e| die(e));

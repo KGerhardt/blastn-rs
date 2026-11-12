@@ -17,10 +17,8 @@ fn matches_of(r: &Alignment) -> Option<(String, Option<&'static str>)> {
         return Some((format!("{}", l - m - g), None));
     }
     // pident is printed to 3 decimals: exact while length < 100000
-    if let (Some(l), Some(p)) = (l, num("pident")) {
-        if l < 100000.0 {
-            return Some((format!("{}", (p * l / 100.0).round()), None));
-        }
+    if let (Some(l), Some(p)) = (l, num("pident")) && l < 100000.0 {
+        return Some((format!("{}", (p * l / 100.0).round()), None));
     }
     None
 }

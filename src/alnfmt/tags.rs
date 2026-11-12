@@ -1,10 +1,12 @@
-//! SAM/PAF optional fields shared by both formats (docs/alignment_formats.md):
-//! `NM:i`, `AS:i`, `EV:f`, `BS:f`, `PI:f` (stock BLAST's `-outfmt 17`
-//! names), `cg:Z` (PAF), `cs:Z`, `MD:Z` (SAM), and `zb:Z` for the other
-//! BLAST tabular columns; unknown tags are kept verbatim.
+//! SAM/PAF optional fields shared by both formats (docs/alignment_formats.md).
+//! Two-letter tags keep their standard meanings only: `NM:i` (mismatches +
+//! gap bases), `AS:i`, `cg:Z` (PAF), `cs:Z`, `MD:Z` (SAM), plus `EV:f` and
+//! `BS:f` (as in stock BLAST's own SAM). Everything else, percent identity
+//! included, goes in `zb:Z` under its explicit column name; unknown tags
+//! are kept verbatim.
 
 use super::strings;
-use super::tabular::{self, derive, value};
+use super::tabular::{derive, value};
 use super::{err, Alignment, Column, Op, Result};
 
 /// Which tags a format writes.
@@ -45,6 +47,11 @@ fn unesc(s: &str) -> Result<String> {
     String::from_utf8(o).map_err(|_| super::Error(format!("zb tag: '{s}' is not UTF-8")))
 }
 
+/// Extra fields carried in `zb:Z`: everything but raw tags and mapq.
+fn zb_key(k: &str) -> bool {
+    !k.starts_with("tag:") && k != "mapq"
+}
+
 /// The optional fields for `r`. `consumed`: tabular columns the caller
 /// already wrote in a standard field (left out of `zb`).
 pub fn write(r: &Alignment, want: &Want, consumed: &[&str]) -> Vec<String> {
@@ -64,31 +71,26 @@ pub fn write(r: &Alignment, want: &Want, consumed: &[&str]) -> Vec<String> {
     if let Some(b) = &r.bitscore {
         t.push(format!("BS:f:{b}"));
     }
-    if let Some(p) = value(r, "pident") {
-        if p.parse::<f64>().is_ok() {
-            t.push(format!("PI:f:{p}"));
-            used.push("pident");
-        }
-    }
     if want.cg && r.edits.is_some() {
         t.push(format!("cg:Z:{}", strings::cigar(r, r.has_eqx()).unwrap()));
     }
-    if want.md {
-        if let Some(m) = strings::md(r) {
-            t.push(format!("MD:Z:{m}"));
-        }
+    if want.md && let Some(m) = strings::md(r) {
+        t.push(format!("MD:Z:{m}"));
     }
-    if want.cs {
-        if let Some(c) = strings::cs(r) {
-            t.push(format!("cs:Z:{c}"));
-        }
+    if want.cs && let Some(c) = strings::cs(r) {
+        t.push(format!("cs:Z:{c}"));
     }
-    let zb: Vec<String> = r
-        .extra
-        .iter()
-        .filter(|(k, _)| tabular::is_column(k) && !used.contains(&k.as_str()))
-        .map(|(k, v)| format!("{}={}", k, esc(v)))
-        .collect();
+    // percent identity: always explicit, by its column name
+    let mut zb: Vec<String> = Vec::new();
+    if r.extra("pident").is_none() && let Some(p) = derive(r, "pident") {
+        zb.push(format!("pident={}", esc(&p)));
+    }
+    zb.extend(
+        r.extra
+            .iter()
+            .filter(|(k, _)| zb_key(k) && !used.contains(&k.as_str()))
+            .map(|(k, v)| format!("{}={}", k, esc(v))),
+    );
     if !zb.is_empty() {
         t.push(format!("zb:Z:{}", zb.join(";")));
     }
@@ -128,13 +130,7 @@ pub fn read(r: &mut Alignment, fields: &[&str], sam: bool) -> Result<Option<Stri
         }
     }
     let get = |t: &str| map.iter().find(|m| m.0 == t).map(|m| m.2);
-    let known = ["NM", "AS", "EV", "BS", "PI", "MD", "cs", "zb", "cg"];
-    if let Some(z) = get("zb") {
-        for kv in z.split(';').filter(|s| !s.is_empty()) {
-            let (k, v) = kv.split_once('=').ok_or_else(|| super::Error(format!("zb tag: '{kv}' is not name=value")))?;
-            r.extra.push((k.to_string(), unesc(v)?));
-        }
-    }
+    let known = ["NM", "AS", "EV", "BS", "MD", "cs", "zb", "cg"];
     let cg = if sam { None } else { get("cg").map(str::to_string) };
     if let Some(c) = &cg {
         r.edits = Some(strings::parse_cigar(c)?);
@@ -161,12 +157,20 @@ pub fn read(r: &mut Alignment, fields: &[&str], sam: bool) -> Result<Option<Stri
         };
         r.edits = Some(super::edits_from_columns(&cols));
     }
-    if sam {
-        if let (Some(m), Some(e)) = (get("MD"), r.edits.as_ref()) {
-            r.edits = Some(strings::apply_md(e, m)?);
-        }
+    if sam && let (Some(m), Some(e)) = (get("MD"), r.edits.as_ref()) {
+        r.edits = Some(strings::apply_md(e, m)?);
     }
     r.resolve()?;
+    if let Some(z) = get("zb") {
+        for kv in z.split(';').filter(|s| !s.is_empty()) {
+            let (k, v) = kv.split_once('=').ok_or_else(|| super::Error(format!("zb tag: '{kv}' is not name=value")))?;
+            let v = unesc(v)?;
+            // a value the record reproduces is not kept twice
+            if derive(r, k).as_deref() != Some(v.as_str()) && r.extra(k).is_none() {
+                r.extra.push((k.to_string(), v));
+            }
+        }
+    }
     if let Some(v) = get("AS") {
         r.score = Some(v.parse().map_err(|_| super::Error(format!("AS:i:{v} is not an integer")))?);
     }
@@ -175,11 +179,6 @@ pub fn read(r: &mut Alignment, fields: &[&str], sam: bool) -> Result<Option<Stri
     }
     if let Some(v) = get("BS") {
         r.bitscore = Some(v.to_string());
-    }
-    if let Some(v) = get("PI") {
-        if derive(r, "pident").as_deref() != Some(v) && r.extra("pident").is_none() {
-            r.extra.push(("pident".into(), v.to_string()));
-        }
     }
     if let Some(v) = get("NM") {
         let nm: u64 = v.parse().map_err(|_| super::Error(format!("NM:i:{v} is not a number")))?;

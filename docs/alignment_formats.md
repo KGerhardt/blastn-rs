@@ -14,7 +14,13 @@ silently:
   --query-fasta)`);
 * `alnfmt::losses(fmt, records, output)` reads the output back and lists
   what differs from the input, with counts. `alnconvert` prints that
-  list on stderr, and `--strict` turns it into an error.
+  list on stderr, and `--strict` turns it into an error. Output that cannot
+  be read back at all (for example tabular columns without ids or
+  coordinates) is reported as such.
+
+The guiding rule is to be explicit: a two-letter SAM/PAF tag is used only
+with its standard meaning, and any other quantity travels under an
+explicit name.
 
 ## The record
 
@@ -68,8 +74,14 @@ the first word of the FASTA defline, ignoring a `lcl|` prefix. Each call:
 * resolves `M` into `=`/`X`.
 
 So an `M` CIGAR plus both sequences gives the exact `=`/`X` script, BTOP
-and qseq/sseq. The CLI converts FASTA sequences to upper case, as BLAST
-prints them.
+and qseq/sseq. Adding only one sequence gives that side's letters, so
+`qseq` (or `sseq`) can be written from the query (or subject) FASTA alone.
+
+The CLI converts FASTA sequences to upper case by default, as BLAST prints
+them. `--keep-case` keeps the FASTA's letter case (soft-masking) through to
+SEQ, qseq/sseq and long `cs` runs wherever those letters come from the
+FASTA. Matches are still decided case-insensitively, so `--keep-case`
+never changes `=`/`X`, BTOP or any count.
 
 ### Derived versus kept columns
 
@@ -81,7 +93,21 @@ computes these:
 * `length`, `nident`, `positive`, `mismatch`, `gaps`, `gapopen`;
 * `pident` (`%.3f`) and `ppos` (`%.2f`), computed as in BLAST;
 * `frames`, `qframe`, `sframe`, `sstrand`, `qcovhsp`;
-* `evalue`, `bitscore`, `score`.
+* `evalue`, `bitscore`, `score`;
+* the converter columns below.
+
+### Converter columns (not blastn columns)
+
+`alnconvert` and `tabular::Spec` also accept these columns in `--fields`
+and `--out-fields`. Each `# Fields:` label is the column's own name.
+blastn does not write them. They are computed from the record when the
+alignment is known.
+
+| column | meaning | needs |
+|---|---|---|
+| `NM_S` | SAM edit distance: mismatches + gap bases (SAM's `NM:i`) | `=`/`X` known |
+| `NM_B` | stock BLAST `-outfmt 17`'s `NM:i`: gap columns only | an edit script |
+| `PI_B` | stock BLAST `-outfmt 17`'s `PI:f`: identities ÷ non-gap columns × 100, `%.2f` | `=`/`X` known |
 
 When a tabular row is read:
 
@@ -142,19 +168,22 @@ Rules for the gap counts:
     because pident has 3 decimals;
   * otherwise an error.
 * Tags:
-  * `NM:i`: mismatches + gap columns (the SAM meaning).
+  * `NM:i`: mismatches + gap columns (the SAM meaning, = `NM_S`).
   * `AS:i`: raw score.
-  * `EV:f`: e-value text.
+  * `EV:f`: e-value text (BLAST's tabular formatting).
   * `BS:f`: bit score text.
-  * `PI:f`: tabular `pident`.
+  * There is no `PI:f`: percent identity is `pident=` in `zb:Z`.
   * `cg:Z`: the CIGAR, `=`/`X` when known, else `M`.
   * `cs:Z`: written when the letters at every difference are known. It
     uses the long form `=ACGT` for runs whose letters are known and `:n`
     otherwise. Difference letters are lower case, as minimap2 writes them,
     and are read back as upper case.
-  * `zb:Z`: every other kept tabular column, as `name=value` pairs joined
-    by `;`. In values, `%`, `;`, `=` and non-printable bytes are escaped as
-    `%XX`.
+  * `zb:Z`: `pident=` (always, when it is known), then every other kept
+    column under its explicit name (tabular and converter columns, e.g.
+    `NM_B`), as `name=value` pairs joined by `;`. In values, `%`, `;`, `=`
+    and non-printable bytes are escaped as `%XX`. On reading, a value the
+    record reproduces exactly (such as a derived `pident`) is not stored
+    twice.
   * Unknown tags are kept verbatim (`tag:XX`).
 * PAF without `cg`/`cs` (for example from `-outfmt 6 std`) is allowed,
   because PAF coordinates are explicit.
@@ -198,7 +227,7 @@ Stock BLAST uses the *inverse* roles:
   with parse_seqids;
 * the CIGAR runs along the query.
 
-Its tags have the same names as ours but different meanings. Measured on
+Two of its tags have non-standard meanings. Measured on
 `q/sars2.fa` × `db/viral`:
 
 * `NM:i` counts **gap columns only**, not mismatches + gaps;
@@ -206,9 +235,18 @@ Its tags have the same names as ours but different meanings. Measured on
   example 81.08 where tabular `pident` is 79.360;
 * `BS:f` has more precision than tabular output.
 
-`--from blast-sam` reads it and swaps the roles back. Its `NM` is dropped
-when it equals the gap count; otherwise it is kept as `bn:i`. Its `PI` is
-kept as `bp:f`.
+`--from blast-sam` reads it and swaps the roles back. Its `NM` and `PI`
+are kept under explicit names, `NM_B` and `PI_B`, and are written in
+`zb:Z` (for example `zb:Z:pident=100.000;NM_B=0;PI_B=100.00`). They are
+never written under their two-letter names. Recomputing them from the
+alignment (the `NM_B`/`PI_B` columns) reproduces stock BLAST's values on
+`sars2` × `viral`.
+
+`EV:f` caveat: htslib stores `f` tags as 32-bit floats. After samtools
+rewrites a file (for example `samtools calmd`), e-values print as `%g`
+(`8.30e-13` becomes `8.3e-13`), and e-values below about 1e-38 become 0
+(`2.37e-139` becomes `0`). This affects stock BLAST's own SAM in the same
+way. The text written by `alnconvert` is exact until such a rewrite.
 
 Plain `--from sam` refuses BLAST's SAM, which it recognises by
 `@PG PN:blastn`. Writing BLAST's layout is not supported.
@@ -271,14 +309,20 @@ When the input has no alignment (`-outfmt 6 std`), the following hold:
 | tabular7 → SAM (hard clipped) → tabular | identical | identical |
 | tabular7 → SAM with `--query-fasta` (soft clipped) → tabular | identical | identical |
 | `cigar` only + both FASTAs → btop, qseq/sseq, nident, … | identical to stock | identical to stock |
-| our SAM and PAF records re-checked against the sequences | all consistent | all consistent |
+| `samtools quickcheck`, `view`, `view -b` | pass | pass |
+| `samtools calmd` against the subject FASTA: NM and MD | 0 differences, no warnings | 0 differences, no warnings |
+| M-CIGAR SAM with SEQ, MD added by `samtools calmd`, read back | identical except EV text | identical except EV text |
+| `paftools.js sam2paf` of our SAM vs our PAF (columns 1–12, `cg`, `NM`) | identical | identical |
+| `paftools.js longcs2seq` (and `-q`) of our PAF vs the FASTA | identical | identical |
+| `paftools.js view` of our PAF | runs, no errors | runs, no errors |
 
-The last check used an independent script, because no samtools or
-paftools was installed. For SAM it recomputed what `samtools calmd` would:
-`=`/`X`, `NM`, `MD`, SEQ, clipping against the query length, and `@SQ LN`.
-For PAF it checked column 10/11, `NM`, `cg` and `cs`.
+Tools: samtools 1.21, paftools.js from minimap2 2.28 (k8). `samtools
+flagstat` on the trN SAM gives 5 primary and 208 secondary records.
 
-The `cigar`/`cigar_eqx` columns were also re-derived from qseq/sseq by the
-rule above. Stock `-outfmt 17` read with `--from blast-sam` gives the same
-coordinates as stock tabular. With FASTA renamed to BLAST's
-`Query_1`/`BL_ORD_ID:n` ids, it also gives the same nident and gaps.
+Other checks:
+
+* The `cigar`/`cigar_eqx` columns were re-derived from qseq/sseq by the
+  rule above.
+* Stock `-outfmt 17` read with `--from blast-sam` gives the same
+  coordinates as stock tabular. With FASTA renamed to BLAST's
+  `Query_1`/`BL_ORD_ID:n` ids, it also gives the same nident and gaps.

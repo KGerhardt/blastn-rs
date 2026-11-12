@@ -204,6 +204,30 @@ pub fn aligned_strings(r: &Alignment) -> Result<(String, String)> {
     Ok((q, s))
 }
 
+/// One of BLAST's qseq (`query`) or sseq: needs only that side's letters.
+pub fn aligned_one(r: &Alignment, query: bool) -> Result<String> {
+    need_edits(r, if query { "qseq" } else { "sseq" })?;
+    let mut out = String::new();
+    for c in blast_order(r) {
+        let (used, l) = if query { (c.op.uses_query(), c.q) } else { (c.op.uses_subject(), c.s) };
+        match (used, l) {
+            (false, _) => out.push('-'),
+            (true, Some(x)) => out.push(x as char),
+            (true, None) => {
+                return err(format!(
+                    "{}: {} needs every aligned {} residue: give qseq+sseq, a PAF long cs tag, a SAM SEQ (and MD), \
+                     or the sequence (--{}-fasta)",
+                    r.who(),
+                    if query { "qseq" } else { "sseq" },
+                    if query { "query" } else { "subject" },
+                    if query { "query" } else { "subject" }
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Parses BLAST's qseq/sseq.
 pub fn parse_aligned(qa: &str, sa: &str, minus: bool) -> Result<Vec<Edit>> {
     if qa.len() != sa.len() {

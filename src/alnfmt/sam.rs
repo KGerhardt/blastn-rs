@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::tags::{self, Want};
-use super::{err, reverse_complement, strings, Alignment, Op, Result, Strand};
+use super::{err, reverse_complement, strings, Alignment, Result, Strand};
 
 pub fn write(recs: &[Alignment]) -> Result<String> {
     let mut out = String::from("@HD\tVN:1.6\tSO:unsorted\n");
@@ -204,27 +204,28 @@ fn read_line(line: &str, lens: &HashMap<String, u64>, blast: bool) -> Result<Opt
     if f[4] != "255" {
         r.extra.push(("mapq".into(), f[4].to_string()));
     }
-    let mut opt: Vec<String> = f[11..].iter().map(|s| s.to_string()).collect();
-    if blast {
-        // stock BLAST's NM:i counts gap columns only and its PI:f is
-        // identities over the non-gap columns: neither is the SAM/tabular
-        // meaning. NM is dropped when it is the gap count; both are kept
-        // under lower-case tags (`bn`, `bp`) otherwise.
-        let gaps: u64 = r.edits.iter().flatten().filter(|e| matches!(e.op, Op::Ins | Op::Del)).map(|e| e.len).sum();
-        opt.retain_mut(|t| {
-            if let Some(v) = t.strip_prefix("NM:i:") {
-                if v.parse() == Ok(gaps) {
+    // stock BLAST's NM:i counts gap columns only and its PI:f is
+    // identities over the non-gap columns: neither is the standard meaning,
+    // so they are kept under explicit names, NM_B and PI_B (zb:Z on output)
+    let mut kept: Vec<(String, String)> = Vec::new();
+    let opt: Vec<&str> = f[11..]
+        .iter()
+        .copied()
+        .filter(|t| {
+            if !blast {
+                return true;
+            }
+            for (tag, name) in [("NM:i:", "NM_B"), ("PI:f:", "PI_B")] {
+                if let Some(v) = t.strip_prefix(tag) {
+                    kept.push((name.into(), v.into()));
                     return false;
                 }
-                *t = format!("bn:i:{v}");
-            } else if let Some(v) = t.strip_prefix("PI:f:") {
-                *t = format!("bp:f:{v}");
             }
             true
-        });
-    }
-    let opt: Vec<&str> = opt.iter().map(String::as_str).collect();
+        })
+        .collect();
     tags::read(&mut r, &opt, true)?;
+    r.extra.extend(kept);
     r.validate()?;
     Ok(Some(r))
 }

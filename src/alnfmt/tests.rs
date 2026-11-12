@@ -65,7 +65,7 @@ fn tabular_paf_tabular() {
     let l: Vec<&str> = p.lines().collect();
     assert_eq!(
         l[1],
-        "q1\t20\t10\t14\t-\ts2\t200\t100\t105\t4\t5\t255\tNM:i:1\tAS:i:9\tEV:f:0.002\tBS:f:15.0\tPI:f:80.000\tcg:Z:1=1D3=\tcs:Z:=C-a=GTT"
+        "q1\t20\t10\t14\t-\ts2\t200\t100\t105\t4\t5\t255\tNM:i:1\tAS:i:9\tEV:f:0.002\tBS:f:15.0\tcg:Z:1=1D3=\tcs:Z:=C-a=GTT\tzb:Z:pident=80.000"
     );
 }
 
@@ -131,7 +131,7 @@ fn missing_fields_are_named() {
     assert!(write(&Format::Paf, &r).unwrap_err().0.contains("qlen"));
     assert!(write(&Format::Sam, &r).unwrap_err().0.contains("slen"));
     let e = write(&spec("6 qseqid qseq"), &r).unwrap_err();
-    assert!(e.0.contains("qseq") && e.0.contains("every aligned residue"), "{e}");
+    assert!(e.0.contains("qseq") && e.0.contains("every aligned query residue"), "{e}");
     assert!(write(&spec("6 qseqid evalue"), &r).unwrap_err().0.contains("evalue"));
     // no column list
     let none = Format::Tabular(Spec { columns: vec![], comments: false, delim: "\t".into() });
@@ -185,13 +185,13 @@ fn sam_md_splits_m() {
     assert_eq!(r[0].query.as_deref().map(|v| v.as_slice()), Some(&b"GGACGTAG"[..]));
     assert_eq!((r[0].qstart, r[0].qend, r[0].qlen), (2, 7, Some(8)));
     let back = write(&Format::Sam, &r).unwrap();
-    assert!(back.contains("\t2S2=1D1=1I1X1S\t*\t0\t0\tGGACGTAG\t*\tNM:i:3\tPI:f:50.000\tMD:Z:2^T1T0\n"), "{back}");
+    assert!(back.contains("\t2S2=1D1=1I1X1S\t*\t0\t0\tGGACGTAG\t*\tNM:i:3\tMD:Z:2^T1T0\tzb:Z:pident=50.000\n"), "{back}");
     // cs-only PAF carries the difference letters
     let paf = "q\t5\t0\t5\t+\tt\t9\t1\t6\t3\t6\t60\tcs:Z::2-t:1+t*ta\n";
     let (p, _) = read(&Format::Paf, paf).unwrap();
     assert_eq!(strings::btop(&p[0]).unwrap(), "2-T1T-AT");
     assert_eq!(p[0].extra("mapq"), Some("60"));
-    assert_eq!(write(&Format::Paf, &p).unwrap(), "q\t5\t0\t5\t+\tt\t9\t1\t6\t3\t6\t60\tNM:i:3\tPI:f:50.000\tcg:Z:2=1D1=1I1X\tcs:Z::2-t:1+t*ta\n");
+    assert_eq!(write(&Format::Paf, &p).unwrap(), "q\t5\t0\t5\t+\tt\t9\t1\t6\t3\t6\t60\tNM:i:3\tcg:Z:2=1D1=1I1X\tcs:Z::2-t:1+t*ta\tzb:Z:pident=50.000\n");
 }
 
 #[test]
@@ -207,8 +207,10 @@ fn blast_sam_roles_swapped() {
     assert_eq!((r.qstart, r.qend, r.qlen), (10, 14, Some(20)));
     assert_eq!((r.sstart, r.send, r.slen), (100, 105, Some(200)));
     assert_eq!(strings::cigar(r, false).unwrap(), "1M1D3M");
-    // BLAST's NM (gap columns) is dropped, its PI (non-gap identity) renamed
-    assert_eq!(r.extra, vec![("tag:bp".to_string(), "f:100.00".to_string())]);
+    // BLAST's NM (gap columns) and PI (non-gap identity) under explicit names
+    assert_eq!(r.extra, vec![("NM_B".to_string(), "1".to_string()), ("PI_B".to_string(), "100.00".to_string())]);
+    let s = write(&Format::Sam, &[Alignment { slen: Some(200), ..r.clone() }]).unwrap();
+    assert!(s.contains("\tzb:Z:NM_B=1;PI_B=100.00\n"), "{s}");
 }
 
 #[test]
@@ -217,6 +219,19 @@ fn zb_escapes() {
     let row = "q\ts\t1\t3\t1\t3\t3\t3\t3\ta;b=c%d e\n";
     let (r, _) = read(&s, row).unwrap();
     let p = write(&Format::Paf, &r).unwrap();
-    assert!(p.contains("zb:Z:stitle=a%3Bb%3Dc%25d e"), "{p}");
+    assert!(p.contains(";stitle=a%3Bb%3Dc%25d e"), "{p}");
     assert_eq!(write(&s, &read(&Format::Paf, &p).unwrap().0).unwrap(), row);
+}
+
+#[test]
+fn converter_columns() {
+    let (recs, _) = read(&spec(FULL), &rows()).unwrap();
+    let out = write(&spec("6 qseqid NM_S NM_B PI_B"), &recs).unwrap();
+    assert_eq!(out, "q1\t3\t2\t75.00\nq1\t1\t1\t100.00\n");
+    let t7 = write(&spec("7 qseqid NM_S"), &recs).unwrap();
+    assert!(t7.contains("# Fields: query id, NM_S\n"), "{t7}");
+    // NM_S needs =/X
+    let (m, _) = read(&spec("6 qseqid sseqid qstart qend sstart send cigar"), "q\ts\t3\t7\t3\t7\t2M1D1M1I1M\n").unwrap();
+    assert!(write(&spec("6 NM_S"), &m).unwrap_err().0.contains("NM_S"));
+    assert_eq!(write(&spec("6 NM_B"), &m).unwrap(), "2\n");
 }
