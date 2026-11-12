@@ -7,6 +7,7 @@
 //! [`makeblastdb::run`].
 
 pub mod blastn;
+pub mod cli;
 pub mod db;
 pub mod digest;
 pub mod engine;

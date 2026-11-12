@@ -1,11 +1,17 @@
-//! The front end as both programs run it (`blastn`, `rmblastn`): resolve
+//! The command line (`args`: CArgs parsing; `frontend`: task defaults,
+//! checks and verdicts; `options`: the resolved option structs). Here: the
+//! front end as both programs run it (`blastn`, `rmblastn`): resolve
 //! the command line, report a refusal the way BLAST does (message prefix,
 //! exit code), and with `BLAST_RS_DIGEST=<path>` append the resolved
 //! options (`O`, when BLAST would reach its option dump) and the verdict
 //! (`V <class> <message>`), which `tests/blastn/frontend.sh` compares with
 //! the instrumented BLAST.
 
-use super::frontend::{self, Class, Program, Resolved};
+pub mod args;
+pub mod frontend;
+pub mod options;
+
+use self::frontend::{Class, Program, Resolved};
 use std::io::Write;
 
 fn digest(lines: &[String]) {
