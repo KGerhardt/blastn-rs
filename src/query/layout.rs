@@ -2,7 +2,6 @@
 //! and a minus strand context, concatenated in blastna with a sentinel byte
 //! before the first context and after each one. `q_off` k is `buf[k + 1]`.
 
-use std::{fs, io, path::Path};
 
 pub use crate::seq::alphabet::{AMBIGUOUS, BLASTNA_COMPLEMENT, SENTINEL, encode};
 
@@ -29,37 +28,7 @@ pub struct Query {
     pub contexts: Vec<Context>,
 }
 
-/// Each sequence of a FASTA file, in blastna.
-pub fn read_fasta(path: impl AsRef<Path>) -> io::Result<Vec<Vec<u8>>> {
-    Ok(parse_fasta(&fs::read(path)?).1)
-}
-
-/// Each sequence's title: its FASTA defline without the `>`.
-pub fn read_fasta_titles(path: impl AsRef<Path>) -> io::Result<Vec<Vec<u8>>> {
-    Ok(parse_fasta(&fs::read(path)?).0)
-}
-
-/// FASTA text's (titles, sequences): each title its defline without the
-/// `>`, each sequence in blastna.
-pub fn parse_fasta(text: &[u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
-    let (mut titles, mut seqs): (Vec<Vec<u8>>, Vec<Vec<u8>>) = (Vec::new(), Vec::new());
-    for line in text.split(|&b| b == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if line.first() == Some(&b'>') {
-            titles.push(line[1..].to_vec());
-            seqs.push(Vec::new());
-        } else if let Some(s) = seqs.last_mut() {
-            s.extend(line.iter().filter(|b| !b.is_ascii_whitespace()).map(|&b| encode(b)));
-        }
-    }
-    (titles, seqs)
-}
-
 impl Query {
-    pub fn from_fasta(path: impl AsRef<Path>) -> io::Result<Self> {
-        Ok(Self::from_seqs(&read_fasta(path)?))
-    }
-
     pub fn from_seqs<S: AsRef<[u8]>>(seqs: &[S]) -> Self {
         let mut buf = vec![SENTINEL];
         let mut contexts = Vec::new();

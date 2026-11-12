@@ -26,7 +26,12 @@ fn fail(e: String) -> ! {
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let r = cli::resolve_or_exit(Program::Blastn, &argv);
-    let seqs = query::read_fasta(&r.query).unwrap_or_else(|e| fail(e.to_string()));
+    // the one FASTA reader; each record's bases in blastna
+    let seqs: Vec<Vec<u8>> = blast_rs::seq::fasta::read_file(std::path::Path::new(&r.query))
+        .unwrap_or_else(|e| fail(e))
+        .iter()
+        .map(|rec| rec.lines.concat().into_iter().filter(|b| !b.is_ascii_whitespace()).map(query::encode).collect())
+        .collect();
     let (plus, minus) = match r.strand {
         Strand::Both => (true, true),
         Strand::Plus => (true, false),
