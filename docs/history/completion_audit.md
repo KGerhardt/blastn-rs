@@ -28,7 +28,7 @@ The blockers are elsewhere:
 ## 1. Options and edge cases
 
 ### Legend
-- **G**: gated byte-identical in `tests/blastn/e2e_gate.py`.
+- **G**: gated byte-identical in `tests/gates/e2e.py`.
 - **F**: gated in the front end only (the `frontend.sh` O-line).
 - **spot ✓**: checked against stock in this audit.
 - **R**: refused by blast-rs.

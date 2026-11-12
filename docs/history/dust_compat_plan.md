@@ -7,7 +7,7 @@ Prerequisite reading: lowcomplexity_research.md §1, query_layer.md §3, §5.
 
 Experiments: `/tmp/claude-1000/dust_research/` (single-threaded or ≤ 4
 jobs, `nice`). **That directory was lost (2026-11-10, /tmp cleared);
-`ncbidust.c` and the generators must be rebuilt under `tests/blastn/dust/`
+`ncbidust.c` and the generators must be rebuilt under `tests/gates/dust/`
 if needed. The gate uses `blastn -outfmt 11` directly.** Key files were:
 - `ncbidust.c`: a line-for-line C port of `symdust.cpp` with `CRandom`,
   `-q` (query_loc), `-m` (minus strand), `-F` (merge fix, §5).
@@ -332,7 +332,7 @@ pub fn dust_query(full: &[u8], loc: Range<u32>, strand: QueryStrand,
 
 **Status (2026-11-10):** steps 1–3 and the DUST part of step 4 are done:
 `src/crandom.rs`, `src/mask/dust.rs` (`DustCore`, `NcbiDust`, `DustMerge`,
-`SDust`, `dust_query`), the `dustcheck` bin and `tests/blastn/dust_gate.py`.
+`SDust`, `dust_query`), the `dustcheck` bin and `tests/gates/dust.py`.
 The gate runs blastn `-outfmt 11` directly (the C port was lost with /tmp):
 **337/337 cases identical** under `-warts-and-all` (7 fixture classes ×
 38 parameter sets incl. out-of-range ones, `-query_loc`, `-strand
@@ -404,7 +404,7 @@ lower-case union and query-layer hook (steps 4–5), chunk re-DUST (6),
 - `CHUNK_SIZE` {1150, 1200} on 2.2–3 kb queries with N, plus
   `-query_loc` + split.
 
-**Script** `tests/blastn/dust_gate.py`, in the style of params_gate.py:
+**Script** `tests/gates/dust.py`, in the style of params_gate.py:
 ```
 fixtures()      -> writes FASTA classes into SCRATCH (seeded random.Random)
 cases()         -> (fixture, dust, extra_args) grid; --filter REGEX
@@ -420,7 +420,7 @@ chunk_cases()   -> CHUNK_SIZE=1150 -soft_masking false, query self-subject,
 differential()  -> blast-rs NcbiDust vs ncbidust on fuzz files, raw lists (no blastn)
 ```
 - Move `ncbidust.c` (public-domain transliteration) and the generators
-  into `tests/blastn/dust/`. The gate builds the port with `gcc`.
+  into `tests/gates/dust/`. The gate builds the port with `gcc`.
 - Gate rule: every case identical; the default must also pass with
   `DustMerge::BackOnly`.
 

@@ -80,7 +80,7 @@ as rmblastn does.
 
 The gate checkers (`dbcheck`, `dustcheck`, `kacheck`, `paramcheck`,
 `qlayercheck`, `seedscan`, `winmaskcheck`) are built only with
-`cargo build --release --features devtools`; the gates in `tests/blastn/`
+`cargo build --release --features devtools`; the gates in `tests/gates/`
 need that build.
 
 ## makeblastdb

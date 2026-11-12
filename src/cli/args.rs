@@ -1,7 +1,7 @@
 //! blastn's command line as NCBI's `CArgDescriptions` / `CArgs` parse it
 //! (BLAST 2.17.0): the option table of `blastn -help`, value types and
 //! their conversions, constraints, and the excludes / requires
-//! dependencies. Checked against stock blastn by `tests/blastn/frontend.sh`.
+//! dependencies. Checked against stock blastn by `tests/gates/frontend.sh`.
 //!
 //! Parsing rules, as observed on the 2.17.0 binary:
 //! - `-name value` or `-name=value`; a value may start with `-`

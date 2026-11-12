@@ -1,7 +1,7 @@
 //! kacheck: blast-rs's reward/penalty statistics for one sequence, printed
 //! like the C harness `~/rmfast-work/build/ka_harness/ka` (which calls
 //! BLAST's own `BlastSetup_ScoreBlkInit`), for a line-by-line comparison
-//! (tests/blastn/ka_gate.py).
+//! (tests/gates/ka.py).
 //!
 //!   kacheck reward penalty gap_open gap_extend gapped seqfile [dblen nseqs]
 //!

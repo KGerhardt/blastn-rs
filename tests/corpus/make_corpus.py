@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the blastn conformance corpus's query files (deterministic).
 
-    python3 -I tests/blastn/make_corpus.py <corpus dir>
+    python3 -I tests/corpus/make_corpus.py <corpus dir>
 
 Reads the downloads in <corpus>/dl (bacterial genomes, viral.fa) and
 <corpus>/dl/16S_seqs.fa (from blastdbcmd), and local RepeatMasker corpus

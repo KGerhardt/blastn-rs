@@ -9,7 +9,7 @@ Branch `seed-scan`. Code: `src/scan.rs` (the port), `src/bin/seedscan.rs`
 (a blastn command line in, the digest's seed columns out),
 `Query::from_seqs_strands` in `src/query.rs` (`-strand` layout), and the
 `seed.rs` extenders and helpers made public (unchanged). Gate:
-`tests/blastn/seed_scan_gate.py`.
+`tests/gates/seed_scan.py`.
 
 ## Result
 **Every case identical, first time, for the whole of phase 1 and phase 2.**

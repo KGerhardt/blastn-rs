@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""e2e_gate.py: end-to-end blastn against stock BLAST 2.17.0: the same
+"""e2e.py: end-to-end blastn against stock BLAST 2.17.0: the same
 command line through both, `-outfmt 6` output compared byte for byte.
 
-    e2e_gate.py [--filter REGEX] [--jobs N] [--no-cache]
+    e2e.py [--filter REGEX] [--jobs N] [--sample N] [--no-cache]
 
 Stock BLAST's results are cached (CACHE, default ~/rmfast-work/blastn-e2e-cache)
 under a hash of the stock binary, the command line, the case's environment
@@ -14,7 +14,7 @@ Cases blast-rs refuses as not yet implemented are listed as SKIP (not a
 pass). blast-rs always runs with `-warts-and-all` here, so stock BLAST stays
 the oracle for every stage, including those where the default corrects a
 BLAST defect (docs/decisions.md); the flag is never passed to stock. Fixtures: the blastn corpus and the seed gate's generated queries
-(~/rmfast-work/seed_scan_gate; run seed_scan_gate.py once to create them).
+(~/rmfast-work/seed_scan_gate; run seed_scan.py once to create them).
 """
 import glob, hashlib, json, os, re, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
@@ -665,6 +665,8 @@ def run_case_inner(c):
 
 def main():
     cs = [c for c in cases() if not filt or filt.search(c[0])]
+    if "--sample" in sys.argv:
+        cs = cs[::int(sys.argv[sys.argv.index("--sample") + 1])]
     n = {"PASS": 0, "FAIL": 0, "SKIP": 0}
     t0 = time.monotonic()
     with ThreadPoolExecutor(JOBS) as ex:

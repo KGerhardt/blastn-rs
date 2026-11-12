@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """M1 step 3 gate: blast-rs's -subject database against BLAST's.
 
-    python3 -I tests/blastn/subject_gate.py [--filter REGEX]
+    python3 -I tests/gates/subject.py [--filter REGEX]
 
 For each case (a subject FASTA and options), the instrumented blastn
 (blastn.digest, with RMB_SUBJECT_NA=1) writes the D line of totals and one
@@ -24,7 +24,7 @@ HOME = os.path.expanduser('~')
 C = os.environ.get('CORPUS', f'{HOME}/rmfast-work/blastn-corpus')
 DIGEST = f'{HOME}/rmfast-work/tools/rmblast-src/blastn.digest'
 DBCHECK = os.environ.get('DBCHECK', f'{HOME}/rmfast-work/build/blast_rs-target/release/dbcheck')
-SCRATCH = os.environ.get('SCRATCH', '/tmp/claude-1000/subject_gate')
+SCRATCH = os.environ.get('SCRATCH', os.path.expanduser('~/rmfast-work/scratch/subject_gate'))
 filt = re.compile(sys.argv[sys.argv.index('--filter') + 1]) if '--filter' in sys.argv else None
 rng = random.Random(3)
 

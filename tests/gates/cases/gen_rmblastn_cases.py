@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Write the rmblastn front-end cases (rmblastn_cases.tsv) to stdout.
 
-    python3 -I tests/blastn/gen_rmblastn_cases.py > tests/blastn/rmblastn_cases.tsv
+    python3 -I tests/gates/cases/gen_rmblastn_cases.py > tests/gates/cases/rmblastn_cases.tsv
 
 Same format as frontend.tsv (id, complete argument list; spaces in a value
 as \\x20; {C} is the corpus directory). Two parts:

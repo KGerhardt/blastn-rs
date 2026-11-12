@@ -2,7 +2,7 @@
 """M3 gate (steps 1-3): blast-rs's scoring matrix and Karlin-Altschul
 statistics against BLAST's own, bit for bit.
 
-    python3 -I tests/blastn/ka_gate.py [--quick]
+    python3 -I tests/gates/ka.py [--quick]
 
 Oracle: ~/rmfast-work/build/ka_harness/ka, a C harness that calls BLAST's
 BlastSetup_ScoreBlkInit and Blast_GetNuclAlphaBeta from the instrumented
@@ -20,7 +20,7 @@ import sys
 HOME = os.path.expanduser('~')
 KA = os.environ.get('KA', f'{HOME}/rmfast-work/build/ka_harness/ka')
 KACHECK = os.environ.get('KACHECK', f'{HOME}/rmfast-work/build/blast_rs-target/release/kacheck')
-SCRATCH = os.environ.get('SCRATCH', '/tmp/claude-1000/ka_gate')
+SCRATCH = os.environ.get('SCRATCH', os.path.expanduser('~/rmfast-work/scratch/ka_gate'))
 quick = '--quick' in sys.argv
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tools'))
 

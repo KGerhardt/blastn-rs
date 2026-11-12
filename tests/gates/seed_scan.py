@@ -3,7 +3,7 @@
 blastn command lines, from blast-rs's port of BLAST's own scan
 (`seedscan`, src/scan.rs), against the instrumented blastn's RMB_DIGEST.
 
-    python3 -I tests/blastn/seed_scan_gate.py [--filter REGEX] [--list]
+    python3 -I tests/gates/seed_scan.py [--filter REGEX] [--list]
 
 For each case, blastn.digest (-num_threads 1, BATCH_SIZE large so the query
 file is one batch) writes one line per word-finder call with seeds:

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Write the blastn front-end matrix (frontend.tsv) to stdout.
 
-    python3 -I tests/blastn/gen_frontend.py > tests/blastn/frontend.tsv
+    python3 -I tests/gates/cases/gen_frontend.py > tests/gates/cases/frontend.tsv
 
 One case per line: id, then the complete argument list, space separated
 (a value containing spaces is written with \\x20 in place of each space;

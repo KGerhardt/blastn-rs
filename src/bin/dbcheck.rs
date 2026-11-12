@@ -1,5 +1,5 @@
 //! dbcheck: a `-db` string as blast-rs's database layer opens it, printed
-//! for comparison with BLAST (tests/blastn/db_gate.py):
+//! for comparison with BLAST (tests/gates/db.py):
 //!
 //!   dbcheck '<-db string>' [--chunks] [--ids] [--seqs]
 //!

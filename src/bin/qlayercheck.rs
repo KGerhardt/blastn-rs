@@ -1,6 +1,6 @@
 //! qlayercheck: the query batches and context layout blastn would use for a
 //! command line, as the digest's `P` lines show them (batch, context,
-//! offset, length; tests/blastn/qlayer_gate.py compares them):
+//! offset, length; tests/gates/qlayer.py compares them):
 //!
 //!   P  batch  context  offset  length
 //!

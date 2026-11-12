@@ -22,10 +22,10 @@ set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 export CORPUS=${CORPUS:-$HOME/rmfast-work/blastn-corpus}
 OUT=${OUT:-$HOME/rmfast-work/blastn-conformance}
-MATRIX=${MATRIX:-$HERE/matrix.tsv}
+MATRIX=${MATRIX:-$HERE/cases/matrix.tsv}
 # cases whose exit status differs by a registered departure (stdout must
 # still match): id <tab> reason
-DEPARTURES=${DEPARTURES:-$HERE/conformance_departures.tsv}
+DEPARTURES=${DEPARTURES:-$HERE/cases/conformance_departures.tsv}
 JOBS=${JOBS:-8}
 STOCK=$HOME/rmfast-work/tools/ncbi-blast-2.17.0/ncbi-blast-2.17.0+/bin/blastn
 RMB=$HOME/rmfast-work/tools/rmblast-2.17.1/bin/blastn

@@ -4,7 +4,7 @@
 //! the command line, report a refusal the way BLAST does (message prefix,
 //! exit code), and with `BLAST_RS_DIGEST=<path>` append the resolved
 //! options (`O`, when BLAST would reach its option dump) and the verdict
-//! (`V <class> <message>`), which `tests/blastn/frontend.sh` compares with
+//! (`V <class> <message>`), which `tests/gates/frontend.sh` compares with
 //! the instrumented BLAST.
 
 pub mod args;

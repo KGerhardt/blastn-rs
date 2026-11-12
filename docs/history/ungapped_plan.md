@@ -226,7 +226,7 @@ The branch runs only if `hsp_list->hspcnt > 0`.
 
 **Step 6: remove the `-ungapped` refusal.** Then update the module doc comment and `docs/plan.md` status.
 
-**Step 7: gates** (add an ungapped block to `tests/blastn/e2e_gate.py`). Stock ungapped runs are quick.
+**Step 7: gates** (add an ungapped block to `tests/gates/e2e.py`). Stock ungapped runs are quick.
 
 The task × pair grid, `-ungapped` alone:
 - tasks: blastn, blastn-short, dc-megablast, megablast;

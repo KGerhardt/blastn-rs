@@ -1,5 +1,5 @@
 //! winmaskcheck: the WindowMasker masks blastn computes for each query, one
-//! row per interval (tests/blastn/winmask_gate.py compares them with
+//! row per interval (tests/gates/winmask.py compares them with
 //! `blastn -window_masker_db … -outfmt 11` and `windowmasker -ustat`):
 //!
 //!   Query_<n>  from  to        (0-based, inclusive, full-query coordinates)

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""mask_gate.py: blast-rs's optional query maskers (blastn -mask-algo X
+"""mask.py: blast-rs's optional query maskers (blastn -mask-algo X
 -mask-out) against the reference tools, per record, masks merged where they
 overlap or abut.
 
-    mask_gate.py [--filter REGEX] [--jobs N]
+    mask.py [--filter REGEX] [--jobs N]
 
 | masker   | reference                                                          |
 |----------|--------------------------------------------------------------------|
@@ -30,7 +30,7 @@ OURS = os.environ.get("BLASTN_FX", f"{HOME}/rmfast-work/build/blast_rs-target-fx
 TOOLS = os.environ.get("TOOLS", f"{HOME}/rmfast-work/tools/maskers")
 REAL = [f"{HOME}/rmfast-work/corpus/A_chr21_2M.fa"]
 
-spec = importlib.util.spec_from_file_location("dust_gate", os.path.join(HERE, "dust_gate.py"))
+spec = importlib.util.spec_from_file_location("dust_gate", os.path.join(HERE, "dust.py"))
 dg = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(dg)
 

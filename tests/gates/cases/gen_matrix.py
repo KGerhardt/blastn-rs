@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Write the blastn conformance option matrix (matrix.tsv) to stdout.
 
-    python3 -I tests/blastn/gen_matrix.py > tests/blastn/matrix.tsv
+    python3 -I tests/gates/cases/gen_matrix.py > tests/gates/cases/matrix.tsv
 
 One case per line, tab-separated:
     id  task  query  target  outfmt  args

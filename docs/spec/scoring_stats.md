@@ -525,7 +525,7 @@ Proposed additions:
    answers "matrix + KA + α/β + adj + search space for this sequence,
    pair, gap costs, totals, -dbsize / -searchsp" in milliseconds, with no
    search. It is the best gate for §2 over random and adversarial
-   compositions. Suggest moving it to `tests/blastn/ka_oracle.c`.
+   compositions. Suggest moving it to `tests/oracle/ka_oracle.c`.
 
 **Gate:** the K/KS/P/E/EP lines and the T hashes, on the existing 449-case
 search matrix plus the edge cases in §8, single-threaded.

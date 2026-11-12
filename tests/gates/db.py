@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """M1 database-layer gate: blast-rs's SeqDb against BLAST, case by case.
 
-    python3 -I tests/blastn/db_gate.py [--ids] [--seqs] [--filter REGEX]
+    python3 -I tests/gates/db.py [--ids] [--seqs] [--filter REGEX]
 
 For each case (a -db string, a working directory and an optional $BLASTDB),
 BLAST's view comes from stock blastdbcmd (-info: title, sequence count,
@@ -27,7 +27,7 @@ C = os.environ.get('CORPUS', f'{HOME}/rmfast-work/blastn-corpus')
 BIN = f'{HOME}/rmfast-work/tools/ncbi-blast-2.17.0/ncbi-blast-2.17.0+/bin'
 DIGEST = f'{HOME}/rmfast-work/tools/rmblast-src/blastn.digest'
 DBCHECK = os.environ.get('DBCHECK', f'{HOME}/rmfast-work/build/blast_rs-target/release/dbcheck')
-SCRATCH = os.environ.get('SCRATCH', '/tmp/claude-1000/db_gate')
+SCRATCH = os.environ.get('SCRATCH', os.path.expanduser('~/rmfast-work/scratch/db_gate'))
 A = f'{C}/db_alias'
 DB = f'{C}/db'
 M1 = f'{C}/db_m1'

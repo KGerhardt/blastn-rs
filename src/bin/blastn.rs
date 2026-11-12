@@ -5,7 +5,7 @@
 //! With `BLAST_RS_DIGEST=<path>`, appends the resolved options in the
 //! format of the instrumented BLAST's `O` line (when BLAST would reach its
 //! option dump) and a verdict line `V <class> <message>`;
-//! `tests/blastn/frontend.sh` compares them with BLAST.
+//! `tests/gates/frontend.sh` compares them with BLAST.
 
 use blast_rs::engine::{self, RunOptions};
 use blast_rs::{cli, cli::frontend::{Program, Resolved, Target}, query::layer as query_layer, output::tabular};

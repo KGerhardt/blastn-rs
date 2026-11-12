@@ -314,7 +314,7 @@ After the last query: `# BLAST processed Q queries`. The rules in TO §3.8 stand
 - An `outfmt` field in the case tuple (`args_of` hard-codes `-outfmt 6` today).
 - Column sets: `ALL40` (`run_case.sh` `COLS`), `ALL40+TAX10`, the nident-source pairs, the §1.1 grammar cases.
 - `ALL40` and `outfmt 7` over one case per task × {viral, bact, chr21, 16S, `subj:sars1`}, plus the ug/cull/filter families.
-- A fixture script (`tests/blastn/make_tabular_fixtures.py` → `~/rmfast-work/tabular_fixtures`):
+- A fixture script (`tests/gates/make_tabular_fixtures.py` → `~/rmfast-work/tabular_fixtures`):
   - a multi-query FASTA: empty records, no-hit records, a record dropped by `-query_loc`, tab/^A/leading-space titles, gi/ref/lcl/gnl/bare-accession deflines;
   - a `-subject` FASTA with the §1.7 deflines;
   - stock `makeblastdb -parse_seqids` databases with multi-deflines (gi on a later defline, several gis, deflines without titles, taxids via `-taxid_map`);

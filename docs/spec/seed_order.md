@@ -213,7 +213,7 @@ Megablast at ws 28 uses SmallNa 8/21 for small queries, then MB 11/18, then
 MB 12/17.
 
 ## Verified by the seed scan port (src/scan.rs, 2026-11-09)
-`tests/blastn/seed_scan_gate.py`, 115 cases, seeds and order hash identical
+`tests/gates/seed_scan.py`, 115 cases, seeds and order hash identical
 per word-finder call (docs/research/seed_scan_findings.md):
 - every row above (44 table / width / stride / scanner / extender
   combinations, incl. both Na fallbacks and the overflow);

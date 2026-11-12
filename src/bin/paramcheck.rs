@@ -1,6 +1,6 @@
 //! paramcheck: a blastn command line's derived search parameters for the
 //! first query batch, as the digest's P / E / EP / G lines show them
-//! (tests/blastn/params_gate.py normalises BLAST's lines to this form):
+//! (tests/gates/params.py normalises BLAST's lines to this form):
 //!
 //!   P  context cutoff x_dropoff length
 //!   E  context length eff_searchsp length_adjustment valid hit_cutoff lambda K logK H

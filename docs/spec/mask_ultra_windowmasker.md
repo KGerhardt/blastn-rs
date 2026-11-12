@@ -477,7 +477,7 @@ All of it is public-domain NCBI code. The Rust goes in `src/mask/winmask/`
 | 4 | `binary` reader + sorted-array lookup | `istat_bin` 131 + `uset_array` 81 | 60 |
 | 5 | Window + mean score + `DoMask` main loop (no merge pass, no discontig, mean trigger) | `seq_masker_window` 145 + `score_mean` 76 + `DoMask` ~90 of `seq_masker.cpp` 539 | 150 |
 | 6 | blastn wiring: `-window_masker_db` / `-window_masker_taxid` resolution (env, `.ncbirc`, CWD), type check, exclusivity with `-filtering_db`, `-query_loc` offset, inclusive → half-open, combination rule (§2.5). Remove the two options from `NOT_PORTED_EARLY` (`src/blastn/frontend.rs:181-182`) | `winmask_filter.cpp` 483 (≈120 relevant) | 120 |
-| 7 | Gate script (`tests/blastn/wm_gate.sh`) | — | 80 (shell) |
+| 7 | Gate script (`tests/gates/wm_gate.sh`) | — | 80 (shell) |
 | 8 | Optional: cache boost (speed only) | `cache_boost` 62 | 40 |
 | 9 | Optional, superset: ascii / oascii readers (stock blastn refuses them; the `windowmasker` app accepts them) | `istat_ascii` 168 + `istat_oascii` 181 + `uset_simple` 77 | 150 |
 
@@ -611,7 +611,7 @@ Code:
   corrected behaviour), `mask_query_blast(seq, loc, minus_only)` (blastn
   exactly, wart below), `stats().format().blastn_accepts()` +
   `BLASTN_FORMAT_REFUSAL` for blastn's type check.
-- `src/bin/winmaskcheck.rs`, `tests/blastn/winmask_gate.py`.
+- `src/bin/winmaskcheck.rs`, `tests/gates/winmask.py`.
 
 Gate: **193/193 identical** (~8 s at 4 jobs): `windowmasker -ustat
 -outfmt interval` over 25 counts files (4 genomes × 4 formats, unit sizes

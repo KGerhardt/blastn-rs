@@ -88,7 +88,7 @@ Build: `build.rs` always compiles longdust (C). Tantan and ULTRA only with `--fe
 
 ### 1.4 Test and gate scripts
 
-**In the repo (`tests/blastn/`):**
+**In the repo (`tests/gates/`):**
 - `e2e_gate.py`: end-to-end `-outfmt 6` against stock 2.17. Its case list is inline Python. It reads queries that `seed_scan_gate.py` generated into `$SEEDGATE`, an implicit ordering dependency.
 - `seed_scan_gate.py`: `seedscan` vs `blastn.digest`; owns the generated fixtures (`fixture()`).
 - `params_gate.py`, `qlayer_gate.py`, `db_gate.py`, `subject_gate.py`, `ka_gate.py` (+ `ka_oracle/ka.c`), `dust_gate.py`, `mask_gate.py` (imports `dust_gate` via importlib), `winmask_gate.py`.

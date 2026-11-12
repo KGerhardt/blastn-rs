@@ -18,7 +18,7 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 export CORPUS=${CORPUS:-$HOME/rmfast-work/blastn-corpus}
 OUT=${OUT:-$HOME/rmfast-work/blastn-conformance}
 JOBS=${JOBS:-8}
-CASES=${CASES:-$HERE/frontend.tsv}
+CASES=${CASES:-$HERE/cases/frontend.tsv}
 # blastn -task rmblastn follows RMBlast's rmblastn program (BLAST's blastn
 # has no -matrix and dies on its 0/0 scores): a deliberate departure
 # a missing -gilist/-seqidlist file: stock dies with an uncaught exception

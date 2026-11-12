@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""dust_gate.py: blast-rs DUST (src/mask/dust.rs, via the dustcheck bin) vs
+"""dust.py: blast-rs DUST (src/mask/dust.rs, via the dustcheck bin) vs
 blastn's own DUST masks (`-outfmt 11`), docs/history/dust_compat_plan.md §8.
 
-    dust_gate.py [--filter REGEX] [--jobs N] [--keep]
+    dust.py [--filter REGEX] [--jobs N] [--keep]
 
 BLAST's merge is reproduced under -warts-and-all (DustMerge::BackOnly), so
 every case runs dustcheck with -warts-and-all and must be identical. The

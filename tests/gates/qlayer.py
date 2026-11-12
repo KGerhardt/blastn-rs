@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""qlayer_gate.py: query batching and context layout (docs/spec/query_layer.md
+"""qlayer.py: query batching and context layout (docs/spec/query_layer.md
 §2, §4) — blast-rs's qlayercheck against the instrumented blastn's `P`
 lines (batch, context, offset, length).
 
-    qlayer_gate.py [--filter REGEX]
+    qlayer.py [--filter REGEX]
 
 With $BATCH_SIZE every batch is compared; with the default mixer only the
 first (later sizes depend on the previous batch's search). Inputs are kept

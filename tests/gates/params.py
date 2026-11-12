@@ -2,7 +2,7 @@
 """M3 steps 5-6 gate: a batch's derived search parameters (cutoffs, X-drops,
 hit-saving cutoffs, effective lengths) against BLAST's, for blastn.
 
-    python3 -I tests/blastn/params_gate.py [--filter REGEX]
+    python3 -I tests/gates/params.py [--filter REGEX]
 
 Oracle: the instrumented blastn (blastn.digest, RMB_DIGEST) on a query and
 a -subject that it hits, so every stage runs. From the digest, the first
@@ -28,7 +28,7 @@ import sys
 HOME = os.path.expanduser('~')
 DIGEST = f'{HOME}/rmfast-work/tools/rmblast-src/blastn.digest'
 PARAMCHECK = os.environ.get('PARAMCHECK', f'{HOME}/rmfast-work/build/blast_rs-target/release/paramcheck')
-SCRATCH = os.environ.get('SCRATCH', '/tmp/claude-1000/params_gate')
+SCRATCH = os.environ.get('SCRATCH', os.path.expanduser('~/rmfast-work/scratch/params_gate'))
 OURS_ONLY = {'-warts-and-all'}
 filt = re.compile(sys.argv[sys.argv.index('--filter') + 1]) if '--filter' in sys.argv else None
 rng = random.Random(5)

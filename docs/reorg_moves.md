@@ -314,11 +314,11 @@ Phase A touches `tests/` only and phase B docs only, so both can run before M8EN
 | # | Change | Paths that change | Gates |
 |---|---|---|---|
 | A0 | Baseline at M8END: run T2 sequentially, recording pass counts and wall time per gate. No commit (or commit the numbers into this file). | — | T2 ★ |
-| A1 | Add `tests/blastn/gatelib.py`. Holds the paths: `HOME`, `CORPUS`, `BLAST_RS_BIN` (dir; default `~/rmfast-work/build/blast_rs-target/release`), `STOCK`, `RMB` and the `*.digest` oracles, `MATDIR`, and `SCRATCH` (default `~/rmfast-work/scratch/<gate>`). Also `--filter`/`--jobs`/`--sample N` (stride sample) parsing and the summary print. Not used yet. | new file | `py_compile` |
+| A1 | Add `tests/gates/gatelib.py`. Holds the paths: `HOME`, `CORPUS`, `BLAST_RS_BIN` (dir; default `~/rmfast-work/build/blast_rs-target/release`), `STOCK`, `RMB` and the `*.digest` oracles, `MATDIR`, and `SCRATCH` (default `~/rmfast-work/scratch/<gate>`). Also `--filter`/`--jobs`/`--sample N` (stride sample) parsing and the summary print. Not used yet. | new file | `py_compile` |
 | A2 | Each gate imports gatelib. **Under `python3 -I` the script's dir is not on `sys.path`**, so load it by file path with `importlib.util.spec_from_file_location(…, dirname(__file__)/"gatelib.py")`, as `mask_gate.py:33` already does for `dust_gate`. One commit per script, or one commit for all; constants only. | gate headers | each gate with `--sample 5`, counts equal |
 | A3 | Scratch off `/tmp/claude-1000`: `db_gate.py:30`, `ka_gate.py:23`, `params_gate.py:31`, `subject_gate.py:27` → `gatelib.SCRATCH` | | those 4 gates |
 | A4 | `fixtures.py`: move the generated-query code out of `seed_scan_gate.py` (`fixture()`, `genome()`, writers). `e2e_gate.py` calls `fixtures.ensure(SG)` instead of requiring an earlier seed-gate run. Generated files must be byte-identical (sha256 of `~/rmfast-work/seed_scan_gate/*.fa` before and after). | `e2e_gate.py` docstring (line 11) | `seed_scan --sample 10`, e2e `--sample 20` |
-| A5 | `git mv tests/blastn tests/gates` with renames: `e2e_gate.py`→`e2e.py`, `seed_scan_gate.py`→`seed_scan.py`, `params_gate`→`params`, `qlayer_gate`→`qlayer`, `db_gate`→`db`, `subject_gate`→`subject`, `ka_gate`→`ka`, `dust_gate`→`dust`, `mask_gate`→`mask`, `winmask_gate`→`winmask`. Edit: `mask.py` importlib target `dust_gate.py`→`dust.py`; usage docstrings `tests/blastn/X_gate.py` (`db_gate.py:4`, `seed_scan_gate.py:6`, …). `ka.py:25` (`../../tools`) keeps its depth, so no edit. | `tests/blastn/*` → `tests/gates/*` | T1 + `ka --quick`, `mask --sample` |
+| A5 | `git mv tests/blastn tests/gates` with renames: `e2e_gate.py`→`e2e.py`, `seed_scan_gate.py`→`seed_scan.py`, `params_gate`→`params`, `qlayer_gate`→`qlayer`, `db_gate`→`db`, `subject_gate`→`subject`, `ka_gate`→`ka`, `dust_gate`→`dust`, `mask_gate`→`mask`, `winmask_gate`→`winmask`. Edit: `mask.py` importlib target `dust_gate.py`→`dust.py`; usage docstrings `tests/gates/X_gate.py` (`db_gate.py:4`, `seed_scan_gate.py:6`, …). `ka.py:25` (`../../tools`) keeps its depth, so no edit. | `tests/gates/*` → `tests/gates/*` | T1 + `ka --quick`, `mask --sample` |
 | A6 | `tests/gates/cases/`: `frontend.tsv`, `rmblastn_cases.tsv`, `matrix.tsv`, `conformance_departures.tsv`, `seed_fm_cases.tsv` + `gen_frontend.py`, `gen_matrix.py`, `gen_rmblastn_cases.py`. Edits: `frontend.sh:21` `$HERE/frontend.tsv`→`$HERE/cases/…`; `conformance.sh:25,28`; `seed_fm_gate.sh:41`; the generators' output paths and docstrings (`gen_frontend.py:2,8`, `gen_matrix.py:2,4`, `gen_rmblastn_cases.py:2,6`); `frontend_cmp.py:4` docstring. | | `frontend.sh`, `conformance.sh --sample` |
 | A7 | `tests/corpus/`: `make_corpus.py`, `build_dbs.sh`, `build_m1_dbs.sh` (cross-references `build_dbs.sh:3`, `build_m1_dbs.sh:4`, `make_corpus.py:85`) | | dry `bash -n` |
 | A8 | `tests/oracle/`: `git mv tests/gates/ka_oracle` → `tests/oracle/ka_oracle`; **copy in** `~/rmfast-work/build/instrument_{chunks,dbtotals,gapalign,na_ungapped,na_ungapped_trace,options,subjects,traceback}.py` and `~/rmfast-work/oracle/blastprof/check_cli.sh`. Fix `check_cli.sh`: `cd ${ORACLE:-~/rmfast-work/oracle/blastprof}` (relative `db/edta_gator.fa`); `/tmp/claude-1000/cli_$$` → `mktemp` under `$SCRATCH`; `RMBLASTN` default via `BLAST_RS_BIN`. Add `tests/oracle/README` (how `blastn.digest`/`rmblastn.digest`/`ka_harness` are built). Docstring refs: `db_gate.py:11–12`, `subject_gate.py:8` name the `instrument_*.py`. | | `check_cli alu_chr21_1M` = baseline |
@@ -329,7 +329,7 @@ Phase A touches `tests/` only and phase B docs only, so both can run before M8EN
 | # | Change | Gates |
 |---|---|---|
 | B1 | `git mv` into `docs/spec/`, `docs/research/`, `docs/history/` and `docs/plan.md` (map in §4.2). `PLAN.md` (root) → `docs/history/PLAN.md`. | none (docs) |
-| B2 | Sweep links inside `docs/` and `README.md` (sed map from §4.2; old `tests/blastn/...` → new paths) | `grep` for dead `docs/…md` and `tests/blastn` references = 0 |
+| B2 | Sweep links inside `docs/` and `README.md` (sed map from §4.2; old `tests/gates/...` → new paths) | `grep` for dead `docs/…md` and `tests/blastn` references = 0 |
 | B3 | (after M8END) Sweep the `docs/*.md` references in src comments (44 files under `src/`+`tests/`) and `tools/` | T0 |
 | B4 | `docs/README.md` index (what each doc is; current vs history) | — |
 
@@ -394,14 +394,14 @@ Checkpoint ★ = T2 (full). Never run two gates at once, and never run T2 alongs
 | every gate | `~/rmfast-work/build/blast_rs-target/release/<bin>` (`blast_rs-target-fx` for `mask_gate.py:29`) | C1 (bins need `devtools`) | `run_gates.py` builds with features; names unchanged |
 | `check_cli.sh:7,9,16` | bin path; `~/rmfast-work/runs`; relative `db/edta_gator.fa` (cwd = blastprof) | A8 | `cd $ORACLE` |
 | `build_m1_dbs.sh:4`, `make_corpus.py:85` | sibling `build_dbs.sh` | A7 | same dir, fine |
-| docstrings `python3 -I tests/blastn/X.py` (`db_gate:4`, `seed_scan:6`, `ka:5`, `params:5`, …) | old dir/name | A5 | sed |
+| docstrings `python3 -I tests/gates/X.py` (`db_gate:4`, `seed_scan:6`, `ka:5`, `params:5`, …) | old dir/name | A5 | sed |
 | `tools/gen_nucl_ka.py:2,6` | `> src/nucl_ka.rs` | C12 | `src/scoring/nucl_ka.rs` |
 | `src/makeblastdb.rs:572` | `include!("makeblastdb_consts.rs")` | C6 | `include!("consts.rs")` |
 | `src/traceback.rs:653` (test) | `$HOME/rmfast-work/src/RepeatMasker/Matrices/...` | moves with the tests | unchanged |
 | `tests/gapped_random.rs:8,106,155`, `tests/xdrop_simd_random.rs:6` | `blast_rs::{gapped, gapped_simd, query, matrix, ungapped, xdrop_simd}` | S-phase | sweep (aliases keep them working until then) |
 | 44 src/tests files | `docs/<name>.md` in comments | B1 | B3 sed |
 | `~/rmfast-work/rs/rmpr/tools/update_blast_rs.sh` | copies `Cargo.toml Cargo.lock build.rs src vendor README.md` | never (internal moves) | none; API aliases kept, no explicit `[[test]]` |
-| memory notes / `plan.md` that name `tests/blastn/...` and `src/blastn/engine.rs` | doc text | B2/D1 | sed |
+| memory notes / `plan.md` that name `tests/gates/...` and `src/blastn/engine.rs` | doc text | B2/D1 | sed |
 
 ### 4.2 Docs map (B1)
 

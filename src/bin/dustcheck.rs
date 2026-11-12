@@ -4,7 +4,7 @@
 //!
 //!   Query_<n>  from  to        (0-based, inclusive, full-query coordinates)
 //!
-//! tests/blastn/dust_gate.py compares them with `blastn -outfmt 11`'s masks
+//! tests/gates/dust.py compares them with `blastn -outfmt 11`'s masks
 //! (which merge abutting intervals and omit whole-query masks; the gate
 //! normalises both sides). With DUSTCHECK_MODE=sdust the SDUST mode runs
 //! instead (level and window from `-dust`, the linker ignored).
