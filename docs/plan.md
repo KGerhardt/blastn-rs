@@ -865,6 +865,19 @@ is kept for its reasoning; where they differ, this plan wins.
 - **MaskerAide (user).** `rmblastn::call` stays; a variant takes the
   caller's pool, so idle workers help inside calls without oversubscribing.
 
+**Round 2 (2026-11-12): eight design documents in docs/parallel_proposals/
+(array_review, small_calls, decode_ranges, scheduling, unit_sizing,
+measurement, batch_pipelining, replay_cost). User decisions: setup data in
+`Arc`-owned frames, no lifetime-erased pointers (safe Rust); order of work:
+(1) benchmark harness (tests/bench/threads.py), (2) windowed subject
+decoding in output and traceback, (3) unit 0 real / one-unit setups skip the
+pool, (4) hash validation by per-bucket counts (one-hit) and fresh tables
+(two-hit) under BLAST_RS_HASHCHECK, (5) one pool per process, query kernels
+once per setup, Arc frames, (6) caller-first scheduling and
+rmblastn::call_in, (7) units from measured work, (8) batch pipelining.
+Real-scale runs (Anvil) later. Subject-major output order: dropped (it
+cannot stream: hit lists prune per query across subjects).
+
 **Stages (each gated identical with the full set, plus a thread grid
 1/2/3/8/N and a 1-thread chaos schedule):**
 
