@@ -439,7 +439,9 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
     let units = units(tgt, oids, run.threads);
     let chaos = chaos_seed().filter(|_| !wf.hash_mode());
     let hash = wf.hash_mode();
-    match (chaos, run.pool.as_ref()) {
+    // a setup of one unit runs on the calling thread (nothing to split)
+    let pool = run.pool.as_ref().filter(|_| units.len() > 1);
+    match (chaos, pool) {
         (None, Some(pool)) if hash => {
             // the diagonal hash (docs/plan.md M9 T3): units run
             // speculatively (stale old cells assumed, every hash operation
@@ -457,16 +459,31 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
                 }
             }
             let states: std::sync::Mutex<Vec<(WordFinder, Scratch)>> = std::sync::Mutex::new(Vec::new());
+            // unit 0 starts from the real (empty) table: it runs for real, no
+            // log, and its word finder becomes the real one
+            let mut first: Option<WordFinder> = None;
             sched::ordered(pool, units.len(), 4 * run.threads, |k| {
+                if k == 0 {
+                    let mut w = new_wf();
+                    let mut sc = Scratch::default();
+                    let r = run_unit(&ctx, &mut w, &mut None, &mut sc, &oids[units[0].clone()]);
+                    return (r, Vec::new(), Some(w));
+                }
                 let popped = states.lock().unwrap().pop();
                 let (mut w, mut sc) = popped.unwrap_or_else(|| (new_wf(), Scratch::default()));
                 w.begin_spec_unit(offs[k]);
                 let r = run_unit(&ctx, &mut w, &mut None, &mut sc, &oids[units[k].clone()]);
                 let log = w.take_oplog();
                 states.lock().unwrap().push((w, sc));
-                (r, log)
-            }, |k, (r, log)| {
+                (r, log, None)
+            }, |k, (r, log, real)| {
                 let outs = r?;
+                if let Some(w) = real {
+                    first = Some(w);
+                    commit(&ctx, obs, &mut writer, dg, saved_total, outs);
+                    return Ok(());
+                }
+                let wf = first.as_mut().expect("unit 0 commits first");
                 SPEC_COUNTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 wf.set_offset(offs[k]);
                 let outs = if wf.replay(&log) {
@@ -474,7 +491,7 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
                 } else {
                     SPEC_COUNTS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     wf.set_offset(offs[k]);
-                    run_unit(&ctx, &mut wf, &mut None, &mut scratch, &oids[units[k].clone()])?
+                    run_unit(&ctx, wf, &mut None, &mut scratch, &oids[units[k].clone()])?
                 };
                 commit(&ctx, obs, &mut writer, dg, saved_total, outs);
                 Ok(())
