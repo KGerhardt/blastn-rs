@@ -151,6 +151,7 @@ pub static WAVE_COUNTS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::
 /// With `BLAST_RS_COUNTS` set, the wave scheduler's counters on stderr
 /// (the path each round took).
 pub fn report_wave_counts() {
+    crate::engine::timing::report();
     crate::engine::hashstat::report();
     if std::env::var_os("BLAST_RS_COUNTS").is_none() {
         return;

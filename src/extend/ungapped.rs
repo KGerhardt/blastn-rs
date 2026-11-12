@@ -513,7 +513,7 @@ impl ExactDiags {
 /// after subject chunk (the state carries over as in BLAST).
 pub struct WordFinder<'a> {
     q: &'a Query,
-    lookup: &'a dyn WordTable,
+    lookup: &'a (dyn WordTable + Sync),
     wp: NaWordParams,
     matrix: [[i32; 16]; 16],
     table: [i32; 256],
@@ -530,7 +530,7 @@ impl<'a> WordFinder<'a> {
     /// `qlen`-based container choice (`kQueryLenForHashTable`: the last
     /// context's end > 8000 → hash) and sizing (array: the power of two ≥
     /// `query->length + window`).
-    pub fn new(q: &'a Query, lookup: &'a dyn WordTable, wp: NaWordParams, matrix: [[i32; 16]; 16],
+    pub fn new(q: &'a Query, lookup: &'a (dyn WordTable + Sync), wp: NaWordParams, matrix: [[i32; 16]; 16],
                reward: i32, penalty: i32, cut: NaCutoffs) -> Self {
         let last = q.contexts.last().map_or(0, |c| c.start + c.len);
         let diags = if last > QUERY_LEN_FOR_HASH {
@@ -624,6 +624,23 @@ impl<'a> WordFinder<'a> {
 
     /// [`Self::subject_done`] with BLAST's signed length (a hard-masked
     /// chunk can have a negative one).
+    /// The state a new word finder starts in (an empty diagonal table at
+    /// the first offset), without rebuilding the query kernels: for a unit
+    /// of subjects that carries no state from earlier ones (array and exact
+    /// tables, docs/plan.md M9 T0).
+    pub fn reset_unit(&mut self) {
+        self.offset = self.wp.window;
+        match &mut self.diags {
+            Diags2::Array { last_hit, flag, hit_len, .. } => {
+                last_hit.fill(0);
+                flag.fill(false);
+                hit_len.fill(0);
+            }
+            Diags2::Hash(h) => h.clear(),
+            Diags2::Exact(t) => t.clear(),
+        }
+    }
+
     pub fn subject_done_len(&mut self, s_len: i32) {
         if self.offset >= i32::MAX / 4 {
             self.offset = self.wp.window;

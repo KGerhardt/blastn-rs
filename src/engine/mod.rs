@@ -28,6 +28,7 @@ pub mod hashstat;
 pub mod observer;
 mod prelim;
 mod sched;
+pub mod timing;
 mod setup;
 mod target;
 mod tback;
@@ -88,9 +89,14 @@ pub fn run(r: &Resolved, opts: RunOptions, obs: &mut impl Observer) -> Result<(V
 /// as the batch is done (streamed output). Returns the query records.
 pub fn run_with(r: &Resolved, opts: RunOptions, obs: &mut impl Observer, sink: &mut BatchSink)
                 -> Result<Vec<QueryRecord>, String> {
+    let t_all = std::time::Instant::now();
     let recs = crate::cli::frontend::read_for(r)?;
+    let t = timing::add(0, t_all);
     let tgt = Target::open(r)?;
-    run_on(r, recs, &tgt, opts, obs, sink)
+    timing::add(1, t);
+    let out = run_on(r, recs, &tgt, opts, obs, sink);
+    timing::add(7, t_all);
+    out
 }
 
 /// [`run_with`] on query records already read and a target already opened
@@ -128,6 +134,7 @@ pub fn run_on(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOptio
             sink(tgt, &recs, first..at, Vec::new())?;
             continue;
         }
+        let t_setup = std::time::Instant::now();
         let kept: Vec<&QueryRecord> = idx.iter().map(|&i| &recs[i]).collect();
         let qlens: Vec<usize> = kept.iter().map(|x| x.len()).collect();
         let plan = if r.perf_mode { None } else { query_layer::plan_chunks(&qlens, chunk, overlap, o.gapped_calculation) };
@@ -147,6 +154,7 @@ pub fn run_on(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOptio
                 (s, sp, Some((bp, full)), ctxs)
             }
         };
+        timing::add(2, t_setup);
         let phl = prelim_hitlist_size(o.hitlist_size, o.gapped_calculation);
         let mut saved_total = 0i64;
         let mut global: Vec<Vec<List<PHsp>>> = (0..kept.len()).map(|_| Vec::new()).collect();
@@ -178,8 +186,11 @@ pub fn run_on(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOptio
             sink(tgt, &recs, first..at, Vec::new())?;
             continue;
         };
+        let t = std::time::Instant::now();
         let results = tback::traceback_batch(r, &run, tgt, &setup, &bp, global, &idx, obs)?;
+        let t = timing::add(5, t);
         sink(tgt, &recs, first..at, results)?;
+        timing::add(6, t);
     }
     Ok(recs)
 }

@@ -366,7 +366,9 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
     let (matrix, user_matrix) = (run.matrix, &run.user_matrix);
     let nq = setup.records.len();
     let mut writer = Writer::new(o, nq, r.warts_and_all);
+    let t = std::time::Instant::now();
     let lookup = build_lookup(q, o, &setup.segments)?;
+    timing::add(3, t);
     obs.lookup(&lookup.plan);
     let (lut_wl, wl) = lookup.word_lengths();
     let wp = NaWordParams {
@@ -418,6 +420,7 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
         lanes: o.gapped_calculation && gs.gp.greedy.is_none() && !opts.prelim_only,
     };
     let mut scratch = Scratch::default();
+    let t_units = std::time::Instant::now();
     let units = units(tgt, oids, run.threads);
     let chaos = chaos_seed().filter(|_| !wf.hash_mode());
     match (chaos, run.pool.as_ref().filter(|_| !wf.hash_mode())) {
@@ -425,10 +428,21 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
             // array/exact (no state crosses a unit, docs/plan.md M9 T0):
             // units in parallel, each from a fresh word finder, a window of
             // them at a time; committed in order
+            // worker state (a word finder and the DP buffers), reused: a unit
+            // takes one from the stack (or builds one) and resets it
+            let states: std::sync::Mutex<Vec<(WordFinder, Scratch)>> = std::sync::Mutex::new(Vec::new());
             sched::ordered(pool, units.len(), 4 * run.threads, |k| {
-                let mut w = new_wf();
-                let mut sc = Scratch::default();
-                run_unit(&ctx, &mut w, &mut None, &mut sc, &oids[units[k].clone()])
+                let popped = states.lock().unwrap().pop();
+                let (mut w, mut sc) = match popped {
+                    Some((mut w, sc)) => {
+                        w.reset_unit();
+                        (w, sc)
+                    }
+                    None => (new_wf(), Scratch::default()),
+                };
+                let r = run_unit(&ctx, &mut w, &mut None, &mut sc, &oids[units[k].clone()]);
+                states.lock().unwrap().push((w, sc));
+                r
             }, |_, outs| {
                 commit(&ctx, obs, &mut writer, dg, saved_total, outs?);
                 Ok(())
@@ -464,6 +478,7 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
             }
         }
     }
+    timing::add(4, t_units);
     if opts.prelim_only {
         return Ok(None);
     }
