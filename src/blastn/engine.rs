@@ -616,7 +616,7 @@ pub fn run(r: &Resolved, opts: RunOptions, obs: &mut impl Observer) -> Result<(V
 /// as the batch is done (streamed output). Returns the query records.
 pub fn run_with(r: &Resolved, opts: RunOptions, obs: &mut impl Observer, sink: &mut BatchSink)
                 -> Result<Vec<QueryRecord>, String> {
-    let recs = query_layer::read_for(r)?;
+    let recs = super::frontend::read_for(r)?;
     let tgt = Target::open(r)?;
     run_on(r, recs, &tgt, opts, obs, sink)
 }

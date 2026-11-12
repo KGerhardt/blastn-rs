@@ -10,10 +10,10 @@
 
 use std::ops::Range;
 
-use crate::blastn::frontend::{self, Strand};
+use crate::query::Strand;
 use crate::mask::MaskConfig;
 use crate::query::{BLASTNA_COMPLEMENT, Query, encode};
-use crate::{fasta, scan, subjects};
+use crate::{fasta, subjects};
 
 /// One `-query` record.
 #[derive(Clone, Debug)]
@@ -56,7 +56,7 @@ impl QueryRecord {
 /// `-query_loc` on one record of `len` bases (docs/spec/query_layer.md §1):
 /// `to` clipped to the end; `from == len` gives an empty range; `from >
 /// len` drops the record.
-pub fn cut(len: usize, loc: Option<frontend::Range>) -> Option<Range<usize>> {
+pub fn cut(len: usize, loc: Option<crate::query::Range>) -> Option<Range<usize>> {
     let Some(l) = loc else { return Some(0..len) };
     let from = l.from as usize;
     if from > len {
@@ -70,7 +70,7 @@ pub fn cut(len: usize, loc: Option<frontend::Range>) -> Option<Range<usize>> {
 
 /// Reads `-query` (`-` = standard input) with NCBI's nucleotide FASTA rules
 /// (the reader `-subject` uses) and applies `-query_loc`.
-pub fn read(path: &str, loc: Option<frontend::Range>) -> Result<(Vec<QueryRecord>, subjects::ReadReport), String> {
+pub fn read(path: &str, loc: Option<crate::query::Range>) -> Result<(Vec<QueryRecord>, subjects::ReadReport), String> {
     let raw = if path == "-" {
         use std::io::Read;
         let mut b = Vec::new();
@@ -83,7 +83,7 @@ pub fn read(path: &str, loc: Option<frontend::Range>) -> Result<(Vec<QueryRecord
 }
 
 /// [`read`] on FASTA text already in memory.
-pub fn read_bytes(text: &[u8], loc: Option<frontend::Range>) -> Result<(Vec<QueryRecord>, subjects::ReadReport), String> {
+pub fn read_bytes(text: &[u8], loc: Option<crate::query::Range>) -> Result<(Vec<QueryRecord>, subjects::ReadReport), String> {
     records(&fasta::read_bytes(text)?, loc)
 }
 
@@ -92,7 +92,7 @@ pub fn read_bytes(text: &[u8], loc: Option<frontend::Range>) -> Result<(Vec<Quer
 /// IUPAC codes as `N` (`x`, `*`, digits, `-`: verified against rmblastn
 /// 2.17.1), unlike blastn's FASTA reader, which drops invalid residues.
 /// Lower case is kept as the record's lower-case runs.
-pub fn read_bytes_rmblast(text: &[u8], loc: Option<frontend::Range>) -> Vec<QueryRecord> {
+pub fn read_bytes_rmblast(text: &[u8], loc: Option<crate::query::Range>) -> Vec<QueryRecord> {
     let mut out: Vec<QueryRecord> = Vec::new();
     for line in text.split(|&b| b == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
@@ -124,24 +124,7 @@ pub fn read_bytes_rmblast(text: &[u8], loc: Option<frontend::Range>) -> Vec<Quer
     out
 }
 
-/// The query records of a run: RMBlast's reader for the rmblastn program,
-/// else blastn's.
-pub fn read_for(r: &frontend::Resolved) -> Result<Vec<QueryRecord>, String> {
-    if r.program == frontend::Program::Rmblastn {
-        let raw = if r.query == "-" {
-            use std::io::Read;
-            let mut b = Vec::new();
-            std::io::stdin().read_to_end(&mut b).map_err(|e| e.to_string())?;
-            b
-        } else {
-            std::fs::read(&r.query).map_err(|e| format!("{}: {e}", r.query))?
-        };
-        return Ok(read_bytes_rmblast(&raw, r.query_loc));
-    }
-    Ok(read(&r.query, r.query_loc)?.0)
-}
-
-fn records(raw: &[fasta::RawRecord], loc: Option<frontend::Range>)
+fn records(raw: &[fasta::RawRecord], loc: Option<crate::query::Range>)
            -> Result<(Vec<QueryRecord>, subjects::ReadReport), String> {
     let mut rep = subjects::ReadReport::default();
     let recs = subjects::ncbi_nucleotide(raw, &mut rep)?;
@@ -167,17 +150,6 @@ pub struct LayerOptions {
     pub strand: Strand,
     /// `-soft_masking` (mask at hash); false = hard masking
     pub soft_masking: bool,
-}
-
-impl LayerOptions {
-    pub fn from_resolved(r: &frontend::Resolved) -> Self {
-        LayerOptions {
-            masking: r.masking.clone(),
-            lcase_masking: r.lcase_masking,
-            strand: r.strand,
-            soft_masking: r.core.mask_at_hash,
-        }
-    }
 }
 
 /// A batch as the engine sees it.
@@ -219,7 +191,7 @@ pub fn build(recs: &[&QueryRecord], o: &LayerOptions) -> Result<QueryBatch, Stri
         .collect();
     let mut query = Query::from_seqs_strands(&seqs, o.strand != Strand::Minus, o.strand != Strand::Plus);
     let masks: Vec<Vec<(u32, u32)>> = recs.iter().map(|r| query_masks(r, o)).collect::<Result<_, _>>()?;
-    let segments = scan::lookup_segments(&query, &masks);
+    let segments = lookup_segments(&query, &masks);
     let mut nomask = None;
     if !o.soft_masking && masks.iter().any(|m| !m.is_empty()) {
         nomask = Some(query.buf.clone());
@@ -518,7 +490,7 @@ pub fn build_chunk(recs: &[&QueryRecord], stored: &[Vec<(u32, u32)>], chunk: &Ch
         .iter()
         .map(|p| chunk_masks(recs[p.query], &stored[p.query], p, o))
         .collect::<Result<_, _>>()?;
-    let segments = scan::lookup_segments(&query, &masks);
+    let segments = lookup_segments(&query, &masks);
     let mut nomask = None;
     if !o.soft_masking && masks.iter().any(|m| !m.is_empty()) {
         nomask = Some(query.buf.clone());
@@ -532,13 +504,60 @@ pub fn revcomp(s: &[u8]) -> Vec<u8> {
     s.iter().rev().map(|&b| BLASTNA_COMPLEMENT[b as usize]).collect()
 }
 
+/// `BLAST_ComplementMaskLocations` (docs/spec/query_layer.md §3.5): the lookup
+/// segments `[left, right]` (q_off, inclusive) of each valid context, given
+/// each query's masks (plus-strand coordinates, sorted, merged; applied to
+/// both strands). A fully masked context gives the inverted `[e+1, e]`.
+pub fn lookup_segments(q: &Query, masks: &[Vec<(u32, u32)>]) -> Vec<(i64, i64)> {
+    let mut out = Vec::new();
+    for (ci, c) in q.contexts.iter().enumerate() {
+        if c.len == 0 {
+            continue;
+        }
+        let (s, e) = (c.start as i64, (c.start + c.len) as i64 - 1);
+        let list = masks.get(ci / 2).map(|m| m.as_slice()).unwrap_or(&[]);
+        if list.is_empty() {
+            out.push((s, e));
+            continue;
+        }
+        let minus = ci % 2 == 1;
+        let mapped: Vec<(i64, i64)> = if minus {
+            list.iter().rev().map(|&(l, r)| (e - r as i64, e - l as i64)).collect()
+        } else {
+            list.iter().map(|&(l, r)| (s + l as i64, s + r as i64)).collect()
+        };
+        let (mut first, mut open, mut left) = (true, true, s);
+        for (fs, fe) in mapped {
+            if first {
+                first = false;
+                if fs > s {
+                    left = s;
+                } else {
+                    left = fe + 1;
+                    continue;
+                }
+            }
+            out.push((left, fs - 1));
+            if fe >= e {
+                open = false;
+                break;
+            }
+            left = fe + 1;
+        }
+        if open {
+            out.push((left, e));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn query_loc_rules() {
-        let r = |f, t| Some(frontend::Range { from: f, to: t });
+        let r = |f, t| Some(crate::query::Range { from: f, to: t });
         assert_eq!(cut(50, None), Some(0..50));
         assert_eq!(cut(50, r(60, 199)), None); // from > len: dropped
         assert_eq!(cut(50, r(50, 199)), Some(50..50)); // from == len: empty

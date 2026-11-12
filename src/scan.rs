@@ -15,6 +15,7 @@
 //! (dc-megablast and `-template_*`): one or two templates, every position.
 
 use crate::query::{AMBIGUOUS, Query};
+pub use crate::query::layer::lookup_segments;
 use crate::seed::{self, CompressedQuery, Extender, LutType, SeedParams};
 
 /// A discontiguous template (`EDiscTemplateType`): window length and the
@@ -189,53 +190,6 @@ fn extender_name(table: LutType, e: Extender, lut: usize, step: usize) -> &'stat
             if table != LutType::SmallNa && lut % 4 == 0 && step % 4 == 0 { "NaExtendAligned" } else { "NaExtend" }
         }
     }
-}
-
-/// `BLAST_ComplementMaskLocations` (docs/spec/query_layer.md §3.5): the lookup
-/// segments `[left, right]` (q_off, inclusive) of each valid context, given
-/// each query's masks (plus-strand coordinates, sorted, merged; applied to
-/// both strands). A fully masked context gives the inverted `[e+1, e]`.
-pub fn lookup_segments(q: &Query, masks: &[Vec<(u32, u32)>]) -> Vec<(i64, i64)> {
-    let mut out = Vec::new();
-    for (ci, c) in q.contexts.iter().enumerate() {
-        if c.len == 0 {
-            continue;
-        }
-        let (s, e) = (c.start as i64, (c.start + c.len) as i64 - 1);
-        let list = masks.get(ci / 2).map(|m| m.as_slice()).unwrap_or(&[]);
-        if list.is_empty() {
-            out.push((s, e));
-            continue;
-        }
-        let minus = ci % 2 == 1;
-        let mapped: Vec<(i64, i64)> = if minus {
-            list.iter().rev().map(|&(l, r)| (e - r as i64, e - l as i64)).collect()
-        } else {
-            list.iter().map(|&(l, r)| (s + l as i64, s + r as i64)).collect()
-        };
-        let (mut first, mut open, mut left) = (true, true, s);
-        for (fs, fe) in mapped {
-            if first {
-                first = false;
-                if fs > s {
-                    left = s;
-                } else {
-                    left = fe + 1;
-                    continue;
-                }
-            }
-            out.push((left, fs - 1));
-            if fe >= e {
-                open = false;
-                break;
-            }
-            left = fe + 1;
-        }
-        if open {
-            out.push((left, e));
-        }
-    }
-    out
 }
 
 /// `EstimateNumTableEntries`: (Σ right - left, max right).

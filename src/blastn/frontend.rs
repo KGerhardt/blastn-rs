@@ -33,6 +33,7 @@
 use super::args::{self, Args};
 use super::options::*;
 use crate::nucl_ka;
+pub use crate::query::{Range, Strand};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Class {
@@ -112,20 +113,6 @@ pub enum Program {
 /// `-matrix` they would set protein gap costs; blast-rs refuses them.
 const PROTEIN_MATRICES: &[&str] =
     &["BLOSUM45", "BLOSUM50", "BLOSUM62", "BLOSUM62_20", "BLOSUM80", "BLOSUM90", "PAM30", "PAM70", "PAM250", "IDENTITY", "TESTMATRIX"];
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Strand {
-    Both,
-    Plus,
-    Minus,
-}
-
-/// A 0-based, inclusive range (`-query_loc`, `-subject_loc`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Range {
-    pub from: u32,
-    pub to: u32,
-}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Target {
@@ -1066,6 +1053,37 @@ fn mask_config(a: &args::Args, o: &CoreOptions, has_winmask: bool) -> Result<cra
         return Err("-mask-algo ultra: this blast-rs was built without the `ultra` feature".into());
     }
     Ok(c)
+}
+
+
+// ---- the query layer from the command line
+
+/// The query records of a run: RMBlast's reader for the rmblastn program,
+/// else blastn's.
+pub fn read_for(r: &Resolved) -> Result<Vec<crate::query::layer::QueryRecord>, String> {
+    if r.program == Program::Rmblastn {
+        let raw = if r.query == "-" {
+            use std::io::Read;
+            let mut b = Vec::new();
+            std::io::stdin().read_to_end(&mut b).map_err(|e| e.to_string())?;
+            b
+        } else {
+            std::fs::read(&r.query).map_err(|e| format!("{}: {e}", r.query))?
+        };
+        return Ok(crate::query::layer::read_bytes_rmblast(&raw, r.query_loc));
+    }
+    Ok(crate::query::layer::read(&r.query, r.query_loc)?.0)
+}
+
+impl crate::query::layer::LayerOptions {
+    pub fn from_resolved(r: &Resolved) -> Self {
+        crate::query::layer::LayerOptions {
+            masking: r.masking.clone(),
+            lcase_masking: r.lcase_masking,
+            strand: r.strand,
+            soft_masking: r.core.mask_at_hash,
+        }
+    }
 }
 
 #[cfg(test)]
