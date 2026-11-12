@@ -3,7 +3,7 @@
 //! matrices (with walls), sequences (with ambiguity codes and several
 //! contexts), X-drops and seed positions.
 
-use blast_rs::{query::Query, ungapped, xdrop_simd::{Kernel, SimdQuery}};
+use blast_rs::{query::Query, extend::ungapped, extend::xdrop_simd::{Kernel, SimdQuery}};
 
 struct Rng(u64);
 impl Rng {

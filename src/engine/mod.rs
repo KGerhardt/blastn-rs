@@ -38,21 +38,21 @@ pub use target::DB_ERROR;
 use crate::hits::*;
 pub use crate::hits::QueryHits;
 
-use crate::blastn::frontend::{Resolved, Strand, Target as CliTarget, Task};
-use crate::blastn::options::GREEDY;
+use crate::cli::frontend::{Resolved, Strand, Target as CliTarget, Task};
+use crate::cli::options::GREEDY;
 use crate::query::layer::{self as query_layer, LayerOptions, QueryBatch, QueryRecord};
 use crate::scoring::ka::RpMatrix;
-use crate::batch::{Batcher, take_batch};
-use crate::gapped::{self, GappedParams, Hsp, InitHsp};
-use crate::greedy::GreedyScoring;
-use crate::matrix::NuclMatrix;
-use crate::params::{self, BatchParams};
-use crate::scan::{Lookup, Template};
+use crate::query::batch::{Batcher, take_batch};
+use crate::extend::gapped::{self, GappedParams, Hsp, InitHsp};
+use crate::extend::gapped::greedy::GreedyScoring;
+use crate::scoring::matrix::NuclMatrix;
+use crate::scoring::params::{self, BatchParams};
+use crate::seed::scan::{Lookup, Template};
 use crate::seed::{CompressedQuery, LutType};
-use crate::seqdb::SeqDb;
-use crate::subjects;
+use crate::db::seqdb::SeqDb;
+use crate::db::subjects;
 use crate::traceback::{self, TbHsp, TbParams, TbTry};
-use crate::ungapped::{NaCutoffs, NaWordParams, SubjectView, WordFinder};
+use crate::extend::ungapped::{NaCutoffs, NaWordParams, SubjectView, WordFinder};
 
 pub use crate::db::target::Target;
 
@@ -87,7 +87,7 @@ pub fn run(r: &Resolved, opts: RunOptions, obs: &mut impl Observer) -> Result<(V
 /// as the batch is done (streamed output). Returns the query records.
 pub fn run_with(r: &Resolved, opts: RunOptions, obs: &mut impl Observer, sink: &mut BatchSink)
                 -> Result<Vec<QueryRecord>, String> {
-    let recs = crate::blastn::frontend::read_for(r)?;
+    let recs = crate::cli::frontend::read_for(r)?;
     let tgt = Target::open(r)?;
     run_on(r, recs, &tgt, opts, obs, sink)
 }

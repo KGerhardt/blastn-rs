@@ -528,8 +528,8 @@ pub struct SeqDb {
     /// a `-gilist` / `-seqidlist` (or negative) filter: per OID, the kept
     /// definition lines
     filter: Option<FilterState>,
-    /// `-db_soft_mask` / `-db_hard_mask` (`crate::dbmask`)
-    pub masks: Option<crate::dbmask::DbMasks>,
+    /// `-db_soft_mask` / `-db_hard_mask` (`crate::db::mask`)
+    pub masks: Option<crate::db::mask::DbMasks>,
 }
 
 /// Which definition lines an id list keeps.
@@ -544,7 +544,7 @@ struct FilterState {
     min_len: i32,
 }
 
-pub use crate::dbfilter::{DeflineFilter, IdFilter, IdListKind};
+pub use crate::db::filter::{DeflineFilter, IdFilter, IdListKind};
 
 /// The totals BLAST's search reads from its sequence source
 /// (`seqsrc_seqdb.cpp`), and the two its statistics use
@@ -777,9 +777,9 @@ impl SeqDb {
     /// The decoded definition lines of `oid`, with `gnl|BL_ORD_ID|n`
     /// rewritten to the global OID, as SeqDB returns them (only those an id
     /// list keeps).
-    pub fn deflines(&self, oid: usize) -> Result<Vec<crate::defline::Defline>, String> {
-        use crate::defline::{ObjectId, SeqId};
-        let mut set = crate::defline::decode(self.header(oid))?;
+    pub fn deflines(&self, oid: usize) -> Result<Vec<crate::db::defline::Defline>, String> {
+        use crate::db::defline::{ObjectId, SeqId};
+        let mut set = crate::db::defline::decode(self.header(oid))?;
         if let Some(keep) = self.filter.as_ref().and_then(|f| f.partial.get(&oid)) {
             let mut k = keep.iter();
             set.retain(|_| *k.next().unwrap_or(&true));

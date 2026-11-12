@@ -38,6 +38,13 @@ def ours(name):
     return os.path.join(BLAST_RS_BIN, name)
 
 
+def ours_warts():
+    """blastn with -warts-and-all, as a program path (conformance.sh runs a
+    program; the oracle comparisons run ours with BLAST's defects
+    reproduced): ~/rmfast-work/build/blastrs-warts.sh."""
+    return os.environ.get("BLASTN_WARTS", f"{WORK}/build/blastrs-warts.sh")
+
+
 def stock(name):
     """A stock NCBI BLAST 2.17.0 program by name."""
     return os.path.join(STOCK, name)

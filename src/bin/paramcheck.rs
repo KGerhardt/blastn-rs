@@ -15,8 +15,8 @@
 //! Supports `-subject` and a single query batch (the gate's queries are
 //! short); no masking (pass `-dust no`), the query read as plain FASTA.
 
-use blast_rs::blastn::{cli, frontend::{Program, Strand, Target}, options::fmt_g17 as g};
-use blast_rs::{params, query, subjects};
+use blast_rs::{cli, cli::frontend::{Program, Strand, Target}, cli::options::fmt_g17 as g};
+use blast_rs::{scoring::params, query, db::subjects};
 
 fn fail(e: String) -> ! {
     eprintln!("BLAST error: {e}");
@@ -39,7 +39,7 @@ fn main() {
     };
     let q = query::Query::from_seqs_strands(&seqs, plus, minus);
     let Target::Subject { path, range } = &r.target else { fail("paramcheck supports -subject only".into()) };
-    let raw = blast_rs::fasta::read_file(std::path::Path::new(path)).unwrap_or_else(|e| fail(e));
+    let raw = blast_rs::seq::fasta::read_file(std::path::Path::new(path)).unwrap_or_else(|e| fail(e));
     let mut rep = subjects::ReadReport::default();
     let recs = subjects::ncbi_nucleotide(&raw, &mut rep).unwrap_or_else(|e| fail(e));
     let loc = range.map(|x| (x.from, x.to));
@@ -50,7 +50,7 @@ fn main() {
     let matrix = match &r.core.matrix {
         Some(name) => {
             let dir = std::env::var("BLASTMAT").unwrap_or_else(|_| ".".into());
-            mat = blast_rs::matrix::NuclMatrix::read(std::path::Path::new(&dir).join(name))
+            mat = blast_rs::scoring::matrix::NuclMatrix::read(std::path::Path::new(&dir).join(name))
                 .unwrap_or_else(|e| fail(e.to_string()));
             Some((name.as_str(), &mat))
         }

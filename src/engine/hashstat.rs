@@ -8,7 +8,7 @@
 //! op-log replay validation checks), and whether the unit's ungapped
 //! results differ (a recompute is really needed). Output never changes.
 
-use crate::ungapped::{NaExtension, SubjectView, WordFinder};
+use crate::extend::ungapped::{NaExtension, SubjectView, WordFinder};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// (units, units starting a setup, count rule fails, reads differ,

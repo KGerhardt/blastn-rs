@@ -5,7 +5,7 @@
 //! near either end of either sequence. Starts are drawn as seeds occur: a
 //! whole word (at least 9 bases here) fits after them, plus the +3 shift.
 
-use blast_rs::{gapped::{self, GappedParams}, matrix::SENTINEL_SCORE, query::Query};
+use blast_rs::{extend::gapped::{self, GappedParams}, scoring::matrix::SENTINEL_SCORE, query::Query};
 
 struct Rng(u64);
 impl Rng {
@@ -103,7 +103,7 @@ fn asm_dp_matches_reference() {
 /// refilled mid-flight), with some huge X-drops that force evictions.
 #[test]
 fn simd_engine_matches_reference() {
-    use blast_rs::gapped_simd::{self, Engine};
+    use blast_rs::extend::gapped::lanes::{self as gapped_simd, Engine};
     use lane_gen::{Rng, gen_round};
     let mut rng = Rng(0x2545f4914f6cdd1d);
     let mut ws = gapped::Workspace::default();
@@ -152,6 +152,6 @@ fn simd_engine_matches_reference() {
 }
 
 mod lane_gen {
-    use blast_rs::{gapped::{DpTask, GappedParams}, matrix::SENTINEL_SCORE, query::Query};
+    use blast_rs::{extend::gapped::{DpTask, GappedParams}, scoring::matrix::SENTINEL_SCORE, query::Query};
     include!("gapped_random/gen.rs");
 }

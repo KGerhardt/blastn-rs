@@ -7,8 +7,8 @@
 //! option dump) and a verdict line `V <class> <message>`;
 //! `tests/blastn/frontend.sh` compares them with BLAST.
 
-use blast_rs::blastn::engine::{self, RunOptions};
-use blast_rs::blastn::{cli, frontend::{Program, Resolved, Target}, query_layer, tabular};
+use blast_rs::engine::{self, RunOptions};
+use blast_rs::{cli, cli::frontend::{Program, Resolved, Target}, query::layer as query_layer, output::tabular};
 use rayon::prelude::*;
 use std::io::Write;
 use std::{env, process::exit};
@@ -81,9 +81,9 @@ fn main() {
         }
     };
     let r = search(&res, out);
-    blast_rs::gapped::report_wave_counts();
+    blast_rs::extend::gapped::report_wave_counts();
     if let Err(e) = r {
-        if e.starts_with(blast_rs::dbmask::OPTIONS_ERROR) {
+        if e.starts_with(blast_rs::db::mask::OPTIONS_ERROR) {
             eprintln!("{e}");
             exit(1);
         }

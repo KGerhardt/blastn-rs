@@ -1,7 +1,7 @@
 //! The one FASTA/FASTQ reader (docs/plan.md, "Design rules"; input
 //! it cannot parse is refused, docs/decisions.md): records as
 //! `needletail` emits them, with their line structure kept, for the per-use
-//! transforms (BLAST queries and subjects: [`crate::subjects`]; later
+//! transforms (BLAST queries and subjects: [`crate::db::subjects`]; later
 //! makeblastdb input) to apply their own rules to.
 
 use std::path::Path;

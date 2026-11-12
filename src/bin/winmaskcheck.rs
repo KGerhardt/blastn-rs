@@ -13,8 +13,8 @@
 //! the plus strand of the range; with `-warts-and-all -strand minus`, blastn's
 //! mirrored minus-strand masks instead (`WindowMasker::mask_query_blast`).
 
-use blast_rs::mask::winmask::{self, WindowMasker};
-use blast_rs::{fasta, subjects};
+use blast_rs::query::mask::winmask::{self, WindowMasker};
+use blast_rs::{seq::fasta, db::subjects};
 use std::io::Write;
 use std::path::PathBuf;
 

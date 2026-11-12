@@ -9,9 +9,9 @@
 //! normalises both sides). With DUSTCHECK_MODE=sdust the SDUST mode runs
 //! instead (level and window from `-dust`, the linker ignored).
 
-use blast_rs::blastn::{cli, frontend::{Program, Strand}};
-use blast_rs::mask::{self, dust};
-use blast_rs::{fasta, subjects};
+use blast_rs::{cli, cli::frontend::{Program, Strand}};
+use blast_rs::query::mask::{self, dust};
+use blast_rs::{seq::fasta, db::subjects};
 use std::io::Write;
 
 fn fail(e: String) -> ! {

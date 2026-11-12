@@ -70,7 +70,7 @@ pub fn reevaluate_ungapped_list(m: &[[i32; 16]; 16], cutoff: &[i32], percent_ide
         t.num_ident = n;
         out.push(t);
     }
-    out.sort_by(|a, b| crate::gapped::cmp_score(&a.coords(), &b.coords()));
+    out.sort_by(|a, b| crate::extend::gapped::cmp_score(&a.coords(), &b.coords()));
     out
 }
 

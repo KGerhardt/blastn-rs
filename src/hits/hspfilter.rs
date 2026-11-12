@@ -634,7 +634,7 @@ impl<H: ListHsp> BestHit<H> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gapped::Hsp;
+    use crate::extend::gapped::Hsp;
 
     #[derive(Clone, Debug)]
     struct T(Hsp);

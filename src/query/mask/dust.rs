@@ -19,7 +19,7 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 
-use crate::crandom::CRandom;
+use crate::seq::crandom::CRandom;
 
 /// `CSymDustMasker` defaults (symdust.hpp).
 pub const DEFAULT_LEVEL: u32 = 20;

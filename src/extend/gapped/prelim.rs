@@ -134,7 +134,7 @@ pub fn run_subject<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, q: 
     if let Some(sc) = gp.greedy {
         return replay(gp, q, sb.len(), inits, |_, st| {
             let ctx = &q.buf[st.cs as usize + 1..(st.cs + st.clen) as usize + 1];
-            let h = crate::greedy::greedy_gapped_alignment(ctx, sb, &sc, gp.x_dropoff, st.q_off, st.s_off);
+            let h = crate::extend::gapped::greedy::greedy_gapped_alignment(ctx, sb, &sc, gp.x_dropoff, st.q_off, st.s_off);
             ((h.score, h.q_start, h.q_stop, h.s_start, h.s_stop), (h.q_seed, h.s_seed))
         });
     }
@@ -151,7 +151,7 @@ pub static WAVE_COUNTS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::
 /// With `BLAST_RS_COUNTS` set, the wave scheduler's counters on stderr
 /// (the path each round took).
 pub fn report_wave_counts() {
-    crate::blastn::engine::hashstat::report();
+    crate::engine::hashstat::report();
     if std::env::var_os("BLAST_RS_COUNTS").is_none() {
         return;
     }
@@ -171,11 +171,11 @@ pub fn report_wave_counts() {
 /// the CPU's lane count only) never changes the output. `subjects` pairs
 /// each subject's bases with its initial HSPs (sorted here); results are
 /// in the same order.
-pub fn run_subjects_waves(eng: &mut crate::gapped_simd::Engine, ws: &mut Workspace, gp: &GappedParams, q: &Query,
+pub fn run_subjects_waves(eng: &mut crate::extend::gapped::lanes::Engine, ws: &mut Workspace, gp: &GappedParams, q: &Query,
                           subjects: &mut [(&[u8], Vec<InitHsp>)]) -> Vec<(Vec<Try>, Vec<Hsp>)> {
     use std::sync::atomic::Ordering::Relaxed;
     debug_assert!(gp.greedy.is_none());
-    let lanes = crate::gapped_simd::lane_count(gp);
+    let lanes = crate::extend::gapped::lanes::lane_count(gp);
     let mut reps: Vec<Replay> = subjects
         .iter_mut()
         .map(|(sb, inits)| {
@@ -216,7 +216,7 @@ pub fn run_subjects_waves(eng: &mut crate::gapped_simd::Engine, ws: &mut Workspa
             lane_exts += pending.len() as u64;
             res.clear();
             res.resize(tasks.len(), (0, 0, 0));
-            crate::gapped_simd::run(eng, ws, gp, &tasks, &mut res);
+            crate::extend::gapped::lanes::run(eng, ws, gp, &tasks, &mut res);
             for &(li, ri, ql, sl) in &slots {
                 let (left, qb, sbl) = res[li];
                 let (right, q_stop, s_stop) = if ri == usize::MAX {

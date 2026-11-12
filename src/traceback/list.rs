@@ -397,7 +397,7 @@ pub(crate) fn align_scalar(p: &TbParams, q: &Query, sb: &[u8], pl: &Planned) -> 
     if let Some(g) = &p.greedy {
         let ctx = &q.buf[(cs + 1) as usize..(cs + 1 + clen) as usize];
         let win = &sb[(pl.shift + 1) as usize..(pl.shift + 1 + pl.s_len) as usize];
-        return crate::greedy::greedy_traceback(ctx, win, g, p.x_dropoff, pl.q_start, pl.s_start);
+        return crate::extend::gapped::greedy::greedy_traceback(ctx, win, g, p.x_dropoff, pl.q_start, pl.s_start);
     }
     let coder = q.coder((cs + 1 + pl.h.q_off) as usize);
     let qc = |k: i32| coder.get((cs + 1 + k) as usize);
@@ -421,7 +421,7 @@ pub fn traceback_waves(eng: &mut Engine, p: &TbParams, q: &Query, nomask: Option
                        -> Vec<(Vec<TbHsp>, Vec<TbTry>)> {
     use std::sync::atomic::Ordering::Relaxed;
     let gp = GappedParams::new(&p.m, p.gap_open, p.gap_extend, p.x_dropoff, 0, 0);
-    let lanes = if p.greedy.is_some() { 1 } else { crate::gapped_simd::lane_count(&gp) };
+    let lanes = if p.greedy.is_some() { 1 } else { crate::extend::gapped::lanes::lane_count(&gp) };
     let mut reps: Vec<TbReplay> =
         jobs.iter().map(|(sb, list)| TbReplay::new(q, sb, list, plan(q, sb, list, &p.m))).collect();
     // (job, HSP index, plan)
@@ -456,7 +456,7 @@ pub fn traceback_waves(eng: &mut Engine, p: &TbParams, q: &Query, nomask: Option
             let mut out = vec![(0, 0, 0); tasks.len()];
             let mut edits = vec![Prelim::default(); tasks.len()];
             // SAFETY: the tasks read the query and the jobs' subjects, alive here
-            crate::gapped_simd::run_tb(eng, &gp, &tasks, &mut out, &mut edits,
+            crate::extend::gapped::lanes::run_tb(eng, &gp, &tasks, &mut out, &mut edits,
                                        &mut |tk, ed| unsafe { align_ex_task(p, tk, ed.expect("traceback edit")) });
             let res = |k: usize| (out[k].0, out[k].2, out[k].1);
             for ((_, _, pl), &(k, right)) in pending.iter().zip(&at) {
@@ -614,7 +614,7 @@ impl TbReplay {
         hsps.retain(|h| h.is_some());
         purge_endpoints(&mut hsps, true);
         let mut out: Vec<TbHsp> = hsps.into_iter().flatten().collect();
-        out.sort_by(|a, b| crate::gapped::cmp_score(&a.coords(), &b.coords()));
+        out.sort_by(|a, b| crate::extend::gapped::cmp_score(&a.coords(), &b.coords()));
         // drop HSPs contained in a better one
         let mut tree = Tree::new(qlen_all + 1, s_len + 1);
         let mirror: Vec<Hsp> = out.iter().map(|h| h.coords()).collect();
@@ -632,11 +632,11 @@ impl TbReplay {
         // e-values, the e-value reap, bit scores
         for h in out.iter_mut() {
             let c = h.context as usize;
-            h.evalue = crate::params::evalue(p.karlin[c].as_ref(), h.score, p.eff_searchsp[c], p.round_down);
+            h.evalue = crate::scoring::params::evalue(p.karlin[c].as_ref(), h.score, p.eff_searchsp[c], p.round_down);
         }
         out.retain(|h| !(h.evalue > p.expect));
         for h in out.iter_mut() {
-            h.bit_score = crate::params::bit_score(p.karlin[h.context as usize].as_ref(), h.score);
+            h.bit_score = crate::scoring::params::bit_score(p.karlin[h.context as usize].as_ref(), h.score);
         }
         (out, tries)
     }

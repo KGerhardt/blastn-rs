@@ -6,7 +6,7 @@ use super::*;
 use std::cmp::Ordering;
 use crate::extend::gapped::{self as gapped, Hsp};
 use crate::traceback::TbHsp;
-use crate::blastn::options::CoreOptions;
+use crate::cli::options::CoreOptions;
 
 /// `Blast_HSPListSubjectBestHit` (blastn): within a context, a later
 /// (lower-scoring) HSP whose query range lies inside an earlier one's

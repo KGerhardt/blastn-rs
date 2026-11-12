@@ -19,14 +19,14 @@ pub(crate) struct ChunkWork {
 
 /// Readable padding around an unpacked subject chunk (the SIMD ungapped
 /// kernel reads fixed-width blocks past both ends).
-pub(crate) const PAD: usize = crate::packed::PAD;
+pub(crate) const PAD: usize = crate::seq::packed::PAD;
 
 /// A subject chunk's 2-bit bases unpacked to one byte each, with `PAD`
 /// zero bytes before and after.
 pub(crate) fn unpack_padded(packed: &[u8], len: usize) -> Vec<u8> {
     let mut v = Vec::with_capacity(len + 2 * PAD);
     v.resize(PAD, 0);
-    v.extend((0..len).map(|i| crate::packed::base_at(packed, i)));
+    v.extend((0..len).map(|i| crate::seq::packed::base_at(packed, i)));
     v.resize(len + 2 * PAD, 0);
     v
 }
@@ -106,7 +106,7 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
     // extension per chunk per round, so no DP runs that BLAST's
     // containment test would skip; a round too small to fill a SIMD
     // register runs on the scalar DP.
-    let mut lane_engine = crate::gapped_simd::Engine::default();
+    let mut lane_engine = crate::extend::gapped::lanes::Engine::default();
     const GROUP_BYTES: usize = 64 << 20;
     const GROUP_SUBJECTS: usize = 4096;
     let want_digests = digests(obs);

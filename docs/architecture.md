@@ -26,7 +26,7 @@ reorganisation; keep it that way):
 | `repeatmasker/` | `rmblastn` (`call`, `Libraries`, `version`: the API MaskerAide uses) |
 | `devtools/` | `digest` (the oracles' digest files; feature `devtools`) |
 
-`blastn/` holds only aliases of the old paths, until the path sweep.
+The only aliases kept at the crate root are the public API's: `rmblastn` and `makeblastdb`.
 
 ## Public API (stable; pinned by tests/api.rs)
 

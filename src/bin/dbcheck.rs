@@ -9,14 +9,14 @@
 //! searched OID: `<oid> <length> <sequence>` (blastdbcmd -outfmt
 //! '%o %l %s'). Errors go to stderr with exit status 2.
 
-use blast_rs::seqdb::SeqDb;
+use blast_rs::db::seqdb::SeqDb;
 use std::io::{self, Write};
 
 /// `dbcheck --subject <fasta> [--loc a-b] [--lcase]`: the D line and one
 /// S line per subject, as instrument_dbtotals.py / instrument_subjects.py
 /// print them for `blastn -subject`.
 fn subject_mode(a: &[String]) {
-    use blast_rs::subjects;
+    use blast_rs::db::subjects;
     let path = &a[1];
     let loc = a.iter().position(|x| x == "--loc").map(|i| {
         let (f, t) = a[i + 1].split_once('-').unwrap();
@@ -27,7 +27,7 @@ fn subject_mode(a: &[String]) {
         eprintln!("BLAST error: {e}");
         std::process::exit(2);
     };
-    let raw = blast_rs::fasta::read_file(std::path::Path::new(path)).unwrap_or_else(|e| fail(e));
+    let raw = blast_rs::seq::fasta::read_file(std::path::Path::new(path)).unwrap_or_else(|e| fail(e));
     let mut rep = subjects::ReadReport::default();
     let recs = subjects::ncbi_nucleotide(&raw, &mut rep).unwrap_or_else(|e| fail(e));
     if recs.is_empty() {
@@ -61,7 +61,7 @@ fn subject_mode(a: &[String]) {
 
 /// K lines: a subject's chunks as instrument_chunks.py prints them.
 fn print_chunks(oid: usize, len: i32, soft: &[(i32, i32)]) {
-    for c in blast_rs::seqdb::chunks(len, soft) {
+    for c in blast_rs::db::seqdb::chunks(len, soft) {
         let r = c.ranges.iter().map(|(l, r)| format!("{l}-{r}")).collect::<Vec<_>>().join(",");
         println!("K\t{oid}\t{}\t{}\t{}\t{}\t{r}", c.index, c.offset, c.length, c.ranges.len());
     }
@@ -106,7 +106,7 @@ fn main() {
     if a.iter().any(|x| x == "--ids") {
         // per definition line of each searched OID, as blastdbcmd -outfmt
         // '%o %T %i %a %g %t' writes them (CBlastDeflineUtil)
-        use blast_rs::defline::{SeqId, worst_rank};
+        use blast_rs::db::defline::{SeqId, worst_rank};
         for oid in (0..db.num_oids()).filter(|&i| db.included(i)) {
             match db.deflines(oid) {
                 Ok(set) => {

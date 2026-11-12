@@ -11,9 +11,9 @@
 //! DBSIZE and SEARCHSP stand for -dbsize and -searchsp; WARTS=1 for
 //! -warts-and-all (BLAST's wrapping search space).
 
-use blast_rs::blastn::options::fmt_g17 as g;
-use blast_rs::blastn::stats::*;
-use blast_rs::params;
+use blast_rs::cli::options::fmt_g17 as g;
+use blast_rs::scoring::ka::*;
+use blast_rs::scoring::params;
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -32,7 +32,7 @@ fn main() {
             continue;
         }
         if !inhdr && c > b' ' {
-            raw.push(blast_rs::matrix::iupac_to_blastna(c) as u8);
+            raw.push(blast_rs::scoring::matrix::iupac_to_blastna(c) as u8);
         }
     }
     let minus: Vec<u8> = raw.iter().rev().map(|&c| blast_rs::seq::alphabet::BLASTNA_COMPLEMENT[c as usize]).collect();
@@ -73,7 +73,7 @@ fn main() {
             match nucl_table(reward, penalty) {
                 Ok(t) => {
                     round_down = t.round_down;
-                    match blast_rs::blastn::stats::gapped(&t, go, ge, k, reward, penalty) {
+                    match blast_rs::scoring::ka::gapped(&t, go, ge, k, reward, penalty) {
                         Ok(gk) => gap_lines.push(format!("gapped {c} {} {} {} {}", g(gk.lambda), g(gk.k), g(gk.log_k), g(gk.h))),
                         Err(_) => {
                             gap_lines.push(format!("gapped {c} 0 0 0 0"));

@@ -15,7 +15,7 @@
 //!    the extension if its score reaches the context's cutoff.
 //! 4. Record `last_hit`: the extension's end if kept, else the word's end.
 
-use crate::packed::base_at;
+use crate::seq::packed::base_at;
 use crate::query::Query;
 
 /// `s_NuclUngappedExtendExact`: X-drop extension left, then right, from
@@ -144,9 +144,9 @@ pub trait WordTable {
     fn listed(&self, code: u64, q_pos: usize) -> bool;
 }
 
-impl WordTable for crate::scan::Lookup {
+impl WordTable for crate::seed::scan::Lookup {
     fn listed(&self, code: u64, q_pos: usize) -> bool {
-        crate::scan::Lookup::listed(self, code, q_pos)
+        crate::seed::scan::Lookup::listed(self, code, q_pos)
     }
 }
 
@@ -522,7 +522,7 @@ pub struct WordFinder<'a> {
     offset: i32,
     /// exact-extension kernels over the query (built when extensions are
     /// exact): SIMD when the CPU has it, else the profile
-    simd: Option<crate::xdrop_simd::SimdQuery>,
+    simd: Option<crate::extend::xdrop_simd::SimdQuery>,
     prof: Option<Profile>,
 }
 
@@ -547,7 +547,7 @@ impl<'a> WordFinder<'a> {
                 len,
             }
         };
-        let simd = crate::xdrop_simd::SimdQuery::new(&q.buf, q.blast_len(), &matrix, &cut.x_dropoff);
+        let simd = crate::extend::xdrop_simd::SimdQuery::new(&q.buf, q.blast_len(), &matrix, &cut.x_dropoff);
         let prof = simd.is_none().then(|| Profile::new(q, &matrix));
         WordFinder { q, lookup, wp, matrix, table: nucl_score_table(reward, penalty), cut, diags, offset: wp.window,
                      simd, prof }

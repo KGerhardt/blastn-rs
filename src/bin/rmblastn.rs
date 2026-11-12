@@ -26,9 +26,9 @@ fn main() {
         return;
     }
     // BLAST's front end first: the same verdicts, exit codes and option
-    // dump as RMBlast's rmblastn (blast_rs::blastn); the search below then
+    // dump as RMBlast's rmblastn (blast_rs::cli); the search below then
     // supports RepeatMasker's options
-    blast_rs::blastn::cli::resolve_or_exit(blast_rs::blastn::frontend::Program::Rmblastn, &args);
+    blast_rs::cli::resolve_or_exit(blast_rs::cli::frontend::Program::Rmblastn, &args);
     let query = match rmblastn::query_path(&args) {
         Some(path) => std::fs::read(path).unwrap_or_else(|e| fail(format!("cannot read {path}: {e}"))),
         None => {
@@ -39,7 +39,7 @@ fn main() {
     };
     let matrix_dir = env::var("BLASTMAT").unwrap_or_else(|_| ".".into());
     let rows = rmblastn::call(&args, Path::new(&matrix_dir), &query, &Libraries::default()).unwrap_or_else(|e| fail(e));
-    blast_rs::gapped::report_wave_counts();
+    blast_rs::extend::gapped::report_wave_counts();
     let res = match rmblastn::out_path(&args) {
         Some(path) => std::fs::write(path, &rows),
         None => io::stdout().lock().write_all(&rows),

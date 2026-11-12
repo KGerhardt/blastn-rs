@@ -5,7 +5,7 @@
 //! `BLAST_Nint`) follow the C code exactly; libm's `exp` / `log` are the
 //! same glibc functions BLAST calls.
 
-use crate::nucl_ka;
+use crate::scoring::nucl_ka;
 
 /// blastna code count; code 15 is the gap / strand sentinel.
 pub const BLASTNA_SIZE: usize = 16;
@@ -101,7 +101,7 @@ impl ScoreFreq {
 /// `Blast_ResFreqString` + `Blast_ResFreqResComp` for a blastna context:
 /// counts with N and gap zeroed, then `count / sum`.
 pub fn residue_freqs(residues: &[u8]) -> [f64; BLASTNA_SIZE] {
-    residue_freqs_counts(&crate::params::residue_counts(residues))
+    residue_freqs_counts(&crate::scoring::params::residue_counts(residues))
 }
 
 /// `residue_freqs` from the context's residue counts.
@@ -547,7 +547,7 @@ pub fn eff_lengths(contexts: &[EffLenContext], db_length: i64, num_seqs: i32, db
         if kbp.lambda <= 0.0 {
             continue;
         }
-        let adj = crate::params::length_adjustment_for(kbp.k, kbp.log_k, alpha / kbp.lambda, beta,
+        let adj = crate::scoring::params::length_adjustment_for(kbp.k, kbp.log_k, alpha / kbp.lambda, beta,
                                                          ctx.query_length, db_length, num_seqs);
         let sp: i128 = if sp_for(c) != 0 {
             sp_for(c) as i128

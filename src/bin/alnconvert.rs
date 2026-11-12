@@ -16,8 +16,8 @@ use std::path::Path;
 use std::process::exit;
 use std::sync::Arc;
 
-use blast_rs::alnfmt::{self, strings, tabular::Spec, Alignment, Format};
-use blast_rs::fasta;
+use blast_rs::output::alnfmt::{self, strings, tabular::Spec, Alignment, Format};
+use blast_rs::seq::fasta;
 
 const USAGE: &str = "usage: alnconvert --from <tabular|tabular7|paf|sam|blast-sam> \
 --to <tabular|tabular7|paf|sam|cigar|cigar_eqx|btop> [--fields \"6 qseqid sseqid ...\"] \

@@ -11,9 +11,9 @@
 use std::ops::Range;
 
 use crate::query::Strand;
-use crate::mask::MaskConfig;
+use crate::query::mask::MaskConfig;
 use crate::query::{BLASTNA_COMPLEMENT, Query, encode};
-use crate::{fasta, subjects};
+use crate::{seq::fasta, db::subjects};
 
 /// One `-query` record.
 #[derive(Clone, Debug)]
@@ -406,7 +406,7 @@ pub fn stored_masks(rec: &QueryRecord, o: &LayerOptions) -> Result<Vec<(u32, u32
 /// Seq-loc, and the union.
 pub fn chunk_masks(rec: &QueryRecord, stored: &[(u32, u32)], part: &ChunkPart, o: &LayerOptions)
                    -> Result<Vec<(u32, u32)>, String> {
-    use crate::mask::{Algo, dust::dust_query, merge_abutting};
+    use crate::query::mask::{Algo, dust::dust_query, merge_abutting};
     let lf = rec.range.as_ref().map_or(0, |r| r.start);
     let (cf, ct) = (lf + part.from, lf + part.to); // the chunk Seq-loc, full coords, inclusive
     let warts = o.masking.warts_and_all;

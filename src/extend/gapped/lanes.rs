@@ -51,7 +51,7 @@
 //! no active lane can still read are released. A row on an ambiguity code
 //! (the planes cover A/C/G/T rows only) evicts its DP to the scalar code.
 
-use crate::gapped::{DpTask, GappedParams, Workspace};
+use crate::extend::gapped::{DpTask, GappedParams, Workspace};
 use crate::extend::edit::{OP_DEL, OP_INS, OP_SUB, Prelim, SCRIPT_EXTEND_GAP_A, SCRIPT_EXTEND_GAP_B};
 
 const MININT: i32 = i32::MIN / 2;
@@ -437,8 +437,8 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes, const TB: bool>(
     let (mb, mg, st, sr) = (b.as_mut_ptr(), g.as_mut_ptr(), st.as_mut_ptr(), sb.as_mut_ptr());
     let dp = &gp.dp;
     let idle = Lane { task: 0, active: false, c: 0, k: 0,
-                      tk: DpTask { n: 0, m: 0, x: 0, q: crate::gapped::QSrc::Bytes { p: std::ptr::null(), step: 0 },
-                                   s: crate::gapped::QSrc::Bytes { p: std::ptr::null(), step: 0 } } };
+                      tk: DpTask { n: 0, m: 0, x: 0, q: crate::extend::gapped::QSrc::Bytes { p: std::ptr::null(), step: 0 },
+                                   s: crate::extend::gapped::QSrc::Bytes { p: std::ptr::null(), step: 0 } } };
     let mut lanes = vec![idle; n_l];
     // Per-lane arrays (vectors in the sweep and row end): the row's band
     // [lo, hi) in i ((MAX, MIN) when idle), X-drop, best, row a, off = a - c

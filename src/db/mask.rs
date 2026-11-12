@@ -37,7 +37,7 @@
 //!   show the real bases, while scores and the traceback's identity count
 //!   (`nident`/`pident` without sequence columns) see `B`.
 
-use crate::seqdb::{Chunk, DBSEQ_CHUNK_OVERLAP, MAX_DBSEQ_LEN, SeqDb, chunks};
+use crate::db::seqdb::{Chunk, DBSEQ_CHUNK_OVERLAP, MAX_DBSEQ_LEN, SeqDb, chunks};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};

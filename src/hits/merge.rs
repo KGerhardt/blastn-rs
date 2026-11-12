@@ -7,7 +7,7 @@ use super::*;
 use std::cmp::Ordering;
 use crate::extend::gapped::{self as gapped, Hsp};
 use crate::traceback::TbHsp;
-use crate::blastn::options::CoreOptions;
+use crate::cli::options::CoreOptions;
 
 /// `BlastHSPStreamMerge`: one chunk's finished writer output (per chunk
 /// query, its hit lists) into the full batch's results (`global`, per batch

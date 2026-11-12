@@ -75,7 +75,7 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
         // list's result taken in order
         const TB_GROUP_BYTES: usize = 64 << 20;
         const TB_GROUP_LISTS: usize = 4096;
-        let mut tb_engine = crate::gapped_simd::Engine::default();
+        let mut tb_engine = crate::extend::gapped::lanes::Engine::default();
         let mut jobs = jobs.into_iter().peekable();
         while jobs.peek().is_some() {
             let mut sbs: Vec<(u32, Vec<u8>)> = Vec::new();

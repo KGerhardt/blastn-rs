@@ -24,9 +24,9 @@
 //!   score (Newton's method converging and H, K positive taken as given).
 
 use crate::scoring::ka::{self as stats, EffLenContext, RpMatrix};
-use crate::matrix::{NuclMatrix, SCORE_MIN};
+use crate::scoring::matrix::{NuclMatrix, SCORE_MIN};
 use crate::query::Query;
-use crate::rmblast_ka::RMBLAST_KA;
+use crate::scoring::rmblast_ka::RMBLAST_KA;
 pub use crate::scoring::ka::Karlin;
 
 /// `NCBIMATH_LN2`

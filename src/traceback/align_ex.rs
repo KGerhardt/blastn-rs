@@ -442,7 +442,7 @@ mod tests {
     /// X-drops large enough to force evictions on band width.
     #[test]
     fn lane_traceback_matches_align_ex() {
-        use crate::gapped_simd;
+        use crate::extend::gapped::lanes as gapped_simd;
         let mut rng = Rng(0x51ed_270b_1d3c_7a95);
         let mut eng = Engine::default();
         let (mut total, mut evicted, mut walked) = (0usize, 0usize, 0usize);
@@ -451,7 +451,7 @@ mod tests {
             for (i, row) in m.iter_mut().enumerate() {
                 for (j, v) in row.iter_mut().enumerate() {
                     *v = if i == 15 || j == 15 {
-                        crate::matrix::SENTINEL_SCORE
+                        crate::scoring::matrix::SENTINEL_SCORE
                     } else if i < 4 && j < 4 {
                         if i == j { rng.range(1, 12) as i32 } else { rng.range(-20, 1) as i32 }
                     } else {
@@ -555,7 +555,7 @@ mod tests {
     #[test]
     fn complexity_lambda_matches_blast() {
         let path = concat!(env!("HOME"), "/rmfast-work/src/RepeatMasker/Matrices/ncbi/nt/20p53g.matrix");
-        let Ok(m) = crate::matrix::NuclMatrix::read(path) else {
+        let Ok(m) = crate::scoring::matrix::NuclMatrix::read(path) else {
             eprintln!("{path} not found; skipping");
             return;
         };

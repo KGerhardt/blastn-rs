@@ -25,10 +25,10 @@ pub use crate::hits::reevaluate::*;
 
 // ---- one HSP list (Blast_TracebackFromHSPList, blastn) ----
 
-use crate::gapped::{qsrc, DpTask, GappedParams, Hsp, QSrc, Tree};
+use crate::extend::gapped::{qsrc, DpTask, GappedParams, Hsp, QSrc, Tree};
 pub use crate::scoring::complexity::complexity_lambda;
 pub use crate::scoring::ka::Karlin;
-use crate::gapped_simd::Engine;
+use crate::extend::gapped::lanes::Engine;
 use crate::query::Query;
 
 /// Traceback parameters (as rmblastn sets them).
@@ -57,7 +57,7 @@ pub struct TbParams {
     pub round_down: bool,
     /// greedy traceback (megablast's `eGreedyTbck`) with this scoring
     /// instead of `ALIGN_EX`
-    pub greedy: Option<crate::greedy::GreedyScoring>,
+    pub greedy: Option<crate::extend::gapped::greedy::GreedyScoring>,
     /// `-perc_identity` (`s_HSPTest`; 0 never rejects)
     pub percent_identity: f64,
 }

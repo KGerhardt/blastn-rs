@@ -10,9 +10,9 @@
 //! (its chunks report 0 extensions), since otherwise the next size depends
 //! on the search.
 
-use blast_rs::batch::{Batcher, take_batch};
-use blast_rs::blastn::{cli, frontend::{Program, Strand, Target, Task}, query_layer};
-use blast_rs::{fasta, seqdb::SeqDb, subjects};
+use blast_rs::query::batch::{Batcher, take_batch};
+use blast_rs::{cli, cli::frontend::{Program, Strand, Target, Task}, query::layer as query_layer};
+use blast_rs::{seq::fasta, db::seqdb::SeqDb, db::subjects};
 use std::io::Write;
 
 fn die(e: impl std::fmt::Display) -> ! {
@@ -45,7 +45,7 @@ fn main() {
     let mut out = std::io::BufWriter::new(out.lock());
     let mut size = batcher.first();
     let (mut at, mut setup) = (0usize, 0usize);
-    let chunk = blast_rs::batch::chunk_size(mega).unwrap_or_else(|e| die(e));
+    let chunk = blast_rs::query::batch::chunk_size(mega).unwrap_or_else(|e| die(e));
     let overlap = query_layer::overlap_size().unwrap_or_else(|e| die(e));
     while at < recs.len() {
         let n = take_batch(&lens[at..], size);

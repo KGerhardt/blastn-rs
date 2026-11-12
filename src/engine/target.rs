@@ -14,10 +14,10 @@ impl Target {
         Ok(match &r.target {
             CliTarget::Db(name) => {
                 let mut db = SeqDb::open_filtered(name).map_err(|e| format!("{DB_ERROR}{e}"))?;
-                // the database filters (crate::dbfilter)
+                // the database filters (crate::db::filter)
                 let ids = match &r.id_list {
                     Some(l) => Some(
-                        crate::seqdb::IdFilter::read(&l.path, l.kind, l.negative, r.warts_and_all)
+                        crate::db::seqdb::IdFilter::read(&l.path, l.kind, l.negative, r.warts_and_all)
                             .map_err(|e| format!("{DB_ERROR}{e}"))?,
                     ),
                     None => None,
@@ -28,16 +28,16 @@ impl Target {
                             return Err(format!("{DB_ERROR}Taxonomy filtering is not supported in v4 BLAST dbs"));
                         }
                         let list: Vec<String> = match &t.ids {
-                            crate::blastn::frontend::TaxIds::Inline(v) => {
+                            crate::cli::frontend::TaxIds::Inline(v) => {
                                 v.split(',').filter(|x| !x.is_empty()).map(String::from).collect()
                             }
-                            crate::blastn::frontend::TaxIds::File(p) => crate::dbfilter::TaxFilter::read_list(p)?,
+                            crate::cli::frontend::TaxIds::File(p) => crate::db::filter::TaxFilter::read_list(p)?,
                         };
-                        Some(crate::dbfilter::TaxFilter::new(&list, t.negative, t.exact, r.warts_and_all)?)
+                        Some(crate::db::filter::TaxFilter::new(&list, t.negative, t.exact, r.warts_and_all)?)
                     }
                     None => None,
                 };
-                let mut user: Vec<&dyn crate::seqdb::DeflineFilter> = Vec::new();
+                let mut user: Vec<&dyn crate::db::seqdb::DeflineFilter> = Vec::new();
                 if let Some(f) = &ids {
                     user.push(f);
                 }
@@ -52,12 +52,12 @@ impl Target {
                     return Err(format!("{DB_ERROR}Taxonomy ID(s) not found in the {base} database."));
                 }
                 if let Some(m) = &r.db_mask {
-                    db.masks = crate::dbmask::DbMasks::open(&db, m)?;
+                    db.masks = crate::db::mask::DbMasks::open(&db, m)?;
                 }
                 Target::Db(db)
             }
             CliTarget::Subject { path, range } => {
-                let raw = crate::fasta::read_file(std::path::Path::new(path))?;
+                let raw = crate::seq::fasta::read_file(std::path::Path::new(path))?;
                 if raw.is_empty() {
                     return Err(format!("{path}: the -subject file holds no sequences"));
                 }
@@ -68,7 +68,7 @@ impl Target {
                         let d = crate::db::seqid::reader_title(&x.defline);
                         let id = d.split(|&c| c <= 0x20).next().unwrap_or(&[]);
                         if !id.is_empty() {
-                            crate::defline::parse_fasta_ids(&String::from_utf8_lossy(id))?;
+                            crate::db::defline::parse_fasta_ids(&String::from_utf8_lossy(id))?;
                         }
                     }
                 }

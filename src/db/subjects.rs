@@ -1,12 +1,12 @@
 //! `-subject` sequences as BLAST 2.17 builds them into an in-memory
 //! database (docs/spec/subject_mode.md): NCBI's FASTA rules for nucleotide
-//! input applied to [`crate::fasta`] records, `-subject_loc` cutting,
+//! input applied to [`crate::seq::fasta`] records, `-subject_loc` cutting,
 //! lower-case masks as scan ranges, the 2-bit sequence the scan reads
 //! (ambiguous bases resolved by `CRandom` seeded with the length) and the
 //! true-code (blastna) sequence the traceback reads, and the totals.
 
-use crate::fasta::RawRecord;
-use crate::crandom::CRandom;
+use crate::seq::fasta::RawRecord;
+use crate::seq::crandom::CRandom;
 
 /// ncbi4na code of an upper-case IUPAC letter (A 1, C 2, G 4, T 8).
 fn ncbi4na(c: u8) -> u8 {
@@ -243,13 +243,13 @@ pub fn build(recs: &[NuclRecord], loc: Option<(u32, u32)>, lcase_masking: bool) 
 }
 
 /// The totals the search reads from the subjects' sequence source
-/// (`seqsrc_multiseq.cpp`); see [`crate::seqdb::Totals`].
-pub fn totals(subjects: &[Subject]) -> crate::seqdb::Totals {
+/// (`seqsrc_multiseq.cpp`); see [`crate::db::seqdb::Totals`].
+pub fn totals(subjects: &[Subject]) -> crate::db::seqdb::Totals {
     let total_length: i64 = subjects.iter().map(|s| s.len() as i64).sum();
     let num_seqs = subjects.len() as i32;
     let max_len = subjects.iter().map(|s| s.len()).max().unwrap_or(0) as i32;
-    let min_len = (subjects.iter().map(|s| s.len()).min().unwrap_or(0) as i32).max(crate::seqdb::SEQSRC_MINLENGTH);
-    crate::seqdb::Totals {
+    let min_len = (subjects.iter().map(|s| s.len()).min().unwrap_or(0) as i32).max(crate::db::seqdb::SEQSRC_MINLENGTH);
+    crate::db::seqdb::Totals {
         total_length,
         total_length_stats: 0,
         num_seqs,
@@ -284,7 +284,7 @@ mod tests {
 
     #[test]
     fn residues() {
-        let raw = crate::fasta::read_bytes(b">a t\nACgt\nnN-X1;zz\nAC\n>?5\nGG\n").unwrap();
+        let raw = crate::seq::fasta::read_bytes(b">a t\nACgt\nnN-X1;zz\nAC\n>?5\nGG\n").unwrap();
         let mut rep = ReadReport::default();
         let r = ncbi_nucleotide(&raw, &mut rep).unwrap();
         assert_eq!(r.len(), 1);

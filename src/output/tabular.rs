@@ -16,8 +16,8 @@
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write as _;
 
-use crate::blastn::engine::{QueryHits, Target};
-use crate::blastn::frontend::Resolved;
+use crate::engine::{QueryHits, Target};
+use crate::cli::frontend::Resolved;
 use crate::query::layer::QueryRecord;
 use crate::db::defline::{SeqId, worst_rank};
 use crate::db::seqid::{acc, clean_title, find_gi, first_token, reader_title, seqid_list, split_defline, titles};
@@ -177,10 +177,10 @@ impl QueryIds {
             let (id, title) = split_defline(&rec.title);
             let ids = if id.is_empty() {
                 anon += 1;
-                vec![SeqId::Local(crate::defline::ObjectId::Str(format!("Query_{anon}")))]
+                vec![SeqId::Local(crate::db::defline::ObjectId::Str(format!("Query_{anon}")))]
             } else {
                 let tok = String::from_utf8_lossy(id).into_owned();
-                let ids = crate::defline::parse_fasta_ids(&tok)?;
+                let ids = crate::db::defline::parse_fasta_ids(&tok)?;
                 if let Some(k) = seen.insert(ids.iter().map(SeqId::fasta).collect::<Vec<_>>().join("|"), rec.n) {
                     return Err(format!(
                         "-parse_deflines: query records {k} and {} have the same id {tok:?}; give them distinct ids",
@@ -244,10 +244,10 @@ impl SubjectInfo {
                 let (id, title) = split_defline(&s[oid].defline);
                 let ids = if id.is_empty() {
                     let anon = s[..=oid].iter().filter(|x| split_defline(&x.defline).0.is_empty()).count();
-                    vec![SeqId::Local(crate::defline::ObjectId::Str(format!("Subject_{anon}")))]
+                    vec![SeqId::Local(crate::db::defline::ObjectId::Str(format!("Subject_{anon}")))]
                 } else {
                     // validated when the subjects were read
-                    crate::defline::parse_fasta_ids(&String::from_utf8_lossy(id)).unwrap_or_default()
+                    crate::db::defline::parse_fasta_ids(&String::from_utf8_lossy(id)).unwrap_or_default()
                 };
                 let (mut seqid, mut a, mut av, mut gi) =
                     (unknown(seqid_list(&ids)), unknown(acc(&ids, false)), unknown(acc(&ids, true)), find_gi(&ids).to_string());
@@ -753,7 +753,7 @@ fn quote(s: &str) -> String {
 }
 
 impl TaxCols {
-    fn new(si: &SubjectInfo, db: Option<&crate::seqdb::TaxDb>, cols: &[Col]) -> Self {
+    fn new(si: &SubjectInfo, db: Option<&crate::db::seqdb::TaxDb>, cols: &[Col]) -> Self {
         let na = |s: String| if s.is_empty() { "N/A".to_string() } else { s };
         let valid = |s: &str| s != "-" && s != "unclassified";
         let lookup = |t: i64| db.and_then(|d| d.names(t));
@@ -848,7 +848,7 @@ pub struct TabularWriter<'a> {
     db_arg: String,
     subjects: HashMap<u32, SubjectInfo>,
     names: HashMap<u32, TaxCols>,
-    taxdb: Option<crate::seqdb::TaxDb>,
+    taxdb: Option<crate::db::seqdb::TaxDb>,
     qids: Option<Vec<QueryIds>>,
     processed: usize,
 }
@@ -870,7 +870,7 @@ impl<'a> TabularWriter<'a> {
             .iter()
             .any(|c| matches!(c, Col::Ssciname | Col::Scomname | Col::Sblastname | Col::Sskingdom | Col::Sscinames
                                   | Col::Scomnames | Col::Sblastnames | Col::Sskingdoms))
-            .then(crate::seqdb::TaxDb::open)
+            .then(crate::db::seqdb::TaxDb::open)
             .flatten();
         TabularWriter {
             r,

@@ -32,7 +32,7 @@
 
 use super::args::{self, Args};
 use super::options::*;
-use crate::nucl_ka;
+use crate::scoring::nucl_ka;
 pub use crate::query::{Range, Strand};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,7 +142,7 @@ pub struct TaxArg {
 /// A `-gilist` / `-seqidlist` / `-negative_gilist` / `-negative_seqidlist`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct IdListArg {
-    pub kind: crate::seqdb::IdListKind,
+    pub kind: crate::db::seqdb::IdListKind,
     pub negative: bool,
     pub path: String,
 }
@@ -180,7 +180,7 @@ pub struct Resolved {
     /// working directory); the rmblastn library API sets it
     pub matrix_dir: Option<String>,
     /// `-db_soft_mask` / `-db_hard_mask` (at most one)
-    pub db_mask: Option<crate::dbmask::DbMaskArg>,
+    pub db_mask: Option<crate::db::mask::DbMaskArg>,
     pub outfmt: OutFmt,
     pub num_threads: i32,
     /// the thread count blast-rs's own parallel stages use: `-threads`
@@ -203,7 +203,7 @@ pub struct Resolved {
     pub perf_mode: bool,
     /// the query maskers (`-mask-algo` and their options; `dust` from
     /// `-dust`)
-    pub masking: crate::mask::MaskConfig,
+    pub masking: crate::query::mask::MaskConfig,
     /// `-mask-out` (blast-rs): a BED of every query's final masks
     pub mask_out: Option<String>,
     /// warnings BLAST prints for this command line
@@ -886,9 +886,9 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
         query_loc,
         lcase_masking: a.flag("lcase_masking"),
         parse_deflines: a.flag("parse_deflines"),
-        id_list: [("gilist", crate::seqdb::IdListKind::Gi, false), ("seqidlist", crate::seqdb::IdListKind::Seqid, false),
-                  ("negative_gilist", crate::seqdb::IdListKind::Gi, true),
-                  ("negative_seqidlist", crate::seqdb::IdListKind::Seqid, true)]
+        id_list: [("gilist", crate::db::seqdb::IdListKind::Gi, false), ("seqidlist", crate::db::seqdb::IdListKind::Seqid, false),
+                  ("negative_gilist", crate::db::seqdb::IdListKind::Gi, true),
+                  ("negative_seqidlist", crate::db::seqdb::IdListKind::Seqid, true)]
             .into_iter()
             .find_map(|(n, kind, negative)| a.get(n).map(|p| IdListArg { kind, negative, path: p.to_string() })),
         matrix_dir: None,
@@ -904,7 +904,7 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
             }),
         db_mask: [("db_soft_mask", false), ("db_hard_mask", true)]
             .into_iter()
-            .find_map(|(n, hard)| a.get(n).map(|x| crate::dbmask::DbMaskArg { algo: x.to_string(), hard })),
+            .find_map(|(n, hard)| a.get(n).map(|x| crate::db::mask::DbMaskArg { algo: x.to_string(), hard })),
         outfmt: OutFmt {
             kind,
             columns: spec.split(' ').filter(|c| !c.is_empty()).map(String::from).collect(),
@@ -929,8 +929,8 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
 /// are accepted (stock refuses them, although its WindowMasker reads them);
 /// an unreadable file is an input error (stock: an uncaught exception, exit
 /// 255; for a taxid without a file: an engine error at search time).
-fn window_masker(a: &args::Args) -> Result<Option<std::sync::Arc<crate::mask::winmask::WindowMasker>>, Refusal> {
-    use crate::mask::winmask;
+fn window_masker(a: &args::Args) -> Result<Option<std::sync::Arc<crate::query::mask::winmask::WindowMasker>>, Refusal> {
+    use crate::query::mask::winmask;
     let n = ["filtering_db", "window_masker_taxid", "window_masker_db"].iter().filter(|x| a.given(x)).count();
     if n > 1 {
         return Err(refuse(
@@ -958,8 +958,8 @@ fn window_masker(a: &args::Args) -> Result<Option<std::sync::Arc<crate::mask::wi
 ///   lists it, which then turns it on (with `-dust no` that is a conflict).
 /// - `sdust` takes level and window from a numeric `-dust`, else 20 64.
 /// - Each algorithm's own options require it in the list.
-fn mask_config(a: &args::Args, o: &CoreOptions, has_winmask: bool) -> Result<crate::mask::MaskConfig, String> {
-    use crate::mask::{self, dust, Algo};
+fn mask_config(a: &args::Args, o: &CoreOptions, has_winmask: bool) -> Result<crate::query::mask::MaskConfig, String> {
+    use crate::query::mask::{self, dust, Algo};
     let mut c = mask::MaskConfig::default();
     let listed = a.given("mask-algo");
     c.algos = mask::parse_algos(a.get("mask-algo").unwrap_or("dust"))?;

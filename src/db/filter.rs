@@ -7,11 +7,11 @@
 //! - [`TaxFilter`]: `-taxids`, `-taxidlist`, their negatives, with taxid
 //!   expansion through `taxonomy4blast.sqlite3`.
 //!
-//! [`crate::seqdb::SeqDb::apply_filters`] applies any of them.
+//! [`crate::db::seqdb::SeqDb::apply_filters`] applies any of them.
 
 use std::collections::{BTreeSet, HashSet};
 
-use crate::defline::Defline;
+use crate::db::defline::Defline;
 
 /// Decides, per definition line, whether a filtered database keeps it.
 pub trait DeflineFilter {
@@ -97,7 +97,7 @@ impl IdFilter {
         }
         // a typed FASTA id: its accession(s); else the string itself
         let keys: Vec<String> = if up.contains('|') {
-            match crate::defline::parse_fasta_ids(id) {
+            match crate::db::defline::parse_fasta_ids(id) {
                 Ok(v) => v.iter().map(id_key).collect(),
                 Err(_) => vec![up.clone()],
             }
@@ -113,8 +113,8 @@ impl IdFilter {
         Ok(())
     }
 
-    fn matches(&self, id: &crate::defline::SeqId) -> bool {
-        if let crate::defline::SeqId::Gi(n) = id {
+    fn matches(&self, id: &crate::db::defline::SeqId) -> bool {
+        if let crate::db::defline::SeqId::Gi(n) = id {
             return self.gis.contains(n);
         }
         let with = id_key(id);
@@ -139,8 +139,8 @@ impl DeflineFilter for IdFilter {
 
 /// The lookup key of a Seq-id: the accession with its version, upper case
 /// (`GetSeqIdString(true)`); pir and prf by their FASTA form.
-fn id_key(id: &crate::defline::SeqId) -> String {
-    use crate::defline::SeqId;
+fn id_key(id: &crate::db::defline::SeqId) -> String {
+    use crate::db::defline::SeqId;
     match id {
         SeqId::Pir(_) | SeqId::Prf(_) => id.fasta().to_ascii_uppercase(),
         _ => id.label_content(true).to_ascii_uppercase(),
@@ -279,7 +279,7 @@ impl TaxFilter {
 
     /// The ids of a `-taxidlist` file (found like a database file).
     pub fn read_list(path: &str) -> Result<Vec<String>, String> {
-        let p = crate::seqdb::search_path().into_iter().map(|d| d.join(path)).find(|p| p.is_file())
+        let p = crate::db::seqdb::search_path().into_iter().map(|d| d.join(path)).find(|p| p.is_file())
             .or_else(|| Some(std::path::PathBuf::from(path)).filter(|p| p.is_file()))
             .ok_or_else(|| format!("File is not acessible: {path}"))?;
         let t = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -296,7 +296,7 @@ impl Taxonomy {
     const NAME: &'static str = "taxonomy4blast.sqlite3";
 
     fn open() -> Result<Taxonomy, String> {
-        let p = crate::seqdb::search_path()
+        let p = crate::db::seqdb::search_path()
             .into_iter()
             .map(|d| d.join(Self::NAME))
             .find(|p| p.is_file())

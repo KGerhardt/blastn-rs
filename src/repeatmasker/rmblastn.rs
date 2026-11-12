@@ -7,7 +7,7 @@
 //! The search is the one engine (`blastn::engine`, task rmblastn) with
 //! BLAST's front end: rmblastn's options, verdicts and exit codes.
 
-use crate::blastn::{engine::Target, frontend::Resolved};
+use crate::{engine::Target, cli::frontend::Resolved};
 use std::{
     collections::HashMap,
     path::Path,
@@ -38,7 +38,7 @@ impl Libraries {
     /// The engine's target for this call's `-db`, opened on first use.
     fn target(&self, r: &Resolved) -> Result<Arc<Target>, String> {
         let name = match &r.target {
-            crate::blastn::frontend::Target::Db(n) => n.clone(),
+            crate::cli::frontend::Target::Db(n) => n.clone(),
             _ => return Err("-db is required".into()),
         };
         let key = (name.clone(), stamp(Path::new(&name)));
@@ -79,7 +79,7 @@ pub fn query_path(args: &[String]) -> Option<&str> {
 /// matrix directory (`$BLASTMAT`), and the query FASTA text. Returns the
 /// tabular rows, or the error rmblastn would exit on.
 pub fn call(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries) -> Result<Vec<u8>, String> {
-    use crate::blastn::{engine, frontend, query_layer, tabular};
+    use crate::{engine, cli::frontend, query::layer as query_layer, output::tabular};
     let mut r = frontend::resolve_program(frontend::Program::Rmblastn, args).map_err(|e| e.msg)?;
     r.matrix_dir = Some(matrix_dir.to_string_lossy().into_owned());
     let tgt = libs.target(&r)?;

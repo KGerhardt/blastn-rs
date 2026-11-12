@@ -28,7 +28,7 @@
 
 use std::{io, path::Path};
 
-use crate::crandom::CRandom;
+use crate::seq::crandom::CRandom;
 
 /// A database's files, by extension.
 pub struct DbFiles {

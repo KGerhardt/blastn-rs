@@ -35,7 +35,7 @@ pub trait Observer {
     /// (`chunk`); when false the engine doesn't compute them
     const DIGESTS: bool = false;
     /// a setup's lookup table (per batch, or per chunk of a split batch)
-    fn lookup(&mut self, plan: &crate::scan::Plan) {}
+    fn lookup(&mut self, plan: &crate::seed::scan::Plan) {}
     fn chunk(&mut self, d: &ChunkDigest) {}
     /// the prelim gapped stage of one subject chunk: inits sorted, tries,
     /// HSPs, and the parameters

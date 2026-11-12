@@ -33,7 +33,7 @@ pub struct GappedParams {
     pub min_diag_separation: i32,
     /// greedy extension (megablast's prelim `eGreedyScoreOnly`) with this
     /// scoring instead of DP
-    pub greedy: Option<crate::greedy::GreedyScoring>,
+    pub greedy: Option<crate::extend::gapped::greedy::GreedyScoring>,
 }
 
 impl GappedParams {

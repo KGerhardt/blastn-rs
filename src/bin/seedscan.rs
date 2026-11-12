@@ -10,10 +10,10 @@
 //! the query file is one batch. SEEDSCAN_PROGRAM=rmblastn resolves the
 //! command line as RMBlast's rmblastn program.
 
-use blast_rs::blastn::engine::{self, ChunkDigest, Observer, RunOptions};
-use blast_rs::blastn::frontend;
+use blast_rs::engine::{self, ChunkDigest, Observer, RunOptions};
+use blast_rs::cli::frontend;
 use blast_rs::engine::observer::mix;
-use blast_rs::gapped::{GappedParams, Hsp, InitHsp, Try};
+use blast_rs::extend::gapped::{GappedParams, Hsp, InitHsp, Try};
 use std::{env, process::exit, time::Instant};
 
 fn die(msg: impl std::fmt::Display) -> ! {
@@ -30,7 +30,7 @@ struct Printer {
 impl Observer for Printer {
     const DIGESTS: bool = true;
 
-    fn lookup(&mut self, p: &blast_rs::scan::Plan) {
+    fn lookup(&mut self, p: &blast_rs::seed::scan::Plan) {
         if !self.first {
             return;
         }

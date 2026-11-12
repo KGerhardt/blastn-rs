@@ -9,7 +9,7 @@ pub(crate) struct GapSetup {
 }
 
 
-pub(crate) fn build_lookup(q: &crate::query::Query, o: &crate::blastn::options::CoreOptions, segs: &[(i64, i64)]) -> Result<Lookup, String> {
+pub(crate) fn build_lookup(q: &crate::query::Query, o: &crate::cli::options::CoreOptions, segs: &[(i64, i64)]) -> Result<Lookup, String> {
     let ws = o.word_size as usize;
     Ok(if o.mb_template_length > 0 {
         let len = o.mb_template_length as usize;
@@ -67,13 +67,13 @@ impl Run {
             Target::Db(_) => totals.total_length,
             Target::Subjects(_) => totals.total_length as i32 as i64,
         };
-        let chunk = crate::batch::chunk_size(mega)?;
+        let chunk = crate::query::batch::chunk_size(mega)?;
         let overlap = query_layer::overlap_size()?;
         Ok(Run { lo, space, user_matrix, matrix, mega, db_total, chunk, overlap })
     }
 
     /// The scoring parameters (they borrow the matrix).
-    pub(crate) fn scoring<'a>(&'a self, o: &'a crate::blastn::options::CoreOptions) -> params::Scoring<'a> {
+    pub(crate) fn scoring<'a>(&'a self, o: &'a crate::cli::options::CoreOptions) -> params::Scoring<'a> {
         params::Scoring::from_core(o, self.user_matrix.as_ref().map(|(n, m)| (n.as_str(), m)))
     }
 }

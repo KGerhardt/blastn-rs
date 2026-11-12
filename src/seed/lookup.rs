@@ -19,7 +19,7 @@
 //! The library side is indexed once: every position sorted by its next 16
 //! bases, so one index serves any `lut <= 16`.
 
-use crate::packed::base_at;
+use crate::seq::packed::base_at;
 use crate::query::{Context, Query};
 
 /// Lookup table kinds, as `BlastChooseNaLookupTable` picks them.
