@@ -807,7 +807,12 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
     let mut num_threads = a.int("num_threads").unwrap();
     // blast-rs's own worker count: -threads, else -num_threads as given
     // (also with -subject, where BLAST forces 1); capped at the CPU count
-    let threads = (a.int("threads").unwrap_or_else(|| a.int("num_threads").unwrap())
+    // (BLAST_RS_THREADS: a test override for the thread grid, used only
+    // when -threads isn't given; output never depends on it)
+    let threads = (a
+        .int("threads")
+        .or_else(|| std::env::var("BLAST_RS_THREADS").ok().and_then(|v| v.parse().ok()))
+        .unwrap_or_else(|| a.int("num_threads").unwrap())
         .min(std::thread::available_parallelism().map_or(1, |n| n.get()) as i32))
     .max(1) as usize;
     let mut mt_mode = a.int("mt_mode").unwrap();

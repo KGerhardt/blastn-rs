@@ -36,6 +36,9 @@ pub(crate) struct Run {
     pub(crate) db_total: i64,
     pub(crate) chunk: i64,
     pub(crate) overlap: i64,
+    /// the worker pool (`-threads` > 1); None: one thread
+    pub(crate) pool: Option<rayon::ThreadPool>,
+    pub(crate) threads: usize,
 }
 
 impl Run {
@@ -69,7 +72,13 @@ impl Run {
         };
         let chunk = crate::query::batch::chunk_size(mega)?;
         let overlap = query_layer::overlap_size()?;
-        Ok(Run { lo, space, user_matrix, matrix, mega, db_total, chunk, overlap })
+        let threads = r.threads.max(1);
+        let pool = if threads > 1 {
+            Some(rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+        Ok(Run { lo, space, user_matrix, matrix, mega, db_total, chunk, overlap, pool, threads })
     }
 
     /// The scoring parameters (they borrow the matrix).

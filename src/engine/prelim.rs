@@ -4,14 +4,13 @@
 #![allow(unused_imports)]
 use super::*;
 
-/// One subject chunk between the two phases of a group (`run_on`).
+/// One subject chunk between the two phases of a unit (`run_unit`).
 pub(crate) struct ChunkWork {
     pub(crate) offset: i32,
     pub(crate) overlap: i32,
     pub(crate) clen: usize,
     pub(crate) unpacked: Option<Vec<u8>>,
     pub(crate) inits: Vec<InitHsp>,
-    pub(crate) digest: Option<ChunkDigest>,
     pub(crate) had_inits: bool,
     /// the gapped DPs ran in the group's lanes
     pub(crate) in_lanes: bool,
@@ -31,11 +30,332 @@ pub(crate) fn unpack_padded(packed: &[u8], len: usize) -> Vec<u8> {
     v
 }
 
-/// One setup's preliminary search over every subject: the scan and the
-/// ungapped stage per subject chunk (diagonal state carried in order), the
-/// gapped stage in SIMD waves per group of subjects, each subject's chunk
-/// merge, prelim e-values and reap, and the HSP writer. `dg`: the digest
-/// gates' (batch, last oid) count; `saved_total`: saved ungapped
+/// What every unit of one setup shares.
+pub(crate) struct Ctx<'a> {
+    pub(crate) r: &'a Resolved,
+    pub(crate) tgt: &'a Target,
+    pub(crate) setup: &'a QueryBatch,
+    pub(crate) bp: &'a BatchParams,
+    pub(crate) lookup: &'a Lookup,
+    pub(crate) cq: &'a CompressedQuery<'a>,
+    pub(crate) wp: NaWordParams,
+    pub(crate) gs: &'a GapSetup,
+    pub(crate) matrix: [[i32; 16]; 16],
+    pub(crate) opts: RunOptions,
+    /// the observer reads digests and stage events (they are recorded)
+    pub(crate) events: bool,
+    /// the gapped DPs run in SIMD waves
+    pub(crate) lanes: bool,
+}
+
+/// Per-thread buffers for the gapped stage.
+#[derive(Default)]
+pub(crate) struct Scratch {
+    pub(crate) ws: gapped::Workspace,
+    pub(crate) lanes: crate::extend::gapped::lanes::Engine,
+}
+
+/// One subject chunk's results: the word finder's counts and digests
+/// (recorded always: the digest batch numbering and the saved total count
+/// every chunk), and the gapped stage's event when the observer wants it.
+pub(crate) struct ChunkOut {
+    pub(crate) nseeds: u64,
+    pub(crate) seed_hash: u64,
+    pub(crate) exts: u64,
+    pub(crate) ext_hash: u64,
+    pub(crate) saved: u64,
+    pub(crate) gapped: Option<(Vec<InitHsp>, Vec<gapped::Try>, Vec<Hsp>)>,
+}
+
+/// One subject's results, in the order the commit applies them.
+pub(crate) struct SubjOut {
+    pub(crate) oid: usize,
+    pub(crate) chunks: Vec<ChunkOut>,
+    /// the prelim event (observer)
+    pub(crate) prelim: Option<Vec<Hsp>>,
+    /// the list for the HSP writer
+    pub(crate) list: Option<Vec<PHsp>>,
+}
+
+/// Units: consecutive subjects, up to this many bases or subjects each.
+/// Boundaries depend on the target only (never on scheduling); the gapped
+/// stage's SIMD waves run over one unit.
+const UNIT_BASES: usize = 64 << 20;
+const UNIT_SUBJECTS: usize = 4096;
+/// the smallest unit when units are cut for threads (keeps SIMD waves full)
+const MIN_UNIT_BASES: usize = 256 << 10;
+
+/// The setup's subjects cut into units (ranges of `oids`).
+/// `BLAST_RS_UNIT_BASES` overrides the unit size (tests: many small units;
+/// output never depends on it).
+/// With `threads` > 1 units are smaller (about four per thread over the
+/// target, at least `MIN_UNIT_BASES`), so the pool has work to spread.
+pub(crate) fn units(tgt: &Target, oids: &[usize], threads: usize) -> Vec<std::ops::Range<usize>> {
+    let total: usize = oids.iter().map(|&o| tgt.len(o)).sum();
+    let auto = if threads > 1 { (total / (4 * threads)).clamp(MIN_UNIT_BASES, UNIT_BASES) } else { UNIT_BASES };
+    let unit_bases = std::env::var("BLAST_RS_UNIT_BASES").ok().and_then(|v| v.parse().ok()).unwrap_or(auto);
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut bases = 0usize;
+    for (i, &oid) in oids.iter().enumerate() {
+        if i > start && (bases >= unit_bases || i - start >= UNIT_SUBJECTS) {
+            out.push(start..i);
+            start = i;
+            bases = 0;
+        }
+        bases += tgt.len(oid);
+    }
+    if start < oids.len() {
+        out.push(start..oids.len());
+    }
+    out
+}
+
+/// One unit: the scan and the ungapped stage per subject chunk (diagonal
+/// state in `wf`, carried in order), the unit's gapped DPs in SIMD waves,
+/// then per subject the chunk merge, prelim e-values and reap. Pure: every
+/// order-dependent effect (observer, digest numbering, the writer) is
+/// returned as data for [`commit`].
+pub(crate) fn run_unit<'w>(ctx: &Ctx, wf: &mut WordFinder<'w>, hs: &mut Option<hashstat::Stat<'w>>,
+                           scratch: &mut Scratch, oids: &[usize]) -> Result<Vec<SubjOut>, String> {
+    let (r, tgt, setup, bp) = (ctx.r, ctx.tgt, ctx.setup, ctx.bp);
+    let o = &r.core;
+    let q = &setup.query;
+    let (lookup, cq, wp, gs, opts, matrix) = (ctx.lookup, ctx.cq, ctx.wp, ctx.gs, ctx.opts, ctx.matrix);
+    let want = ctx.events;
+    // phase A: scan and ungapped, subject chunk after subject chunk
+    let mut group: Vec<(usize, Vec<(ChunkWork, ChunkOut)>)> = Vec::with_capacity(oids.len());
+    for &oid in oids {
+        let packed = tgt.packed(oid);
+        let (cks, masked) = tgt.subject_chunks(oid);
+        let mut works = Vec::with_capacity(cks.len());
+        for (c, overlap) in cks {
+            if let Some(h) = hs.as_mut() {
+                h.chunk_start(wf, c.length.max(0) as u64);
+            }
+            let s = &packed[c.offset as usize / 4..];
+            let ranges = masked.then_some(&c.ranges[..]);
+            // a hard-masked stretch can be empty (or, with overlapping
+            // masks, of negative length)
+            let clen = c.length.max(0) as usize;
+            let (mut nseeds, mut sh, mut ne, mut eh, mut saved) = (0u64, 0u64, 0u64, 0u64, 0u64);
+            let mut inits: Vec<InitHsp> = Vec::new();
+            // the chunk unpacked and padded (PAD readable bytes each side),
+            // made on its first seed when the word finder extends exactly
+            // (the SIMD kernel reads it), and reused by the gapped stage
+            let mut unpacked: Option<Vec<u8>> = None;
+            if clen > 0 {
+                lookup.scan(q, cq, s, clen, ranges, |qo, so, range| {
+                    if want {
+                        nseeds += 1;
+                        sh = mix(mix(mix(sh, oid as u32), qo), so);
+                    }
+                    let view = if wp.exact_extension {
+                        let b = unpacked.get_or_insert_with(|| unpack_padded(s, clen));
+                        SubjectView { packed: s, len: clen, bases: Some(&b[PAD..PAD + clen]), padded: Some((&b[..], PAD)) }
+                    } else {
+                        SubjectView::packed(s, clen)
+                    };
+                    let real = wf.hit(&view, qo, so, range);
+                    if let Some(h) = hs.as_mut() {
+                        h.seed(&view, qo, so, range, real);
+                    }
+                    if let Some(e) = real {
+                        if want {
+                            let mut x = eh;
+                            for v in [e.q_off, e.s_off, e.saved as i32, e.q_start, e.s_start, e.length] {
+                                x = mix(x, v as u32);
+                            }
+                            eh = mix(x, e.score as u32);
+                            ne += 1;
+                        }
+                        saved += e.saved as u64;
+                        if e.saved {
+                            inits.push(InitHsp { q_off: e.q_off, s_off: e.s_off, q_start: e.q_start, s_start: e.s_start,
+                                                 length: e.length, score: e.score });
+                        }
+                    }
+                });
+            }
+            wf.subject_done_len(c.length);
+            if let Some(h) = hs.as_mut() {
+                h.chunk_end(wf, c.length);
+            }
+            if o.gapped_calculation && !inits.is_empty() && unpacked.is_none() {
+                unpacked = Some(unpack_padded(s, clen));
+            }
+            let had_inits = !inits.is_empty();
+            works.push((ChunkWork { offset: c.offset, overlap, clen, unpacked, inits, had_inits,
+                                    in_lanes: false },
+                        ChunkOut { nseeds, seed_hash: sh, exts: ne, ext_hash: eh, saved, gapped: None }));
+        }
+        group.push((oid, works));
+    }
+    // phase B: the unit's DPs in waves, in subject/chunk order
+    let mut lane_results = if ctx.lanes {
+        let mut subjects: Vec<(&[u8], Vec<InitHsp>)> = Vec::new();
+        for (_, works) in group.iter_mut() {
+            for (w, _) in works.iter_mut().filter(|(w, _)| w.had_inits) {
+                let b = w.unpacked.as_ref().unwrap();
+                subjects.push((&b[PAD..PAD + w.clen], std::mem::take(&mut w.inits)));
+            }
+        }
+        let res = gapped::run_subjects_waves(&mut scratch.lanes, &mut scratch.ws, &gs.gp, q, &mut subjects);
+        // the sorted initial HSPs go back to their chunks
+        let back: Vec<Vec<InitHsp>> = subjects.into_iter().map(|(_, v)| v).collect();
+        let mut back = back.into_iter();
+        for (_, works) in group.iter_mut() {
+            for (w, _) in works.iter_mut().filter(|(w, _)| w.had_inits && w.inits.is_empty()) {
+                w.inits = back.next().unwrap();
+                w.in_lanes = true;
+            }
+        }
+        res.into_iter()
+    } else {
+        Vec::new().into_iter()
+    };
+    let mut out = Vec::with_capacity(group.len());
+    for (oid, works) in group {
+        // the merged prelim list over the subject's chunks
+        let mut combined: Option<Vec<Hsp>> = None;
+        let mut chunks = Vec::with_capacity(works.len());
+        for (mut w, mut co) in works {
+            // s_BlastSearchEngineOneContext, per chunk: the chunk's HSP list
+            // (gapped: purged and sorted; ungapped: BLAST_GetUngappedHSPList),
+            // shifted to subject coordinates and merged
+            let mut chunk_hsps: Vec<Hsp> = Vec::new();
+            if o.gapped_calculation && !w.inits.is_empty() {
+                let (tries, mut hsps) = if w.in_lanes {
+                    lane_results.next().unwrap()
+                } else {
+                    let b = w.unpacked.as_ref().unwrap();
+                    w.inits.sort_by(gapped::compare_init);
+                    gapped::run_subject::<false>(&mut scratch.ws, &gs.gp, q, &b[PAD..PAD + w.clen], &mut w.inits)
+                };
+                if want {
+                    co.gapped = Some((w.inits.clone(), tries, hsps.clone()));
+                }
+                if !opts.prelim_only && !hsps.is_empty() {
+                    gapped::purge_common_endpoints(&mut hsps);
+                    hsps.sort_by(gapped::cmp_score);
+                    chunk_hsps = hsps;
+                }
+            } else if !o.gapped_calculation && !w.inits.is_empty() && !opts.prelim_only {
+                w.inits.sort_by(gapped::compare_init);
+                chunk_hsps = gapped::ungapped_hsps(q, &w.inits);
+            }
+            chunks.push(co);
+            if !chunk_hsps.is_empty() {
+                for h in chunk_hsps.iter_mut() {
+                    h.s_off += w.offset;
+                    h.s_end += w.offset;
+                    h.s_gapped_start += w.offset;
+                }
+                gapped::merge_subject_chunk(&mut combined, chunk_hsps, w.offset, w.overlap, o.gapped_calculation);
+                // per-chunk Blast_HSPListSubjectBestHit on preliminary scores
+                // and extents: BLAST's, only under -warts-and-all
+                // (decisions.md); by default best-hit runs once, on final
+                // scores (s_FilterBlastResults)
+                let early = o.subject_besthit.filter(|_| r.warts_and_all);
+                if let (Some(rd), Some(v)) = (early, combined.as_mut()) {
+                    subject_besthit(v, rd as i32, |h| (h.context, h.q_off, h.q_end), |c| q.contexts[c as usize].len as i32);
+                }
+            }
+        }
+        let mut so = SubjOut { oid, chunks, prelim: None, list: None };
+        if let Some(subject_hsps) = combined.filter(|v| !opts.prelim_only && !v.is_empty()) {
+            // s_BlastSearchEngineCore: prelim e-values (round-down only when
+            // gapped) and the e-value reap, on the preliminary scores,
+            // ungapped searches included
+            let prelim_e = |h: &Hsp| {
+                let c = h.context as usize;
+                params::evalue(bp.stats.karlin[c].as_ref(), h.score, bp.stats.eff_searchsp[c],
+                               o.gapped_calculation && bp.round_down)
+            };
+            let mut list: Vec<PHsp> = subject_hsps
+                .into_iter()
+                .map(|h| PHsp { evalue: prelim_e(&h), h, num_ident: 0 })
+                .filter(|p| !(p.evalue > o.expect_value))
+                .collect();
+            if !o.gapped_calculation && !list.is_empty() {
+                // s_BlastSearchEngine, ungapped: re-evaluation with
+                // ambiguities on the whole subject, e-values again
+                let sb = tgt.blastna_search(oid);
+                let hsps: Vec<Hsp> = list.iter().map(|p| p.h).collect();
+                list = traceback::reevaluate_ungapped_list(&matrix, &bp.context.cutoff, o.percent_identity, q,
+                                                           setup.nomask.as_deref(), &sb, &hsps)
+                    .into_iter()
+                    .map(|t| {
+                        let h = t.coords();
+                        PHsp { evalue: prelim_e(&h), h, num_ident: t.num_ident }
+                    })
+                    .collect();
+            }
+            list.retain(|p| !(p.evalue > o.expect_value));
+            if !o.gapped_calculation && o.query_cov_hsp_perc > 0.0 {
+                // Blast_HSPListReapByQueryCoverage (ungapped: here too)
+                list.retain(|p| {
+                    let ql = q.contexts[p.h.context as usize].len as i32;
+                    !(query_coverage(p.h.q_off, p.h.q_end, ql) < o.query_cov_hsp_perc)
+                });
+            }
+            if !list.is_empty() {
+                if want {
+                    so.prelim = Some(list.iter().map(|p| p.h).collect());
+                }
+                so.list = Some(list);
+            }
+        }
+        out.push(so);
+    }
+    Ok(out)
+}
+
+/// A unit's results applied in BLAST's order: per chunk the digest batch
+/// numbering, the saved total, the chunk and gapped events; per subject the
+/// prelim event and the HSP writer.
+pub(crate) fn commit(ctx: &Ctx, obs: &mut impl Observer, writer: &mut Writer, dg: &mut (i64, i64),
+                     saved_total: &mut i64, outs: Vec<SubjOut>) {
+    let q = &ctx.setup.query;
+    for so in outs {
+        for co in &so.chunks {
+            let (digest_batch, last_oid) = dg;
+            if so.oid as i64 <= *last_oid || *digest_batch < 0 {
+                *digest_batch += 1;
+            }
+            *last_oid = so.oid as i64;
+            *saved_total += co.saved as i64;
+            if co.nseeds > 0 {
+                obs.chunk(&ChunkDigest { batch: *digest_batch, qlen: q.blast_len(), oid: so.oid, seeds: co.nseeds,
+                                         seed_hash: co.seed_hash, exts: co.exts, ext_hash: co.ext_hash,
+                                         saved: co.saved });
+            }
+            if let Some((inits, tries, hsps)) = &co.gapped {
+                obs.gapped(so.oid, inits, tries, hsps, &ctx.gs.gp, ctx.gs.cut);
+            }
+        }
+        if let Some(h) = &so.prelim {
+            obs.prelim(so.oid as u32, h);
+        }
+        if let Some(list) = so.list {
+            writer.write(so.oid as u32, list, &|c| q.contexts[c as usize].len as i32);
+        }
+    }
+}
+
+/// The schedule (`BLAST_RS_SCHED`): `chaos` (optionally `chaos:<seed>`)
+/// runs an array/exact setup's units in a pseudo-random order, each from a
+/// fresh word finder, then commits them in order: a one-core check that
+/// output doesn't depend on the order units run in.
+fn chaos_seed() -> Option<u64> {
+    let v = std::env::var("BLAST_RS_SCHED").ok()?;
+    let rest = v.strip_prefix("chaos")?;
+    Some(rest.strip_prefix(':').and_then(|x| x.parse().ok()).unwrap_or(0x5eed))
+}
+
+/// One setup's preliminary search over every subject, unit by unit: each
+/// unit run ([`run_unit`]), then committed in order ([`commit`]). `dg`:
+/// the digest gates' (batch, last oid) count; `saved_total`: saved ungapped
 /// extensions (the batch-size chain). `None` under `prelim_only`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], setup: &QueryBatch, bp: &BatchParams,
@@ -44,7 +364,6 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
     let o = &r.core;
     let q = &setup.query;
     let (matrix, user_matrix) = (run.matrix, &run.user_matrix);
-    let (mut digest_batch, mut last_oid) = *dg;
     let nq = setup.records.len();
     let mut writer = Writer::new(o, nq, r.warts_and_all);
     let lookup = build_lookup(q, o, &setup.segments)?;
@@ -64,14 +383,14 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
         cutoff: bp.context.cutoff.clone(),
         reduced: bp.context.reduced_cutoff.clone(),
     };
-    let mut wf = WordFinder::new(q, &lookup, wp, matrix, o.reward, o.penalty, cut.clone());
-    if r.perf_mode {
-        wf.exact_diagonals();
-    }
-    // measurement (M9 design): a shadow word finder running each
-    // unit of subject chunks speculatively, compared with the real one
-    let mut hs = hashstat::Stat::new(&mut wf, || WordFinder::new(q, &lookup, wp, matrix, o.reward, o.penalty,
-                                                                cut.clone()));
+    let new_wf = || {
+        let mut w = WordFinder::new(q, &lookup, wp, matrix, o.reward, o.penalty, cut.clone());
+        if r.perf_mode {
+            w.exact_diagonals();
+        }
+        w
+    };
+    let mut wf = new_wf();
     let first_ctx = usize::from(r.strand == Strand::Minus);
     let cuts = &bp.hit_cutoff[first_ctx..];
     let gs = GapSetup {
@@ -89,233 +408,62 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
                 gap_extend: o.gap_extend,
             }),
         },
-        cut: (*cuts.iter().min().unwrap(), *cuts.iter().max().unwrap(),
-              cuts.iter().fold(0u64, |h, &c| mix(h, c as u32))),
+        cut: (*cuts.iter().min().unwrap(), *cuts.iter().max().unwrap(), cuts.iter().fold(0u64, |h, &c| mix(h, c as u32))),
     };
-    let mut ws = gapped::Workspace::default();
     let cq = CompressedQuery::new(q);
-    // Subjects run in groups: phase A scans each subject in order
-    // (the word finder's diagonal state carries over), keeping each
-    // chunk's seeds digest, initial HSPs and unpacked bases; phase B
-    // runs the group's gapped DPs (in SIMD lanes when they are DPs,
-    // gapped::run_subjects_waves, identical by construction), then
-    // each subject's chunk merge and tail in the same order as one
-    // subject at a time (observer events too).
-    let lanes = o.gapped_calculation && gs.gp.greedy.is_none() && !opts.prelim_only;
-    // Lanes run in waves (gapped::run_subjects_waves): one pending
-    // extension per chunk per round, so no DP runs that BLAST's
-    // containment test would skip; a round too small to fill a SIMD
-    // register runs on the scalar DP.
-    let mut lane_engine = crate::extend::gapped::lanes::Engine::default();
-    const GROUP_BYTES: usize = 64 << 20;
-    const GROUP_SUBJECTS: usize = 4096;
-    let want_digests = digests(obs);
-    let mut next_oid = 0usize;
-    loop {
-        let mut group: Vec<(usize, Vec<ChunkWork>)> = Vec::new();
-        let mut group_bytes = 0usize;
-        while next_oid < oids.len() && group_bytes < GROUP_BYTES && group.len() < GROUP_SUBJECTS {
-            let oid = oids[next_oid];
-            next_oid += 1;
-            let packed = tgt.packed(oid);
-            let (cks, masked) = tgt.subject_chunks(oid);
-            let mut works = Vec::with_capacity(cks.len());
-            for (c, overlap) in cks {
-                if let Some(h) = hs.as_mut() {
-                    h.chunk_start(&mut wf, c.length.max(0) as u64);
-                }
-                let s = &packed[c.offset as usize / 4..];
-                let ranges = masked.then_some(&c.ranges[..]);
-                // a hard-masked stretch can be empty (or, with
-                // overlapping masks, of negative length)
-                let clen = c.length.max(0) as usize;
-                let (mut nseeds, mut sh, mut ne, mut eh, mut saved) = (0u64, 0u64, 0u64, 0u64, 0u64);
-                let mut inits: Vec<InitHsp> = Vec::new();
-                // the chunk unpacked and padded (PAD readable bytes
-                // each side), made on its first seed when the word
-                // finder extends exactly (the SIMD kernel reads it),
-                // and reused by the gapped stage
-                let mut unpacked: Option<Vec<u8>> = None;
-                if clen > 0 {
-                    lookup.scan(q, &cq, s, clen, ranges, |qo, so, range| {
-                        if want_digests {
-                            nseeds += 1;
-                            sh = mix(mix(mix(sh, oid as u32), qo), so);
-                        }
-                        let view = if wp.exact_extension {
-                            let b = unpacked.get_or_insert_with(|| unpack_padded(s, clen));
-                            SubjectView { packed: s, len: clen, bases: Some(&b[PAD..PAD + clen]),
-                                          padded: Some((&b[..], PAD)) }
-                        } else {
-                            SubjectView::packed(s, clen)
-                        };
-                        let real = wf.hit(&view, qo, so, range);
-                        if let Some(h) = hs.as_mut() {
-                            h.seed(&view, qo, so, range, real);
-                        }
-                        if let Some(e) = real {
-                            if want_digests {
-                                let mut x = eh;
-                                for v in [e.q_off, e.s_off, e.saved as i32, e.q_start, e.s_start, e.length] {
-                                    x = mix(x, v as u32);
-                                }
-                                eh = mix(x, e.score as u32);
-                                ne += 1;
-                            }
-                            saved += e.saved as u64;
-                            if e.saved {
-                                inits.push(InitHsp { q_off: e.q_off, s_off: e.s_off, q_start: e.q_start,
-                                                     s_start: e.s_start, length: e.length, score: e.score });
-                            }
-                        }
-                    });
-                }
-                wf.subject_done_len(c.length);
-                if let Some(h) = hs.as_mut() {
-                    h.chunk_end(&wf, c.length);
-                }
-                if oid as i64 <= last_oid || digest_batch < 0 {
-                    digest_batch += 1;
-                }
-                last_oid = oid as i64;
-                *saved_total += saved as i64;
-                let digest = (nseeds > 0).then(|| ChunkDigest { batch: digest_batch, qlen: q.blast_len(), oid,
-                                                                seeds: nseeds, seed_hash: sh, exts: ne,
-                                                                ext_hash: eh, saved });
-                if o.gapped_calculation && !inits.is_empty() && unpacked.is_none() {
-                    unpacked = Some(unpack_padded(s, clen));
-                }
-                group_bytes += unpacked.as_ref().map_or(0, |b| b.len());
-                let had_inits = !inits.is_empty();
-                works.push(ChunkWork { offset: c.offset, overlap, clen, unpacked, inits, digest, had_inits, in_lanes: false });
-            }
-            group.push((oid, works));
+    let ctx = Ctx {
+        r, tgt, setup, bp, lookup: &lookup, cq: &cq, wp, gs: &gs, matrix, opts, events: digests(obs),
+        // the gapped DPs in SIMD waves (one pending extension per chunk per
+        // round, so no DP runs that BLAST's containment test would skip)
+        lanes: o.gapped_calculation && gs.gp.greedy.is_none() && !opts.prelim_only,
+    };
+    let mut scratch = Scratch::default();
+    let units = units(tgt, oids, run.threads);
+    let chaos = chaos_seed().filter(|_| !wf.hash_mode());
+    match (chaos, run.pool.as_ref().filter(|_| !wf.hash_mode())) {
+        (None, Some(pool)) => {
+            // array/exact (no state crosses a unit, docs/plan.md M9 T0):
+            // units in parallel, each from a fresh word finder, a window of
+            // them at a time; committed in order
+            sched::ordered(pool, units.len(), 4 * run.threads, |k| {
+                let mut w = new_wf();
+                let mut sc = Scratch::default();
+                run_unit(&ctx, &mut w, &mut None, &mut sc, &oids[units[k].clone()])
+            }, |_, outs| {
+                commit(&ctx, obs, &mut writer, dg, saved_total, outs?);
+                Ok(())
+            })?;
         }
-        if group.is_empty() {
-            break;
+        (None, None) => {
+            // measurement (M9 design): a shadow word finder running each unit
+            // of subject chunks speculatively, compared with the real one
+            let mut hs = hashstat::Stat::new(&mut wf, new_wf);
+            for u in &units {
+                let outs = run_unit(&ctx, &mut wf, &mut hs, &mut scratch, &oids[u.clone()])?;
+                commit(&ctx, obs, &mut writer, dg, saved_total, outs);
+            }
         }
-        // phase B: the group's DPs in waves, in subject/chunk order
-        let mut lane_results = if lanes {
-            let mut subjects: Vec<(&[u8], Vec<InitHsp>)> = Vec::new();
-            for (_, works) in group.iter_mut() {
-                for w in works.iter_mut().filter(|w| w.had_inits) {
-                    let b = w.unpacked.as_ref().unwrap();
-                    subjects.push((&b[PAD..PAD + w.clen], std::mem::take(&mut w.inits)));
-                }
+        (Some(seed), _) => {
+            // array/exact: each unit from a fresh word finder, in a shuffled
+            // order; committed in order
+            let mut order: Vec<usize> = (0..units.len()).collect();
+            let mut x = seed | 1;
+            for i in (1..order.len()).rev() {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                order.swap(i, (x % (i as u64 + 1)) as usize);
             }
-            let res = gapped::run_subjects_waves(&mut lane_engine, &mut ws, &gs.gp, q, &mut subjects);
-            // the sorted initial HSPs go back to their chunks
-            let back: Vec<Vec<InitHsp>> = subjects.into_iter().map(|(_, v)| v).collect();
-            let mut back = back.into_iter();
-            for (_, works) in group.iter_mut() {
-                for w in works.iter_mut().filter(|w| w.had_inits && w.inits.is_empty()) {
-                    w.inits = back.next().unwrap();
-                    w.in_lanes = true;
-                }
+            let mut done: Vec<Option<Vec<SubjOut>>> = (0..units.len()).map(|_| None).collect();
+            for &k in &order {
+                let mut fresh = new_wf();
+                done[k] = Some(run_unit(&ctx, &mut fresh, &mut None, &mut scratch, &oids[units[k].clone()])?);
             }
-            res.into_iter()
-        } else {
-            Vec::new().into_iter()
-        };
-        for (oid, works) in group {
-            // the merged prelim list over the subject's chunks
-            let mut combined: Option<Vec<Hsp>> = None;
-            for mut w in works {
-                if let Some(d) = &w.digest {
-                    obs.chunk(d);
-                }
-                // s_BlastSearchEngineOneContext, per chunk: the
-                // chunk's HSP list (gapped: purged and sorted;
-                // ungapped: BLAST_GetUngappedHSPList), shifted to
-                // subject coordinates and merged
-                let mut chunk_hsps: Vec<Hsp> = Vec::new();
-                if o.gapped_calculation && !w.inits.is_empty() {
-                    let (tries, mut hsps) = if w.in_lanes {
-                        lane_results.next().unwrap()
-                    } else {
-                        let b = w.unpacked.as_ref().unwrap();
-                        w.inits.sort_by(gapped::compare_init);
-                        gapped::run_subject::<false>(&mut ws, &gs.gp, q, &b[PAD..PAD + w.clen], &mut w.inits)
-                    };
-                    obs.gapped(oid, &w.inits, &tries, &hsps, &gs.gp, gs.cut);
-                    if !opts.prelim_only && !hsps.is_empty() {
-                        gapped::purge_common_endpoints(&mut hsps);
-                        hsps.sort_by(gapped::cmp_score);
-                        chunk_hsps = hsps;
-                    }
-                } else if !o.gapped_calculation && !w.inits.is_empty() && !opts.prelim_only {
-                    w.inits.sort_by(gapped::compare_init);
-                    chunk_hsps = gapped::ungapped_hsps(q, &w.inits);
-                }
-                if !chunk_hsps.is_empty() {
-                    for h in chunk_hsps.iter_mut() {
-                        h.s_off += w.offset;
-                        h.s_end += w.offset;
-                        h.s_gapped_start += w.offset;
-                    }
-                    gapped::merge_subject_chunk(&mut combined, chunk_hsps, w.offset, w.overlap,
-                                                o.gapped_calculation);
-                    // per-chunk Blast_HSPListSubjectBestHit on
-                    // preliminary scores and extents: BLAST's, only
-                    // under -warts-and-all (decisions.md); by default
-                    // best-hit runs once, on final scores
-                    // (s_FilterBlastResults)
-                    let early = o.subject_besthit.filter(|_| r.warts_and_all);
-                    if let (Some(rd), Some(v)) = (early, combined.as_mut()) {
-                        subject_besthit(v, rd as i32, |h| (h.context, h.q_off, h.q_end),
-                                        |c| q.contexts[c as usize].len as i32);
-                    }
-                }
+            for outs in done.into_iter().flatten() {
+                commit(&ctx, obs, &mut writer, dg, saved_total, outs);
             }
-            let Some(subject_hsps) = combined else { continue };
-            if opts.prelim_only || subject_hsps.is_empty() {
-                continue;
-            }
-            // s_BlastSearchEngineCore: prelim e-values (round-down only
-            // when gapped) and the e-value reap, on the preliminary
-            // scores, ungapped searches included
-            let prelim_e = |h: &Hsp| {
-                let c = h.context as usize;
-                params::evalue(bp.stats.karlin[c].as_ref(), h.score, bp.stats.eff_searchsp[c],
-                               o.gapped_calculation && bp.round_down)
-            };
-            let mut list: Vec<PHsp> = subject_hsps
-                .into_iter()
-                .map(|h| PHsp { evalue: prelim_e(&h), h, num_ident: 0 })
-                .filter(|p| !(p.evalue > o.expect_value))
-                .collect();
-            if !o.gapped_calculation && !list.is_empty() {
-                // s_BlastSearchEngine, ungapped: re-evaluation with
-                // ambiguities on the whole subject, e-values again
-                let sb = tgt.blastna_search(oid as usize);
-                let hsps: Vec<Hsp> = list.iter().map(|p| p.h).collect();
-                list = traceback::reevaluate_ungapped_list(&matrix, &bp.context.cutoff, o.percent_identity, q,
-                                                           setup.nomask.as_deref(), &sb, &hsps)
-                    .into_iter()
-                    .map(|t| {
-                        let h = t.coords();
-                        PHsp { evalue: prelim_e(&h), h, num_ident: t.num_ident }
-                    })
-                    .collect();
-            }
-            list.retain(|p| !(p.evalue > o.expect_value));
-            if !o.gapped_calculation && o.query_cov_hsp_perc > 0.0 {
-                // Blast_HSPListReapByQueryCoverage (ungapped: here too)
-                list.retain(|p| {
-                    let ql = q.contexts[p.h.context as usize].len as i32;
-                    !(query_coverage(p.h.q_off, p.h.q_end, ql) < o.query_cov_hsp_perc)
-                });
-            }
-            if list.is_empty() {
-                continue;
-            }
-            obs.prelim(oid as u32, &list.iter().map(|p| p.h).collect::<Vec<_>>());
-            writer.write(oid as u32, list, &|c| q.contexts[c as usize].len as i32);
         }
     }
-    // the measurement's last unit closes here
-    drop(hs);
-    *dg = (digest_batch, last_oid);
     if opts.prelim_only {
         return Ok(None);
     }

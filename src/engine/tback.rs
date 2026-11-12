@@ -73,29 +73,64 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
         // the lists in groups (in BLAST's order), each group's
         // alignments in waves (traceback::traceback_waves), then each
         // list's result taken in order
+        // groups are smaller with threads (about four per thread), so the
+        // pool has work to spread; their results are applied in order
         const TB_GROUP_BYTES: usize = 64 << 20;
         const TB_GROUP_LISTS: usize = 4096;
-        let mut tb_engine = crate::extend::gapped::lanes::Engine::default();
+        let t = run.threads;
+        let (max_bytes, max_lists) = if run.pool.is_some() {
+            let n = jobs.len();
+            ((TB_GROUP_BYTES / (4 * t)).max(1 << 20), (n / (4 * t)).clamp(16, TB_GROUP_LISTS))
+        } else {
+            (TB_GROUP_BYTES, TB_GROUP_LISTS)
+        };
+        // a group: its subjects (decoded by the worker that traces it, so
+        // only the groups in flight hold subjects) and its lists
+        struct Group {
+            oids: Vec<u32>,
+            lists: Vec<(usize, u32, usize, Vec<Hsp>)>,
+        }
+        let trace = |g: &Group, eng: &mut crate::extend::gapped::lanes::Engine| {
+            let sbs: Vec<Vec<u8>> = g.oids.iter().map(|&oid| tgt.blastna_search(oid as usize)).collect();
+            let refs: Vec<(&[u8], &[Hsp])> = g.lists.iter().map(|(si, _, _, l)| (&sbs[*si][..], &l[..])).collect();
+            traceback::traceback_waves(eng, &tp, q, setup.nomask.as_deref(), &refs)
+        };
+        // the groups, in BLAST's order
+        let mut groups: Vec<Group> = Vec::new();
         let mut jobs = jobs.into_iter().peekable();
         while jobs.peek().is_some() {
-            let mut sbs: Vec<(u32, Vec<u8>)> = Vec::new();
-            let mut group: Vec<(usize, u32, usize, Vec<Hsp>)> = Vec::new();
+            let mut g = Group { oids: Vec::new(), lists: Vec::new() };
             let mut bytes = 0usize;
-            while bytes < TB_GROUP_BYTES && group.len() < TB_GROUP_LISTS {
+            while bytes < max_bytes && g.lists.len() < max_lists {
                 let Some((oid, qi, list)) = jobs.next() else { break };
-                if sbs.last().is_none_or(|x| x.0 != oid) {
-                    let b = tgt.blastna_search(oid as usize);
-                    bytes += b.len();
-                    sbs.push((oid, b));
+                if g.oids.last() != Some(&oid) {
+                    bytes += tgt.len(oid as usize) + 2;
+                    g.oids.push(oid);
                 }
-                group.push((sbs.len() - 1, oid, qi, list.into_iter().map(|p| p.h).collect()));
+                g.lists.push((g.oids.len() - 1, oid, qi, list.into_iter().map(|p| p.h).collect()));
             }
-            let refs: Vec<(&[u8], &[Hsp])> = group.iter().map(|(si, _, _, l)| (&sbs[*si].1[..], &l[..])).collect();
-            let traced = traceback::traceback_waves(&mut tb_engine, &tp, q, setup.nomask.as_deref(), &refs);
-            for ((_, oid, qi, _), (hsps, tries)) in group.iter().zip(traced) {
+            groups.push(g);
+        }
+        let mut apply = |g: &Group, traced: Vec<(Vec<TbHsp>, Vec<TbTry>)>| {
+            for ((_, oid, qi, _), (hsps, tries)) in g.lists.iter().zip(traced) {
                 obs.traced(*oid, *qi as u32, &tries, &hsps);
                 if !hsps.is_empty() {
                     fin[*qi].update(*oid, hsps);
+                }
+            }
+        };
+        match &run.pool {
+            Some(pool) => sched::ordered(pool, groups.len(), 4 * t, |k| {
+                trace(&groups[k], &mut crate::extend::gapped::lanes::Engine::default())
+            }, |k, traced| {
+                apply(&groups[k], traced);
+                Ok(())
+            })?,
+            None => {
+                let mut eng = crate::extend::gapped::lanes::Engine::default();
+                for g in &groups {
+                    let traced = trace(g, &mut eng);
+                    apply(g, traced);
                 }
             }
         }
