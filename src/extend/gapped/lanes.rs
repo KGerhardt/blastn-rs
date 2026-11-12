@@ -52,7 +52,7 @@
 //! (the planes cover A/C/G/T rows only) evicts its DP to the scalar code.
 
 use crate::gapped::{DpTask, GappedParams, Workspace};
-use crate::traceback::{OP_DEL, OP_INS, OP_SUB, Prelim, SCRIPT_EXTEND_GAP_A, SCRIPT_EXTEND_GAP_B};
+use crate::extend::edit::{OP_DEL, OP_INS, OP_SUB, Prelim, SCRIPT_EXTEND_GAP_A, SCRIPT_EXTEND_GAP_B};
 
 const MININT: i32 = i32::MIN / 2;
 /// "no position" (best_i before a row's first improvement); positions stay

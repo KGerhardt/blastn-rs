@@ -377,7 +377,7 @@ fn gdb3(a: &mut i32, b: &mut i32, c: &mut i32) -> i32 {
     g
 }
 
-use crate::traceback::{OP_DEL, OP_INS, OP_SUB};
+use crate::extend::edit::{OP_DEL, OP_INS, OP_SUB};
 
 #[derive(Clone, Copy)]
 struct Off3 {
@@ -725,7 +725,7 @@ fn wrap_score(sc: &GreedyScoring, r: &SideOut, l: &SideOut) -> i32 {
 /// (`AdjustSubjectRange`) in blastna with its true codes. Returns the score,
 /// the box and the edit script after `s_ReduceGaps`.
 pub fn greedy_traceback(query: &[u8], subject: &[u8], sc: &GreedyScoring, x: i32, q_off: i32, s_off: i32)
-                        -> crate::traceback::Aligned {
+                        -> crate::extend::edit::Aligned {
     let mut max_dist = MAX_DIST0;
     let right = Side { q: &query[q_off as usize..], s: &subject[s_off as usize..], rev: false, uncompressed: true };
     let r = side_retry(&right, x, sc, &mut max_dist, true);
@@ -755,7 +755,7 @@ pub fn greedy_traceback(query: &[u8], subject: &[u8], sc: &GreedyScoring, x: i32
     let qat = |i: i32| query.get(i as usize).copied().unwrap_or(15);
     let sat = |j: i32| subject.get(j as usize).copied().unwrap_or(15);
     reduce_gaps(&mut esp, &qat, &sat, q0, s0, qf, sf);
-    crate::traceback::Aligned { score, q_start: q0, q_stop: qf, s_start: s0, s_stop: sf, edit: esp }
+    crate::extend::edit::Aligned { score, q_start: q0, q_stop: qf, s_start: s0, s_stop: sf, edit: esp }
 }
 
 /// `s_UpdateEditScript`
