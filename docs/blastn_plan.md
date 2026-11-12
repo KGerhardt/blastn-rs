@@ -876,6 +876,12 @@ Work decomposition:
    the exact chain state. `L` only grows, so after the first subjects nearly
    every subject validates. Gate: output identical to the serial history at
    every thread count, plus a count of recomputed subjects.
+   **Superseded (measured 2026-11-12, docs/parallel_proposals/hash_measurement.md;
+   user: no point in the per-bucket rule):** the `L_b < u_b` check rejects
+   4-25% of per-chunk units and 47-100% of 100 kb-1 Mb units, against a real
+   recompute need of 0-2.3%. M9 validates speculative units by replaying
+   their logged hash operations and comparing decisions (stale cell = miss),
+   not raw values or bucket counts.
 5. **Few units** (many queries against one short subject): process query
    groups speculatively with empty incoming diagonal state; once the
    preceding group finishes, check whether its boundary state touches any of
