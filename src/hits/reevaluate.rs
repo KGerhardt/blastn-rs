@@ -1,8 +1,10 @@
-//! Ungapped re-evaluation with ambiguities (blastn `-ungapped`); moves to
-//! `hits/` (docs/reorg_moves.md C21).
+//! Ungapped re-evaluation with ambiguities (blastn `-ungapped`:
+//! `Blast_HSPListReevaluateUngapped`).
 
 #![allow(unused_imports)]
-use super::*;
+use crate::traceback::*;
+use crate::query::Query;
+use crate::extend::gapped::Hsp;
 
 /// `Blast_HSPReevaluateWithAmbiguitiesUngapped` + `s_UpdateReevaluatedHSP`
 /// (ungapped): rescan `[q_off, q_end)` with the full-alphabet scores; a

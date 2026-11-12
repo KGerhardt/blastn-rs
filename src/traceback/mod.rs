@@ -18,11 +18,10 @@ use crate::extend::edit::{SCRIPT_GAP_IN_A, SCRIPT_GAP_IN_B, SCRIPT_OP_MASK};
 
 pub mod align_ex;
 pub mod list;
-pub mod reevaluate_tmp;
 
 pub use align_ex::*;
 pub use list::*;
-pub use reevaluate_tmp::*;
+pub use crate::hits::reevaluate::*;
 
 // ---- one HSP list (Blast_TracebackFromHSPList, blastn) ----
 

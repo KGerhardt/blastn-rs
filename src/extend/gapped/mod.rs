@@ -2,18 +2,17 @@
 //! blast_itree.c): the shared types here (parameters, initial HSPs, HSPs,
 //! tries), the X-drop DP (`dp`), BLAST's interval tree (`tree`), the
 //! per-subject replay and the SIMD wave scheduler (`prelim`), the lane
-//! engine (`lanes`), the greedy aligner (`greedy`), and HSP ordering and the
-//! subject-chunk merge (`merge_tmp`, moving to `hits/`).
+//! engine (`lanes`), the greedy aligner (`greedy`), with HSP ordering and the
+//! subject-chunk merge re-exported from `hits::merge`.
 
 pub mod dp;
 pub mod greedy;
 pub mod lanes;
-pub mod merge_tmp;
 pub mod prelim;
 pub mod tree;
 
 pub use dp::*;
-pub use merge_tmp::*;
+pub use crate::hits::merge::*;
 pub use prelim::*;
 pub(crate) use tree::*;
 

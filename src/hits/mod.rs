@@ -6,9 +6,10 @@ pub mod filters;
 pub mod hspfilter;
 pub mod list;
 pub mod merge;
+pub mod reevaluate;
 pub mod writers;
 
 pub(crate) use filters::*;
 pub use list::*;
-pub(crate) use merge::*;
+pub use merge::*;
 pub(crate) use writers::*;
