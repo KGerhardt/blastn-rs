@@ -9,3 +9,4 @@ pub mod mask;
 pub mod seqdb;
 pub mod seqid;
 pub mod subjects;
+pub mod target;
