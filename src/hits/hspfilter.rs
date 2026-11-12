@@ -19,19 +19,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use super::list::{cmp_lists, sort_by_evalue, HitHeap, List, ListHsp};
-use crate::gapped;
-
-/// `Blast_HSPListSortByScore` (glibc's qsort is a stable merge sort here).
-fn sort_by_score<H: ListHsp>(v: &mut [H]) {
-    v.sort_by(|a, b| gapped::cmp_score(&a.coords(), &b.coords()));
-}
-
-/// `s_BlastGetBestEvalue`, as `Blast_HitListUpdate` and the culling final
-/// compute it.
-fn min_evalue<H: ListHsp>(v: &[H]) -> f64 {
-    v.iter().map(|h| h.evalue()).fold(i32::MAX as f64, f64::min)
-}
+use super::list::{best_evalue as min_evalue, cmp_lists, sort_by_evalue, sort_by_score, HitHeap, List, ListHsp};
 
 /// `Blast_HitListSortByEvalue` / the per-query part of
 /// `Blast_HSPResultsSortByEvalue`: sort when more than one list, then drop

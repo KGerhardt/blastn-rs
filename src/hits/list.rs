@@ -97,7 +97,13 @@ pub(crate) struct List<H> {
     pub(crate) best_evalue: f64,
 }
 
-/// `s_BlastGetBestEvalue`
+/// `Blast_HSPListSortByScore` (glibc's qsort is a stable merge sort here).
+pub(crate) fn sort_by_score<H: ListHsp>(v: &mut [H]) {
+    v.sort_by(|a, b| gapped::cmp_score(&a.coords(), &b.coords()));
+}
+
+/// `s_BlastGetBestEvalue` (also as `Blast_HitListUpdate` and the culling
+/// final compute it)
 pub(crate) fn best_evalue<H: ListHsp>(v: &[H]) -> f64 {
     v.iter().map(|h| h.evalue()).fold(i32::MAX as f64, f64::min)
 }
