@@ -2,7 +2,7 @@
 
 This was a reading audit only: no building, running or editing. Line counts are from `wc -l`.
 
-**Headline.** "One engine" holds for the `blastn` program, but not for `rmblastn`. The rmblastn binary and the MaskerAide API (`blast_rs::rmblastn::call`) still run the older pipeline in `src/search.rs`. That pipeline has its own:
+**Headline.** "One engine" holds for the `blastn` program, but not for `rmblastn`. The rmblastn binary and its library API (`blast_rs::rmblastn::call`, which the separate MaskerAide tool calls) still run the older pipeline in `src/search.rs`. That pipeline has its own:
 - database reader;
 - seeder;
 - argument parser;
@@ -30,7 +30,7 @@ Only the ungapped word finder, the parameter derivation and the scalar kernels a
 | Hit saving / filters | `blastn/engine.rs` (~320 of 938 lines: `evalue_cmp`, `ListHsp`, `PHsp`, `List`, `HitHeap`, `cmp_lists`, `subject_besthit`, `filter_list`, `Writer`, `tback_pipe`), `blastn/engine/hspfilter.rs` 758 | `List<H>`, `HitHeap<H>` |
 | Traceback | `traceback.rs` 1490 (ALIGN_EX, start finders, complexity-adjust statistics, `TbParams`/`TbHsp`/`Karlin`, scalar list driver, lane driver `traceback_lists`, grouped experiment, ungapped re-evaluation) | `TbParams`, `TbHsp`, `TbTry`, `EditScript` |
 | Output | `output.rs` 264 (rmblastn `HitList`, `order_hit_lists`, `format_row`, `rmblast_stats`, e-value and bit-score text), `engine.rs::std_row/db_saccver/clean_title` | `HitList` |
-| Drivers | `blastn/engine.rs::run` (the engine), `search.rs` 421 (legacy rmblastn pipeline), `rmblastn.rs` 139 (MaskerAide API), `compat.rs` 211 (RepeatMasker batches over `search`), `perf.rs` 995 (performance mode: own seeder, diagonal table, region streaming) | `QueryHits`, `Vec<Vec<HitList>>` |
+| Drivers | `blastn/engine.rs::run` (the engine), `search.rs` 421 (legacy rmblastn pipeline), `rmblastn.rs` 139 (rmblastn library API), `compat.rs` 211 (RepeatMasker batches over `search`), `perf.rs` 995 (performance mode: own seeder, diagonal table, region streaming) | `QueryHits`, `Vec<Vec<HitList>>` |
 | Instrumentation | `digest.rs` 238 (RMB_DIGEST reader + `mix`), `engine::Observer` + `ChunkDigest`, `search::Observer` + `BatchInfo`, `kstats` feature counters, unconditional global atomics | |
 
 Build: `build.rs` always compiles longdust (C). Tantan and ULTRA only with `--features tantan` / `ultra`. The `kstats` feature gates the kernel counters.
@@ -51,7 +51,7 @@ Build: `build.rs` always compiles longdust (C). Tantan and ULTRA only with `--fe
 8. `tback_pipe` → `filter_list` → final sort and prune → `QueryHits`.
 9. `bin/blastn.rs` writes rows with `engine::std_row`.
 
-**rmblastn program and the MaskerAide API, through `search::search_call_with`:**
+**rmblastn program and its library API, through `search::search_call_with`:**
 1. `bin/rmblastn.rs` runs `cli::resolve_or_exit(Program::Rmblastn)` for verdicts only and discards the `Resolved`.
 2. `rmblastn::call` re-parses argv (`SearchParams::from_rmblastn_args` + `opt()`).
 3. `Library{NuclDb, LibIndex}`; `query::parse_fasta` (a second FASTA reader); `BatchSizeMixer`.

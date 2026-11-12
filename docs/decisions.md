@@ -147,8 +147,8 @@ tabular_plan.md, architecture_audit.md):
   format. A deliberate departure. Pairwise `-outfmt 0`–`4` is not targeted;
   the other output formats and search strategies are undecided.
 - **No network options**, ever (`-remote`, `-entrez_query`).
-- **One search engine** for every search: the rmblastn program and MaskerAide
-  API converge onto `engine::run` (this is M8, together with wiring the SIMD
+- **One search engine** for every search: the rmblastn program and its
+  library API (`rmblastn::call`) converge onto `engine::run` (this is M8, together with wiring the SIMD
   kernels in). Performance mode (whole sequences unsplit, exact diagonal
   tracking) becomes a mode of that engine. *Superseded for query splitting by
   the follow-up below: long queries are chunked as BLAST does by default.*
@@ -210,6 +210,10 @@ tabular_plan.md, architecture_audit.md):
   minimap2's `cg:Z`. Not BLAST's `-outfmt 17` convention, which treats the
   query as the reference and the subject as the read. Stock BLAST ignores
   these names, so it prints fewer columns for the same command line.
+- **MaskerAide is a separate tool, not part of blast-rs (user,
+  2026-11-11).** blast-rs is called by MaskerAide, never the reverse; it is
+  one external consumer of the library API (`rmblastn::call`,
+  `makeblastdb::run`), which stays stable for it.
 - **Algorithmic choices are not warts (user, 2026-11-11).** Behaviour that is
   BLAST's design rather than a clear bug or defect, but arguably undesirable
   (query chunking and its chunk-size dependence, the merge rules D1–D6,
