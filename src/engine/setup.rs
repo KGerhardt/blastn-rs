@@ -24,3 +24,56 @@ pub(crate) fn build_lookup(q: &crate::query::Query, o: &crate::blastn::options::
     })
 }
 
+/// What every setup of a run shares: the query layer's options, the
+/// target's totals and search space, the scoring matrix (a `-matrix` file's
+/// or reward/penalty's), and the batch and chunk sizes.
+pub(crate) struct Run {
+    pub(crate) lo: LayerOptions,
+    pub(crate) space: params::SearchSpace,
+    pub(crate) user_matrix: Option<(String, NuclMatrix)>,
+    pub(crate) matrix: [[i32; 16]; 16],
+    pub(crate) mega: bool,
+    pub(crate) db_total: i64,
+    pub(crate) chunk: i64,
+    pub(crate) overlap: i64,
+}
+
+impl Run {
+    pub(crate) fn new(r: &Resolved, tgt: &Target) -> Result<Self, String> {
+        let o = &r.core;
+        let lo = LayerOptions::from_resolved(r);
+        let totals = tgt.totals();
+        let space = params::SearchSpace {
+            avg_subject_len: totals.avg_len as i64,
+            dbsize: o.db_length,
+            searchsp: o.searchsp_eff,
+            warts_and_all: r.warts_and_all,
+            ..params::SearchSpace::new(totals.used_total_length, totals.used_num_seqs)
+        };
+        let user_matrix = match &o.matrix {
+            Some(name) if !name.is_empty() => {
+                let dir = r.matrix_dir.clone().or_else(|| std::env::var("BLASTMAT").ok()).unwrap_or_else(|| ".".into());
+                Some((name.clone(), NuclMatrix::read(std::path::Path::new(&dir).join(name)).map_err(|e| e.to_string())?))
+            }
+            _ => None,
+        };
+        let matrix = match &user_matrix {
+            Some((_, m)) => m.m,
+            None => RpMatrix::new(o.reward, o.penalty).m,
+        };
+        let mega = matches!(r.task, Task::Megablast | Task::DcMegablast);
+        // GetDbTotalLength: the -subject set's is cast to int
+        let db_total = match tgt {
+            Target::Db(_) => totals.total_length,
+            Target::Subjects(_) => totals.total_length as i32 as i64,
+        };
+        let chunk = crate::batch::chunk_size(mega)?;
+        let overlap = query_layer::overlap_size()?;
+        Ok(Run { lo, space, user_matrix, matrix, mega, db_total, chunk, overlap })
+    }
+
+    /// The scoring parameters (they borrow the matrix).
+    pub(crate) fn scoring<'a>(&'a self, o: &'a crate::blastn::options::CoreOptions) -> params::Scoring<'a> {
+        params::Scoring::from_core(o, self.user_matrix.as_ref().map(|(n, m)| (n.as_str(), m)))
+    }
+}
