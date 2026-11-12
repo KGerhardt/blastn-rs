@@ -247,6 +247,10 @@ rewrites a file (for example `samtools calmd`), e-values print as `%g`
 (`8.30e-13` becomes `8.3e-13`), and e-values below about 1e-38 become 0
 (`2.37e-139` becomes `0`). This affects stock BLAST's own SAM in the same
 way. The text written by `alnconvert` is exact until such a rewrite.
+Accepted as a lossy conversion (user, 2026-11-11): e-values far below
+1e-38 are zero for every practical purpose, and e-value cutoffs work by
+order of magnitude and first significant digit, so no exact copy is
+carried in `zb:Z`.
 
 Plain `--from sam` refuses BLAST's SAM, which it recognises by
 `@PG PN:blastn`. Writing BLAST's layout is not supported.
