@@ -81,7 +81,9 @@ fn main() {
             }
         }
     };
-    if let Err(e) = search(&res, out) {
+    let r = search(&res, out);
+    blast_rs::gapped::report_wave_counts();
+    if let Err(e) = r {
         if e.starts_with(blast_rs::dbmask::OPTIONS_ERROR) {
             eprintln!("{e}");
             exit(1);

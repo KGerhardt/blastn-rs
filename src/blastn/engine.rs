@@ -837,22 +837,14 @@ pub fn run_on(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOptio
             // (the word finder's diagonal state carries over), keeping each
             // chunk's seeds digest, initial HSPs and unpacked bases; phase B
             // runs the group's gapped DPs (in SIMD lanes when they are DPs,
-            // gapped::run_subjects_simd, identical by construction), then
+            // gapped::run_subjects_waves, identical by construction), then
             // each subject's chunk merge and tail in the same order as one
             // subject at a time (observer events too).
             let lanes = o.gapped_calculation && gs.gp.greedy.is_none() && !opts.prelim_only;
-            // Lanes run every initial HSP's DP up front, but BLAST skips
-            // those contained in an earlier HSP of their subject: chunks
-            // with many initial HSPs (similar sequences, e.g. 16S, where
-            // most are skipped) stay on the scalar DP, which skips them.
-            // PROVISIONAL: 8 was measured on two workloads (it keeps 16S at
-            // its scalar speed and gains on RepeatMasker's calls), which
-            // makes it a data feature baked in as a constant, against
-            // decisions.md "Kernel selection". To be replaced by the wave
-            // scheduler (one pending DP per subject per round, no waste)
-            // and a rule from the run's own skip rate.
-            const LANE_MAX: usize = 8;
-            let lane_max = LANE_MAX;
+            // Lanes run in waves (gapped::run_subjects_waves): one pending
+            // extension per chunk per round, so no DP runs that BLAST's
+            // containment test would skip; a round too small to fill a SIMD
+            // register runs on the scalar DP.
             let mut lane_engine = crate::gapped_simd::Engine::default();
             const GROUP_BYTES: usize = 64 << 20;
             const GROUP_SUBJECTS: usize = 4096;
@@ -926,16 +918,16 @@ pub fn run_on(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOptio
                 if group.is_empty() {
                     break;
                 }
-                // phase B: the group's DPs in lanes, in subject/chunk order
+                // phase B: the group's DPs in waves, in subject/chunk order
                 let mut lane_results = if lanes {
                     let mut subjects: Vec<(&[u8], Vec<InitHsp>)> = Vec::new();
                     for (_, works) in group.iter_mut() {
-                        for w in works.iter_mut().filter(|w| w.had_inits && w.inits.len() <= lane_max) {
+                        for w in works.iter_mut().filter(|w| w.had_inits) {
                             let b = w.unpacked.as_ref().unwrap();
                             subjects.push((&b[PAD..PAD + w.clen], std::mem::take(&mut w.inits)));
                         }
                     }
-                    let res = gapped::run_subjects_simd(&mut lane_engine, &mut ws, &gs.gp, q, &mut subjects);
+                    let res = gapped::run_subjects_waves(&mut lane_engine, &mut ws, &gs.gp, q, &mut subjects);
                     // the sorted initial HSPs go back to their chunks
                     let back: Vec<Vec<InitHsp>> = subjects.into_iter().map(|(_, v)| v).collect();
                     let mut back = back.into_iter();
@@ -1102,9 +1094,8 @@ pub fn run_on(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOptio
             percent_identity: o.percent_identity,
         };
         let mut fin: Vec<HitHeap<TbHsp>> = (0..kept.len()).map(|_| HitHeap::new(o.hitlist_size.max(1) as usize)).collect();
-        let mut sb_cache: Option<(u32, Vec<u8>)> = None;
-        for (oid, qi, list) in jobs {
-            if !o.gapped_calculation {
+        if !o.gapped_calculation {
+            for (oid, qi, list) in jobs {
                 // BLAST_ComputeTraceback without traceback: bit scores only
                 let hsps: Vec<TbHsp> = list
                     .into_iter()
@@ -1118,17 +1109,36 @@ pub fn run_on(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOptio
                     })
                     .collect();
                 fin[qi].update(oid, hsps);
-                continue;
             }
-            let list: Vec<Hsp> = list.into_iter().map(|p| p.h).collect();
-            if sb_cache.as_ref().is_none_or(|c| c.0 != oid) {
-                sb_cache = Some((oid, tgt.blastna_search(oid as usize)));
-            }
-            let sb = &sb_cache.as_ref().unwrap().1;
-            let (hsps, tries) = traceback::traceback_list_nomask(&tp, q, setup.nomask.as_deref(), sb, &list);
-            obs.traced(oid, qi as u32, &tries, &hsps);
-            if !hsps.is_empty() {
-                fin[qi].update(oid, hsps);
+        } else {
+            // the lists in groups (in BLAST's order), each group's
+            // alignments in waves (traceback::traceback_waves), then each
+            // list's result taken in order
+            const TB_GROUP_BYTES: usize = 64 << 20;
+            const TB_GROUP_LISTS: usize = 4096;
+            let mut tb_engine = crate::gapped_simd::Engine::default();
+            let mut jobs = jobs.into_iter().peekable();
+            while jobs.peek().is_some() {
+                let mut sbs: Vec<(u32, Vec<u8>)> = Vec::new();
+                let mut group: Vec<(usize, u32, usize, Vec<Hsp>)> = Vec::new();
+                let mut bytes = 0usize;
+                while bytes < TB_GROUP_BYTES && group.len() < TB_GROUP_LISTS {
+                    let Some((oid, qi, list)) = jobs.next() else { break };
+                    if sbs.last().is_none_or(|x| x.0 != oid) {
+                        let b = tgt.blastna_search(oid as usize);
+                        bytes += b.len();
+                        sbs.push((oid, b));
+                    }
+                    group.push((sbs.len() - 1, oid, qi, list.into_iter().map(|p| p.h).collect()));
+                }
+                let refs: Vec<(&[u8], &[Hsp])> = group.iter().map(|(si, _, _, l)| (&sbs[*si].1[..], &l[..])).collect();
+                let traced = traceback::traceback_waves(&mut tb_engine, &tp, q, setup.nomask.as_deref(), &refs);
+                for ((_, oid, qi, _), (hsps, tries)) in group.iter().zip(traced) {
+                    obs.traced(*oid, *qi as u32, &tries, &hsps);
+                    if !hsps.is_empty() {
+                        fin[*qi].update(*oid, hsps);
+                    }
+                }
             }
         }
         // the traceback pipes, s_FilterBlastResults, then the final sort,

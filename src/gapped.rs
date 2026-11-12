@@ -1112,33 +1112,71 @@ pub fn ungapped_hsps(q: &Query, inits: &[InitHsp]) -> Vec<Hsp> {
     out
 }
 
-/// The tree logic of `BLAST_GetGappedScore` over sorted initial HSPs, with
-/// each gapped extension's result from `dp(index, start)`: (score, q_start,
-/// q_stop, s_start, s_stop), and the start the try records and the HSP keeps
-/// as `gapped_start` (DP: the start; greedy: the aligner's seed estimate).
-fn replay(gp: &GappedParams, q: &Query, s_len: usize, inits: &[InitHsp],
-          mut dp: impl FnMut(usize, &Start) -> ((i32, i32, i32, i32, i32), (i32, i32))) -> (Vec<Try>, Vec<Hsp>) {
-    let qlen = q.blast_len() as i32;
-    let mut tree = Tree::new(qlen + 1, s_len as i32 + 1);
-    let mut hsps: Vec<Hsp> = Vec::new();
-    let mut tries = Vec::new();
-    for (index, ih) in inits.iter().enumerate() {
-        let st = start_of(q, ih, gp.greedy.is_some());
-        if tree.contains(&hsps, &st.tmp, st.cs, gp.min_diag_separation) {
-            continue;
+/// The tree logic of `BLAST_GetGappedScore` over one subject's sorted
+/// initial HSPs, resumable: `next` skips the initial HSPs an earlier HSP
+/// contains and returns the next one to extend; `record` takes that
+/// extension's result. Drivers may interleave many subjects' replays (the
+/// wave scheduler), since each depends only on its own subject's HSPs.
+struct Replay {
+    tree: Tree,
+    hsps: Vec<Hsp>,
+    tries: Vec<Try>,
+    at: usize,
+    greedy: bool,
+}
+
+impl Replay {
+    fn new(gp: &GappedParams, q: &Query, s_len: usize) -> Self {
+        let qlen = q.blast_len() as i32;
+        Replay { tree: Tree::new(qlen + 1, s_len as i32 + 1), hsps: Vec::new(), tries: Vec::new(), at: 0,
+                 greedy: gp.greedy.is_some() }
+    }
+
+    /// The next initial HSP to extend (index, start), or None when done.
+    fn next(&mut self, gp: &GappedParams, q: &Query, inits: &[InitHsp]) -> Option<(usize, Start)> {
+        while self.at < inits.len() {
+            let index = self.at;
+            self.at += 1;
+            let st = start_of(q, &inits[index], self.greedy);
+            if !self.tree.contains(&self.hsps, &st.tmp, st.cs, gp.min_diag_separation) {
+                return Some((index, st));
+            }
         }
-        let ((score, qs, qe, ss, se), (q_off, s_off)) = dp(index, &st);
+        None
+    }
+
+    /// The extension of `next`'s initial HSP: (score, q_start, q_stop,
+    /// s_start, s_stop) and the start the try records and the HSP keeps as
+    /// `gapped_start` (DP: the start; greedy: the aligner's seed estimate).
+    fn record(&mut self, gp: &GappedParams, index: usize, st: &Start, ext: (i32, i32, i32, i32, i32),
+              start: (i32, i32)) {
+        let ((score, qs, qe, ss, se), (q_off, s_off)) = (ext, start);
         let context = st.context;
         let saved = score >= gp.cutoff[context];
-        tries.push(Try { index: index as i32, context: context as i32, q_off, s_off, score,
-                         q_start: qs, q_stop: qe, s_start: ss, s_stop: se, saved });
+        self.tries.push(Try { index: index as i32, context: context as i32, q_off, s_off, score,
+                              q_start: qs, q_stop: qe, s_start: ss, s_stop: se, saved });
         if saved {
-            hsps.push(Hsp { context: context as i32, score, q_off: qs, q_end: qe, s_off: ss, s_end: se,
-                            q_gapped_start: q_off, s_gapped_start: s_off });
-            tree.add(&hsps, hsps.len() - 1, st.cs);
+            self.hsps.push(Hsp { context: context as i32, score, q_off: qs, q_end: qe, s_off: ss, s_end: se,
+                                 q_gapped_start: q_off, s_gapped_start: s_off });
+            self.tree.add(&self.hsps, self.hsps.len() - 1, st.cs);
         }
     }
-    (tries, hsps)
+
+    fn finish(self) -> (Vec<Try>, Vec<Hsp>) {
+        (self.tries, self.hsps)
+    }
+}
+
+/// The tree logic over sorted initial HSPs in one go, each gapped
+/// extension's result from `dp(index, start)` (see `Replay::record`).
+fn replay(gp: &GappedParams, q: &Query, s_len: usize, inits: &[InitHsp],
+          mut dp: impl FnMut(usize, &Start) -> ((i32, i32, i32, i32, i32), (i32, i32))) -> (Vec<Try>, Vec<Hsp>) {
+    let mut r = Replay::new(gp, q, s_len);
+    while let Some((index, st)) = r.next(gp, q, inits) {
+        let (ext, start) = dp(index, &st);
+        r.record(gp, index, &st, ext, start);
+    }
+    r.finish()
 }
 
 /// The gapped stage for one subject: `inits` are its saved ungapped
@@ -1288,6 +1326,113 @@ pub fn run_subjects_simd(eng: &mut crate::gapped_simd::Engine, ws: &mut Workspac
         }));
     }
     out
+}
+
+/// Wave scheduler counters: (rounds, rounds on lanes, extensions on
+/// lanes, extensions on the scalar DP, initial HSPs skipped by the tree).
+pub static WAVE_COUNTS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// With `BLAST_RS_COUNTS` set, the wave scheduler's counters on stderr
+/// (the path each round took).
+pub fn report_wave_counts() {
+    if std::env::var_os("BLAST_RS_COUNTS").is_none() {
+        return;
+    }
+    let c: Vec<u64> = WAVE_COUNTS.iter().map(|x| x.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    eprintln!("waves: {} rounds ({} on lanes), extensions {} on lanes + {} scalar, {} initial HSPs skipped",
+              c[0], c[1], c[2], c[3], c[4]);
+    let t: Vec<u64> = crate::traceback::TB_WAVE_COUNTS.iter().map(|x| x.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    eprintln!("traceback waves: {} rounds ({} on lanes), alignments {} on lanes + {} scalar", t[0], t[1], t[2], t[3]);
+}
+
+/// The gapped stage for many subjects at once (DP tasks only), in waves:
+/// each round takes every subject's next initial HSP not contained in an
+/// HSP it already has (`Replay::next`), runs those extensions together,
+/// and records them. No DP is run that BLAST would skip. A round whose
+/// tasks fill at least one SIMD register runs in lanes (`gapped_simd`),
+/// a smaller one on the scalar DP; both are identical, so the choice (by
+/// the CPU's lane count only) never changes the output. `subjects` pairs
+/// each subject's bases with its initial HSPs (sorted here); results are
+/// in the same order.
+pub fn run_subjects_waves(eng: &mut crate::gapped_simd::Engine, ws: &mut Workspace, gp: &GappedParams, q: &Query,
+                          subjects: &mut [(&[u8], Vec<InitHsp>)]) -> Vec<(Vec<Try>, Vec<Hsp>)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    debug_assert!(gp.greedy.is_none());
+    let lanes = crate::gapped_simd::lane_count(gp);
+    let mut reps: Vec<Replay> = subjects
+        .iter_mut()
+        .map(|(sb, inits)| {
+            inits.sort_by(compare_init);
+            Replay::new(gp, q, sb.len())
+        })
+        .collect();
+    // (subject, initial HSP index, start)
+    let mut pending: Vec<(usize, usize, Start)> = Vec::new();
+    for (k, r) in reps.iter_mut().enumerate() {
+        if let Some((i, st)) = r.next(gp, q, &subjects[k].1) {
+            pending.push((k, i, st));
+        }
+    }
+    let mut tasks: Vec<DpTask> = Vec::new();
+    let mut slots: Vec<(usize, usize, i32, i32)> = Vec::new();
+    let mut res: Vec<(i32, i32, i32)> = Vec::new();
+    let mut exts: Vec<(i32, i32, i32, i32, i32)> = Vec::new();
+    let (mut rounds, mut lane_rounds, mut lane_exts, mut scalar_exts) = (0u64, 0u64, 0u64, 0u64);
+    while !pending.is_empty() {
+        rounds += 1;
+        tasks.clear();
+        slots.clear();
+        exts.clear();
+        for (k, _, st) in &pending {
+            let sb = subjects[*k].0;
+            let (l, r, ql, sl) = DpTask::pair(gp, q, st.cs as usize, st.clen, sb, st.q_off, st.s_off, st.tmp.score);
+            let li = tasks.len();
+            tasks.push(l);
+            let ri = r.map_or(usize::MAX, |r| {
+                tasks.push(r);
+                tasks.len() - 1
+            });
+            slots.push((li, ri, ql, sl));
+        }
+        if tasks.len() >= lanes && lanes > 1 {
+            lane_rounds += 1;
+            lane_exts += pending.len() as u64;
+            res.clear();
+            res.resize(tasks.len(), (0, 0, 0));
+            crate::gapped_simd::run(eng, ws, gp, &tasks, &mut res);
+            for &(li, ri, ql, sl) in &slots {
+                let (left, qb, sbl) = res[li];
+                let (right, q_stop, s_stop) = if ri == usize::MAX {
+                    (0, ql, sl)
+                } else {
+                    let (r, qf, sf) = res[ri];
+                    (r, ql + qf, sl + sf)
+                };
+                exts.push((left + right, ql - qb, q_stop, sl - sbl, s_stop));
+            }
+        } else {
+            scalar_exts += pending.len() as u64;
+            for (k, _, st) in &pending {
+                exts.push(dyn_prog::<false>(ws, gp, q, st.cs as usize, st.clen, subjects[*k].0, st.q_off, st.s_off,
+                                            st.tmp.score));
+            }
+        }
+        let mut next = Vec::with_capacity(pending.len());
+        for ((k, i, st), ext) in pending.drain(..).zip(exts.iter()) {
+            reps[k].record(gp, i, &st, *ext, (st.q_off, st.s_off));
+            if let Some((i2, st2)) = reps[k].next(gp, q, &subjects[k].1) {
+                next.push((k, i2, st2));
+            }
+        }
+        pending = next;
+    }
+    let total: u64 = subjects.iter().map(|s| s.1.len() as u64).sum();
+    WAVE_COUNTS[0].fetch_add(rounds, Relaxed);
+    WAVE_COUNTS[1].fetch_add(lane_rounds, Relaxed);
+    WAVE_COUNTS[2].fetch_add(lane_exts, Relaxed);
+    WAVE_COUNTS[3].fetch_add(scalar_exts, Relaxed);
+    WAVE_COUNTS[4].fetch_add(total - lane_exts - scalar_exts, Relaxed);
+    reps.into_iter().map(Replay::finish).collect()
 }
 
 // ---- subject chunks: Blast_HSPListsMerge (subject split) ----

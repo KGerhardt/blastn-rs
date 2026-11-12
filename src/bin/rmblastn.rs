@@ -39,6 +39,7 @@ fn main() {
     };
     let matrix_dir = env::var("BLASTMAT").unwrap_or_else(|_| ".".into());
     let rows = rmblastn::call(&args, Path::new(&matrix_dir), &query, &Libraries::default()).unwrap_or_else(|e| fail(e));
+    blast_rs::gapped::report_wave_counts();
     let res = match rmblastn::out_path(&args) {
         Some(path) => std::fs::write(path, &rows),
         None => io::stdout().lock().write_all(&rows),

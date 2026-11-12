@@ -326,6 +326,34 @@ pub fn run_tb(eng: &mut Engine, gp: &GappedParams, tasks: &[DpTask], out: &mut [
     }
 }
 
+/// How many DPs one register of `run`'s per-cell loop holds on this CPU
+/// with these parameters (1 without SIMD).
+pub fn lane_count(gp: &GappedParams) -> usize {
+    let narrow = fits_i16(gp);
+    #[cfg(target_arch = "x86_64")]
+    {
+        let n = if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw") {
+            16
+        } else if std::is_x86_feature_detected!("avx2") {
+            8
+        } else if std::is_x86_feature_detected!("sse4.1") {
+            4
+        } else {
+            return 1;
+        };
+        return if narrow { 2 * n } else { n };
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return if narrow { 8 } else { 4 };
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = narrow;
+        1
+    }
+}
+
 /// Which backend `run` uses here (for i16-capable parameters).
 pub fn backend() -> &'static str {
     #[cfg(target_arch = "x86_64")]
