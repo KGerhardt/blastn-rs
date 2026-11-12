@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Generate src/nucl_ka.rs from BLAST's blast_stat.c (2.17.0):
+"""Generate src/scoring/nucl_ka.rs from BLAST's blast_stat.c (2.17.0):
 the blastn_values_* Karlin-Altschul tables and the per-pair settings of
 s_GetNuclValuesArray (gap_open_max, gap_extend_max, round_down).
 
-    python3 -I tools/gen_nucl_ka.py <path/to/blast_stat.c> > src/nucl_ka.rs
+    python3 -I tools/gen_nucl_ka.py <path/to/blast_stat.c> > src/scoring/nucl_ka.rs
 """
 import re, sys
 
