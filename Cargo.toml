@@ -2,7 +2,7 @@
 name = "blast_rs"
 version = "0.1.0"
 edition = "2024"
-description = "Rust re-engineering of rmblastn (RepeatMasker's blastn), stage by stage"
+description = "NCBI BLAST blastn and RMBlast rmblastn in Rust, byte-identical, one engine for every task"
 
 [features]
 # kernel counters, off in production builds: the ungapped kernel's block

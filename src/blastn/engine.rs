@@ -5,17 +5,21 @@
 //! 1. the setup (`query_layer::build`); a batch over the chunk size is
 //!    split (`query_layer::plan_chunks`) and each chunk set up and searched
 //!    on its own, with its own HSP writer;
-//! 2. per subject, per 5 Mb chunk: the scan (`scan::Lookup`), the ungapped
-//!    stage (`ungapped::WordFinder`), the prelim gapped stage
-//!    (`gapped::run_subject`, DP or greedy);
+//! 2. per subject, per 5 Mb chunk: the scan (`scan::Lookup`) and the
+//!    ungapped stage (`ungapped::WordFinder`); then, per group of subjects,
+//!    the prelim gapped stage (DP in SIMD waves,
+//!    `gapped::run_subjects_waves`; greedy per subject);
 //! 3. per subject: common-endpoint purge, score sort, prelim e-values and
 //!    the e-value reap (`U`), then each query's part into its hit list
 //!    (`HitHeap`, BLAST's `Blast_HitListUpdate`); a split batch's chunk
 //!    results are mapped onto the full query and merged
 //!    (`BlastHSPStreamMerge`, [`stream_merge`]);
-//! 4. traceback on the full query per (subject, query) list in BLAST's order (OID ascending,
-//!    queries descending; `T`), the second hit-list heap, the final sort and
-//!    prune, each list sorted by e-value.
+//! 4. traceback on the full query per (subject, query) list in BLAST's
+//!    order (OID ascending, queries descending; `T`), in waves over groups
+//!    of lists (`traceback::traceback_waves`), the second hit-list heap, the
+//!    final sort and prune, each list sorted by e-value.
+//!
+//! `-perf-mode` searches each query alone and whole, with exact diagonals.
 //!
 //! An [`Observer`] sees each stage's output for the digest gates.
 

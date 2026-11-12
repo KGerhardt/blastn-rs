@@ -5,9 +5,8 @@
 //! the range), the lookup segments, and hard masking with the unmasked
 //! copy (`-soft_masking false`).
 //!
-//! Not here yet: batching (`batch.rs` generalised), query splitting with
-//! per-chunk re-masking, KA-driven context invalidation (M3's
-//! `params::derive_batch` supplies it), `masked_locations` (M4).
+//! Batching is `batch.rs` (BLAST's mixer chain); splitting long queries is
+//! `plan_chunks` / `build_chunk` here, with per-chunk masks.
 
 use std::ops::Range;
 

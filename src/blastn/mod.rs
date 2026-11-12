@@ -1,7 +1,7 @@
-//! General `blastn` mode (docs/plan.md): BLAST 2.17's blastn for
-//! every nucleotide task, with byte-identical tabular output. Built
-//! milestone by milestone; so far the front end (M0.6), shared with the
-//! `rmblastn` program (task rmblastn, RMBlast's options).
+//! blastn (docs/plan.md): BLAST 2.17's blastn for every nucleotide task
+//! and RMBlast's rmblastn (task rmblastn), byte-identical: the front end
+//! (`args`, `frontend`, `options`, `cli`), the query layer, statistics, the
+//! search engine and the tabular output.
 
 pub mod args;
 pub mod cli;

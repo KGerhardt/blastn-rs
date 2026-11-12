@@ -1,5 +1,10 @@
-//! blast_rs: a Rust re-engineering of rmblastn, one stage at a time.
-//! See docs/history/PLAN.md and docs/.
+//! blast_rs: NCBI BLAST 2.17's blastn and RMBlast's rmblastn in Rust, one
+//! search engine for every task, byte-identical to BLAST (docs/plan.md,
+//! docs/decisions.md; the documents are indexed in docs/README.md).
+//!
+//! Public API used by other tools (kept stable; pinned by tests/api.rs):
+//! [`rmblastn::call`], [`rmblastn::Libraries`], [`rmblastn::version`],
+//! [`makeblastdb::run`].
 
 pub mod alnfmt;
 pub mod batch;

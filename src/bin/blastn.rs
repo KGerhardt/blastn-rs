@@ -1,7 +1,6 @@
-//! blastn: blast-rs's general blastn (docs/plan.md). So far the
-//! front end: BLAST 2.17's command line, task defaults and option checks,
-//! with BLAST's verdicts and exit codes. Accepted command lines stop with
-//! an error until the search engine is ported (milestones M1-M6).
+//! blastn: blast-rs's blastn (docs/plan.md): BLAST 2.17's command line,
+//! task defaults and option checks with BLAST's verdicts and exit codes,
+//! the search, and tabular output (`-outfmt 6/7/10/20`; 6 std by default).
 //!
 //! With `BLAST_RS_DIGEST=<path>`, appends the resolved options in the
 //! format of the instrumented BLAST's `O` line (when BLAST would reach its

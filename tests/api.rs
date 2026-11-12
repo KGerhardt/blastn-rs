@@ -1,0 +1,16 @@
+//! The public API other tools (MaskerAide) build against: compiles only
+//! while every item keeps its path and signature. Nothing runs.
+
+#[allow(dead_code)]
+fn pinned() {
+    let call: fn(&[String], &std::path::Path, &[u8], &blast_rs::rmblastn::Libraries) -> Result<Vec<u8>, String> =
+        blast_rs::rmblastn::call;
+    let version: fn() -> String = blast_rs::rmblastn::version;
+    let libs = blast_rs::rmblastn::Libraries::default();
+    let run: fn(&[String], blast_rs::makeblastdb::BuildTime) -> Result<String, String> = blast_rs::makeblastdb::run;
+    let now: fn() -> blast_rs::makeblastdb::BuildTime = blast_rs::makeblastdb::BuildTime::now;
+    let _ = (call, version, libs, run, now);
+}
+
+#[test]
+fn api_compiles() {}
