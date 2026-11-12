@@ -47,9 +47,47 @@ impl Side<'_> {
         self.s.len() as i32
     }
     /// `s_FindFirstMismatch` (compressed branch): the run of equal bases
-    /// from (i, j).
-    #[inline]
+    /// from (i, j). Eight bases per step (SWAR): `x = (q ^ s) | (q & 0xFC…)`
+    /// is non-zero in the first byte where the bases differ or (traceback's
+    /// uncompressed subject) the query base is an ambiguity code (≥ 4), so
+    /// the run is the count of zero bytes before it, in step order: the low
+    /// bytes first going forward, the high bytes first going back. Equal by
+    /// construction to [`Side::run_bytes`] (unit test `swar_run`).
+    #[inline(always)]
     fn run(&self, i: i32, j: i32) -> i32 {
+        if i < 0 || j < 0 {
+            return self.run_bytes(i, j);
+        }
+        let (l1, l2) = (self.q.len(), self.s.len());
+        let (mut a, mut b) = (i as usize, j as usize);
+        let bad: u64 = if self.uncompressed { 0xFCFC_FCFC_FCFC_FCFC } else { 0 };
+        let word = |v: &[u8], at: usize| u64::from_le_bytes(v[at..at + 8].try_into().unwrap());
+        if self.rev {
+            while a + 8 <= l1 && b + 8 <= l2 {
+                let (qw, sw) = (word(self.q, l1 - a - 8), word(self.s, l2 - b - 8));
+                let x = (qw ^ sw) | (qw & bad);
+                if x != 0 {
+                    return (a + (x.leading_zeros() / 8) as usize) as i32 - i;
+                }
+                a += 8;
+                b += 8;
+            }
+        } else {
+            while a + 8 <= l1 && b + 8 <= l2 {
+                let (qw, sw) = (word(self.q, a), word(self.s, b));
+                let x = (qw ^ sw) | (qw & bad);
+                if x != 0 {
+                    return (a + (x.trailing_zeros() / 8) as usize) as i32 - i;
+                }
+                a += 8;
+                b += 8;
+            }
+        }
+        (a as i32 - i) + self.run_bytes(a as i32, b as i32)
+    }
+
+    /// The byte-at-a-time run (BLAST's loop).
+    fn run_bytes(&self, i: i32, j: i32) -> i32 {
         let (l1, l2) = (self.len1(), self.len2());
         let (mut a, mut b) = (i, j);
         let u = self.uncompressed;
@@ -111,11 +149,13 @@ trait Rows<T: Copy> {
 /// non-affine prelim, `max_penalty + 1` for the affine one).
 struct Cyclic<T> {
     rows: Vec<Vec<T>>,
+    /// `rows.len() - 1` when a power of two (`d & mask` = `d % len`)
+    mask: usize,
 }
 
 impl<T: Copy> Cyclic<T> {
     fn new(n: usize, width: usize, blank: T) -> Self {
-        Cyclic { rows: vec![vec![blank; width]; n] }
+        Cyclic { rows: vec![vec![blank; width]; n], mask: if n.is_power_of_two() { n - 1 } else { 0 } }
     }
 }
 
@@ -123,43 +163,56 @@ impl<T: Copy> Rows<T> for Cyclic<T> {
     fn start(&mut self, _: i32, _: i32, _: i32) {}
     #[inline]
     fn get(&self, d: i32, k: i32) -> T {
-        self.rows[d as usize % self.rows.len()][k as usize]
+        let r = if self.mask != 0 { d as usize & self.mask } else { d as usize % self.rows.len() };
+        self.rows[r][k as usize]
     }
     #[inline]
     fn set(&mut self, d: i32, k: i32, v: T) {
-        let n = self.rows.len();
-        self.rows[d as usize % n][k as usize] = v;
+        let r = if self.mask != 0 { d as usize & self.mask } else { d as usize % self.rows.len() };
+        self.rows[r][k as usize] = v;
     }
 }
 
 /// Every row kept (traceback): row d covers `lo - 3 ..= hi + 3`.
 struct AllRows<T> {
-    rows: Vec<(i32, Vec<T>)>,
+    /// per row: (first k, start in `data`, length)
+    rows: Vec<(i32, u32, u32)>,
+    /// every row's cells, one arena
+    data: Vec<T>,
     blank: T,
+}
+
+impl<T: Copy> AllRows<T> {
+    fn new(blank: T) -> Self {
+        AllRows { rows: Vec::new(), data: Vec::new(), blank }
+    }
 }
 
 impl<T: Copy> Rows<T> for AllRows<T> {
     fn start(&mut self, d: i32, lo: i32, hi: i32) {
         let d = d as usize;
         if self.rows.len() <= d {
-            self.rows.resize(d + 1, (0, Vec::new()));
+            self.rows.resize(d + 1, (0, 0, 0));
         }
         // an empty range (lo > hi) is never written or read
-        self.rows[d] = (lo - 3, vec![self.blank; (hi - lo + 7).max(0) as usize]);
+        let n = (hi - lo + 7).max(0) as usize;
+        let st = self.data.len();
+        self.data.resize(st + n, self.blank);
+        self.rows[d] = (lo - 3, st as u32, n as u32);
     }
     #[inline]
     fn get(&self, d: i32, k: i32) -> T {
-        let (off, v) = &self.rows[d as usize];
+        let (off, st, n) = self.rows[d as usize];
         let i = k - off;
-        if i < 0 || i as usize >= v.len() { self.blank } else { v[i as usize] }
+        if i < 0 || i as u32 >= n { self.blank } else { self.data[st as usize + i as usize] }
     }
     #[inline]
     fn set(&mut self, d: i32, k: i32, v: T) {
-        let (off, r) = &mut self.rows[d as usize];
-        let i = k - *off;
-        debug_assert!(i >= 0 && (i as usize) < r.len(), "greedy row write outside its range");
-        if i >= 0 && (i as usize) < r.len() {
-            r[i as usize] = v;
+        let (off, st, n) = self.rows[d as usize];
+        let i = k - off;
+        debug_assert!(i >= 0 && (i as u32) < n, "greedy row write outside its range");
+        if i >= 0 && (i as u32) < n {
+            self.data[st as usize + i as usize] = v;
         }
     }
 }
@@ -170,7 +223,7 @@ fn greedy_align(side: &Side, xdrop: i32, match_cost: i32, mismatch_cost: i32, ma
                 -> Option<SideOut> {
     let origin = max_dist + 2;
     if tb {
-        let mut rows = AllRows { rows: Vec::new(), blank: INVALID };
+        let mut rows = AllRows::new(INVALID);
         greedy_align_rows(side, xdrop, match_cost, mismatch_cost, max_dist, &mut rows, true, origin)
     } else {
         let mut rows = Cyclic::new(2, (2 * max_dist + 6) as usize, INVALID);
@@ -369,7 +422,7 @@ fn affine_greedy_align(side: &Side, mut xdrop: i32, mut match_score: i32, mut mi
     let blank = Off3 { insert: INVALID, matched: INVALID, delete: INVALID };
     let a = AffineCosts { half, op, go, ge, g, max_penalty, xdrop, match_score };
     if tb {
-        let mut rows = AllRows { rows: Vec::new(), blank };
+        let mut rows = AllRows::new(blank);
         affine_rows(side, &a, max_dist, &mut rows, true)
     } else {
         let mut rows = Cyclic::new((max_penalty + 1) as usize, (2 * max_dist + 6) as usize, blank);
@@ -941,4 +994,50 @@ fn reduce_gaps(esp: &mut Vec<(u8, i32)>, qat: &impl Fn(i32) -> u8, sat: &impl Fn
         }
     }
     rebuild_edit_script(esp);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The SWAR run equals the byte loop, both directions, compressed and
+    /// uncompressed (ambiguity codes), from every start.
+    #[test]
+    fn swar_run() {
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for _ in 0..300 {
+            let n1 = (next() % 70) as usize;
+            let n2 = (next() % 70) as usize;
+            let q: Vec<u8> = (0..n1).map(|_| (next() % 4) as u8).collect();
+            // the subject mostly copies the query, with mutations and codes
+            let s: Vec<u8> = (0..n2)
+                .map(|k| match next() % 20 {
+                    0 => (next() % 16) as u8,
+                    1 => (next() % 4) as u8,
+                    _ => *q.get(k).unwrap_or(&0),
+                })
+                .collect();
+            let mut q2 = q.clone();
+            if !q2.is_empty() && next() % 3 == 0 {
+                let k = (next() as usize) % q2.len();
+                q2[k] = 4 + (next() % 11) as u8;
+            }
+            for rev in [false, true] {
+                for uncompressed in [false, true] {
+                    let side = Side { q: &q2, s: &s, rev, uncompressed };
+                    for i in 0..=n1 as i32 {
+                        for j in 0..=n2 as i32 {
+                            assert_eq!(side.run(i, j), side.run_bytes(i, j), "rev {rev} unc {uncompressed} i {i} j {j}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
