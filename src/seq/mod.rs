@@ -1,0 +1,6 @@
+//! Sequences: the one FASTA reader, 2-bit packed bases, BLAST's random
+//! generator (ambiguity → base).
+
+pub mod crandom;
+pub mod fasta;
+pub mod packed;

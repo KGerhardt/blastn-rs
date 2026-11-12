@@ -9,12 +9,10 @@
 pub mod alnfmt;
 pub mod batch;
 pub mod blastn;
-pub mod crandom;
 pub mod dbfilter;
 pub mod dbmask;
 pub mod defline;
 pub mod digest;
-pub mod fasta;
 pub mod gapped;
 pub mod gapped_simd;
 pub mod greedy;
@@ -23,7 +21,6 @@ pub mod mask;
 pub mod matrix;
 pub mod nucl_ka;
 pub mod output;
-pub mod packed;
 pub mod params;
 pub mod query;
 pub mod rmblast_ka;
@@ -31,7 +28,11 @@ pub mod rmblastn;
 pub mod seqdb;
 pub mod subjects;
 pub mod scan;
+pub mod seq;
 pub mod seed;
 pub mod traceback;
 pub mod ungapped;
 pub mod xdrop_simd;
+
+// old paths, until the path sweep (docs/reorg_moves.md S1-S6)
+pub use seq::{crandom, fasta, packed};
