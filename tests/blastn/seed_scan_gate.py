@@ -81,6 +81,9 @@ def fixture(name):
                           with no valid context)
     inovl                 40 chr21 queries of 60-150 bp (queries inside the
                           chunk overlaps)
+    typedq / typeds       sars2 slices under typed FASTA ids (gi, ref, lcl,
+                          gnl, gb, emb, sp, pdb, bare RefSeq, local, empty,
+                          Subject_77) for -parse_deflines
     """
     p = os.path.join(SCRATCH, name + '.fa')
     if os.path.exists(p):
@@ -181,6 +184,16 @@ def fixture(name):
             recs.append((f'o{k}', c[at:at + n]))
             at += n + 500
         write_fasta(p, recs)
+    elif name in ('typedq', 'typeds'):
+        g = src('sars2')
+        q = ['NC_045512.2 bare refseq', 'ref|NC_045512.3| typed', 'gi|9|ref|NC_000009.1|xname with gi',
+             'lcl|12 local num', 'lcl|abc local str', 'gnl|mydb|tag42 general', 'myq plain', '12345 numeric',
+             'a|b pipe', '', 'gb|AB123456.1| genbank', 'emb|X1|NAME embl', 'sp|P12345.2|PROT_HUMAN swiss',
+             'pdb|1ABC|A pdb', 'gi|77 gi only', '']
+        sj = ['gi|111|ref|NC_000111.2| title one', 'lcl|loc9 local', 'gnl|db|t1 gen', '', 'Subject_77 foo',
+              'plainsub x', 'NC_045599.1 bare', '']
+        names = q if name == 'typedq' else sj
+        write_fasta(p, [(d, g[k * 700:k * 700 + 600]) for k, d in enumerate(names)])
     elif name == 'shorts_q':
         write_fasta(p, [('q', src('ecoli')[3_000_000:3_002_000])])
     else:

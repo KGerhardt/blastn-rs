@@ -29,7 +29,7 @@ Q = {
     "c100k": f"{SG}/c100000@350000.fa",
     "pbound": f"{SG}/p3000@4998500.fa", "pbound20k": f"{SG}/p20000@4990000.fa",
     "r3000": f"{SG}/r3000@100000.fa", "mixlen": f"{SG}/mixlen.fa", "nrun": f"{SG}/nrun.fa",
-    "inovl": f"{SG}/inovl.fa", "ecoli": f"{C}/q/ecoli.fa", "paeru": f"{C}/q/paeru_6M.fa",
+    "inovl": f"{SG}/inovl.fa", "typedq": f"{SG}/typedq.fa", "typeds": f"{SG}/typeds.fa", "ecoli": f"{C}/q/ecoli.fa", "paeru": f"{C}/q/paeru_6M.fa",
 }
 DB = {"viral": f"{C}/db/viral", "bact": f"{C}/db/bact", "chr21": f"{C}/db/chr21_sub",
       "16S": f"{C}/db16S/16S_ribosomal_RNA"}
@@ -205,6 +205,14 @@ def tabular_cases():
                       ("unknown", "6 qseqid Sseqid foo evalue"), ("show_gis", "6 qseqid qgi sgi")]:
         extra = ["-outfmt", spec.replace("\\t", "\t")] + (["-show_gis"] if lab == "show_gis" else [])
         add(f"cols/{lab}", "blastn", "trN", "chr21", extra)
+    # -parse_deflines: typed query and subject ids (bare accessions other
+    # than RefSeq are refused, so the fixtures type them)
+    pd = ["-parse_deflines"]
+    for task in ["blastn", "megablast"]:
+        for fmt in ["6", "7"]:
+            for q, t in [("typedq", "viral"), ("typedq", "subj:typeds"), ("typeds", "subj:typedq"), ("sars2", "viral"),
+                         ("16S", "16S"), ("reads", "viral"), ("trN", "chr21"), ("sars2", "subj:typeds")]:
+                add(f"pd/{task}/{fmt}/{q}/{t}", task, q, t, ["-outfmt", f"{fmt} {ALL40}"] + pd)
     return out
 
 

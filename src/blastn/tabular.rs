@@ -167,18 +167,82 @@ fn unknown(s: String) -> String {
     if s.is_empty() { "Unknown".into() } else { s }
 }
 
-/// A query's id columns and title (default mode: no `-parse_deflines`).
+/// A query's id columns and its `# Query:` text.
 pub struct QueryIds {
-    pub id: String,
-    pub title: String,
+    pub seqid: String,
+    pub acc: String,
+    pub accver: String,
+    pub gi: String,
+    /// `# Query:` (id and title, trimmed)
+    pub header: String,
+}
+
+/// `-parse_deflines`'s split of a defline (`CFastaDeflineReader`): the id
+/// is the leading run of bytes above the space, the title the rest after
+/// white space, cut at the first control byte.
+fn split_defline(d: &[u8]) -> (&[u8], &[u8]) {
+    let start = d.iter().position(|&c| !c_isspace(c)).unwrap_or(d.len());
+    let r = &d[start..];
+    let id_end = r.iter().position(|&c| c <= 0x20).unwrap_or(r.len());
+    let (id, rest) = r.split_at(id_end);
+    (id, reader_title(rest))
 }
 
 impl QueryIds {
-    pub fn new(rec: &QueryRecord) -> Self {
+    /// Every record's ids, in order (dropped records included).
+    /// `parse`: `-parse_deflines`, where records without an id are numbered
+    /// `Query_1`, `Query_2`, … among themselves and duplicate ids are
+    /// refused (BLAST would search the first record's bases for both).
+    pub fn all(recs: &[QueryRecord], parse: bool) -> Result<Vec<QueryIds>, String> {
+        if !parse {
+            return Ok(recs.iter().map(QueryIds::plain).collect());
+        }
+        let mut out = Vec::with_capacity(recs.len());
+        let mut anon = 0;
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        for rec in recs {
+            let (id, title) = split_defline(&rec.title);
+            let ids = if id.is_empty() {
+                anon += 1;
+                vec![SeqId::Local(crate::defline::ObjectId::Str(format!("Query_{anon}")))]
+            } else {
+                let tok = String::from_utf8_lossy(id).into_owned();
+                let ids = crate::defline::parse_fasta_ids(&tok)?;
+                if let Some(k) = seen.insert(ids.iter().map(SeqId::fasta).collect::<Vec<_>>().join("|"), rec.n) {
+                    return Err(format!(
+                        "-parse_deflines: query records {k} and {} have the same id {tok:?}; give them distinct ids",
+                        rec.n
+                    ));
+                }
+                ids
+            };
+            let best = worst_rank(&ids).map(|b| b.bare_id()).unwrap_or_default();
+            let header = format!("{best} {}", String::from_utf8_lossy(title));
+            out.push(QueryIds {
+                seqid: unknown(seqid_list(&ids)),
+                acc: unknown(acc(&ids, false)),
+                accver: unknown(acc(&ids, true)),
+                gi: find_gi(&ids).to_string(),
+                header: header.trim_matches(|c: char| c.is_ascii_whitespace()).to_string(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Without `-parse_deflines`: the title's first token (or `Query_<n>`)
+    /// as a local id; the reader title.
+    fn plain(rec: &QueryRecord) -> Self {
         let t = reader_title(&rec.title);
         let tok = first_token(t);
         let id = if tok.is_empty() { format!("Query_{}", rec.n) } else { String::from_utf8_lossy(tok).into_owned() };
-        QueryIds { id, title: String::from_utf8_lossy(t).into_owned() }
+        let title = String::from_utf8_lossy(t).into_owned();
+        QueryIds {
+            seqid: id.clone(),
+            acc: id.clone(),
+            accver: id,
+            gi: "0".into(),
+            header: title.trim_matches(|c: char| c.is_ascii_whitespace()).to_string(),
+        }
     }
 }
 
@@ -260,8 +324,38 @@ fn titles(dls: &[Defline]) -> (String, String) {
 }
 
 impl SubjectInfo {
-    pub fn new(tgt: &Target, oid: usize) -> Self {
+    /// `parse`: `-parse_deflines` (with `-subject`, the subjects' ids are
+    /// parsed; `anon`: the record's number among those without an id).
+    pub fn new(tgt: &Target, oid: usize, parse: bool, warts: bool) -> Self {
         match tgt {
+            Target::Subjects(s) if parse => {
+                let (id, title) = split_defline(&s[oid].defline);
+                let ids = if id.is_empty() {
+                    let anon = s[..=oid].iter().filter(|x| split_defline(&x.defline).0.is_empty()).count();
+                    vec![SeqId::Local(crate::defline::ObjectId::Str(format!("Subject_{anon}")))]
+                } else {
+                    // validated when the subjects were read
+                    crate::defline::parse_fasta_ids(&String::from_utf8_lossy(id)).unwrap_or_default()
+                };
+                let (mut seqid, mut a, mut av, mut gi) =
+                    (unknown(seqid_list(&ids)), unknown(acc(&ids, false)), unknown(acc(&ids, true)), find_gi(&ids).to_string());
+                // W3: BLAST replaces an `lcl|Subject_` id with the title's first
+                // word in these four columns (CShowBlastDefline::GetSeqIdList),
+                // not in the sall* ones
+                if warts && ids.iter().any(|i| i.fasta().contains("lcl|Subject_")) {
+                    let ct = clean_title(title);
+                    if let Some(tok) = ct.split(|&c| c == b' ').find(|x| !x.is_empty()) {
+                        let t = String::from_utf8_lossy(tok).into_owned();
+                        (seqid, a, av, gi) = (t.clone(), t.clone(), t, "0".into());
+                    }
+                }
+                SubjectInfo {
+                    seqid, gi, acc: a, accver: av,
+                    allseqid: unknown(seqid_list(&ids)), allgi: find_gi(&ids).to_string(), allacc: unknown(acc(&ids, false)),
+                    title: "N/A".into(), alltitles: "N/A".into(), len: s[oid].full_len as usize, taxid: None,
+                    taxids: BTreeSet::new(),
+                }
+            }
             Target::Subjects(s) => {
                 // the first title token, uncleaned, as a local id
                 let tok = first_token(reader_title(&s[oid].defline));
@@ -810,8 +904,9 @@ fn na_int(v: i32) -> String {
 
 /// Writes the search results as `-outfmt 6` or `7`.
 pub fn write(out: &mut Vec<u8>, r: &Resolved, recs: &[QueryRecord], hits: &[QueryHits], tgt: &Target,
-             db_arg: &str) {
+             db_arg: &str) -> Result<(), String> {
     let cols = parse_columns(&r.outfmt.columns);
+    let qids = QueryIds::all(recs, r.parse_deflines)?;
     let comments = r.outfmt.kind == 7;
     let delim = if r.outfmt.delim.is_empty() { "\t" } else { r.outfmt.delim.as_str() };
     let need_seq = cols.iter().any(|c| matches!(c, Col::Qseq | Col::Sseq | Col::Positive | Col::Ppos | Col::Btop));
@@ -830,11 +925,11 @@ pub fn write(out: &mut Vec<u8>, r: &Resolved, recs: &[QueryRecord], hits: &[Quer
         let Some(range) = rec.range.clone() else { continue }; // dropped by -query_loc
         processed += 1;
         let qh = by_record.get(&(rec.n - 1)).copied();
-        let qi = QueryIds::new(rec);
+        let qi = &qids[rec.n - 1];
         let nrows: usize = qh.map_or(0, |h| h.lists.iter().map(|l| l.hsps.len()).sum());
         if comments {
             let _ = writeln!(out, "# BLASTN 2.17.0+");
-            let _ = writeln!(out, "# Query: {}", qi.title.trim_matches(|c: char| c.is_ascii_whitespace()));
+            let _ = writeln!(out, "# Query: {}", qi.header);
             let _ = writeln!(out, "# Database: {db_arg}");
             if nrows > 0 {
                 let labels: Vec<&str> = cols.iter().map(|&c| label(c)).collect();
@@ -853,7 +948,7 @@ pub fn write(out: &mut Vec<u8>, r: &Resolved, recs: &[QueryRecord], hits: &[Quer
             None => rec.residues.len(),
         };
         for l in &qh.lists {
-            let si = subjects.entry(l.oid).or_insert_with(|| SubjectInfo::new(tgt, l.oid as usize));
+            let si = subjects.entry(l.oid).or_insert_with(|| SubjectInfo::new(tgt, l.oid as usize, r.parse_deflines, r.warts_and_all));
             let tx = names.entry(l.oid).or_insert_with(|| TaxCols::new(si, taxdb.as_ref(), &cols));
             let s = sblastna.entry(l.oid).or_insert_with(|| tgt.blastna(l.oid as usize));
             let so = tgt.offset(l.oid as usize);
@@ -886,8 +981,10 @@ pub fn write(out: &mut Vec<u8>, r: &Resolved, recs: &[QueryRecord], hits: &[Quer
                         out.extend_from_slice(delim.as_bytes());
                     }
                     let v: String = match c {
-                        Col::Qseqid | Col::Qacc | Col::Qaccver => qi.id.clone(),
-                        Col::Qgi => "0".into(),
+                        Col::Qseqid => qi.seqid.clone(),
+                        Col::Qacc => qi.acc.clone(),
+                        Col::Qaccver => qi.accver.clone(),
+                        Col::Qgi => qi.gi.clone(),
                         Col::Qlen => lf_cov.to_string(),
                         Col::Sseqid => si.seqid.clone(),
                         Col::Sallseqid => si.allseqid.clone(),
@@ -964,6 +1061,7 @@ pub fn write(out: &mut Vec<u8>, r: &Resolved, recs: &[QueryRecord], hits: &[Quer
     if comments {
         let _ = writeln!(out, "# BLAST processed {processed} queries");
     }
+    Ok(())
 }
 
 #[cfg(test)]

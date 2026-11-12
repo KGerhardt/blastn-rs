@@ -129,6 +129,7 @@ Register of warts (add each one as it is found):
 | Culling subtree markdown (`s_ProcessCTree` → `s_MarkDownCTree`): an HSP covering a node's whole range takes one merit from every HSP in that subtree without the dominance test, a speed shortcut; on the gate data 7 of ~3,100 markdowns hit HSPs it doesn't dominate, 5 of which dominate it (none fatal there). Decided (user, 2026-11-11) | the dominance test for each (part of the exact mode above) | BLAST's markdown | same |
 | `-subject_besthit` early pass (blast_engine.c, after each subject chunk's `Blast_HSPListsMerge`): best-hit deconfliction runs on preliminary scores and extents (gapped: before traceback; ungapped: 2-bit scores before ambiguity re-evaluation), so an HSP can be removed by one that later shrinks, loses score or is deleted. Heuristically defensible but breaks the deconfliction rule: choose the best hit by the best evaluation available. Decided (user, 2026-11-11); measured on the gate's 108 best-hit cases: 20 change, 76 rows lost and 308 gained of 152,722 | best-hit only in the final pass (`s_FilterBlastResults`), on final scores | BLAST's per-chunk pass as well | `engine::run` chunk tail; e2e sbh cases (ours `-warts-and-all`) |
 | qcovus range corruption (W1; align_format_util.cpp `GetUniqSeqCoverage`): a leftover subject piece whose end column is a query gap maps to query position −1 (`0xFFFFFFFF` in a `CRange<TSeqPos>`), and the bad range breaks the `CRangeCollection`'s sort order, whose binary-search merges then lose or invent coverage; values above 100 and above qcovs appear (conformance c0266: 116 on 43 rows). Decided (user, 2026-11-11) | each piece maps to the query residues aligned inside its columns, in a proper interval set (c0266: 89 on those rows) | BLAST's range collection, verbatim (`tabular::rangecoll`) | `blastn::tabular::qcovus`; conformance.sh (ours `-warts-and-all`) |
+| `-subject` with `-parse_deflines` and a local `Subject_*` id (W3; showdefline.cpp `GetSeqIdList`): sseqid, sacc, saccver and sgi show the title's first word instead of the id, while sallseqid and sallacc keep the id (`>Subject_77 foo`: sseqid `foo`, sallseqid `Subject_77`). Decided (user, 2026-11-11) | the id in every column | BLAST's replacement | `blastn::tabular::SubjectInfo`; e2e `tab/pd/` (ours `-warts-and-all`) |
 | qlen and qcovs with `-query_loc` past the query's end (W2): they use the argument's length while qcovhsp uses the searched length (a 600-base query with `-query_loc 501-800`: qlen 300, qcovs 33, qcovhsp 100). Decided (user, 2026-11-11) | the searched length for all three | the argument's length | `blastn::tabular::write` |
 
 WindowMasker departures (not warts; stock refuses or crashes, so there is no output to reproduce): ascii and oascii counts files are accepted (stock refuses them with "Only optimized binary windowmasker stat files are supported", although its WindowMasker reads them; superset principle); an unreadable `-window_masker_db` is an input error (stock: uncaught exception, exit 255); a `-window_masker_taxid` without a file is an input error up front (stock: engine error at search time, exit 3).
@@ -185,6 +186,12 @@ tabular_plan.md, architecture_audit.md):
   bare accessions refused); add CSV `-outfmt 10`; stock's crash on gi-list ids
   (`ids_ps`) is a departure, not reproduced. Search strategies and the
   non-tabular formats stay untargeted until asked for.
+- **`-parse_deflines`, partial (2026-11-11, the recommended default the user
+  accepted):** typed FASTA ids and bare RefSeq accessions (`NC_…`) are parsed;
+  other bare accessions (`AB123456`, typed by NCBI's 25k-line accession
+  table) and id ranges (`q1:10-50`) are refused with a message to type the
+  id; duplicate query ids are refused (BLAST would search the first
+  record's bases for both, W5). Departures, not warts.
 - **Malformed input is the user's to fix (user, 2026-11-11).** needletail
   stays the FASTA/FASTQ reader; FASTQ and gzip input are read as it reads
   them (documented extras). Input it can't parse (headerless text, a

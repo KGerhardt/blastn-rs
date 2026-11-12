@@ -58,6 +58,15 @@ impl Target {
                 }
                 let mut rep = subjects::ReadReport::default();
                 let recs = subjects::ncbi_nucleotide(&raw, &mut rep)?;
+                if r.parse_deflines {
+                    for x in &recs {
+                        let d = super::tabular::reader_title(&x.defline);
+                        let id = d.split(|&c| c <= 0x20).next().unwrap_or(&[]);
+                        if !id.is_empty() {
+                            crate::defline::parse_fasta_ids(&String::from_utf8_lossy(id))?;
+                        }
+                    }
+                }
                 Target::Subjects(subjects::build(&recs, range.map(|x| (x.from, x.to)), r.lcase_masking)?)
             }
         })
@@ -602,6 +611,10 @@ struct GapSetup {
 pub fn run(r: &Resolved, opts: RunOptions, obs: &mut impl Observer) -> Result<(Vec<QueryRecord>, Vec<QueryHits>), String> {
     let o = &r.core;
     let (recs, _rep) = query_layer::read(&r.query, r.query_loc)?;
+    if r.parse_deflines {
+        // refuse ids -parse_deflines can't read before searching
+        super::tabular::QueryIds::all(&recs, true)?;
+    }
     let lo = LayerOptions::from_resolved(r);
     let tgt = Target::open(r)?;
     let totals = tgt.totals();

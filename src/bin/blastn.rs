@@ -84,7 +84,7 @@ fn search(res: &Resolved) -> Result<(), String> {
         Target::Subject { path, .. } => format!("User specified sequence set (Input: {path})"),
     };
     let mut buf = Vec::new();
-    tabular::write(&mut buf, res, &recs, &hits, &tgt, &db_arg);
+    tabular::write(&mut buf, res, &recs, &hits, &tgt, &db_arg)?;
     let mut w: Box<dyn Write> = if res.out == "-" {
         Box::new(std::io::stdout().lock())
     } else {

@@ -462,6 +462,151 @@ impl SeqId {
     }
 }
 
+/// The Seq-ids of a FASTA id string (`CSeq_id::ParseFastaIds` with
+/// `fParseRawID`, as blastn's `-parse_deflines` reads deflines): typed ids
+/// (`gi|9|ref|NC_1.1|name`, `lcl|x`, `gnl|db|tag`, `gb|`, `emb|`, `dbj|`,
+/// `pir|`, `sp|`, `tr|`, `prf|`, `pdb|mol|chain`, `pat|cc|num|seq`, `tpg|`,
+/// `tpe|`, `tpd|`, `gpp|`, `nat|`, `bbs|`, `bbm|`, `gim|`), a bare RefSeq
+/// accession (`NC_045512.2`, two letters and `_`), or else a local id.
+///
+/// Not ported (refused): bare accessions of other kinds (`AB123456`), which
+/// BLAST types with NCBI's accession table (`accguide2.inc`), and id ranges
+/// (`q1:10-50`).
+pub fn parse_fasta_ids(tok: &str) -> Result<Vec<SeqId>, String> {
+    let refuse = |why: &str| {
+        Err(format!("-parse_deflines: the id {tok:?} {why}; write it as a typed FASTA id (e.g. gb|{tok}|) or leave out -parse_deflines"))
+    };
+    if let Some((_, r)) = tok.rsplit_once(':') {
+        if r.split_once('-').is_some_and(|(a, b)| {
+            !a.is_empty() && !b.is_empty() && a.bytes().all(|c| c.is_ascii_digit()) && b.bytes().all(|c| c.is_ascii_digit())
+        }) {
+            return refuse("carries a range, which is not supported");
+        }
+    }
+    let parts: Vec<&str> = tok.split('|').collect();
+    let known = |t: &str| {
+        matches!(t, "gi" | "lcl" | "gnl" | "ref" | "gb" | "emb" | "dbj" | "pir" | "sp" | "tr" | "prf" | "pdb" | "pat"
+                    | "tpg" | "tpe" | "tpd" | "gpp" | "nat" | "bbs" | "bbm" | "gim")
+    };
+    if parts.len() > 1 && known(&parts[0].to_ascii_lowercase()) {
+        return parse_typed(&parts).ok_or(()).or_else(|_| refuse("is not a valid FASTA id"));
+    }
+    // a raw id: a RefSeq accession, an other accession (refused), or local
+    if let Some(t) = bare_refseq(tok) {
+        return Ok(vec![SeqId::Other(t)]);
+    }
+    if looks_like_accession(tok) {
+        return refuse("looks like a bare accession, whose type needs NCBI's accession table (not ported)");
+    }
+    Ok(vec![local(tok)])
+}
+
+fn local(s: &str) -> SeqId {
+    match s.parse::<i64>() {
+        Ok(n) if n >= 0 && !s.starts_with('0') || s == "0" => SeqId::Local(ObjectId::Id(n)),
+        _ => SeqId::Local(ObjectId::Str(s.to_string())),
+    }
+}
+
+fn acc_ver(s: &str) -> (Option<String>, Option<i64>) {
+    if s.is_empty() {
+        return (None, None);
+    }
+    match s.rsplit_once('.') {
+        Some((a, v)) if !a.is_empty() && !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()) => {
+            (Some(a.to_string()), v.parse().ok())
+        }
+        _ => (Some(s.to_string()), None),
+    }
+}
+
+fn textseq_of(acc: &str, name: Option<&str>) -> TextseqId {
+    let (accession, version) = acc_ver(acc);
+    TextseqId { accession, version, name: name.filter(|n| !n.is_empty()).map(String::from), release: None }
+}
+
+/// `NC_045512.2`: two letters, `_`, alphanumerics, an optional version.
+fn bare_refseq(s: &str) -> Option<TextseqId> {
+    let b = s.as_bytes();
+    if b.len() > 3 && b[0].is_ascii_alphabetic() && b[1].is_ascii_alphabetic() && b[2] == b'_' {
+        let (a, _) = acc_ver(s);
+        let a = a?;
+        if a.len() > 3 && a.bytes().skip(3).all(|c| c.is_ascii_alphanumeric()) && a.bytes().skip(3).any(|c| c.is_ascii_digit()) {
+            return Some(textseq_of(s, None));
+        }
+    }
+    None
+}
+
+/// Letters then digits (with an optional version): the shapes of GenBank,
+/// EMBL, DDBJ, WGS, PDB-less protein accessions.
+fn looks_like_accession(s: &str) -> bool {
+    let a = acc_ver(s).0.unwrap_or_default();
+    let letters = a.bytes().take_while(|c| c.is_ascii_alphabetic()).count();
+    let digits = a.len() - letters;
+    (1..=6).contains(&letters) && digits >= 5 && a.bytes().skip(letters).all(|c| c.is_ascii_digit())
+}
+
+fn parse_typed(parts: &[&str]) -> Option<Vec<SeqId>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < parts.len() {
+        let t = parts[i].to_ascii_lowercase();
+        let arg = |k: usize| parts.get(i + k).copied();
+        let (id, used) = match t.as_str() {
+            "gi" => (SeqId::Gi(arg(1)?.parse().ok()?), 2),
+            "bbs" => (SeqId::Gibbsq(arg(1)?.parse().ok()?), 2),
+            "bbm" => (SeqId::Gibbmt(arg(1)?.parse().ok()?), 2),
+            "gim" => (SeqId::Giim { id: arg(1)?.parse().ok()?, db: None, release: None }, 2),
+            "lcl" => (local(arg(1)?), 2),
+            "gnl" => {
+                let tag = arg(2)?;
+                let tag = match tag.parse::<i64>() {
+                    Ok(n) if !tag.starts_with('0') || tag == "0" => ObjectId::Id(n),
+                    _ => ObjectId::Str(tag.to_string()),
+                };
+                (SeqId::General { db: arg(1)?.to_string(), tag }, 3)
+            }
+            "pdb" => {
+                let chain = arg(2).unwrap_or("");
+                (SeqId::Pdb { mol: arg(1)?.to_string(), chain: None, chain_id: Some(chain.to_string()).filter(|c| !c.is_empty()) },
+                 if arg(2).is_some() { 3 } else { 2 })
+            }
+            "pat" => {
+                let seqid = arg(3)?.parse().ok()?;
+                (SeqId::Patent { country: arg(1)?.to_string(), number: arg(2)?.to_string(), application: false,
+                                 doc_type: None, seqid }, 4)
+            }
+            _ => {
+                let acc = arg(1)?;
+                // the name field is optional at the end of the string
+                let name = arg(2);
+                let ts = textseq_of(acc, name);
+                let id = match t.as_str() {
+                    "ref" => SeqId::Other(ts),
+                    "gb" => SeqId::Genbank(ts),
+                    "emb" => SeqId::Embl(ts),
+                    "dbj" => SeqId::Ddbj(ts),
+                    "pir" => SeqId::Pir(ts),
+                    "sp" => SeqId::Swissprot(ts),
+                    "tr" => SeqId::Swissprot(TextseqId { release: Some("unreviewed".into()), ..ts }),
+                    "prf" => SeqId::Prf(ts),
+                    "tpg" => SeqId::Tpg(ts),
+                    "tpe" => SeqId::Tpe(ts),
+                    "tpd" => SeqId::Tpd(ts),
+                    "gpp" => SeqId::Gpipe(ts),
+                    "nat" => SeqId::NamedAnnotTrack(ts),
+                    _ => return None,
+                };
+                (id, if name.is_some() { 3 } else { 2 })
+            }
+        };
+        out.push(id);
+        i += used;
+    }
+    Some(out)
+}
+
 /// `FindBestChoice(ids, CSeq_id::WorstRank)`: the first id with the lowest
 /// text score.
 pub fn worst_rank(ids: &[SeqId]) -> Option<&SeqId> {
@@ -513,5 +658,24 @@ mod tests {
         assert_eq!(d[0].taxid, Some(36819));
         assert_eq!(d[0].memberships, vec![4]);
         assert_eq!(fasta_defline(&d), b"gi|645322056|ref|NR_118889.1| abc");
+    }
+
+    #[test]
+    fn fasta_id_strings() {
+        let f = |s: &str| parse_fasta_ids(s).unwrap().iter().map(SeqId::fasta).collect::<Vec<_>>().join("|");
+        assert_eq!(f("gi|9|ref|NC_000009.1|xname"), "gi|9|ref|NC_000009.1|xname");
+        assert_eq!(f("NC_045512.2"), "ref|NC_045512.2|");
+        assert_eq!(f("lcl|12"), "lcl|12");
+        assert_eq!(f("gnl|mydb|tag42"), "gnl|mydb|tag42");
+        assert_eq!(f("myq"), "lcl|myq");
+        assert_eq!(f("a|b"), "lcl|a|b");
+        assert_eq!(f("emb|X1|NAME"), "emb|X1|NAME");
+        assert_eq!(f("sp|P12345.2|PROT_HUMAN"), "sp|P12345.2|PROT_HUMAN");
+        assert_eq!(f("pdb|1ABC|A"), "pdb|1ABC|A");
+        let ids = parse_fasta_ids("gb|AB123456.1|").unwrap();
+        assert_eq!(ids[0].label_content(false), "AB123456");
+        assert!(parse_fasta_ids("AB123456").is_err());
+        assert!(parse_fasta_ids("q1:10-50").is_err());
+        assert!(parse_fasta_ids("gi|abc").is_err());
     }
 }

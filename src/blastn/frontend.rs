@@ -819,8 +819,6 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
         Some(format!("-outfmt {fmt} is not supported by blast-rs (only 6 and 7)"))
     } else if a.flag("html") {
         Some("-html is not supported by blast-rs".into())
-    } else if a.flag("parse_deflines") && program == Program::Blastn {
-        Some("-parse_deflines is not implemented yet".into())
     } else if program == Program::Blastn && (a.given("mask_level") || a.given("mask_level_algo")) {
         // RMBlast's options in the blastn program: accepted until now but
         // not wired into the engine (docs/completion_audit.md §2.2)
