@@ -65,7 +65,7 @@ The blockers are elsewhere:
 | `-gilist`, `-seqidlist`, `-negative_gilist`, `-negative_seqidlist` | R | the alias-file equivalents (`GILIST`, …) are also refused (exit 3) |
 | `-taxids`, `-negative_taxids`, `-taxidlist`, `-negative_taxidlist`, `-no_taxid_expansion` | R | stock works on db16S (has taxonomy4blast.sqlite3): `-taxids 562` → 5 rows |
 | `-entrez_query`, `-remote` | R | network |
-| `-db_soft_mask`, `-db_hard_mask` | R | no fixture db with mask data |
+| `-db_soft_mask`, `-db_hard_mask` | G | `dbm/` cases (146): soft and hard × 4 tasks, dust/windowmasker/lower case, v4 and v5, `-mask_id` names, 3 volumes, masks at the 5 Mb chunk boundary; error exit codes |
 | `-perc_identity`, `-qcov_hsp_perc`, `-max_hsps`, `-culling_limit`, `-best_hit_*`, `-subject_besthit`, `-max_target_seqs` | G | `-culling_limit 0` spot ✓ |
 | `-template_type`, `-template_length` | not in gate; spot ✓ | blastn options error: stderr misses one line |
 | `-dbsize` | G (ungapped); spot ✓ gapped and `-subject` | |
@@ -243,9 +243,10 @@ engine).
 10. **Taxonomy filters** (M, after 9).
     - `-taxids`, `-taxidlist`, the negatives, `-no_taxid_expansion`: `.ntf`/`.nto` LMDB plus `taxonomy4blast.sqlite3`.
     - Fixture: db16S.
-11. **`-db_soft_mask` / `-db_hard_mask`** (M).
-    - Database mask data (`CSeqDB::GetMaskData`). Soft masks become subject scan ranges (`Target::soft` and `chunks()` exist for `-subject`); hard masks become N.
-    - Fixture: `dustmasker -outfmt maskinfo_asn1_bin` + `makeblastdb -mask_data`.
+11. **`-db_soft_mask` / `-db_hard_mask`** (M). **Done** (branch `dbmask`, `src/dbmask.rs`).
+    - Mask column read per volume, algorithm ids remapped as SeqDB does, numeric ids or names. Every subject then scans on the masked path. Soft: the gaps between masks are the scan ranges. Hard: each gap is chunked on its own (`s_BackupSubject` hard ranges), and the re-evaluation/traceback subject has masked bases as `B` (ncbi4na 14), while sseq/btop show the real bases.
+    - Gate: e2e `dbm/` (146 identical; fixtures built by `dbmask_fixtures()` in `~/rmfast-work/blastn-corpus/db_mask`). Wart: GetVolAlgo stale cache (decisions.md), not reproduced.
+    - Open: GI-based masks (`makeblastdb -gi_mask`, alias `MASKLIST`) not supported; nident/pident/mismatch differ by column set under hard masking (stock, reproduced in both modes).
 12. **`-filtering_db`** (M): a megablast search against the filtering database whose hits become query masks (`repeats_filter.cpp`); can reuse the engine.
 13. **Stream output per batch** (S): today everything is buffered until exit.
 14. **Search-strategy export/import** (M–L): Blast4-request ASN.1 text.

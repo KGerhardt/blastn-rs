@@ -63,6 +63,9 @@ impl Target {
                         db.apply_filter(&f, r.warts_and_all).map_err(|e| format!("{DB_ERROR}{e}"))?;
                     }
                 }
+                if let Some(m) = &r.db_mask {
+                    db.masks = crate::dbmask::DbMasks::open(&db, m)?;
+                }
                 Target::Db(db)
             }
             CliTarget::Subject { path, range } => {
@@ -120,6 +123,28 @@ impl Target {
             Target::Db(_) => &[],
             Target::Subjects(s) => &s[oid].seq_ranges,
         }
+    }
+
+    /// The subject's chunks with each one's merge overlap, and whether the
+    /// scan takes the masked path (`subject->mask_type`; every subject of a
+    /// database search with `-db_soft_mask` / `-db_hard_mask`).
+    pub fn subject_chunks(&self, oid: usize) -> (Vec<(crate::seqdb::Chunk, i32)>, bool) {
+        if let Target::Db(SeqDb { masks: Some(m), .. }) = self {
+            return (m.chunks(oid, self.len(oid) as i32), true);
+        }
+        let soft = self.soft(oid);
+        (crate::dbmask::with_overlaps(chunks(self.len(oid) as i32, soft)), !soft.is_empty())
+    }
+
+    /// The subject as the search fetches it for the ungapped re-evaluation
+    /// and the traceback: [`Target::blastna`], hard-masked bases replaced
+    /// (`-db_hard_mask`).
+    pub fn blastna_search(&self, oid: usize) -> Vec<u8> {
+        let mut s = self.blastna(oid);
+        if let Target::Db(SeqDb { masks: Some(m), .. }) = self {
+            m.apply_hard(oid, &mut s);
+        }
+        s
     }
 
     /// blastna with the true ambiguity codes, between two sentinels.
@@ -772,35 +797,37 @@ pub fn run_with(r: &Resolved, opts: RunOptions, obs: &mut impl Observer, sink: &
             let cq = CompressedQuery::new(q);
             for &oid in &oids {
                 let packed = tgt.packed(oid);
-                let len = tgt.len(oid);
-                let soft = tgt.soft(oid);
-                let cks = chunks(len as i32, soft);
+                let (cks, masked) = tgt.subject_chunks(oid);
                 // the merged prelim list over the subject's chunks
                 let mut combined: Option<Vec<Hsp>> = None;
-                for c in cks {
+                for (c, overlap) in cks {
                     let s = &packed[c.offset as usize / 4..];
-                    let ranges = (!soft.is_empty()).then_some(&c.ranges[..]);
-                    let clen = c.length as usize;
+                    let ranges = masked.then_some(&c.ranges[..]);
+                    // a hard-masked stretch can be empty (or, with
+                    // overlapping masks, of negative length)
+                    let clen = c.length.max(0) as usize;
                     let (mut nseeds, mut sh, mut ne, mut eh, mut saved) = (0u64, 0u64, 0u64, 0u64, 0u64);
                     let mut inits: Vec<InitHsp> = Vec::new();
-                    lookup.scan(q, &cq, s, clen, ranges, |qo, so, range| {
-                        nseeds += 1;
-                        sh = mix(mix(mix(sh, oid as u32), qo), so);
-                        if let Some(e) = wf.hit(&SubjectView::packed(s, clen), qo, so, range) {
-                            let mut x = eh;
-                            for v in [e.q_off, e.s_off, e.saved as i32, e.q_start, e.s_start, e.length] {
-                                x = mix(x, v as u32);
+                    if clen > 0 {
+                        lookup.scan(q, &cq, s, clen, ranges, |qo, so, range| {
+                            nseeds += 1;
+                            sh = mix(mix(mix(sh, oid as u32), qo), so);
+                            if let Some(e) = wf.hit(&SubjectView::packed(s, clen), qo, so, range) {
+                                let mut x = eh;
+                                for v in [e.q_off, e.s_off, e.saved as i32, e.q_start, e.s_start, e.length] {
+                                    x = mix(x, v as u32);
+                                }
+                                eh = mix(x, e.score as u32);
+                                ne += 1;
+                                saved += e.saved as u64;
+                                if e.saved {
+                                    inits.push(InitHsp { q_off: e.q_off, s_off: e.s_off, q_start: e.q_start,
+                                                         s_start: e.s_start, length: e.length, score: e.score });
+                                }
                             }
-                            eh = mix(x, e.score as u32);
-                            ne += 1;
-                            saved += e.saved as u64;
-                            if e.saved {
-                                inits.push(InitHsp { q_off: e.q_off, s_off: e.s_off, q_start: e.q_start,
-                                                     s_start: e.s_start, length: e.length, score: e.score });
-                            }
-                        }
-                    });
-                    wf.subject_done(clen);
+                        });
+                    }
+                    wf.subject_done_len(c.length);
                     if oid as i64 <= last_oid || digest_batch < 0 {
                         digest_batch += 1;
                     }
@@ -835,7 +862,6 @@ pub fn run_with(r: &Resolved, opts: RunOptions, obs: &mut impl Observer, sink: &
                             h.s_end += c.offset;
                             h.s_gapped_start += c.offset;
                         }
-                        let overlap = if c.offset == 0 { 0 } else { 100 };
                         gapped::merge_subject_chunk(&mut combined, chunk_hsps, c.offset, overlap, o.gapped_calculation);
                         // per-chunk Blast_HSPListSubjectBestHit on preliminary
                         // scores and extents: BLAST's, only under
@@ -868,7 +894,7 @@ pub fn run_with(r: &Resolved, opts: RunOptions, obs: &mut impl Observer, sink: &
                 if !o.gapped_calculation && !list.is_empty() {
                     // s_BlastSearchEngine, ungapped: re-evaluation with
                     // ambiguities on the whole subject, e-values again
-                    let sb = tgt.blastna(oid as usize);
+                    let sb = tgt.blastna_search(oid as usize);
                     let hsps: Vec<Hsp> = list.iter().map(|p| p.h).collect();
                     list = traceback::reevaluate_ungapped_list(&matrix, &bp.context.cutoff, o.percent_identity, q,
                                                                setup.nomask.as_deref(), &sb, &hsps)
@@ -964,7 +990,7 @@ pub fn run_with(r: &Resolved, opts: RunOptions, obs: &mut impl Observer, sink: &
             }
             let list: Vec<Hsp> = list.into_iter().map(|p| p.h).collect();
             if sb_cache.as_ref().is_none_or(|c| c.0 != oid) {
-                sb_cache = Some((oid, tgt.blastna(oid as usize)));
+                sb_cache = Some((oid, tgt.blastna_search(oid as usize)));
             }
             let sb = &sb_cache.as_ref().unwrap().1;
             let (hsps, tries) = traceback::traceback_list_nomask(&tp, q, setup.nomask.as_deref(), sb, &list);

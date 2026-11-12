@@ -523,6 +523,8 @@ pub struct SeqDb {
     /// a `-gilist` / `-seqidlist` (or negative) filter: per OID, the kept
     /// definition lines
     filter: Option<FilterState>,
+    /// `-db_soft_mask` / `-db_hard_mask` (`crate::dbmask`)
+    pub masks: Option<crate::dbmask::DbMasks>,
 }
 
 /// Which definition lines an id list keeps.
@@ -788,7 +790,7 @@ impl SeqDb {
         for v in &volumes {
             oid_start.push(oid_start.last().unwrap() + v.num_oids as usize);
         }
-        let mut db = SeqDb { name, volumes, oid_start, oid_ranges: None, top, filter: None };
+        let mut db = SeqDb { name, volumes, oid_start, oid_ranges: None, top, filter: None, masks: None };
         if has_key(&db.top, &["FIRST_OID", "LAST_OID"]) {
             let ranges = db.node_ranges(&db.top);
             db.oid_ranges = Some(ranges);

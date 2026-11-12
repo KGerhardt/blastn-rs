@@ -82,6 +82,10 @@ fn main() {
         }
     };
     if let Err(e) = search(&res, out) {
+        if e.starts_with(blast_rs::dbmask::OPTIONS_ERROR) {
+            eprintln!("{e}");
+            exit(1);
+        }
         if e.starts_with(engine::DB_ERROR) {
             eprintln!("{e}");
             exit(2);
