@@ -7,4 +7,5 @@ pub mod filter;
 pub mod makeblastdb;
 pub mod mask;
 pub mod seqdb;
+pub mod seqid;
 pub mod subjects;

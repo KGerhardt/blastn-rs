@@ -111,7 +111,7 @@ impl Target {
                 let recs = subjects::ncbi_nucleotide(&raw, &mut rep)?;
                 if r.parse_deflines {
                     for x in &recs {
-                        let d = super::tabular::reader_title(&x.defline);
+                        let d = crate::db::seqid::reader_title(&x.defline);
                         let id = d.split(|&c| c <= 0x20).next().unwrap_or(&[]);
                         if !id.is_empty() {
                             crate::defline::parse_fasta_ids(&String::from_utf8_lossy(id))?;
