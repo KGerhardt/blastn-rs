@@ -23,7 +23,7 @@
 //!   must have a negative mean, a negative lowest and a positive highest
 //!   score (Newton's method converging and H, K positive taken as given).
 
-use crate::blastn::stats::{self, EffLenContext, RpMatrix};
+use crate::scoring::ka::{self as stats, EffLenContext, RpMatrix};
 use crate::matrix::{NuclMatrix, SCORE_MIN};
 use crate::query::Query;
 use crate::rmblast_ka::RMBLAST_KA;
@@ -457,33 +457,5 @@ pub fn length_adjustment_for(k: f64, log_k: f64, alpha_d_lambda: f64, beta: f64,
         adj
     } else {
         ell_min as i32
-    }
-}
-
-impl<'a> Scoring<'a> {
-    /// From the front end's resolved options; `matrix`: the `-matrix`
-    /// file's name and contents when one was given.
-    pub fn from_core(core: &'a crate::blastn::options::CoreOptions, matrix: Option<(&'a str, &'a NuclMatrix)>) -> Self {
-        let mode = match matrix {
-            Some((name, matrix)) => {
-                let user = core.matrix_lambda > 0.0 && core.matrix_k > 0.0 && core.matrix_alpha > 0.0;
-                ScoreMode::Matrix { name, matrix,
-                                    user_ka: user.then_some((core.matrix_lambda, core.matrix_k, core.matrix_alpha,
-                                                             core.matrix_beta)) }
-            }
-            None => ScoreMode::RewardPenalty { reward: core.reward, penalty: core.penalty },
-        };
-        Scoring {
-            mode,
-            gap_open: core.gap_open,
-            gap_extend: core.gap_extend,
-            gapped: core.gapped_calculation,
-            xdrop_ungap: core.x_dropoff,
-            xdrop_gap: core.gap_x_dropoff,
-            xdrop_gap_final: core.gap_x_dropoff_final,
-            gap_trigger: core.gap_trigger,
-            min_raw_gapped_score: core.cutoff_score,
-            expect: core.expect_value,
-        }
     }
 }

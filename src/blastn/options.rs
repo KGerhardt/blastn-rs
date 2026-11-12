@@ -299,3 +299,33 @@ mod tests {
         assert_eq!(fmt_g17(-2.5), "-2.5");
     }
 }
+
+// ---- the scoring parameters from the options (scoring stays independent of the front end)
+
+impl<'a> crate::scoring::params::Scoring<'a> {
+    /// From the front end's resolved options; `matrix`: the `-matrix`
+    /// file's name and contents when one was given.
+    pub fn from_core(core: &'a CoreOptions, matrix: Option<(&'a str, &'a crate::scoring::matrix::NuclMatrix)>) -> Self {
+        let mode = match matrix {
+            Some((name, matrix)) => {
+                let user = core.matrix_lambda > 0.0 && core.matrix_k > 0.0 && core.matrix_alpha > 0.0;
+                crate::scoring::params::ScoreMode::Matrix { name, matrix,
+                                    user_ka: user.then_some((core.matrix_lambda, core.matrix_k, core.matrix_alpha,
+                                                             core.matrix_beta)) }
+            }
+            None => crate::scoring::params::ScoreMode::RewardPenalty { reward: core.reward, penalty: core.penalty },
+        };
+        crate::scoring::params::Scoring {
+            mode,
+            gap_open: core.gap_open,
+            gap_extend: core.gap_extend,
+            gapped: core.gapped_calculation,
+            xdrop_ungap: core.x_dropoff,
+            xdrop_gap: core.gap_x_dropoff,
+            xdrop_gap_final: core.gap_x_dropoff_final,
+            gap_trigger: core.gap_trigger,
+            min_raw_gapped_score: core.cutoff_score,
+            expect: core.expect_value,
+        }
+    }
+}
