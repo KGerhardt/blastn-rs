@@ -7,16 +7,24 @@
 //! real chain had), whether any hash lookup returned something else (what
 //! op-log replay validation checks), and whether the unit's ungapped
 //! results differ (a recompute is really needed). Output never changes.
+//!
+//! For setups on the diagonal array or exact table (M9 T0), each unit's
+//! shadow word finder is built fresh at the unit start instead: the claim
+//! is that these containers carry nothing a later unit reads, so the
+//! "results differ" counter must stay 0.
 
 use crate::extend::ungapped::{NaExtension, SubjectView, WordFinder};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// (units, units starting a setup, count rule fails, reads differ,
-/// results differ; the same four for units after the first of a setup)
-pub static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// results differ; the same four for units after the first of a setup;
+/// then for array/exact setups: units, results differ)
+pub static COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 pub struct Stat<'a> {
     spec: WordFinder<'a>,
+    /// array/exact setups: a fresh word finder per unit
+    fresh: Option<(Box<dyn Fn() -> WordFinder<'a> + 'a>, bool)>,
     unit_bases: u64,
     acc: u64,
     open: bool,
@@ -38,15 +46,22 @@ fn fold(h: u64, e: Option<NaExtension>) -> u64 {
 }
 
 impl<'a> Stat<'a> {
-    pub fn new(wf: &mut WordFinder<'a>, mk: impl FnOnce() -> WordFinder<'a>) -> Option<Self> {
+    pub fn new(wf: &mut WordFinder<'a>, mk: impl Fn() -> WordFinder<'a> + 'a) -> Option<Self> {
         let unit_bases: u64 = std::env::var("BLAST_RS_HASHSTAT").ok()?.parse().ok()?;
-        if !wf.hash_mode() {
-            return None;
-        }
-        wf.count_reads();
+        let mk: Box<dyn Fn() -> WordFinder<'a> + 'a> = Box::new(mk);
         let mut spec = mk();
-        spec.count_reads();
-        Some(Stat { spec, unit_bases, acc: 0, open: false, first: true, started: false, l: Vec::new(),
+        let fresh = if wf.hash_mode() {
+            wf.count_reads();
+            spec.count_reads();
+            None
+        } else {
+            let exact = wf.exact_mode();
+            if exact {
+                spec.exact_diagonals();
+            }
+            Some((mk, exact))
+        };
+        Some(Stat { spec, fresh, unit_bases, acc: 0, open: false, first: true, started: false, l: Vec::new(),
                     out_real: 0, out_spec: 0, real_reads: 0 })
     }
 
@@ -55,10 +70,18 @@ impl<'a> Stat<'a> {
             self.close();
             self.first = !self.started;
             self.started = true;
-            self.l = wf.chain_lengths();
-            wf.reset_reads();
-            self.spec.spec_unit();
-            self.spec.reset_reads();
+            if let Some((mk, exact)) = &self.fresh {
+                // a word finder built now: an empty table at the start offset
+                self.spec = mk();
+                if *exact {
+                    self.spec.exact_diagonals();
+                }
+            } else {
+                self.l = wf.chain_lengths();
+                wf.reset_reads();
+                self.spec.spec_unit();
+                self.spec.reset_reads();
+            }
             (self.out_real, self.out_spec, self.acc, self.real_reads, self.open) = (0, 0, 0, 0, true);
         }
         self.acc += len;
@@ -80,6 +103,11 @@ impl<'a> Stat<'a> {
             return;
         }
         self.open = false;
+        if self.fresh.is_some() {
+            COUNTS[8].fetch_add(1, Relaxed);
+            COUNTS[9].fetch_add((self.out_real != self.out_spec) as u64, Relaxed);
+            return;
+        }
         let taken = self.spec.spec_taken();
         let count_fail = taken.iter().zip(&self.l).any(|(u, l)| u > l);
         let read_diff = self.real_reads != self.spec.reads();
@@ -106,4 +134,5 @@ pub fn report() {
     let c: Vec<u64> = COUNTS.iter().map(|x| x.load(Relaxed)).collect();
     eprintln!("hashstat first-units {} count-fail {} read-diff {} out-diff {} | later-units {} count-fail {} \
                read-diff {} out-diff {}", c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]);
+    eprintln!("freshstat (array/exact) units {} out-diff {}", c[8], c[9]);
 }

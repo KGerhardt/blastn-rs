@@ -559,6 +559,11 @@ impl<'a> WordFinder<'a> {
         matches!(self.diags, Diags2::Hash(_))
     }
 
+    /// Measurement: whether the word finder keeps exact diagonals (perf mode).
+    pub fn exact_mode(&self) -> bool {
+        matches!(self.diags, Diags2::Exact(_))
+    }
+
     /// Measurement: fold every hash lookup into `reads()`.
     pub fn count_reads(&mut self) {
         if let Diags2::Hash(h) = &mut self.diags {
