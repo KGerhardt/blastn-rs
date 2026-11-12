@@ -363,6 +363,8 @@ def dbmask_cases():
             # identities without sequence columns: the traceback's count
             out.append((f"dbm/{task}/{kind}/noseq/trN", task, "trN", "dm_chr",
                         ["-outfmt", "6 std nident positive", f"-db_{kind}_mask", "11"]))
+            out.append((f"dbm/{task}/{kind}/noseq_std/trN", task, "trN", "dm_chr",
+                        ["-outfmt", "6 std nident", f"-db_{kind}_mask", "11"]))
             out.append((f"dbm/{task}/{kind}/7/dmq", task, "dmq", "dm_named",
                         ["-outfmt", "7 std nident", f"-db_{kind}_mask", "dustA"]))
             out.append((f"dbm/{task}/{kind}/mts2/dmq", task, "dmq", "dm_multi",

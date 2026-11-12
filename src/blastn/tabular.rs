@@ -1061,7 +1061,11 @@ impl<'a> TabularWriter<'a> {
             for (h, row) in l.hsps.iter().zip(&rows) {
                 let length = row.length();
                 let gaps = row.gaps();
-                let nident = if need_seq { row.identities() } else { h.num_ident };
+                // identities from the real letters, whatever else is shown;
+                // BLAST takes the traceback's count unless a sequence column
+                // is requested, which differs under -db_hard_mask (masked
+                // bases count as mismatches there): -warts-and-all
+                let nident = if need_seq || !r.warts_and_all { row.identities() } else { h.num_ident };
                 let minus = row.minus;
                 let (qs, qe) = if minus {
                     (lf as i32 + ql as i32 - h.q_end + 1, lf as i32 + ql as i32 - h.q_off)
