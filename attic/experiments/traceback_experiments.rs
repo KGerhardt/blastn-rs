@@ -94,3 +94,10 @@ fn traceback_list_with(p: &TbParams, q: &Query, sb: &[u8], list: &[Hsp], plans: 
                        align: impl FnMut(usize, &Planned) -> Aligned) -> (Vec<TbHsp>, Vec<TbTry>) {
     traceback_list_with_nomask(p, q, None, sb, list, plans, align)
 }
+
+/// Experiment counters: groups, lists split into more than one group, and
+/// equal-comparing neighbours after the merge.
+pub static TB_GROUPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static TB_SPLIT_LISTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static TB_TIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+

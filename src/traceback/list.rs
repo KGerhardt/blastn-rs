@@ -1,0 +1,656 @@
+//! One (query, subject) HSP list's traceback (`Blast_TracebackFromHSPList`,
+//! `s_HSPListPostTracebackUpdate`): the resumable replay, one list at a
+//! time or many in SIMD waves.
+
+#![allow(unused_imports)]
+use super::*;
+
+use crate::seq::cmath::c_int;
+
+/// RMBlast's complexity-adjusted score (blast_traceback.c): the score plus
+/// the log-probability of the aligned query composition under the matrix
+/// frequencies (over substitution columns), divided by the matrix lambda.
+pub(crate) fn complexity_adjust(score: i32, a: &Aligned, q: &impl Fn(i32) -> u8, lambda: f64, freqs: &[f64; 16]) -> i32 {
+    let mut counts = [0i32; 32];
+    let mut qi = 0;
+    for &(op, num) in &a.edit {
+        if op == OP_SUB {
+            for _ in 0..num {
+                counts[q(a.q_start + qi) as usize] += 1;
+                qi += 1;
+            }
+        } else if op == OP_INS {
+            qi += num;
+        }
+    }
+    let (mut t_factor, mut t_sum, mut t_counts) = (0.0f64, 0.0f64, 0i32);
+    for r in 0..16 {
+        if counts[r] != 0 && freqs[r] > 0.0 && freqs[r].ln() != 0.0 {
+            let c = counts[r] as f64;
+            t_factor += c * c.ln();
+            t_sum += c * freqs[r].ln();
+            t_counts += counts[r];
+        }
+    }
+    t_factor -= t_counts as f64 * (t_counts as f64).ln();
+    t_sum -= t_factor;
+    let mut adj = score as f64 + t_sum / lambda + 0.999;
+    if adj < 0.0 {
+        adj = 0.0;
+    }
+    c_int(adj)
+}
+
+/// `s_Blast_HSPGetNumIdentitiesAndPositives` (nucleotide): identical
+/// letters over the substitution runs.
+/// `Blast_HSPGetNumIdentities`: identities and the alignment length (every
+/// column, gaps included).
+pub(crate) fn identities_len(h: &TbHsp, q: &impl Fn(i32) -> u8, s: &impl Fn(i32) -> u8) -> (i32, i32) {
+    let len: i32 = h.edit.as_deref().unwrap_or(&[]).iter().map(|e| e.1).sum();
+    (identities_raw(h, q, s), len)
+}
+
+pub(crate) fn identities_raw(h: &TbHsp, q: &impl Fn(i32) -> u8, s: &impl Fn(i32) -> u8) -> i32 {
+    let (mut qi, mut si, mut n) = (h.q_off, h.s_off, 0);
+    for &(op, num) in h.edit.as_deref().unwrap_or(&[]) {
+        match op {
+            OP_SUB => {
+                for _ in 0..num {
+                    n += (q(qi) == s(si)) as i32;
+                    qi += 1;
+                    si += 1;
+                }
+            }
+            OP_DEL => si += num,
+            OP_INS => qi += num,
+            _ => {
+                si += num;
+                qi += num;
+            }
+        }
+    }
+    n
+}
+
+/// `s_CutOffGapEditScript`: cut the alignment at the first point where it
+/// reaches (q_cut, s_cut): keep what follows (`cut_begin`) or what precedes.
+/// Unchanged when that point is never reached.
+pub(crate) fn cut_edit_script(h: &mut TbHsp, q_cut: i32, s_cut: i32, cut_begin: bool) {
+    let esp = h.edit.as_mut().expect("traced HSP has an edit script");
+    let (q_cut, s_cut) = (q_cut - h.q_off, s_cut - h.s_off);
+    let (mut qid, mut sid, mut opid) = (0, 0, 0);
+    let mut found = false;
+    let mut index = 0;
+    while index < esp.len() {
+        opid = 0;
+        while opid < esp[index].1 {
+            match esp[index].0 {
+                OP_SUB => {
+                    qid += 1;
+                    sid += 1;
+                    opid += 1;
+                }
+                OP_DEL => {
+                    sid += esp[index].1;
+                    opid += esp[index].1;
+                }
+                OP_INS => {
+                    qid += esp[index].1;
+                    opid += esp[index].1;
+                }
+                _ => {}
+            }
+            if qid >= q_cut && sid >= s_cut {
+                found = true;
+            }
+            if found {
+                break;
+            }
+        }
+        if found {
+            break;
+        }
+        index += 1;
+    }
+    if !found {
+        return;
+    }
+    if cut_begin {
+        let mut out: EditScript = Vec::new();
+        if opid < esp[index].1 {
+            out.push((esp[index].0, esp[index].1 - opid));
+        }
+        out.extend_from_slice(&esp[index + 1..]);
+        *esp = out;
+        h.q_off += qid;
+        h.s_off += sid;
+    } else {
+        if opid < esp[index].1 {
+            esp[index].1 = opid;
+        }
+        esp.truncate(index + 1);
+        h.q_end = h.q_off + qid;
+        h.s_end = h.s_off + sid;
+    }
+}
+
+/// `Blast_HSPListPurgeHSPsWithCommonEndpoints` on a list with empty slots,
+/// literally: HSPs sharing a start (then an end) with an earlier one in
+/// sort order are moved past the active part of the list, trimmed to what
+/// lies beyond the kept one (`purge` false) or emptied (`purge` true, or
+/// nothing beyond). Returns the size of the active part; with `purge` the
+/// empty slots are dropped.
+pub(crate) fn purge_endpoints(list: &mut Vec<Option<TbHsp>>, purge: bool) -> usize {
+    fn by<F: Fn(&TbHsp, &TbHsp) -> std::cmp::Ordering>(f: F) -> impl Fn(&Option<TbHsp>, &Option<TbHsp>) -> std::cmp::Ordering {
+        move |a, b| match (a, b) {
+            (Some(a), Some(b)) => f(a, b),
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, _) => std::cmp::Ordering::Greater,
+            (_, None) => std::cmp::Ordering::Less,
+        }
+    }
+    let start_cmp = |a: &TbHsp, b: &TbHsp| {
+        a.context.cmp(&b.context).then(a.q_off.cmp(&b.q_off)).then(a.s_off.cmp(&b.s_off))
+            .then(b.score.cmp(&a.score)).then(b.q_end.cmp(&a.q_end)).then(b.s_end.cmp(&a.s_end))
+    };
+    let end_cmp = |a: &TbHsp, b: &TbHsp| {
+        a.context.cmp(&b.context).then(a.q_end.cmp(&b.q_end)).then(a.s_end.cmp(&b.s_end))
+            .then(b.score.cmp(&a.score)).then(b.q_off.cmp(&a.q_off)).then(b.s_off.cmp(&a.s_off))
+    };
+    let mut count = list.len();
+    for pass in 0..2 {
+        if pass == 0 {
+            list[..count].sort_by(by(start_cmp));
+        } else {
+            list[..count].sort_by(by(end_cmp));
+        }
+        let mut i = 0;
+        while i < count {
+            while i + 1 < count {
+                let same = match (&list[i], &list[i + 1]) {
+                    (Some(a), Some(b)) => a.context == b.context && if pass == 0 {
+                        a.q_off == b.q_off && a.s_off == b.s_off
+                    } else {
+                        a.q_end == b.q_end && a.s_end == b.s_end
+                    },
+                    _ => false,
+                };
+                if !same {
+                    break;
+                }
+                count -= 1;
+                let mut h = list[i + 1].take().unwrap();
+                let keep = list[i].as_ref().unwrap();
+                let moved = if pass == 0 && !purge && h.q_end > keep.q_end {
+                    let (qc, sc) = (keep.q_end, keep.s_end);
+                    cut_edit_script(&mut h, qc, sc, true);
+                    Some(h)
+                } else if pass == 1 && !purge && h.q_off < keep.q_off {
+                    let (qc, sc) = (keep.q_off, keep.s_off);
+                    cut_edit_script(&mut h, qc, sc, false);
+                    Some(h)
+                } else {
+                    None
+                };
+                for k in i + 1..count {
+                    list[k] = list[k + 1].take();
+                }
+                list[count] = moved;
+            }
+            i += 1;
+        }
+    }
+    if purge {
+        list.retain(|h| h.is_some());
+    }
+    count
+}
+
+/// `Blast_HSPReevaluateWithAmbiguitiesGapped`: rescore the alignment with
+/// the true (ambiguous) letters, keep its best-scoring part (restarting
+/// where the running sum drops below 0, unless the cutoff was already
+/// reached), extend that part over exact A/C/G/T matches at both ends, and
+/// report whether the HSP falls below the cutoff (to be deleted).
+pub(crate) fn reevaluate_with_ambiguities(h: &mut TbHsp, q: &impl Fn(i32) -> u8, q_len: i32, s: &impl Fn(i32) -> u8, s_len: i32,
+                               p: &TbParams) -> bool {
+    let cutoff = p.cutoff[h.context as usize];
+    let Some(esp) = h.edit.as_mut() else { return true };
+    // non-affine (greedy 0/0 gaps): the real gap extension cost, all scores
+    // doubled when it is not an integer
+    let (go, ge, factor) = if p.gap_open == 0 && p.gap_extend == 0 {
+        let factor = if p.reward % 2 == 1 { 2 } else { 1 };
+        let penalty = p.greedy.map_or(0, |g| g.penalty);
+        (0, (p.reward - 2 * penalty) * factor / 2, factor)
+    } else {
+        (p.gap_open, p.gap_extend, 1)
+    };
+    let (mut sum, mut score) = (0i32, 0i32);
+    let (mut qi, mut si) = (h.q_off, h.s_off);
+    let (mut best_qs, mut best_ss, mut best_qe, mut best_se) = (qi, si, qi, si);
+    let (mut cur_qs, mut cur_ss) = (qi, si);
+    let (mut best_start, mut best_end, mut cur_start) = (0usize, 0usize, 0usize);
+    let mut best_end_num: i32 = -1;
+    let mut index = 0;
+    while index < esp.len() {
+        let mut op_index = 0;
+        while op_index < esp[index].1 {
+            match esp[index].0 {
+                OP_SUB => {
+                    sum += factor * p.m[(q(qi) & 0x0F) as usize][s(si) as usize];
+                    qi += 1;
+                    si += 1;
+                    op_index += 1;
+                }
+                OP_DEL => {
+                    sum -= go + ge * esp[index].1;
+                    si += esp[index].1;
+                    op_index += esp[index].1;
+                }
+                OP_INS => {
+                    sum -= go + ge * esp[index].1;
+                    qi += esp[index].1;
+                    op_index += esp[index].1;
+                }
+                _ => {}
+            }
+            if sum < 0 {
+                if op_index < esp[index].1 {
+                    esp[index].1 -= op_index;
+                    cur_start = index;
+                    op_index = 0;
+                } else {
+                    cur_start = index + 1;
+                }
+                sum = 0;
+                cur_qs = qi;
+                cur_ss = si;
+                if score < cutoff {
+                    best_qs = qi;
+                    best_ss = si;
+                    score = 0;
+                    best_start = cur_start;
+                    best_end = cur_start;
+                }
+            } else if sum > score {
+                score = sum;
+                best_qs = cur_qs;
+                best_ss = cur_ss;
+                best_qe = qi;
+                best_se = si;
+                best_start = cur_start;
+                best_end = index;
+                best_end_num = op_index;
+            }
+        }
+        index += 1;
+    }
+    score /= factor;
+    if best_start < esp.len() && best_end < esp.len() {
+        // extend over exact matches of A/C/G/T at both ends
+        let (mut qp, mut sp, mut ext) = (best_qs, best_ss, 0);
+        while qp > 0 && sp > 0 && {
+            qp -= 1;
+            sp -= 1;
+            q(qp) == s(sp)
+        } && q(qp) < 4
+        {
+            ext += 1;
+        }
+        best_qs -= ext;
+        best_ss -= ext;
+        esp[best_start].1 += ext;
+        if best_end == best_start {
+            best_end_num += ext;
+        }
+        score += ext * p.reward;
+        let (mut qp, mut sp, mut ext) = (best_qe, best_se, 0);
+        while qp < q_len && sp < s_len && q(qp) < 4 && {
+            let eq = q(qp) == s(sp);
+            qp += 1;
+            sp += 1;
+            eq
+        } {
+            ext += 1;
+        }
+        best_qe += ext;
+        best_se += ext;
+        esp[best_end].1 += ext;
+        best_end_num += ext;
+        score += ext * p.reward;
+    }
+    // s_UpdateReevaluatedHSP
+    h.score = score;
+    if score < cutoff {
+        return true;
+    }
+    h.q_off = best_qs;
+    h.q_end = best_qe;
+    h.s_off = best_ss;
+    h.s_end = best_se;
+    if best_end != esp.len() - 1 || best_start > 0 {
+        *esp = esp[best_start..=best_end].to_vec();
+    }
+    let last = esp.len() - 1;
+    esp[last].1 = best_end_num;
+    false
+}
+
+/// An HSP ready for its traceback DP: its gapped start (moved as
+/// `traceback_list` moves it) and the subject range the DP sees.
+#[derive(Clone, Debug)]
+pub(crate) struct Planned {
+    h: TbHsp,
+    q_start: i32,
+    s_start: i32,
+    /// the subject as the DP sees it: `s_len` letters from `shift`
+    s_len: i32,
+    shift: i32,
+}
+
+/// Each HSP's start for `traceback_list` (`None`: no start, so it is
+/// dropped). It depends on the HSP alone, so every DP can run before the
+/// list is replayed in order.
+pub(crate) fn plan(q: &Query, sb: &[u8], list: &[Hsp], m: &[[i32; 16]; 16]) -> Vec<Option<Planned>> {
+    let s_len = sb.len() as i32 - 2;
+    let sub = |k: i32| sb[(k + 1) as usize];
+    list.iter()
+        .map(|hp| {
+            let mut h = TbHsp::from_prelim(hp);
+            let (cs, clen) = (q.contexts[h.context as usize].start as i32, q.contexts[h.context as usize].len as i32);
+            let coder = q.coder((cs + 1 + h.q_off) as usize);
+            let qc = |k: i32| coder.get((cs + 1 + k) as usize);
+            if h.q_gs == 0 && h.s_gs == 0 {
+                // no start from the preliminary stage: BLAST's generic ungapped
+                // start finder; an HSP it finds none for is dropped (no attempt)
+                (h.q_gs, h.s_gs) = offsets_for_gapped(m, &qc, &sub, &h)?;
+            } else {
+                (h.q_gs, h.s_gs) = start_for_gapped(&qc, &sub, h.q_off, h.q_end, h.s_off, h.s_end, h.q_gs, h.s_gs);
+            }
+            let q_start = h.q_gs;
+            let (s_start, s_len_adj, shift) = adjust_subject_range(h.s_gs, s_len, q_start, clen);
+            h.s_gs = s_start;
+            Some(Planned { h, q_start, s_start, s_len: s_len_adj, shift })
+        })
+        .collect()
+}
+
+/// `Blast_TracebackFromHSPList` and `s_HSPListPostTracebackUpdate` for one
+/// (query, subject) HSP list, sorted by score. `sb` is the subject as
+/// `NuclDb::blastna` gives it (sentinel at 0). Returns the final list and
+/// every attempt, in order.
+pub fn traceback_list(p: &TbParams, q: &Query, sb: &[u8], list: &[Hsp]) -> (Vec<TbHsp>, Vec<TbTry>) {
+    traceback_list_nomask(p, q, None, sb, list)
+}
+
+/// [`traceback_list`] with the query's unmasked buffer (hard masking:
+/// identities count against `sequence_nomask`).
+pub fn traceback_list_nomask(p: &TbParams, q: &Query, nomask: Option<&[u8]>, sb: &[u8], list: &[Hsp])
+                             -> (Vec<TbHsp>, Vec<TbTry>) {
+    let plans = plan(q, sb, list, &p.m);
+    traceback_list_with_nomask(p, q, nomask, sb, list, plans, |_, pl| align_scalar(p, q, sb, pl))
+}
+
+/// One planned HSP's traceback alignment on the scalar code (`ALIGN_EX`,
+/// or the greedy aligner).
+pub(crate) fn align_scalar(p: &TbParams, q: &Query, sb: &[u8], pl: &Planned) -> Aligned {
+    let (cs, clen) = (q.contexts[pl.h.context as usize].start as i32, q.contexts[pl.h.context as usize].len as i32);
+    if let Some(g) = &p.greedy {
+        let ctx = &q.buf[(cs + 1) as usize..(cs + 1 + clen) as usize];
+        let win = &sb[(pl.shift + 1) as usize..(pl.shift + 1 + pl.s_len) as usize];
+        return crate::greedy::greedy_traceback(ctx, win, g, p.x_dropoff, pl.q_start, pl.s_start);
+    }
+    let coder = q.coder((cs + 1 + pl.h.q_off) as usize);
+    let qc = |k: i32| coder.get((cs + 1 + k) as usize);
+    let sadj = |k: i32| sb[(pl.shift + k + 1) as usize];
+    gapped_alignment(&p.m, &qc, clen, &sadj, pl.s_len, pl.q_start, pl.s_start, p.gap_open, p.gap_extend,
+                     p.x_dropoff)
+}
+
+/// Traceback wave counters: (rounds, rounds on lanes, alignments on lanes,
+/// alignments on the scalar code).
+pub static TB_WAVE_COUNTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// [`traceback_list_nomask`] for many (subject, list) jobs at once, in
+/// waves: each round takes every list's next HSP to align (`TbReplay::next`:
+/// contained ones are skipped first, so no DP runs that BLAST skips), runs
+/// those DPs together, and records them. A round whose DPs fill at least
+/// one SIMD register runs in lanes (`gapped_simd::run_tb`), a smaller one
+/// (and greedy traceback) on the scalar code; all identical, so the choice
+/// (by the CPU's lane count only) never changes the output.
+pub fn traceback_waves(eng: &mut Engine, p: &TbParams, q: &Query, nomask: Option<&[u8]>, jobs: &[(&[u8], &[Hsp])])
+                       -> Vec<(Vec<TbHsp>, Vec<TbTry>)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let gp = GappedParams::new(&p.m, p.gap_open, p.gap_extend, p.x_dropoff, 0, 0);
+    let lanes = if p.greedy.is_some() { 1 } else { crate::gapped_simd::lane_count(&gp) };
+    let mut reps: Vec<TbReplay> =
+        jobs.iter().map(|(sb, list)| TbReplay::new(q, sb, list, plan(q, sb, list, &p.m))).collect();
+    // (job, HSP index, plan)
+    let mut pending: Vec<(usize, usize, Planned)> = Vec::new();
+    for (k, r) in reps.iter_mut().enumerate() {
+        if let Some((i, pl)) = r.next(p, q) {
+            pending.push((k, i, pl));
+        }
+    }
+    let mut tasks: Vec<DpTask> = Vec::new();
+    let mut at: Vec<(usize, bool)> = Vec::new();
+    let mut aligned: Vec<Aligned> = Vec::new();
+    let mut c = [0u64; 4];
+    while !pending.is_empty() {
+        c[0] += 1;
+        aligned.clear();
+        tasks.clear();
+        at.clear();
+        if lanes > 1 {
+            for (k, _, pl) in &pending {
+                let cx = &q.contexts[pl.h.context as usize];
+                let (l, r) = tb_tasks(q, cx.start, cx.len as i32, jobs[*k].0, pl.shift, pl.s_len, pl.q_start,
+                                      pl.s_start, p.x_dropoff);
+                at.push((tasks.len(), r.is_some()));
+                tasks.push(l);
+                tasks.extend(r);
+            }
+        }
+        if lanes > 1 && tasks.len() >= lanes {
+            c[1] += 1;
+            c[2] += pending.len() as u64;
+            let mut out = vec![(0, 0, 0); tasks.len()];
+            let mut edits = vec![Prelim::default(); tasks.len()];
+            // SAFETY: the tasks read the query and the jobs' subjects, alive here
+            crate::gapped_simd::run_tb(eng, &gp, &tasks, &mut out, &mut edits,
+                                       &mut |tk, ed| unsafe { align_ex_task(p, tk, ed.expect("traceback edit")) });
+            let res = |k: usize| (out[k].0, out[k].2, out[k].1);
+            for ((_, _, pl), &(k, right)) in pending.iter().zip(&at) {
+                let rev = std::mem::take(&mut edits[k]);
+                let r = right.then(|| (res(k + 1), std::mem::take(&mut edits[k + 1])));
+                aligned.push(join(res(k), rev, r, pl.q_start, pl.s_start, p.gap_open, p.gap_extend));
+            }
+        } else {
+            c[3] += pending.len() as u64;
+            for (k, _, pl) in &pending {
+                aligned.push(align_scalar(p, q, jobs[*k].0, pl));
+            }
+        }
+        let mut next = Vec::with_capacity(pending.len());
+        for ((k, i, pl), a) in pending.drain(..).zip(aligned.drain(..)) {
+            reps[k].record(p, q, nomask, jobs[k].0, i, pl, a);
+            if let Some((i2, pl2)) = reps[k].next(p, q) {
+                next.push((k, i2, pl2));
+            }
+        }
+        pending = next;
+    }
+    for (x, v) in TB_WAVE_COUNTS.iter().zip(c) {
+        x.fetch_add(v, Relaxed);
+    }
+    reps.into_iter().zip(jobs).map(|(r, (sb, _))| r.finish(p, q, nomask, sb)).collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn traceback_list_with_nomask(p: &TbParams, q: &Query, nomask: Option<&[u8]>, sb: &[u8], list: &[Hsp],
+                              plans: Vec<Option<Planned>>, mut align: impl FnMut(usize, &Planned) -> Aligned)
+                              -> (Vec<TbHsp>, Vec<TbTry>) {
+    let mut r = TbReplay::new(q, sb, list, plans);
+    while let Some((index, pl)) = r.next(p, q) {
+        let a = align(index, &pl);
+        r.record(p, q, nomask, sb, index, pl, a);
+    }
+    r.finish(p, q, nomask, sb)
+}
+
+/// `Blast_TracebackFromHSPList`'s loop over one list, resumable: `next`
+/// skips HSPs contained in one already traced (and HSPs without a start)
+/// and returns the next to align; `record` takes its alignment. Drivers
+/// may interleave many lists (`traceback_waves`): each depends only on its
+/// own list.
+pub(crate) struct TbReplay {
+    tree: Tree,
+    hsps: Vec<Option<TbHsp>>,
+    mirror: Vec<Hsp>,
+    tries: Vec<TbTry>,
+    plans: Vec<Option<Planned>>,
+    at: usize,
+}
+
+impl TbReplay {
+    fn new(q: &Query, sb: &[u8], list: &[Hsp], plans: Vec<Option<Planned>>) -> Self {
+        let s_len = sb.len() as i32 - 2;
+        TbReplay {
+            tree: Tree::new(q.blast_len() as i32 + 1, s_len + 1),
+            hsps: list.iter().map(|h| Some(TbHsp::from_prelim(h))).collect(),
+            mirror: list.to_vec(),
+            tries: Vec::new(),
+            plans,
+            at: 0,
+        }
+    }
+
+    fn next(&mut self, p: &TbParams, q: &Query) -> Option<(usize, Planned)> {
+        while self.at < self.hsps.len() {
+            let index = self.at;
+            self.at += 1;
+            let h0 = self.hsps[index].take().unwrap();
+            let cs = q.contexts[h0.context as usize].start as i32;
+            if self.tree.contains(&self.mirror, &h0.coords(), cs, p.min_diag_separation) {
+                self.tries.push(TbTry { index: index as i32, done: None });
+                continue;
+            }
+            if let Some(pl) = self.plans[index].take() {
+                return Some((index, pl));
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record(&mut self, p: &TbParams, q: &Query, nomask: Option<&[u8]>, sb: &[u8], index: usize, pl: Planned,
+              a: Aligned) {
+        // s_HSPTest (min_hit_length is always 0 for blastn)
+        let fails = |n: i32, len: i32| (n as f64) * 100.0 < (len as f64) * p.percent_identity;
+        let Planned { mut h, q_start, s_start, shift, .. } = pl;
+        let cs = q.contexts[h.context as usize].start as i32;
+        let coder = q.coder((cs + 1 + h.q_off) as usize);
+        let qc = |k: i32| coder.get((cs + 1 + k) as usize);
+        let sadj = |k: i32| sb[(shift + k + 1) as usize];
+        let raw = a.score;
+        let mut score = raw;
+        let mut kept = true;
+        if let Some((lambda, freqs)) = &p.complexity {
+            score = complexity_adjust(raw, &a, &qc, *lambda, freqs);
+            kept = score >= p.cutoff[h.context as usize];
+        }
+        self.tries.push(TbTry { index: index as i32, done: Some(TbTryDone { kept, q_start, s_start, shift, raw, score,
+                                                                            a: a.clone() }) });
+        if !kept {
+            return;
+        }
+        h.score = score;
+        (h.q_off, h.s_off, h.q_end, h.s_end) = (a.q_start, a.s_start, a.q_stop, a.s_stop);
+        h.edit = Some(a.edit);
+        // greedy: no identities here (Blast_HSPTest only for DP); they count
+        // against the unmasked query
+        if p.greedy.is_none() {
+            let (n, len) = match nomask {
+                Some(b) => identities_len(&h, &|k: i32| b[(cs + 1 + k) as usize], &sadj),
+                None => identities_len(&h, &qc, &sadj),
+            };
+            h.num_ident = n;
+            if fails(n, len) {
+                return;
+            }
+        }
+        // Blast_HSPTest: percent identity 0 and minimum length 0 never
+        // reject; Blast_HSPAdjustSubjectOffset
+        h.s_off += shift;
+        h.s_end += shift;
+        h.s_gs += shift;
+        self.mirror[index] = h.coords();
+        self.tree.add(&self.mirror, index, cs);
+        self.hsps[index] = Some(h);
+    }
+
+    /// `s_HSPListPostTracebackUpdate` and the rest of the list's traceback.
+    fn finish(self, p: &TbParams, q: &Query, nomask: Option<&[u8]>, sb: &[u8]) -> (Vec<TbHsp>, Vec<TbTry>) {
+        let fails = |n: i32, len: i32| (n as f64) * 100.0 < (len as f64) * p.percent_identity;
+        let s_len = sb.len() as i32 - 2;
+        let sub = |k: i32| sb[(k + 1) as usize];
+        let qlen_all = q.blast_len() as i32;
+        let ctx = |h: &TbHsp| (q.contexts[h.context as usize].start as i32, q.contexts[h.context as usize].len as i32);
+        let TbReplay { mut hsps, tries, .. } = self;
+        hsps.retain(|h| h.is_some());
+        // HSPs sharing an endpoint with a better one: trimmed to what lies
+        // beyond it, then rescored with the true letters
+        let mut extra_start = purge_endpoints(&mut hsps, false);
+        // the low-level greedy algorithm ignores ambiguities: re-evaluate all
+        if p.greedy.is_some() {
+            extra_start = 0;
+        }
+        for slot in hsps[extra_start..].iter_mut() {
+            let Some(h) = slot.as_mut() else { continue };
+            let (cs, clen) = ctx(h);
+            let coder = q.coder((cs + 1 + h.q_off) as usize);
+            let qc = |k: i32| coder.get((cs + 1 + k) as usize);
+            let mut delete = reevaluate_with_ambiguities(h, &qc, clen, &sub, s_len, p);
+            if !delete {
+                // Blast_HSPTestIdentityAndLength, on the unmasked query
+                let (n, len) = match nomask {
+                    Some(b) => identities_len(h, &|k: i32| b[(cs + 1 + k) as usize], &sub),
+                    None => identities_len(h, &qc, &sub),
+                };
+                h.num_ident = n;
+                delete = fails(n, len);
+            }
+            if delete {
+                *slot = None;
+            }
+        }
+        hsps.retain(|h| h.is_some());
+        purge_endpoints(&mut hsps, true);
+        let mut out: Vec<TbHsp> = hsps.into_iter().flatten().collect();
+        out.sort_by(|a, b| crate::gapped::cmp_score(&a.coords(), &b.coords()));
+        // drop HSPs contained in a better one
+        let mut tree = Tree::new(qlen_all + 1, s_len + 1);
+        let mirror: Vec<Hsp> = out.iter().map(|h| h.coords()).collect();
+        let mut keep = vec![true; out.len()];
+        for i in 0..out.len() {
+            let cs = ctx(&out[i]).0;
+            if tree.contains(&mirror, &mirror[i], cs, p.min_diag_separation) {
+                keep[i] = false;
+            } else {
+                tree.add(&mirror, i, cs);
+            }
+        }
+        let mut k = keep.iter();
+        out.retain(|_| *k.next().unwrap());
+        // e-values, the e-value reap, bit scores
+        for h in out.iter_mut() {
+            let c = h.context as usize;
+            h.evalue = crate::params::evalue(p.karlin[c].as_ref(), h.score, p.eff_searchsp[c], p.round_down);
+        }
+        out.retain(|h| !(h.evalue > p.expect));
+        for h in out.iter_mut() {
+            h.bit_score = crate::params::bit_score(p.karlin[h.context as usize].as_ref(), h.score);
+        }
+        (out, tries)
+    }
+}
+
