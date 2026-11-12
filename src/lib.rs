@@ -9,14 +9,11 @@
 pub mod alnfmt;
 pub mod batch;
 pub mod blastn;
-pub mod dbfilter;
-pub mod dbmask;
-pub mod defline;
+pub mod db;
 pub mod digest;
 pub mod gapped;
 pub mod gapped_simd;
 pub mod greedy;
-pub mod makeblastdb;
 pub mod mask;
 pub mod matrix;
 pub mod nucl_ka;
@@ -25,8 +22,6 @@ pub mod params;
 pub mod query;
 pub mod rmblast_ka;
 pub mod rmblastn;
-pub mod seqdb;
-pub mod subjects;
 pub mod scan;
 pub mod seq;
 pub mod seed;
@@ -34,5 +29,9 @@ pub mod traceback;
 pub mod ungapped;
 pub mod xdrop_simd;
 
+// the stable public path (MaskerAide)
+pub use db::makeblastdb;
+
 // old paths, until the path sweep (docs/reorg_moves.md S1-S6)
+pub use db::{defline, filter as dbfilter, mask as dbmask, seqdb, subjects};
 pub use seq::{crandom, fasta, packed};

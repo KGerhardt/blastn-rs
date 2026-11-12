@@ -569,7 +569,7 @@ fn header(title: &[u8], oid: usize) -> Vec<u8> {
     h
 }
 
-include!("makeblastdb_consts.rs");
+include!("consts.rs");
 
 /// An LMDB leaf page holding one node: key = u32 0, `data`.
 fn lmdb_leaf(pgno: u64, data: &[u8]) -> Vec<u8> {
