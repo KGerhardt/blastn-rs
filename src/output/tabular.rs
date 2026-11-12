@@ -16,9 +16,9 @@
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write as _;
 
-use super::engine::{QueryHits, Target};
-use super::frontend::Resolved;
-use super::query_layer::QueryRecord;
+use crate::blastn::engine::{QueryHits, Target};
+use crate::blastn::frontend::Resolved;
+use crate::query::layer::QueryRecord;
 use crate::db::defline::{SeqId, worst_rank};
 use crate::db::seqid::{acc, clean_title, find_gi, first_token, reader_title, seqid_list, split_defline, titles};
 use crate::output::{tabular_bit_score, tabular_evalue};
@@ -1046,7 +1046,7 @@ impl<'a> TabularWriter<'a> {
                         Col::Sskingdoms => tx.kings.clone(),
                         Col::Kdiv => format!("{:.2}", stats().0),
                         Col::CpgKdiv => format!("{:.2}", stats().1),
-                        // RMBlast's argument-order swap (output.rs format_row)
+                        // RMBlast's argument-order swap (as rmblastn's own tabular code has it)
                         Col::Transi => stats().3.to_string(),
                         Col::Transv => stats().4.to_string(),
                         Col::CpgSites => stats().2.to_string(),

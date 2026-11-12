@@ -8,8 +8,8 @@ pub mod cli;
 pub mod engine;
 pub mod frontend;
 pub mod options;
-pub mod tabular;
 
 // old path, until the path sweep
 pub use crate::query::layer as query_layer;
 pub use crate::scoring::ka as stats;
+pub use crate::output::tabular;

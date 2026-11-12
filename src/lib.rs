@@ -6,7 +6,6 @@
 //! [`rmblastn::call`], [`rmblastn::Libraries`], [`rmblastn::version`],
 //! [`makeblastdb::run`].
 
-pub mod alnfmt;
 pub mod blastn;
 pub mod db;
 pub mod digest;
@@ -31,3 +30,4 @@ pub use scoring::{matrix, nucl_ka, params, rmblast_ka};
 pub use seed::scan;
 pub use extend::gapped::{self as gapped, greedy, lanes as gapped_simd};
 pub use extend::{ungapped, xdrop_simd};
+pub use output::alnfmt;
