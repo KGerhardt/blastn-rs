@@ -11,7 +11,7 @@ superseded; their statements describe the code as it was when written.
 | [plan.md](plan.md) | The blastn generalisation plan: milestones M0–M9, deliberate departures, design rules |
 | [decisions.md](decisions.md) | Every user decision and its reason: identical output, warts-and-all, kernel selection, performance mode, open topics |
 | [reorg_moves.md](reorg_moves.md) | The structural reorganisation, move by move (goes to `history/` when done) |
-| architecture.md | The module map and layer order (written at the end of the reorganisation) |
+| [architecture.md](architecture.md) | The module map, layer order, public API, programs and features, and where a search goes |
 | [parallel_proposals/](parallel_proposals/README.md) | M9 threading: three proposals, the user's decisions, the DiagHash measurement |
 
 ## spec/: how BLAST does it (read before changing the matching stage)

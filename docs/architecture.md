@@ -1,0 +1,59 @@
+# Architecture
+
+blast-rs is one crate with one search engine for every task (blastn,
+megablast, dc-megablast, blastn-short, rmblastn), byte-identical to NCBI
+BLAST 2.17 (docs/decisions.md). This page maps the modules; docs/README.md
+indexes the rest.
+
+## Layers
+
+Each layer uses only the layers above it in this list (checked at the
+reorganisation; keep it that way):
+
+| Layer | What it holds |
+|---|---|
+| `seq/` | `alphabet` (blastna, NCBI4na, complements, `encode`), `cmath` (C and NCBI number semantics: `c_int`, `gcd`, `nint`, NStr parsing), `fasta` (the one FASTA reader), `packed` (2-bit bases, padding), `crandom` (BLAST's RNG) |
+| `db/` | `seqdb` (BLAST databases: volumes, aliases, OID order, chunks), `subjects` (`-subject` sets), `defline`, `seqid` (ids and titles as BLAST prints them), `filter` (id and taxonomy lists), `mask` (database masks), `target` (database or subject set, as the engine reads it), `makeblastdb` |
+| `query/` | `layout` (the blastna query BLAST searches; `Query`, `context_at`), `layer` (records, masks, contexts, splitting long queries, lookup segments), `batch` (the batch-size chain), `mask/` (DUST, sdust, longdust, tantan, ULTRA, WindowMasker), `Strand`, `Range` |
+| `scoring/` | `matrix`, `ka` (Karlin–Altschul), `nucl_ka` / `rmblast_ka` (BLAST's tables), `params` (cutoffs, X-drops, effective lengths, e-values, bit scores), `complexity` (RMBlast's matrix lambda) |
+| `seed/` | `lookup` (table choice, word extension), `scan` (the query table and the ordered subject scan), `sparse` (the table's storage) |
+| `extend/` | `ungapped` (the word finder, diagonal state), `xdrop_simd` (its SIMD kernel), `edit` (edit scripts), `gapped/` (`dp`, `tree`, `prelim` with the wave scheduler, `lanes` (SIMD DPs), `greedy`) |
+| `traceback/` | `align_ex` (the DP with traceback, start points, trimming), `list` (one list's traceback, replay, waves) |
+| `hits/` | `list` (HSP and list types, orderings, the hit-list heap), `filters`, `writers` (prelim writers, traceback pipes), `hspfilter` (culling, best-hit), `merge` (purge, chunk and split-query merges), `reevaluate` (ungapped re-evaluation) |
+| `output/` | `tabular` (every column, outfmt 6/7/10/20), `text` (BLAST's number formatting), `rmblast` (RMBlast's statistics columns), `alnfmt/` (SAM, PAF, CIGAR) |
+| `engine/` | `run_on` (the batch loop), `setup` (`Run`, lookup building), `prelim` (`run_setup`: scan, ungapped, gapped waves per setup), `tback` (`traceback_batch`), `target` (opening the target), `observer` (digest hooks), `hashstat` (M9 measurement) |
+| `cli/` | `args` (CArgs), `frontend` (task defaults, checks, verdicts, exit codes), `options` (the resolved options) |
+| `repeatmasker/` | `rmblastn` (`call`, `Libraries`, `version`: the API MaskerAide uses) |
+| `devtools/` | `digest` (the oracles' digest files; feature `devtools`) |
+
+`blastn/` holds only aliases of the old paths, until the path sweep.
+
+## Public API (stable; pinned by tests/api.rs)
+
+`blast_rs::rmblastn::{call, Libraries, version}`,
+`blast_rs::makeblastdb::{run, BuildTime}`.
+
+## Programs and features
+
+| Program | Build |
+|---|---|
+| `blastn`, `rmblastn`, `makeblastdb`, `alnconvert` | default |
+| `dbcheck`, `dustcheck`, `kacheck`, `paramcheck`, `qlayercheck`, `seedscan`, `winmaskcheck` (gate checkers) | `--features devtools` |
+
+| Feature | What it adds |
+|---|---|
+| `devtools` | the gate checkers and `devtools/` |
+| `tantan` | the tantan masker (GPL-3: a binary built with it is GPL) |
+| `ultra` | the ULTRA masker (C++ toolchain) |
+| `kstats` | kernel counters |
+
+## Where a search goes
+
+`cli` resolves the command line → `engine::run_on`: per query batch
+(`query::batch`), `query::layer` builds the setups (split long queries
+into chunks) → per setup `engine::prelim::run_setup` (`seed::scan` →
+`extend::ungapped` → `extend::gapped` waves → `hits` writers) →
+`hits::merge` for split queries → `engine::tback::traceback_batch`
+(`traceback` waves → `hits` pipes and filters) → `output::tabular`.
+
+Code kept out of the build is in `attic/` (attic/README.md).
