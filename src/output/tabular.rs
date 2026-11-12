@@ -851,6 +851,9 @@ pub struct TabularWriter<'a> {
     taxdb: Option<crate::db::seqdb::TaxDb>,
     qids: Option<Vec<QueryIds>>,
     processed: usize,
+    /// formatting threads (`-threads` > 1); they run while the search waits
+    /// for its output, so they never compete with the search's pool
+    pool: Option<rayon::ThreadPool>,
 }
 
 impl<'a> TabularWriter<'a> {
@@ -873,6 +876,7 @@ impl<'a> TabularWriter<'a> {
             .then(crate::db::seqdb::TaxDb::open)
             .flatten();
         TabularWriter {
+            pool: (r.threads > 1).then(|| rayon::ThreadPoolBuilder::new().num_threads(r.threads).build().ok()).flatten(),
             r,
             comments: r.outfmt.kind == 7,
             csv: delim == ",",
@@ -911,13 +915,23 @@ impl<'a> TabularWriter<'a> {
         if self.qids.is_none() {
             self.qids = Some(QueryIds::all(recs, self.r.parse_deflines)?);
         }
-        let TabularWriter { r, cols, comments, delim, csv, need_seq, db_arg, subjects, names, taxdb, qids, processed } =
+        let TabularWriter { r, cols, comments, delim, csv, need_seq, db_arg, subjects, names, taxdb, qids, processed, pool } =
             self;
         let (r, comments, csv, need_seq, delim) = (*r, *comments, *csv, *need_seq, delim.as_str());
         let qids = qids.as_ref().unwrap();
-        let mut sblastna: HashMap<u32, Vec<u8>> = HashMap::new();
         let by_record: HashMap<usize, &QueryHits> = hits.iter().map(|h| (h.record, h)).collect();
+        // the batch as segments: each query's header text, then its lists
+        // (formatted on the pool, each into its own buffer), in order
+        enum Seg {
+            Text(Vec<u8>),
+            Job(usize),
+        }
+        let final_out = out;
+        let mut segs: Vec<Seg> = Vec::new();
+        let mut jobs: Vec<(&QueryRecord, &crate::hits::HitList, usize, usize, usize)> = Vec::new();
         for rec in &recs[range] {
+        let mut hdr: Vec<u8> = Vec::new();
+        let out = &mut hdr;
         let Some(range) = rec.range.clone() else { continue }; // dropped by -query_loc
         *processed += 1;
         let qh = by_record.get(&(rec.n - 1)).copied();
@@ -933,6 +947,7 @@ impl<'a> TabularWriter<'a> {
             }
             let _ = writeln!(out, "# {nrows} hits found");
         }
+        segs.push(Seg::Text(std::mem::take(out)));
         let Some(qh) = qh else { continue };
         let (lf, ql) = (range.start, range.len());
         // qlen and the coverage per subject: BLAST uses the -query_loc
@@ -944,120 +959,170 @@ impl<'a> TabularWriter<'a> {
             None => rec.residues.len(),
         };
         for l in &qh.lists {
-            let si = subjects.entry(l.oid).or_insert_with(|| SubjectInfo::new(tgt, l.oid as usize, r.parse_deflines, r.warts_and_all));
-            let tx = names.entry(l.oid).or_insert_with(|| TaxCols::new(si, taxdb.as_ref(), cols));
-            let s = sblastna.entry(l.oid).or_insert_with(|| tgt.blastna(l.oid as usize));
-            let so = tgt.offset(l.oid as usize);
-            let rows: Vec<Row> = l.hsps.iter().map(|h| Row::new(h, &rec.residues, lf, ql, s, so)).collect();
-            let covs = if cols.contains(&Col::Qcovs) {
-                let rs: Vec<(u32, u32)> = rows.iter().map(|x| x.q_range()).collect();
-                qcovs(&rs, lf_cov)
+            segs.push(Seg::Job(jobs.len()));
+            jobs.push((rec, l, lf, ql, lf_cov));
+        }
+    }
+    // the batch's subjects: ids and titles, taxonomy names, the decoded
+    // sequence (new ones computed in parallel; taxonomy reads one database
+    // connection, so in order)
+    let mut oids: Vec<u32> = jobs.iter().map(|j| j.1.oid).collect();
+    oids.sort_unstable();
+    oids.dedup();
+    let par = pool.as_ref();
+    let missing: Vec<u32> = oids.iter().copied().filter(|o| !subjects.contains_key(o)).collect();
+    let infos: Vec<SubjectInfo> = if let Some(pool) = par {
+        use rayon::prelude::*;
+        pool.install(|| missing.par_iter().map(|&o| SubjectInfo::new(tgt, o as usize, r.parse_deflines, r.warts_and_all)).collect())
+    } else {
+        missing.iter().map(|&o| SubjectInfo::new(tgt, o as usize, r.parse_deflines, r.warts_and_all)).collect()
+    };
+    for (o, si) in missing.into_iter().zip(infos) {
+        subjects.insert(o, si);
+    }
+    for &o in &oids {
+        if !names.contains_key(&o) {
+            let tx = TaxCols::new(&subjects[&o], taxdb.as_ref(), cols);
+            names.insert(o, tx);
+        }
+    }
+    let sblastna: HashMap<u32, Vec<u8>> = if let Some(pool) = par {
+        use rayon::prelude::*;
+        pool.install(|| oids.par_iter().map(|&o| (o, tgt.blastna(o as usize))).collect())
+    } else {
+        oids.iter().map(|&o| (o, tgt.blastna(o as usize))).collect()
+    };
+    let (subjects, names) = (&*subjects, &*names);
+    let fmt = |&(rec, l, lf, ql, lf_cov): &(&QueryRecord, &crate::hits::HitList, usize, usize, usize)| -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        let out = &mut out;
+        let qi = &qids[rec.n - 1];
+        let si = &subjects[&l.oid];
+        let tx = &names[&l.oid];
+        let s = &sblastna[&l.oid];
+        let so = tgt.offset(l.oid as usize);
+        let rows: Vec<Row> = l.hsps.iter().map(|h| Row::new(h, &rec.residues, lf, ql, s, so)).collect();
+        let covs = if cols.contains(&Col::Qcovs) {
+            let rs: Vec<(u32, u32)> = rows.iter().map(|x| x.q_range()).collect();
+            qcovs(&rs, lf_cov)
+        } else {
+            -1
+        };
+        let covus = if cols.contains(&Col::Qcovus) {
+            qcovus(&rows.iter().collect::<Vec<_>>(), lf_cov, r.warts_and_all)
+        } else {
+            -1
+        };
+        for (h, row) in l.hsps.iter().zip(&rows) {
+            let length = row.length();
+            let gaps = row.gaps();
+            // identities from the real letters, whatever else is shown;
+            // BLAST takes the traceback's count unless a sequence column
+            // is requested, which differs under -db_hard_mask (masked
+            // bases count as mismatches there): -warts-and-all
+            let nident = if need_seq || !r.warts_and_all { row.identities() } else { h.num_ident };
+            let minus = row.minus;
+            let (qs, qe) = if minus {
+                (lf as i32 + ql as i32 - h.q_end + 1, lf as i32 + ql as i32 - h.q_off)
             } else {
-                -1
+                (lf as i32 + h.q_off + 1, lf as i32 + h.q_end)
             };
-            let covus = if cols.contains(&Col::Qcovus) {
-                qcovus(&rows.iter().collect::<Vec<_>>(), lf_cov, r.warts_and_all)
-            } else {
-                -1
-            };
-            for (h, row) in l.hsps.iter().zip(&rows) {
-                let length = row.length();
-                let gaps = row.gaps();
-                // identities from the real letters, whatever else is shown;
-                // BLAST takes the traceback's count unless a sequence column
-                // is requested, which differs under -db_hard_mask (masked
-                // bases count as mismatches there): -warts-and-all
-                let nident = if need_seq || !r.warts_and_all { row.identities() } else { h.num_ident };
-                let minus = row.minus;
-                let (qs, qe) = if minus {
-                    (lf as i32 + ql as i32 - h.q_end + 1, lf as i32 + ql as i32 - h.q_off)
-                } else {
-                    (lf as i32 + h.q_off + 1, lf as i32 + h.q_end)
-                };
-                let (ss, se) = if minus { (h.s_end + so, h.s_off + 1 + so) } else { (h.s_off + 1 + so, h.s_end + so) };
-                let stats = || crate::output::rmblast_stats(&row.qa, &row.sa);
-                for (k, c) in cols.iter().enumerate() {
-                    if k > 0 {
-                        out.extend_from_slice(delim.as_bytes());
-                    }
-                    let v: String = match c {
-                        Col::Qseqid => qi.seqid.clone(),
-                        Col::Qacc => qi.acc.clone(),
-                        Col::Qaccver => qi.accver.clone(),
-                        Col::Qgi => qi.gi.clone(),
-                        Col::Qlen => lf_cov.to_string(),
-                        Col::Sseqid => si.seqid.clone(),
-                        Col::Sallseqid => si.allseqid.clone(),
-                        Col::Sgi => si.gi.clone(),
-                        Col::Sallgi => si.allgi.clone(),
-                        Col::Sacc => si.acc.clone(),
-                        Col::Saccver => si.accver.clone(),
-                        Col::Sallacc => si.allacc.clone(),
-                        Col::Slen => si.len.to_string(),
-                        Col::Qstart => qs.to_string(),
-                        Col::Qend => qe.to_string(),
-                        Col::Sstart => ss.to_string(),
-                        Col::Send => se.to_string(),
-                        Col::Qseq => String::from_utf8_lossy(&row.qa).into_owned(),
-                        Col::Sseq => String::from_utf8_lossy(&row.sa).into_owned(),
-                        Col::Evalue => tabular_evalue(h.evalue),
-                        Col::Bitscore => tabular_bit_score(h.bit_score),
-                        Col::Score => h.score.to_string(),
-                        Col::Length => length.to_string(),
-                        Col::Pident => {
-                            if length > 0 { format!("{:.3}", nident as f64 / length as f64 * 100.0) } else { "0".into() }
-                        }
-                        Col::Nident | Col::Positive => nident.to_string(),
-                        Col::Mismatch => (length - nident - gaps).to_string(),
-                        Col::Gapopen => row.gapopen().to_string(),
-                        Col::Gaps => gaps.to_string(),
-                        Col::Ppos => {
-                            if length > 0 { format!("{:.2}", nident as f64 / length as f64 * 100.0) } else { "0".into() }
-                        }
-                        Col::Frames => if ss > se { "1/-1".into() } else { "1/1".into() },
-                        Col::Qframe => "1".into(),
-                        Col::Sframe => if ss > se { "-1".into() } else { "1".into() },
-                        Col::Btop => row.btop(),
-                        Col::Cigar => row.cigar(false),
-                        Col::CigarEqx => row.cigar(true),
-                        Col::Stitle => si.title.clone(),
-                        Col::Salltitles => si.alltitles.clone(),
-                        Col::Sstrand => if minus { "minus".into() } else { "plus".into() },
-                        Col::Qcovs => na_int(covs),
-                        Col::Qcovus => na_int(covus),
-                        Col::Qcovhsp => na_int(pct_int((h.q_end - h.q_off) as f64, ql as f64)),
-                        Col::Staxid => si.taxid.map_or("N/A".into(), |t| t.to_string()),
-                        Col::Staxids => {
-                            if si.taxids.is_empty() {
-                                "N/A".into()
-                            } else {
-                                si.taxids.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(";")
-                            }
-                        }
-                        // BLAST quotes these in CSV (a "," delimiter), not the
-                        // super kingdoms
-                        Col::Ssciname => TaxCols::one(&tx.sci, csv),
-                        Col::Scomname => TaxCols::one(&tx.com, csv),
-                        Col::Sblastname => TaxCols::one(&tx.blast, csv),
-                        Col::Sskingdom => TaxCols::one(&tx.king, false),
-                        Col::Sscinames => TaxCols::list(&tx.scis, csv),
-                        Col::Scomnames => TaxCols::list(&tx.coms, csv),
-                        Col::Sblastnames => TaxCols::list(&tx.blasts, csv),
-                        Col::Sskingdoms => tx.kings.clone(),
-                        Col::Kdiv => format!("{:.2}", stats().0),
-                        Col::CpgKdiv => format!("{:.2}", stats().1),
-                        // RMBlast's argument-order swap (as rmblastn's own tabular code has it)
-                        Col::Transi => stats().3.to_string(),
-                        Col::Transv => stats().4.to_string(),
-                        Col::CpgSites => stats().2.to_string(),
-                        Col::PercSub => format!("{:.2}", stats().5 as f64),
-                        Col::PercQueryGap => format!("{:.2}", stats().6 as f64),
-                        Col::PercDbGap => format!("{:.2}", stats().7 as f64),
-                    };
-                    out.extend_from_slice(v.as_bytes());
+            let (ss, se) = if minus { (h.s_end + so, h.s_off + 1 + so) } else { (h.s_off + 1 + so, h.s_end + so) };
+            let stats = || crate::output::rmblast_stats(&row.qa, &row.sa);
+            for (k, c) in cols.iter().enumerate() {
+                if k > 0 {
+                    out.extend_from_slice(delim.as_bytes());
                 }
-                out.push(b'\n');
+                let v: String = match c {
+                    Col::Qseqid => qi.seqid.clone(),
+                    Col::Qacc => qi.acc.clone(),
+                    Col::Qaccver => qi.accver.clone(),
+                    Col::Qgi => qi.gi.clone(),
+                    Col::Qlen => lf_cov.to_string(),
+                    Col::Sseqid => si.seqid.clone(),
+                    Col::Sallseqid => si.allseqid.clone(),
+                    Col::Sgi => si.gi.clone(),
+                    Col::Sallgi => si.allgi.clone(),
+                    Col::Sacc => si.acc.clone(),
+                    Col::Saccver => si.accver.clone(),
+                    Col::Sallacc => si.allacc.clone(),
+                    Col::Slen => si.len.to_string(),
+                    Col::Qstart => qs.to_string(),
+                    Col::Qend => qe.to_string(),
+                    Col::Sstart => ss.to_string(),
+                    Col::Send => se.to_string(),
+                    Col::Qseq => String::from_utf8_lossy(&row.qa).into_owned(),
+                    Col::Sseq => String::from_utf8_lossy(&row.sa).into_owned(),
+                    Col::Evalue => tabular_evalue(h.evalue),
+                    Col::Bitscore => tabular_bit_score(h.bit_score),
+                    Col::Score => h.score.to_string(),
+                    Col::Length => length.to_string(),
+                    Col::Pident => {
+                        if length > 0 { format!("{:.3}", nident as f64 / length as f64 * 100.0) } else { "0".into() }
+                    }
+                    Col::Nident | Col::Positive => nident.to_string(),
+                    Col::Mismatch => (length - nident - gaps).to_string(),
+                    Col::Gapopen => row.gapopen().to_string(),
+                    Col::Gaps => gaps.to_string(),
+                    Col::Ppos => {
+                        if length > 0 { format!("{:.2}", nident as f64 / length as f64 * 100.0) } else { "0".into() }
+                    }
+                    Col::Frames => if ss > se { "1/-1".into() } else { "1/1".into() },
+                    Col::Qframe => "1".into(),
+                    Col::Sframe => if ss > se { "-1".into() } else { "1".into() },
+                    Col::Btop => row.btop(),
+                    Col::Cigar => row.cigar(false),
+                    Col::CigarEqx => row.cigar(true),
+                    Col::Stitle => si.title.clone(),
+                    Col::Salltitles => si.alltitles.clone(),
+                    Col::Sstrand => if minus { "minus".into() } else { "plus".into() },
+                    Col::Qcovs => na_int(covs),
+                    Col::Qcovus => na_int(covus),
+                    Col::Qcovhsp => na_int(pct_int((h.q_end - h.q_off) as f64, ql as f64)),
+                    Col::Staxid => si.taxid.map_or("N/A".into(), |t| t.to_string()),
+                    Col::Staxids => {
+                        if si.taxids.is_empty() {
+                            "N/A".into()
+                        } else {
+                            si.taxids.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(";")
+                        }
+                    }
+                    // BLAST quotes these in CSV (a "," delimiter), not the
+                    // super kingdoms
+                    Col::Ssciname => TaxCols::one(&tx.sci, csv),
+                    Col::Scomname => TaxCols::one(&tx.com, csv),
+                    Col::Sblastname => TaxCols::one(&tx.blast, csv),
+                    Col::Sskingdom => TaxCols::one(&tx.king, false),
+                    Col::Sscinames => TaxCols::list(&tx.scis, csv),
+                    Col::Scomnames => TaxCols::list(&tx.coms, csv),
+                    Col::Sblastnames => TaxCols::list(&tx.blasts, csv),
+                    Col::Sskingdoms => tx.kings.clone(),
+                    Col::Kdiv => format!("{:.2}", stats().0),
+                    Col::CpgKdiv => format!("{:.2}", stats().1),
+                    // RMBlast's argument-order swap (as rmblastn's own tabular code has it)
+                    Col::Transi => stats().3.to_string(),
+                    Col::Transv => stats().4.to_string(),
+                    Col::CpgSites => stats().2.to_string(),
+                    Col::PercSub => format!("{:.2}", stats().5 as f64),
+                    Col::PercQueryGap => format!("{:.2}", stats().6 as f64),
+                    Col::PercDbGap => format!("{:.2}", stats().7 as f64),
+                };
+                out.extend_from_slice(v.as_bytes());
             }
+            out.push(b'\n');
+        }
+        std::mem::take(out)
+    };
+    let formatted: Vec<Vec<u8>> = if let Some(pool) = par {
+        use rayon::prelude::*;
+        pool.install(|| jobs.par_iter().map(fmt).collect())
+    } else {
+        jobs.iter().map(fmt).collect()
+    };
+    for seg in segs {
+        match seg {
+            Seg::Text(t) => final_out.extend_from_slice(&t),
+            Seg::Job(k) => final_out.extend_from_slice(&formatted[k]),
         }
     }
     Ok(())

@@ -73,14 +73,14 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
         // the lists in groups (in BLAST's order), each group's
         // alignments in waves (traceback::traceback_waves), then each
         // list's result taken in order
-        // groups are smaller with threads (about four per thread), so the
+        // groups are smaller with threads (about sixteen per thread), so the
         // pool has work to spread; their results are applied in order
         const TB_GROUP_BYTES: usize = 64 << 20;
         const TB_GROUP_LISTS: usize = 4096;
         let t = run.threads;
         let (max_bytes, max_lists) = if run.pool.is_some() {
             let n = jobs.len();
-            ((TB_GROUP_BYTES / (4 * t)).max(1 << 20), (n / (4 * t)).clamp(16, TB_GROUP_LISTS))
+            ((TB_GROUP_BYTES / (4 * t)).max(1 << 20), (n / (16 * t)).clamp(4, TB_GROUP_LISTS))
         } else {
             (TB_GROUP_BYTES, TB_GROUP_LISTS)
         };
