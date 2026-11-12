@@ -76,33 +76,77 @@ pub struct Plan {
 }
 
 /// A query batch's lookup table: every word's query offsets in chain
-/// order, in CSR form over the word codes.
+/// order, one `Chains` per template (one for contiguous tables).
 pub struct Lookup {
     pub plan: Plan,
     params: SeedParams,
-    /// per template (one for contiguous tables): `heads[code]..heads[code+1]`
-    /// indexes `offs`
-    heads: Vec<Vec<u32>>,
-    offs: Vec<Vec<u32>>,
-    /// per template: one bit per word code, set when its chain is not
-    /// empty (BLAST's PV array, exact here); keeps the probe in cache
-    pv: Vec<Vec<u64>>,
+    tables: Vec<Chains>,
 }
 
-#[inline(always)]
-fn pv_test(pv: &[u64], code: usize) -> bool {
-    pv[code >> 6] >> (code & 63) & 1 != 0
+/// Sparse CSR over the word codes: only codes with a non-empty chain have
+/// a head, so building costs the query's words plus one bit per code.
+/// `pv` has one bit per code, set when its chain is not empty (BLAST's PV
+/// array, exact here; it keeps the probe in cache); `rank[w]` counts the
+/// set bits before word `w` of `pv`, so a present code's head index is
+/// `rank[w]` plus the set bits below it in its word, and its chain is
+/// `offs[heads[i]..heads[i + 1]]`.
+struct Chains {
+    pv: Vec<u64>,
+    rank: Vec<u32>,
+    heads: Vec<u32>,
+    offs: Vec<u32>,
 }
 
-fn pv_of(heads: &[u32]) -> Vec<u64> {
-    let n = heads.len() - 1;
-    let mut pv = vec![0u64; n.div_ceil(64)];
-    for i in 0..n {
-        if heads[i + 1] > heads[i] {
-            pv[i >> 6] |= 1 << (i & 63);
+impl Chains {
+    /// From sorted `code << 32 | q_off` words over `bits`-bit codes: each
+    /// chain's offsets ascending, or descending when `newest_first`.
+    fn new(words: &[u64], bits: usize, newest_first: bool) -> Self {
+        let n = 1usize << bits;
+        let mut pv = vec![0u64; n.div_ceil(64)];
+        let mut heads = Vec::new();
+        let mut offs: Vec<u32> = words.iter().map(|&w| w as u32).collect();
+        let mut i = 0;
+        while i < words.len() {
+            let code = (words[i] >> 32) as usize;
+            let mut j = i + 1;
+            while j < words.len() && (words[j] >> 32) as usize == code {
+                j += 1;
+            }
+            pv[code >> 6] |= 1 << (code & 63);
+            heads.push(i as u32);
+            if newest_first {
+                offs[i..j].reverse();
+            }
+            i = j;
         }
+        heads.push(words.len() as u32);
+        let mut rank = Vec::with_capacity(pv.len());
+        let mut c = 0u32;
+        for &x in &pv {
+            rank.push(c);
+            c += x.count_ones();
+        }
+        Chains { pv, rank, heads, offs }
     }
-    pv
+
+    #[inline(always)]
+    fn present(&self, code: usize) -> bool {
+        self.pv[code >> 6] >> (code & 63) & 1 != 0
+    }
+
+    /// The chain of a code `present` says is listed.
+    #[inline(always)]
+    fn chain(&self, code: usize) -> &[u32] {
+        let w = code >> 6;
+        let below = self.pv[w] & ((1u64 << (code & 63)) - 1);
+        let i = self.rank[w] as usize + below.count_ones() as usize;
+        &self.offs[self.heads[i] as usize..self.heads[i + 1] as usize]
+    }
+
+    /// Any code's chain (empty when not listed).
+    fn get(&self, code: usize) -> &[u32] {
+        if self.present(code) { self.chain(code) } else { &[] }
+    }
 }
 
 fn scanner_name(table: LutType, lut: usize, step: usize, templates: &[Template]) -> String {
@@ -263,7 +307,7 @@ impl Lookup {
             Extender::Small
         };
         let params = SeedParams { table, extender, word_size, lut, step };
-        let (heads, offs) = csr(&words, 2 * lut, table == LutType::Mb);
+        let chains = Chains::new(&words, 2 * lut, table == LutType::Mb);
         let plan = Plan {
             table,
             word_size,
@@ -276,8 +320,7 @@ impl Lookup {
             approx,
             max_q_off,
         };
-        let pv = vec![pv_of(&heads)];
-        Lookup { plan, params, heads: vec![heads], offs: vec![offs], pv }
+        Lookup { plan, params, tables: vec![chains] }
     }
 
     /// The discontiguous megablast table (`s_FillDiscMBTable`): one or two
@@ -287,8 +330,7 @@ impl Lookup {
     pub fn discontiguous(q: &Query, word_size: usize, templates: Vec<Template>, segs: &[(i64, i64)]) -> Self {
         let (approx, max_q_off) = estimate(segs);
         let len = templates[0].length;
-        let mut heads = Vec::new();
-        let mut offs = Vec::new();
+        let mut tables = Vec::new();
         for t in &templates {
             let mut words = Vec::new();
             windows(q, segs, len, 0, |st| {
@@ -296,9 +338,7 @@ impl Lookup {
                 words.push(key << 32 | st as u64);
             });
             words.sort_unstable();
-            let (h, o) = csr(&words, 2 * word_size, true);
-            heads.push(h);
-            offs.push(o);
+            tables.push(Chains::new(&words, 2 * word_size, true));
         }
         let params = SeedParams { table: LutType::Mb, extender: Extender::Direct, word_size: len, lut: len, step: 1 };
         let plan = Plan {
@@ -313,8 +353,7 @@ impl Lookup {
             approx,
             max_q_off,
         };
-        let pv = heads.iter().map(|h| pv_of(h)).collect();
-        Lookup { plan, params, heads, offs, pv }
+        Lookup { plan, params, tables }
     }
 
     /// The table's lookup callback (`s_SmallNaLookup`, `s_NaLookup`,
@@ -322,8 +361,7 @@ impl Lookup {
     /// listed under the `lut`-long word `code`? (Contiguous tables.)
     pub fn listed(&self, code: u64, q_pos: usize) -> bool {
         let code = (code & ((1u64 << (2 * self.params.lut)) - 1)) as usize;
-        let (h, o) = (&self.heads[0], &self.offs[0]);
-        o[h[code] as usize..h[code + 1] as usize].iter().any(|&x| x as usize == q_pos)
+        self.tables[0].get(code).iter().any(|&x| x as usize == q_pos)
     }
 
     /// The lookup table's word length and full word length
@@ -388,14 +426,13 @@ impl Lookup {
     fn scan_contiguous(&self, q: &Query, cq: &CompressedQuery, packed: &[u8], r0: usize, r_end: usize, s_range: usize,
                        extender: Extender, emit: &mut impl FnMut(u32, u32, u32)) {
         let p = &self.params;
-        let (heads, offs, pv) = (&self.heads[0], &self.offs[0], &self.pv[0]);
+        let t = &self.tables[0];
         let lut = p.lut;
         let mut pos = r0;
         while pos <= r_end {
             let code = word_at(packed, pos, lut) as usize;
-            if pv_test(pv, code) {
-                let (a, b) = (heads[code] as usize, heads[code + 1] as usize);
-                for &qo in &offs[a..b] {
+            if t.present(code) {
+                for &qo in t.chain(code) {
                     let qo = qo as usize;
                     let word = match extender {
                         Extender::Direct => Some((qo, pos)),
@@ -427,11 +464,11 @@ impl Lookup {
             acc = (acc << 2 | crate::blastdb::base_at(packed, pos + w - 1) as u64) & wmask;
             for (k, r) in runs.iter().enumerate() {
                 let key = r.iter().fold(0u64, |c, &(m, sh)| c | (acc & m) >> sh) as usize;
-                if !pv_test(&self.pv[k], key) {
+                let t = &self.tables[k];
+                if !t.present(key) {
                     continue;
                 }
-                let (a, b) = (self.heads[k][key] as usize, self.heads[k][key + 1] as usize);
-                for &qo in &self.offs[k][a..b] {
+                for &qo in t.chain(key) {
                     emit(qo, pos as u32, s_range as u32);
                 }
             }
@@ -462,29 +499,6 @@ impl Template {
         }
         out
     }
-}
-
-/// CSR over `bits`-bit word codes of sorted `code << 32 | q_off` words:
-/// each cell's offsets ascending, or descending when `newest_first`.
-fn csr(words: &[u64], bits: usize, newest_first: bool) -> (Vec<u32>, Vec<u32>) {
-    let n = 1usize << bits;
-    let mut heads = vec![0u32; n + 1];
-    for &w in words {
-        heads[(w >> 32) as usize + 1] += 1;
-    }
-    for i in 0..n {
-        heads[i + 1] += heads[i];
-    }
-    let mut offs: Vec<u32> = words.iter().map(|&w| w as u32).collect();
-    if newest_first {
-        for i in 0..n {
-            let (a, b) = (heads[i] as usize, heads[i + 1] as usize);
-            if b - a > 1 {
-                offs[a..b].reverse();
-            }
-        }
-    }
-    (heads, offs)
 }
 
 /// The `lut`-base word starting at subject position `pos` (first base in
