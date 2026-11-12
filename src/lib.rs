@@ -9,7 +9,8 @@
 pub mod blastn;
 pub mod cli;
 pub mod db;
-pub mod digest;
+#[cfg(feature = "devtools")]
+pub mod devtools;
 pub mod engine;
 pub mod extend;
 pub mod hits;
@@ -28,6 +29,8 @@ pub use repeatmasker::rmblastn;
 // old paths, until the path sweep (docs/reorg_moves.md S1-S6)
 pub use db::{defline, filter as dbfilter, mask as dbmask, seqdb, subjects};
 pub use seq::{crandom, fasta, packed};
+#[cfg(feature = "devtools")]
+pub use devtools::digest;
 pub use query::{batch, mask};
 pub use scoring::{matrix, nucl_ka, params, rmblast_ka};
 pub use seed::scan;

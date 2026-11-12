@@ -12,7 +12,7 @@
 
 use blast_rs::blastn::engine::{self, ChunkDigest, Observer, RunOptions};
 use blast_rs::blastn::frontend;
-use blast_rs::digest::mix;
+use blast_rs::engine::observer::mix;
 use blast_rs::gapped::{GappedParams, Hsp, InitHsp, Try};
 use std::{env, process::exit, time::Instant};
 
