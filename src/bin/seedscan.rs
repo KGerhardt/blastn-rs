@@ -28,6 +28,8 @@ struct Printer {
 }
 
 impl Observer for Printer {
+    const DIGESTS: bool = true;
+
     fn lookup(&mut self, p: &blast_rs::scan::Plan) {
         if !self.first {
             return;

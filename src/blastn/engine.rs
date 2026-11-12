@@ -223,6 +223,9 @@ pub struct ChunkDigest {
 /// Stage outputs for the digest gates.
 #[allow(unused_variables)]
 pub trait Observer {
+    /// whether this observer reads the per-chunk seed/extension digests
+    /// (`chunk`); when false the engine doesn't compute them
+    const DIGESTS: bool = false;
     /// a setup's lookup table (per batch, or per chunk of a split batch)
     fn lookup(&mut self, plan: &crate::scan::Plan) {}
     fn chunk(&mut self, d: &ChunkDigest) {}
@@ -237,6 +240,11 @@ pub trait Observer {
 }
 
 impl Observer for () {}
+
+/// `O::DIGESTS` for an `impl Observer` argument (constant per instantiation).
+fn digests<O: Observer>(_: &O) -> bool {
+    O::DIGESTS
+}
 
 /// One query's results in output order, and its record.
 pub struct QueryHits {
@@ -848,6 +856,7 @@ pub fn run_on(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOptio
             let mut lane_engine = crate::gapped_simd::Engine::default();
             const GROUP_BYTES: usize = 64 << 20;
             const GROUP_SUBJECTS: usize = 4096;
+            let want_digests = digests(obs);
             let mut next_oid = 0usize;
             loop {
                 let mut group: Vec<(usize, Vec<ChunkWork>)> = Vec::new();
@@ -873,8 +882,10 @@ pub fn run_on(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOptio
                         let mut unpacked: Option<Vec<u8>> = None;
                         if clen > 0 {
                             lookup.scan(q, &cq, s, clen, ranges, |qo, so, range| {
-                                nseeds += 1;
-                                sh = mix(mix(mix(sh, oid as u32), qo), so);
+                                if want_digests {
+                                    nseeds += 1;
+                                    sh = mix(mix(mix(sh, oid as u32), qo), so);
+                                }
                                 let view = if wp.exact_extension {
                                     let b = unpacked.get_or_insert_with(|| unpack_padded(s, clen));
                                     SubjectView { packed: s, len: clen, bases: Some(&b[PAD..PAD + clen]),
@@ -883,12 +894,14 @@ pub fn run_on(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOptio
                                     SubjectView::packed(s, clen)
                                 };
                                 if let Some(e) = wf.hit(&view, qo, so, range) {
-                                    let mut x = eh;
-                                    for v in [e.q_off, e.s_off, e.saved as i32, e.q_start, e.s_start, e.length] {
-                                        x = mix(x, v as u32);
+                                    if want_digests {
+                                        let mut x = eh;
+                                        for v in [e.q_off, e.s_off, e.saved as i32, e.q_start, e.s_start, e.length] {
+                                            x = mix(x, v as u32);
+                                        }
+                                        eh = mix(x, e.score as u32);
+                                        ne += 1;
                                     }
-                                    eh = mix(x, e.score as u32);
-                                    ne += 1;
                                     saved += e.saved as u64;
                                     if e.saved {
                                         inits.push(InitHsp { q_off: e.q_off, s_off: e.s_off, q_start: e.q_start,
