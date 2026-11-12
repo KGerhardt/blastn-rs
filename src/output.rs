@@ -22,11 +22,7 @@ use crate::traceback::{OP_DEL, OP_INS, OP_SUB, TbHsp};
 
 use crate::seq::alphabet::{BLASTNA as LETTER, iupac_complement as complement};
 
-/// One (query, subject) list after traceback.
-pub struct HitList {
-    pub oid: u32,
-    pub hsps: Vec<TbHsp>,
-}
+pub use crate::hits::HitList;
 
 /// `s_EvalueComp`
 fn evalue_cmp(a: f64, b: f64) -> std::cmp::Ordering {

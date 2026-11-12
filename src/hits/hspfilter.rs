@@ -19,7 +19,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use super::{cmp_lists, sort_by_evalue, HitHeap, List, ListHsp};
+use super::list::{cmp_lists, sort_by_evalue, HitHeap, List, ListHsp};
 use crate::gapped;
 
 /// `Blast_HSPListSortByScore` (glibc's qsort is a stable merge sort here).
@@ -93,7 +93,7 @@ const NUM_HSP_TO_FORK: usize = 20;
 const LEN_CLASSES: usize = 32;
 
 /// The culling forest (one interval tree per query), or the exact index.
-pub(super) struct Culling<H> {
+pub(crate) struct Culling<H> {
     max: i32,
     store: Vec<Option<H>>,
     links: Vec<Linked>,
@@ -107,7 +107,7 @@ impl<H: ListHsp> Culling<H> {
     /// `num_contexts` = `last_context + 1`; `max` = the culling limit (the
     /// prelim writer's is already raised by 3 when over 1).
     /// `warts`: BLAST's tree; otherwise the exact index.
-    pub(super) fn new(num_contexts: usize, max: i32, warts: bool) -> Self {
+    pub(crate) fn new(num_contexts: usize, max: i32, warts: bool) -> Self {
         Culling {
             max,
             store: Vec::new(),
@@ -376,7 +376,7 @@ impl<H: ListHsp> Culling<H> {
     }
 
     /// `s_BlastHSPCullingRun` on one subject's list.
-    pub(super) fn run(&mut self, oid: u32, hsps: Vec<H>, qlen: &dyn Fn(i32) -> i32) {
+    pub(crate) fn run(&mut self, oid: u32, hsps: Vec<H>, qlen: &dyn Fn(i32) -> i32) {
         for h in hsps {
             let c = h.coords();
             let cid = (c.context - c.context % 2) as usize;
@@ -418,7 +418,7 @@ impl<H: ListHsp> Culling<H> {
 
     /// `s_BlastHSPCullingFinal`: per query, the surviving HSPs as lists by
     /// OID (rip order), each sorted by score, without a capacity limit.
-    pub(super) fn finish(mut self, num_queries: usize) -> Vec<Vec<List<H>>> {
+    pub(crate) fn finish(mut self, num_queries: usize) -> Vec<Vec<List<H>>> {
         let mut out: Vec<Vec<List<H>>> = (0..num_queries).map(|_| Vec::new()).collect();
         let mut by_cid: Vec<Vec<usize>> = (0..self.trees.len()).map(|_| Vec::new()).collect();
         if self.index.is_some() {
@@ -451,7 +451,7 @@ impl<H: ListHsp> Culling<H> {
     }
 
     /// `s_BlastHSPCullingPipeRun` over traced hit lists.
-    pub(super) fn pipe(mut self, mut results: Vec<Vec<List<H>>>, qlen: &dyn Fn(i32) -> i32) -> Vec<Vec<List<H>>> {
+    pub(crate) fn pipe(mut self, mut results: Vec<Vec<List<H>>>, qlen: &dyn Fn(i32) -> i32) -> Vec<Vec<List<H>>> {
         let nq = results.len();
         for lists in results.iter_mut() {
             for l in lists.iter_mut() {
@@ -482,7 +482,7 @@ struct BhEntry<H> {
 }
 
 /// The best-hit lists (one per query, sorted by `begin`).
-pub(super) struct BestHit<H> {
+pub(crate) struct BestHit<H> {
     warts: bool,
     /// per query, the widest stored `end - begin` (never lowered)
     span: Vec<i32>,
@@ -502,7 +502,7 @@ fn query_length(qid: usize, qlen: &dyn Fn(i32) -> i32) -> i32 {
 
 impl<H: ListHsp> BestHit<H> {
     /// `s_BlastHSPBestHitInit`
-    pub(super) fn new(num_queries: usize, overhang: f64, score_edge: f64, prelim_hitlist_size: usize,
+    pub(crate) fn new(num_queries: usize, overhang: f64, score_edge: f64, prelim_hitlist_size: usize,
                       warts: bool) -> Self {
         BestHit {
             warts,
@@ -538,7 +538,7 @@ impl<H: ListHsp> BestHit<H> {
     }
 
     /// `s_BlastHSPBestHitRun` on one subject's list.
-    pub(super) fn run(&mut self, oid: u32, hsps: Vec<H>, qlen: &dyn Fn(i32) -> i32) {
+    pub(crate) fn run(&mut self, oid: u32, hsps: Vec<H>, qlen: &dyn Fn(i32) -> i32) {
         let po = self.overhang;
         let param_s = 1.0 - self.score_edge;
         for h in hsps {
@@ -608,7 +608,7 @@ impl<H: ListHsp> BestHit<H> {
 
     /// `s_BlastHSPBestHitFinal`: per query, lists by OID (each sorted by
     /// score), sorted by e-value, into a hit list of `prelim_hitlist_size`.
-    pub(super) fn finish(mut self) -> Vec<Vec<List<H>>> {
+    pub(crate) fn finish(mut self) -> Vec<Vec<List<H>>> {
         let mut out: Vec<Vec<List<H>>> = Vec::new();
         for qid in 0..self.lists.len() {
             if self.lists[qid].is_empty() {
@@ -630,7 +630,7 @@ impl<H: ListHsp> BestHit<H> {
     }
 
     /// `s_BlastHSPBestHitPipeRun` over traced hit lists.
-    pub(super) fn pipe(mut self, mut results: Vec<Vec<List<H>>>, qlen: &dyn Fn(i32) -> i32) -> Vec<Vec<List<H>>> {
+    pub(crate) fn pipe(mut self, mut results: Vec<Vec<List<H>>>, qlen: &dyn Fn(i32) -> i32) -> Vec<Vec<List<H>>> {
         for lists in results.iter_mut() {
             sort_lists(lists);
         }

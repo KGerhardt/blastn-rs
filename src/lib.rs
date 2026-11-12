@@ -11,6 +11,7 @@ pub mod blastn;
 pub mod db;
 pub mod digest;
 pub mod extend;
+pub mod hits;
 pub mod output;
 pub mod query;
 pub mod rmblastn;
