@@ -2,7 +2,13 @@
 """e2e_gate.py: end-to-end blastn against stock BLAST 2.17.0: the same
 command line through both, `-outfmt 6` output compared byte for byte.
 
-    e2e_gate.py [--filter REGEX] [--jobs N]
+    e2e_gate.py [--filter REGEX] [--jobs N] [--no-cache]
+
+Stock BLAST's results are cached (CACHE, default ~/rmfast-work/blastn-e2e-cache)
+under a hash of the stock binary, the command line, the case's environment
+and every input it reads (files named in the arguments, each database's
+directory, BLASTDB / BLASTMAT): stock reruns only when one of them changes.
+--no-cache ignores and overwrites cached entries.
 
 Cases blast-rs refuses as not yet implemented are listed as SKIP (not a
 pass). blast-rs always runs with `-warts-and-all` here, so stock BLAST stays
@@ -10,7 +16,7 @@ the oracle for every stage, including those where the default corrects a
 BLAST defect (docs/decisions.md); the flag is never passed to stock. Fixtures: the blastn corpus and the seed gate's generated queries
 (~/rmfast-work/seed_scan_gate; run seed_scan_gate.py once to create them).
 """
-import os, re, subprocess, sys
+import glob, hashlib, json, os, re, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 
 HOME = os.path.expanduser("~")
@@ -19,6 +25,8 @@ SG = os.environ.get("SEEDGATE", f"{HOME}/rmfast-work/seed_scan_gate")
 STOCK = os.environ.get("BLASTN", f"{HOME}/rmfast-work/tools/ncbi-blast-2.17.0/ncbi-blast-2.17.0+/bin/blastn")
 OURS = os.environ.get("OURS", f"{HOME}/rmfast-work/build/blast_rs-target/release/blastn")
 filt = re.compile(sys.argv[sys.argv.index("--filter") + 1]) if "--filter" in sys.argv else None
+CACHE = os.environ.get("CACHE", f"{HOME}/rmfast-work/blastn-e2e-cache")
+NO_CACHE = "--no-cache" in sys.argv
 JOBS = int(sys.argv[sys.argv.index("--jobs") + 1]) if "--jobs" in sys.argv else 4
 
 Q = {
@@ -568,7 +576,67 @@ def args_of(task, q, t, extra):
     return a + extra
 
 
+def _stat(h, path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return
+    h.update(f"{os.path.abspath(path)}\0{st.st_size}\0{st.st_mtime_ns}\0".encode())
+
+
+def _stat_dir(h, d):
+    if os.path.isdir(d):
+        for f in sorted(os.listdir(d)):
+            _stat(h, os.path.join(d, f))
+
+
+def stock_key(sa, env):
+    """A hash of everything stock BLAST's result depends on (files by
+    path, size and mtime: fixtures are regenerated, never edited in place)."""
+    h = hashlib.sha256()
+    _stat(h, STOCK)
+    h.update("\0".join(sa).encode() + b"\1")
+    for k in sorted(set(env) - set(os.environ)) + ["BLASTDB", "BLASTMAT"]:
+        h.update(f"{k}={env.get(k, '')}\0".encode())
+    for v in ("BLASTDB", "BLASTMAT"):
+        if env.get(v):
+            _stat_dir(h, env[v])
+    for x in sa:
+        if os.path.isfile(x):
+            _stat(h, x)
+        elif glob.glob(glob.escape(x) + ".*"):
+            # a database: its whole directory (alias files name others there)
+            _stat_dir(h, os.path.dirname(os.path.abspath(x)))
+    return h.hexdigest()
+
+
+def run_stock(sa, env):
+    """(returncode, stdout, stderr) of stock BLAST, from the cache when the key matches."""
+    key = stock_key(sa, env)
+    base = os.path.join(CACHE, key[:2], key)
+    if not NO_CACHE and os.path.exists(base + ".json"):
+        with open(base + ".json") as f:
+            meta = json.load(f)
+        with open(base + ".out", "rb") as f:
+            return meta["rc"], f.read(), meta["err"].encode()
+    r = subprocess.run(["nice", STOCK] + sa, capture_output=True, env=env)
+    os.makedirs(os.path.dirname(base), exist_ok=True)
+    with open(base + ".out.tmp", "wb") as f:
+        f.write(r.stdout)
+    with open(base + ".json.tmp", "w") as f:
+        json.dump({"rc": r.returncode, "err": r.stderr.decode(errors="replace"), "args": sa}, f)
+    os.replace(base + ".out.tmp", base + ".out")
+    os.replace(base + ".json.tmp", base + ".json")
+    return r.returncode, r.stdout, r.stderr
+
+
 def run_case(c):
+    t0 = time.monotonic()
+    c, st, msg = run_case_inner(c)
+    return c, st, msg, time.monotonic() - t0
+
+
+def run_case_inner(c):
     label, task, q, t, extra = c[:5]
     env = {**os.environ, **(c[5] if len(c) > 5 else {})}
     a = args_of(task, q, t, extra)
@@ -579,18 +647,18 @@ def run_case(c):
         if "not implemented" in err:
             return c, "SKIP", err.strip().splitlines()[-1][:120]
     sa = [x for x in a if x != "-warts-and-all"]
-    stock = subprocess.run(["nice", STOCK] + sa, capture_output=True, env=env)
-    if stock.returncode != 0 or ours.returncode != 0:
-        if stock.returncode != 0 and ours.returncode != 0:
-            if label.startswith("dbm/") and stock.returncode != ours.returncode:
-                return c, "FAIL", f"exit {stock.returncode} vs {ours.returncode}"
+    src, sout, serr = run_stock(sa, env)
+    if src != 0 or ours.returncode != 0:
+        if src != 0 and ours.returncode != 0:
+            if label.startswith("dbm/") and src != ours.returncode:
+                return c, "FAIL", f"exit {src} vs {ours.returncode}"
             return c, "PASS", "both refuse"
         if ours.returncode != 0:
             return c, "OURS-ERR", err.strip()[:200]
-        return c, "STOCK-ERR", stock.stderr.decode(errors="replace").strip()[:200]
-    if stock.stdout == ours.stdout:
-        return c, "PASS", f"{stock.stdout.count(b'\n')} rows"
-    b, o = stock.stdout.decode().splitlines(), ours.stdout.decode().splitlines()
+        return c, "STOCK-ERR", serr.decode(errors="replace").strip()[:200]
+    if sout == ours.stdout:
+        return c, "PASS", f"{sout.count(b'\n')} rows"
+    b, o = sout.decode().splitlines(), ours.stdout.decode().splitlines()
     i = next((i for i, (x, y) in enumerate(zip(b, o)) if x != y), min(len(b), len(o)))
     return c, "FAIL", f"rows {len(b)} vs {len(o)}; first diff at {i}: blast {b[i] if i < len(b) else '-'} | ours {o[i] if i < len(o) else '-'}"
 
@@ -598,11 +666,15 @@ def run_case(c):
 def main():
     cs = [c for c in cases() if not filt or filt.search(c[0])]
     n = {"PASS": 0, "FAIL": 0, "SKIP": 0}
+    t0 = time.monotonic()
     with ThreadPoolExecutor(JOBS) as ex:
-        for c, st, msg in ex.map(run_case, cs):
+        for done, (c, st, msg, dt) in enumerate(ex.map(run_case, cs), 1):
             n[st] = n.get(st, 0) + 1
             if st != "PASS" or "-v" in sys.argv:
-                print(f"{st:9} {c[0]:36} {msg}"[:400])
+                print(f"{st:9} {c[0]:36} {dt:7.1f}s {msg}"[:400], flush=True)
+            if done % 50 == 0 or done == len(cs):
+                print(f"progress {done}/{len(cs)} ({time.monotonic() - t0:.0f} s, "
+                      f"{n.get('FAIL', 0)} differ so far)", file=sys.stderr, flush=True)
     print(f"{n.get('PASS', 0)} identical, {n.get('FAIL', 0)} differ, {n.get('SKIP', 0)} not yet implemented, "
           f"{len(cs) - sum(n.get(k, 0) for k in ('PASS', 'FAIL', 'SKIP'))} errors (of {len(cs)})")
     sys.exit(0 if n.get("FAIL", 0) == 0 and sum(n.values()) == n.get("PASS", 0) + n.get("SKIP", 0) else 1)
