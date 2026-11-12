@@ -17,70 +17,8 @@ const SCORE_MAX: i32 = i16::MAX as i32;
 /// `BLAST_SCORE_RANGE_MAX`
 const SCORE_RANGE_MAX: i32 = SCORE_MAX - SCORE_MIN;
 
-/// `BLAST_Nint`: round half away from zero.
-pub fn nint(x: f64) -> i64 {
-    (x + if x >= 0.0 { 0.5 } else { -0.5 }) as i64
-}
+pub use crate::seq::cmath::{expm1, gcd, nint, powi};
 
-/// `BLAST_Expm1` (ncbi_math.c): its own series for |x| <= 0.33.
-pub fn expm1(x: f64) -> f64 {
-    let absx = x.abs();
-    if absx > 0.33 {
-        return x.exp() - 1.0;
-    }
-    if absx < 1.0e-16 {
-        return x;
-    }
-    x * (1.0
-        + x * (1.0 / 2.0
-            + x * (1.0 / 6.0
-                + x * (1.0 / 24.0
-                    + x * (1.0 / 120.0
-                        + x * (1.0 / 720.0
-                            + x * (1.0 / 5040.0
-                                + x * (1.0 / 40320.0
-                                    + x * (1.0 / 362880.0
-                                        + x * (1.0 / 3628800.0
-                                            + x * (1.0 / 39916800.0
-                                                + x * (1.0 / 479001600.0 + x / 6227020800.0))))))))))))
-}
-
-/// `BLAST_Powi`
-pub fn powi(mut x: f64, mut n: i32) -> f64 {
-    if n == 0 {
-        return 1.0;
-    }
-    if x == 0.0 {
-        return if n < 0 { f64::INFINITY } else { 0.0 };
-    }
-    if n < 0 {
-        x = 1.0 / x;
-        n = -n;
-    }
-    let mut y = 1.0;
-    while n > 0 {
-        if n & 1 != 0 {
-            y *= x;
-        }
-        n /= 2;
-        x *= x;
-    }
-    y
-}
-
-/// `BLAST_Gcd`
-pub fn gcd(a: i32, b: i32) -> i32 {
-    let (mut a, mut b) = (a, b.abs());
-    if b > a {
-        std::mem::swap(&mut a, &mut b);
-    }
-    while b != 0 {
-        let c = a % b;
-        a = b;
-        b = c;
-    }
-    a
-}
 
 /// The reward/penalty scoring matrix over blastna codes
 /// (`BlastScoreBlkNuclMatrixCreate`) with `loscore` / `hiscore`.

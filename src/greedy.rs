@@ -364,19 +364,7 @@ fn greedy_align_rows(side: &Side, xdrop: i32, match_cost: i32, mismatch_cost: i3
     Some(out)
 }
 
-/// `BLAST_Gcd`
-fn gcd(mut a: i32, mut b: i32) -> i32 {
-    b = b.abs();
-    if b > a {
-        std::mem::swap(&mut a, &mut b);
-    }
-    while b != 0 {
-        let c = a % b;
-        a = b;
-        b = c;
-    }
-    a
-}
+use crate::seq::cmath::gcd;
 
 /// `BLAST_Gdb3`
 fn gdb3(a: &mut i32, b: &mut i32, c: &mut i32) -> i32 {

@@ -196,11 +196,7 @@ pub fn query_contexts(q: &Query) -> Vec<ContextIn> {
         .collect()
 }
 
-/// A double to `Int4` as x86-64's `cvttsd2si` does: truncation, and
-/// `INT_MIN` for NaN and out-of-range values.
-pub fn c_int(x: f64) -> i32 {
-    if x.is_nan() || x >= 2147483648.0 || x < -2147483648.0 { i32::MIN } else { x as i32 }
-}
+pub use crate::seq::cmath::c_int;
 
 /// `s_BlastKarlinBlkIsValid`
 fn kbp_valid(k: &Karlin) -> bool {

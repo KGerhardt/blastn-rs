@@ -2,6 +2,7 @@
 //! generator (ambiguity → base).
 
 pub mod alphabet;
+pub mod cmath;
 pub mod crandom;
 pub mod fasta;
 pub mod packed;

@@ -478,19 +478,7 @@ pub fn check_gapped_scoring(reward: i32, penalty: i32, gap_open: i32, gap_extend
     Err(msg)
 }
 
-/// `BLAST_Gcd`
-fn gcd(a: i32, b: i32) -> i32 {
-    let (mut a, mut b) = (a, b.abs());
-    if b > a {
-        std::mem::swap(&mut a, &mut b);
-    }
-    while b != 0 {
-        let c = a % b;
-        a = b;
-        b = c;
-    }
-    a
-}
+use crate::seq::cmath::gcd;
 
 /// `BLAST_ValidateOptions` for blastn, plus `CBlastOptionsLocal::Validate`.
 fn validate(o: &CoreOptions) -> Result<(), String> {

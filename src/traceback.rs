@@ -754,10 +754,7 @@ pub struct TbTryDone {
     pub a: Aligned,
 }
 
-/// C's `(Int4)` of a double on x86-64: out of range and NaN give INT_MIN.
-fn c_int(x: f64) -> i32 {
-    if x.is_nan() || x >= 2147483648.0 || x < -2147483648.0 { i32::MIN } else { x as i32 }
-}
+use crate::seq::cmath::c_int;
 
 /// RMBlast's complexity-adjusted score (blast_traceback.c): the score plus
 /// the log-probability of the aligned query composition under the matrix

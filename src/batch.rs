@@ -64,14 +64,7 @@ impl BatchSizeMixer {
     }
 }
 
-/// C's `(Int4)` cast of a double as rmblastn's x86-64 build executes it
-/// (`cvttsd2si`): truncation, and INT_MIN when out of range. After a batch
-/// with almost no saved extensions, `target / ratio` overflows (e.g. 1e6 /
-/// (1/5000) = 5e9), becomes INT_MIN, and the next batch size is clamped to
-/// the minimum, 100, rather than the maximum.
-fn c_int4(x: f64) -> i32 {
-    if x.is_nan() || x >= 2147483648.0 || x < -2147483648.0 { i32::MIN } else { x as i32 }
-}
+use crate::seq::cmath::c_int as c_int4;
 
 /// `CBlastInput::GetNextSeqBatch`: how many of `lens` (full record
 /// lengths; 0 for empty records) go in the next batch. The size is held as
@@ -99,7 +92,7 @@ pub fn chunk_size(megablast_family: bool) -> Result<i64, String> {
 
 /// `NStr::StringToInt`: optional sign, decimal digits.
 fn parse_env_int(v: &str) -> Option<i32> {
-    crate::blastn::args::parse_decimal(v).and_then(|x| i32::try_from(x).ok())
+    crate::seq::cmath::parse_decimal(v).and_then(|x| i32::try_from(x).ok())
 }
 
 /// The batch sizes of a run (`blastn_app.cpp: Run`): `$BATCH_SIZE` when it
