@@ -556,6 +556,12 @@ impl<'a> WordFinder<'a> {
 
     /// `Blast_ExtendWordExit` after a subject chunk of `s_len` bases.
     pub fn subject_done(&mut self, s_len: usize) {
+        self.subject_done_len(s_len as i32)
+    }
+
+    /// [`Self::subject_done`] with BLAST's signed length (a hard-masked
+    /// chunk can have a negative one).
+    pub fn subject_done_len(&mut self, s_len: i32) {
         if self.offset >= i32::MAX / 4 {
             self.offset = self.wp.window;
             match &mut self.diags {
@@ -567,7 +573,7 @@ impl<'a> WordFinder<'a> {
                 Diags2::Exact(t) => t.clear(),
             }
         } else {
-            self.offset += s_len as i32 + self.wp.window;
+            self.offset += s_len + self.wp.window;
             // earlier subjects' entries end before this offset and can never
             // matter again
             if let Diags2::Exact(t) = &mut self.diags {

@@ -167,6 +167,8 @@ pub struct Resolved {
     pub parse_deflines: bool,
     /// a database id list (at most one: BLAST's argument exclusions)
     pub id_list: Option<IdListArg>,
+    /// `-db_soft_mask` / `-db_hard_mask` (at most one)
+    pub db_mask: Option<crate::dbmask::DbMaskArg>,
     pub outfmt: OutFmt,
     pub num_threads: i32,
     /// the thread count blast-rs's own parallel stages use: `-threads`
@@ -198,7 +200,7 @@ pub struct Resolved {
 const NOT_PORTED_EARLY: &[&str] = &[
     "remote", "entrez_query", "import_search_strategy", "export_search_strategy",
     "taxids", "negative_taxids", "taxidlist", "negative_taxidlist",
-    "no_taxid_expansion", "db_soft_mask", "db_hard_mask", "filtering_db",
+    "no_taxid_expansion", "filtering_db",
 ];
 
 fn refuse(class: Class, msg: impl Into<String>) -> Refusal {
@@ -886,6 +888,9 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
                   ("negative_seqidlist", crate::seqdb::IdListKind::Seqid, true)]
             .into_iter()
             .find_map(|(n, kind, negative)| a.get(n).map(|p| IdListArg { kind, negative, path: p.to_string() })),
+        db_mask: [("db_soft_mask", false), ("db_hard_mask", true)]
+            .into_iter()
+            .find_map(|(n, hard)| a.get(n).map(|x| crate::dbmask::DbMaskArg { algo: x.to_string(), hard })),
         outfmt: OutFmt {
             kind,
             columns: spec.split(' ').filter(|c| !c.is_empty()).map(String::from).collect(),

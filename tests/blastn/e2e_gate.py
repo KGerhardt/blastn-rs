@@ -33,6 +33,10 @@ Q = {
 }
 DB = {"viral": f"{C}/db/viral", "bact": f"{C}/db/bact", "chr21": f"{C}/db/chr21_sub",
       "16S": f"{C}/db16S/16S_ribosomal_RNA"}
+DM = f"{C}/db_mask"
+DB.update({"dm_chr": f"{DM}/chr_masked", "dm_multi": f"{DM}/chr8_multi", "dm_v4": f"{DM}/chr8_v4",
+           "dm_named": f"{DM}/chr8_named", "dm_mv": f"{DM}/chr8_mv", "dm_edge": f"{DM}/bact_edge"})
+Q["dmq"] = f"{DM}/dmq.fa"
 
 TASKS = ["blastn", "blastn-short", "dc-megablast", "megablast"]
 
@@ -159,6 +163,7 @@ def cases():
     out += split_cases()
     out += tabular_cases()
     out += filter_cases()
+    out += dbmask_cases()
     return out
 
 
@@ -229,6 +234,132 @@ def filter_cases():
     for opt, f in [("seqidlist", "seq3.txt"), ("negative_gilist", "gi3.txt")]:
         out.append((f"flt/ug/{opt}/{f}", "blastn", "16S", "16S", ["-outfmt", cols, f"-{opt}", os.path.join(d, f), "-ungapped"]))
         out.append((f"flt/7/{opt}/{f}", "megablast", "16S", "16S", ["-outfmt", "7 std staxids", f"-{opt}", os.path.join(d, f)]))
+    return out
+
+
+def dbmask_fixtures():
+    """The masked databases (docs/completion_audit.md item 11), built once
+    with the stock tools from the corpus FASTA: chr_masked (2 sequences,
+    dust), chr8_multi / chr8_v4 (8 sequences; dust 11, windowmasker 30,
+    lower case 40; format 5 and 4), chr8_named (`-mask_id` names, ids 100
+    and 101), chr8_mv (3 volumes), bact_edge (dust plus masks at position 0,
+    the end and around the 5 Mb chunk boundary of NC_002516.2, adjacent and
+    one-base masks), and the query dmq.fa (mutated chr21 slices)."""
+    import random
+    bin_ = os.path.dirname(STOCK)
+    t = lambda n: os.path.join(bin_, n)
+    os.makedirs(DM, exist_ok=True)
+    run = lambda *a: subprocess.run(["nice", *a], cwd=DM, capture_output=True, check=True)
+    if not os.path.exists(f"{DM}/chr.fa"):
+        import shutil
+        shutil.copy(f"{C}/dbfa/chr21_sub.fa", f"{DM}/chr.fa")
+    seqs = []
+    for l in open(f"{DM}/chr.fa"):
+        l = l.strip()
+        if l.startswith(">"):
+            seqs.append([l[1:], []])
+        elif l:
+            seqs[-1][1].append(l)
+    seqs = [(n, "".join(x)) for n, x in seqs]
+    if not os.path.exists(f"{DM}/chr_masked.nin"):
+        run(t("dustmasker"), "-in", "chr.fa", "-outfmt", "maskinfo_asn1_bin", "-out", "chr.dust.asnb")
+        run(t("makeblastdb"), "-in", "chr.fa", "-dbtype", "nucl", "-out", "chr_masked", "-mask_data", "chr.dust.asnb")
+    if not os.path.exists(f"{DM}/chr8.fa"):
+        with open(f"{DM}/chr8.fa", "w") as f:
+            k = 0
+            for n, x in seqs:
+                for i in range(0, len(x), 50000):
+                    p = x[i:i + 50000]
+                    f.write(f">{n}_p{i // 50000} piece {k}\n" + "".join(p[j:j + 60] + "\n" for j in range(0, len(p), 60)))
+                    k += 1
+    if not os.path.exists(f"{DM}/chr8.lc.asnb"):
+        run(t("dustmasker"), "-in", "chr8.fa", "-outfmt", "maskinfo_asn1_bin", "-out", "chr8.dust.asnb")
+        run(t("windowmasker"), "-mk_counts", "-in", "chr8.fa", "-out", "chr8.wm.counts", "-sformat", "obinary")
+        run(t("windowmasker"), "-ustat", "chr8.wm.counts", "-in", "chr8.fa", "-outfmt", "maskinfo_asn1_bin",
+            "-out", "chr8.wm.asnb")
+        run(t("convert2blastmask"), "-in", "chr8.fa", "-masking_algorithm", "repeat", "-masking_options",
+            "repeatmasker,default", "-outfmt", "maskinfo_asn1_bin", "-out", "chr8.lc.asnb")
+    mk = t("makeblastdb")
+    for out, extra in [("chr8_multi", ["-mask_data", "chr8.dust.asnb,chr8.wm.asnb,chr8.lc.asnb"]),
+                       ("chr8_v4", ["-mask_data", "chr8.dust.asnb,chr8.wm.asnb,chr8.lc.asnb", "-blastdb_version", "4"]),
+                       ("chr8_named", ["-mask_data", "chr8.dust.asnb,chr8.lc.asnb", "-mask_id", "dustA,rmsk",
+                                       "-mask_desc", "dust defaults,lower case"]),
+                       ("chr8_mv", ["-mask_data", "chr8.dust.asnb,chr8.wm.asnb", "-max_file_sz", "40000"])]:
+        if not os.path.exists(f"{DM}/{out}.nal") and not os.path.exists(f"{DM}/{out}.nin"):
+            run(mk, "-in", "chr8.fa", "-dbtype", "nucl", "-out", out, *extra)
+    if not os.path.exists(f"{DM}/bact_edge.nin"):
+        run(t("dustmasker"), "-in", f"{C}/dbfa/bact.fa", "-outfmt", "maskinfo_asn1_text", "-out", "bact.dust.asn")
+        iv = {}
+        txt = open(f"{DM}/bact.dust.asn").read()
+        for m in re.finditer(r"from (\d+),\s*to (\d+),\s*id local id (\d+)", txt):
+            iv.setdefault(int(m.group(3)), []).append((int(m.group(1)), int(m.group(2))))
+        n4 = 6264404
+        v = sorted(set(iv[4]) | {(0, 9), (4999850, 4999880), (4999950, 5000020), (5000021, 5000021),
+                                 (5000022, 5000030), (5000097, 5000103), (4999899, 4999899), (n4 - 5, n4 - 1)})
+        iv[4] = []
+        for a, b in v:
+            if not iv[4] or a > iv[4][-1][1]:
+                iv[4].append((a, b))
+        blocks = ",\n".join("      packed-int {\n" + ",\n".join(
+            f"        {{\n          from {a},\n          to {b},\n          id local id {k}\n        }}" for a, b in iv[k])
+            + "\n      }" for k in sorted(iv))
+        open(f"{DM}/bact.edge.asn", "w").write(
+            'Blast-db-mask-info ::= {\n  algo-id 2,\n  algo-program dust,\n  algo-options "window=64; level=20; '
+            'linker=1",\n  masks {\n    masks {\n' + blocks + "\n    },\n    more FALSE\n  }\n}\n")
+        run(mk, "-in", f"{C}/dbfa/bact.fa", "-dbtype", "nucl", "-out", "bact_edge", "-mask_data", "bact.edge.asn")
+    if not os.path.exists(Q["dmq"]):
+        rnd = random.Random(11)
+        comp = str.maketrans("ACGTacgtN", "TGCAtgcaN")
+        def mut(x, rate):
+            return "".join(rnd.choice("ACGT") if rnd.random() < rate else c for c in x)
+        a, b = seqs[0][1], seqs[1][1]
+        recs = [("dmq_a67k", mut(a[67000:70500], 0.04)), ("dmq_a120k_rc", mut(a[120000:122000], 0.08)[::-1].translate(comp)),
+                ("dmq_b30k", mut(b[30000:34500], 0.12)), ("dmq_a174k_short", a[174500:174900]),
+                ("dmq_b150k", mut(b[150000:156000], 0.02))]
+        with open(Q["dmq"], "w") as f:
+            for n, x in recs:
+                f.write(f">{n}\n" + "".join(x[j:j + 60] + "\n" for j in range(0, len(x), 60)))
+
+
+def dbmask_cases():
+    """Database masks (`-db_soft_mask` / `-db_hard_mask`): soft and hard,
+    every task, several algorithms and databases (two formats, names,
+    volumes, the 5 Mb chunk boundary); the errors (exit codes compared)."""
+    dbmask_fixtures()
+    out = []
+    cols = "6 std sseq qseq btop nident"
+    combos = [("trN", "dm_chr", "11"), ("dmq", "dm_chr", "11"), ("dmq", "dm_multi", "11"), ("dmq", "dm_multi", "30"),
+              ("trN", "dm_multi", "40"), ("dmq", "dm_multi", "40"), ("trN", "dm_v4", "30"), ("dmq", "dm_v4", "40"),
+              ("dmq", "dm_named", "rmsk"), ("dmq", "dm_named", "100"), ("trN", "dm_mv", "30"), ("dmq", "dm_mv", "11"),
+              ("pbound", "dm_edge", "11"), ("pbound20k", "dm_edge", "11")]
+    for task in TASKS:
+        for kind in ["soft", "hard"]:
+            for q, db, algo in combos:
+                out.append((f"dbm/{task}/{kind}/{q}/{db}/{algo}", task, q, db,
+                            ["-outfmt", cols, f"-db_{kind}_mask", algo]))
+    for kind in ["soft", "hard"]:
+        for task in ["blastn", "megablast"]:
+            out.append((f"dbm/{task}/{kind}/ug/dmq", task, "dmq", "dm_multi",
+                        ["-outfmt", cols, f"-db_{kind}_mask", "30", "-ungapped"]))
+            out.append((f"dbm/{task}/{kind}/minus/trN", task, "trN", "dm_multi",
+                        ["-outfmt", cols, f"-db_{kind}_mask", "11", "-strand", "minus"]))
+            # identities without sequence columns: the traceback's count
+            out.append((f"dbm/{task}/{kind}/noseq/trN", task, "trN", "dm_chr",
+                        ["-outfmt", "6 std nident positive", f"-db_{kind}_mask", "11"]))
+            out.append((f"dbm/{task}/{kind}/7/dmq", task, "dmq", "dm_named",
+                        ["-outfmt", "7 std nident", f"-db_{kind}_mask", "dustA"]))
+            out.append((f"dbm/{task}/{kind}/mts2/dmq", task, "dmq", "dm_multi",
+                        ["-outfmt", cols, f"-db_{kind}_mask", "40", "-max_target_seqs", "2"]))
+    # errors and fallbacks: exit codes compared
+    for lab, db, ex in [("both", "dm_chr", ["-db_soft_mask", "11", "-db_hard_mask", "11"]),
+                        ("unknown5", "dm_chr", ["-db_soft_mask", "5"]), ("unknown5h", "dm_multi", ["-db_hard_mask", "5"]),
+                        ("zero", "dm_chr", ["-db_soft_mask", "0"]), ("neg5", "dm_chr", ["-db_hard_mask", "-5"]),
+                        ("neg1", "dm_chr", ["-db_soft_mask", "-1"]), ("noname", "dm_chr", ["-db_soft_mask", "dust"]),
+                        ("plus11", "dm_chr", ["-db_hard_mask", "+11"]), ("lead0", "dm_chr", ["-db_soft_mask", "011"]),
+                        ("space", "dm_chr", ["-db_soft_mask", " 11"]), ("nomask", "chr21", ["-db_soft_mask", "11"]),
+                        ("nomask0", "chr21", ["-db_hard_mask", "0"]), ("nomask_n1", "chr21", ["-db_hard_mask", "-1"]),
+                        ("subject", "subj:sars1", ["-db_soft_mask", "11"])]:
+        out.append((f"dbm/err/{lab}", "megablast", "trN", db, ex))
     return out
 
 
@@ -382,6 +513,8 @@ def run_case(c):
     stock = subprocess.run(["nice", STOCK] + sa, capture_output=True, env=env)
     if stock.returncode != 0 or ours.returncode != 0:
         if stock.returncode != 0 and ours.returncode != 0:
+            if label.startswith("dbm/") and stock.returncode != ours.returncode:
+                return c, "FAIL", f"exit {stock.returncode} vs {ours.returncode}"
             return c, "PASS", "both refuse"
         if ours.returncode != 0:
             return c, "OURS-ERR", err.strip()[:200]

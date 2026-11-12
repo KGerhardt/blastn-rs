@@ -7,6 +7,7 @@ pub mod blastdb;
 pub mod blastn;
 pub mod compat;
 pub mod crandom;
+pub mod dbmask;
 pub mod defline;
 pub mod digest;
 pub mod fasta;
