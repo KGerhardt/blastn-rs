@@ -221,6 +221,20 @@ tabular_plan.md, architecture_audit.md):
   `makeblastdb::run`), which stays stable for it.
 - **`-filtering_db` waits until after the engine and threading (user,
   2026-11-11):** it is a query mask step, independent of the search.
+- **Kernel selection (user, 2026-11-11):** the engine may choose among its
+  identical-output kernels (ungapped: SIMD/profile/scalar; gapped: lanes,
+  waves, one DP at a time; seeding: dense or sparse lookup) per batch or
+  chunk, and the choice may adapt during a run; output never depends on it
+  and the choices are counted. Rules come from properties of the inputs
+  (matrix and X-drop ranges, table size vs batch size) or from what the
+  current run measures (e.g. the share of initial HSPs skipped as
+  contained). A data feature such as a typical extension length is not
+  baked in as a constant unless shown consistent across many datasets
+  ("otherwise we're baking in a data feature as a design choice").
+- **Order (user, 2026-11-11):** a reasonable engine first (SIMD wiring, wave
+  scheduler, sparse lookup, selector), then the structural reorganisation,
+  then parallelism: "No point building a parallel architecture around parts
+  we're going to shift."
 - **Algorithmic choices are not warts (user, 2026-11-11).** Behaviour that is
   BLAST's design rather than a clear bug or defect, but arguably undesirable
   (query chunking and its chunk-size dependence, the merge rules D1–D6,
