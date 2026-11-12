@@ -1,5 +1,7 @@
 # Database sequence filters: plan
 
+**Status (2026-11-11, later):** steps 1–3 and 6 done (`seqdb::IdFilter`, `SeqDb::apply_filter`); e2e `flt/` 92/92. Two warts registered in decisions.md: approximate lengths in filtered statistics, and `gi|` entries dropped from v5 seqidlists. A missing list file is a departure (stock: uncaught exception, exit 255). Next: alias-file keys (step 4), taxonomy filters (step 5).
+
 Written 2026-11-11 from stock blastn 2.17.0 runs on `db16S/16S_ribosomal_RNA`
 (v5, `-parse_seqids`, multi-defline OIDs). Completion audit item 9.
 
@@ -28,9 +30,11 @@ remaining deflines.
 - case-insensitive (`nr_043861.1` matches);
 - typed FASTA ids work (`ref|NR_043861.1|`);
 - a bare number matches nothing (it is not a gi);
-- `gi|343198840` in a seqidlist **disables filtering** (all hits returned) —
-  a stock oddity, to be classified (defect candidate; evidence: a list naming
-  one sequence returns others).
+- `gi|343198840` in a seqidlist **disables filtering** (all hits returned):
+  `s_ProcessSeqIDsForV5` drops gi entries and an emptied list filters
+  nothing. Registered as a wart.
+- the filtered totals are scanned with **approximate lengths**
+  (`GetSeqLengthApprox`); registered as a wart.
 
 **List files:**
 - text: one id per line;

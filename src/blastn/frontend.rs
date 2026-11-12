@@ -135,6 +135,14 @@ pub enum Target {
     Subject { path: String, range: Option<Range> },
 }
 
+/// A `-gilist` / `-seqidlist` / `-negative_gilist` / `-negative_seqidlist`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IdListArg {
+    pub kind: crate::seqdb::IdListKind,
+    pub negative: bool,
+    pub path: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct OutFmt {
     /// 6 (tabular) or 7 (tabular with comments)
@@ -157,6 +165,8 @@ pub struct Resolved {
     pub query_loc: Option<Range>,
     pub lcase_masking: bool,
     pub parse_deflines: bool,
+    /// a database id list (at most one: BLAST's argument exclusions)
+    pub id_list: Option<IdListArg>,
     pub outfmt: OutFmt,
     pub num_threads: i32,
     /// the thread count blast-rs's own parallel stages use: `-threads`
@@ -186,8 +196,8 @@ pub struct Resolved {
 /// database sequences are searched, need remote services or other data
 /// sources, or replace the command line.
 const NOT_PORTED_EARLY: &[&str] = &[
-    "remote", "entrez_query", "import_search_strategy", "export_search_strategy", "gilist", "seqidlist",
-    "negative_gilist", "negative_seqidlist", "taxids", "negative_taxids", "taxidlist", "negative_taxidlist",
+    "remote", "entrez_query", "import_search_strategy", "export_search_strategy",
+    "taxids", "negative_taxids", "taxidlist", "negative_taxidlist",
     "no_taxid_expansion", "db_soft_mask", "db_hard_mask", "filtering_db",
 ];
 
@@ -871,6 +881,11 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
         query_loc,
         lcase_masking: a.flag("lcase_masking"),
         parse_deflines: a.flag("parse_deflines"),
+        id_list: [("gilist", crate::seqdb::IdListKind::Gi, false), ("seqidlist", crate::seqdb::IdListKind::Seqid, false),
+                  ("negative_gilist", crate::seqdb::IdListKind::Gi, true),
+                  ("negative_seqidlist", crate::seqdb::IdListKind::Seqid, true)]
+            .into_iter()
+            .find_map(|(n, kind, negative)| a.get(n).map(|p| IdListArg { kind, negative, path: p.to_string() })),
         outfmt: OutFmt {
             kind,
             columns: spec.split(' ').filter(|c| !c.is_empty()).map(String::from).collect(),

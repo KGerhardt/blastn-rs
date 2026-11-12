@@ -158,6 +158,57 @@ def cases():
             out.append((f"{task}/bho/{q}/bact", task, q, "bact", ["-best_hit_overhang", "0.1"] + w))
     out += split_cases()
     out += tabular_cases()
+    out += filter_cases()
+    return out
+
+
+def filter_lists():
+    """Id lists for the filter cases (text, and binary via blastdb_aliastool),
+    written once next to the seed gate's fixtures."""
+    d = os.path.join(SG, "lists")
+    os.makedirs(d, exist_ok=True)
+    tool = os.path.join(os.path.dirname(STOCK), "blastdb_aliastool")
+    files = {
+        "seq3.txt": "NR_043861\nNR_169354.1\nNR_118873.1\n",
+        "seq_multi.txt": "NR_118873 NR_119237\n# a comment\n>ref|NR_074522.1|\n",
+        "seq_all3.txt": "NR_074334.1\nNR_118873.1\nNR_119237.1\n",
+        "seq_gi.txt": "gi|343198840\n",
+        "seq_mixed.txt": "gi|343198840\nNR_118873.1\nnr_115664.1\n",
+        "gi3.txt": "645322035\n343198840\n645322503\n",
+        "seq_bin_src.txt": "NR_118873.1\nNR_074522.1\nNR_043861\n",
+        "gi_bin_src.txt": "645322035\n343198840\n",
+    }
+    for n, t in files.items():
+        p = os.path.join(d, n)
+        if not os.path.exists(p):
+            open(p, "w").write(t)
+    for src, out, flag in [("seq_bin_src.txt", "seq.bsl", "-seqid_file"), ("gi_bin_src.txt", "gi.bgl", "-gi_file")]:
+        p = os.path.join(d, out)
+        if not os.path.exists(p):
+            subprocess.run([tool, f"{flag}_in", os.path.join(d, src), f"{flag}_out", p], capture_output=True)
+    return d
+
+
+def filter_cases():
+    """Database id lists (docs/db_filters_plan.md): positive and negative,
+    gi and seqid, text and binary, multi-defline sequences; every id/title
+    column and e-values (statistics over the filtered set)."""
+    out = []
+    d = filter_lists()
+    cols = ("6 qseqid sseqid saccver sgi sallseqid sallacc sallgi staxid staxids stitle salltitles evalue bitscore "
+            "score qcovs length pident")
+    lists = [("seqidlist", "seq3.txt"), ("seqidlist", "seq_multi.txt"), ("seqidlist", "seq.bsl"),
+             ("seqidlist", "seq_gi.txt"), ("seqidlist", "seq_mixed.txt"), ("negative_seqidlist", "seq3.txt"),
+             ("negative_seqidlist", "seq_all3.txt"), ("negative_seqidlist", "seq_gi.txt"), ("gilist", "gi3.txt"),
+             ("gilist", "gi.bgl"), ("negative_gilist", "gi3.txt")]
+    for task in TASKS:
+        for opt, f in lists:
+            for mts in ["5", "50"]:
+                out.append((f"flt/{task}/{opt}/{f}/mts{mts}", task, "16S", "16S",
+                            ["-outfmt", cols, f"-{opt}", os.path.join(d, f), "-max_target_seqs", mts]))
+    for opt, f in [("seqidlist", "seq3.txt"), ("negative_gilist", "gi3.txt")]:
+        out.append((f"flt/ug/{opt}/{f}", "blastn", "16S", "16S", ["-outfmt", cols, f"-{opt}", os.path.join(d, f), "-ungapped"]))
+        out.append((f"flt/7/{opt}/{f}", "megablast", "16S", "16S", ["-outfmt", "7 std staxids", f"-{opt}", os.path.join(d, f)]))
     return out
 
 
