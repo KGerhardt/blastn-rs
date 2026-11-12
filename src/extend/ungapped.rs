@@ -414,6 +414,58 @@ impl DiagHash2 {
         self.cells.push(HashCell2 { diag, level: bits31(level), hit_len: len, hit_saved, next: self.backbone[b] });
         self.backbone[b] = (self.cells.len() - 1) as u32;
     }
+
+    /// `insert` on the real table, returning how to undo it.
+    fn insert_undo(&mut self, diag: i32, level: i32, len: i32, hit_saved: bool, s_off: i32, window: i32) -> Undo {
+        let b = Self::bucket(diag);
+        let mut i = self.backbone[b];
+        while i != 0 {
+            let c = self.cells[i as usize];
+            if c.diag == diag || s_off - c.level > window {
+                self.insert(diag, level, len, hit_saved, s_off, window);
+                return Undo::Over(i, c);
+            }
+            i = c.next;
+        }
+        let head = self.backbone[b];
+        self.insert(diag, level, len, hit_saved, s_off, window);
+        Undo::Push(b as u32, head)
+    }
+
+    fn undo(&mut self, u: Undo) {
+        match u {
+            Undo::Over(i, c) => self.cells[i as usize] = c,
+            Undo::Push(b, head) => {
+                self.cells.pop();
+                self.backbone[b as usize] = head;
+            }
+        }
+    }
+}
+
+/// How to undo one real-table insert (a speculative unit's replay that
+/// fails is rolled back).
+enum Undo {
+    Over(u32, HashCell2),
+    Push(u32, u32),
+}
+
+/// One logged diagonal-hash operation of a speculative unit (docs/plan.md
+/// M9 T3): every lookup with the decisions it fed, and every insert. A unit
+/// is valid when its log replayed against the real table makes the same
+/// decisions: inserts depend on lookups only through them, so the unit's
+/// output is then exactly the real run's.
+#[derive(Clone, Copy, Debug)]
+pub enum HashOp {
+    /// the diagonal's own lookup: skip the seed (`s_off_pos < last_hit`),
+    /// and (two-hit) take the word check (`hit_saved || s_end_pos >
+    /// last_hit + window`)
+    Main { diag: i32, s_off_pos: i32, s_end_pos: i32, window: i32, two_hits: bool, skip: bool, enter: bool },
+    /// the off-diagonal lookups at one delta (two-hit): whether each counts
+    Off { diag: i32, delta: i32, s_a: i32, s_b: i32, plus: bool, minus: bool },
+    Ins { diag: i32, level: i32, len: i32, saved: bool, s_off_pos: i32, window: i32 },
+    /// the table cleared (offset wrap at INT4_MAX / 4)
+    Clear,
 }
 
 enum Diags2 {
@@ -524,6 +576,8 @@ pub struct WordFinder<'a> {
     /// exact): SIMD when the CPU has it, else the profile
     simd: Option<crate::extend::xdrop_simd::SimdQuery>,
     prof: Option<Profile>,
+    /// the diagonal-hash log of a speculative unit (M9 T3)
+    oplog: Option<Vec<HashOp>>,
 }
 
 impl<'a> WordFinder<'a> {
@@ -549,7 +603,7 @@ impl<'a> WordFinder<'a> {
         };
         let simd = crate::extend::xdrop_simd::SimdQuery::new(&q.buf, q.blast_len(), &matrix, &cut.x_dropoff);
         let prof = simd.is_none().then(|| Profile::new(q, &matrix));
-        WordFinder { q, lookup, wp, matrix, table: nucl_score_table(reward, penalty), cut, diags, offset: wp.window,
+        WordFinder { oplog: None, q, lookup, wp, matrix, table: nucl_score_table(reward, penalty), cut, diags, offset: wp.window,
                      simd, prof }
     }
 
@@ -557,6 +611,89 @@ impl<'a> WordFinder<'a> {
     /// finder keeps BLAST's diagonal hash.
     pub fn hash_mode(&self) -> bool {
         matches!(self.diags, Diags2::Hash(_))
+    }
+
+    /// The offset after a subject chunk of `s_len` (`Blast_ExtendWordExit`):
+    /// for computing each unit's starting offset ahead of time.
+    pub fn next_offset(offset: i32, s_len: i32, window: i32) -> i32 {
+        if offset >= i32::MAX / 4 { window } else { offset + s_len + window }
+    }
+
+    /// The offset the next subject chunk starts at.
+    pub fn offset(&self) -> i32 {
+        self.offset
+    }
+
+    pub fn set_offset(&mut self, offset: i32) {
+        self.offset = offset;
+    }
+
+    /// Start a speculative unit (M9 T3) at `offset`: the diagonal hash as
+    /// if earlier units had left unlimited stale cells, every operation
+    /// logged.
+    pub fn begin_spec_unit(&mut self, offset: i32) {
+        self.offset = offset;
+        if let Diags2::Hash(h) = &mut self.diags {
+            h.spec_reset();
+        }
+        self.oplog = Some(self.oplog.take().map(|mut v| {
+            v.clear();
+            v
+        }).unwrap_or_default());
+    }
+
+    /// The speculative unit's log (logging stops).
+    pub fn take_oplog(&mut self) -> Vec<HashOp> {
+        self.oplog.take().unwrap_or_default()
+    }
+
+    /// Replay a speculative unit's log against this (real) table: apply its
+    /// inserts and re-make its decisions. True: every decision matched and
+    /// the table now holds the real state after the unit. False: a decision
+    /// differs; the table is rolled back to its state before the call.
+    pub fn replay(&mut self, ops: &[HashOp]) -> bool {
+        let Diags2::Hash(h) = &mut self.diags else { return false };
+        let mut undo: Vec<Undo> = Vec::new();
+        let mut cleared = false;
+        let mut ok = true;
+        for op in ops {
+            match *op {
+                HashOp::Main { diag, s_off_pos, s_end_pos, window, two_hits, skip, enter } => {
+                    let (lh, _, hs) = h.get(diag).unwrap_or((0, 0, false));
+                    let sk = s_off_pos < lh;
+                    let en = !sk && two_hits && (hs || s_end_pos > lh + window);
+                    if sk != skip || en != enter {
+                        ok = false;
+                        break;
+                    }
+                }
+                HashOp::Off { diag, delta, s_a, s_b, plus, minus } => {
+                    let p = h.get(diag + delta).map(|(l, n, _)| (l, n));
+                    let m = h.get(diag - delta).map(|(l, n, _)| (l, n));
+                    if off_plus(p, delta, s_a, s_b) != plus || off_minus(m, delta, s_a, s_b) != minus {
+                        ok = false;
+                        break;
+                    }
+                }
+                HashOp::Ins { diag, level, len, saved, s_off_pos, window } => {
+                    undo.push(h.insert_undo(diag, level, len, saved, s_off_pos, window));
+                }
+                HashOp::Clear => {
+                    // rare (offset wrap): no undo across a clear; validate
+                    // by recomputing instead
+                    cleared = true;
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            let _ = cleared;
+            while let Some(u) = undo.pop() {
+                h.undo(u);
+            }
+        }
+        ok
     }
 
     /// Measurement: whether the word finder keeps exact diagonals (perf mode).
@@ -649,7 +786,12 @@ impl<'a> WordFinder<'a> {
                     last_hit.fill(0);
                     flag.fill(false);
                 }
-                Diags2::Hash(h) => h.clear(),
+                Diags2::Hash(h) => {
+                    h.clear();
+                    if let Some(log) = self.oplog.as_mut() {
+                        log.push(HashOp::Clear);
+                    }
+                }
                 Diags2::Exact(t) => t.clear(),
             }
         } else {
@@ -772,6 +914,11 @@ impl<'a> WordFinder<'a> {
                 (lh, hs, diag)
             }
         };
+        if let (Some(log), Diags2::Hash(_)) = (self.oplog.as_mut(), &self.diags) {
+            let skip = s_off_pos < last_hit;
+            let enter = !skip && two_hits && (hit_saved || s_end_pos > last_hit + window);
+            log.push(HashOp::Main { diag: key, s_off_pos, s_end_pos, window, two_hits, skip, enter });
+        }
         if s_off_pos < last_hit {
             return None;
         }
@@ -804,6 +951,13 @@ impl<'a> WordFinder<'a> {
                             t.get(&(key - delta)).map(|&(l, n, _)| (l, n)),
                         ),
                     };
+                    if let (Some(log), Diags2::Hash(_)) = (self.oplog.as_mut(), &self.diags) {
+                        log.push(HashOp::Off {
+                            diag: key, delta, s_a, s_b,
+                            plus: off_plus(plus, delta, s_a, s_b),
+                            minus: off_minus(minus, delta, s_a, s_b),
+                        });
+                    }
                     if let Some((off_s_end, off_s_l)) = plus
                         && off_s_l != 0
                         && off_s_end - delta >= s_a
@@ -862,6 +1016,10 @@ impl<'a> WordFinder<'a> {
             Diags2::Hash(h) => {
                 let len = if hit_ready { 0 } else { s_end_pos - s_off_pos };
                 h.insert(key, s_end_pos, len, hit_ready, s_off_pos, window + delta_raw + 1);
+                if let Some(log) = self.oplog.as_mut() {
+                    log.push(HashOp::Ins { diag: key, level: s_end_pos, len, saved: hit_ready, s_off_pos,
+                                           window: window + delta_raw + 1 });
+                }
             }
             Diags2::Exact(t) => {
                 let len = if hit_ready { 0 } else { s_end_pos - s_off_pos };
@@ -870,6 +1028,18 @@ impl<'a> WordFinder<'a> {
         }
         ext
     }
+}
+
+/// An off-diagonal lookup at `key + delta` counts as a second hit.
+#[inline]
+fn off_plus(v: Option<(i32, i32)>, delta: i32, s_a: i32, s_b: i32) -> bool {
+    matches!(v, Some((e, l)) if l != 0 && e - delta >= s_a && e - l <= s_b)
+}
+
+/// An off-diagonal lookup at `key - delta` counts as a second hit.
+#[inline]
+fn off_minus(v: Option<(i32, i32)>, delta: i32, s_a: i32, s_b: i32) -> bool {
+    matches!(v, Some((e, l)) if l != 0 && e >= s_a && e - l + delta <= s_b)
 }
 
 /// `BSearchContextInfo`: the context holding q_off (the last one starting

@@ -343,6 +343,9 @@ pub(crate) fn commit(ctx: &Ctx, obs: &mut impl Observer, writer: &mut Writer, dg
     }
 }
 
+/// Speculative hash units: (run, recomputed after a failed replay).
+pub static SPEC_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// The schedule (`BLAST_RS_SCHED`): `chaos` (optionally `chaos:<seed>`)
 /// runs an array/exact setup's units in a pseudo-random order, each from a
 /// fresh word finder, then commits them in order: a one-core check that
@@ -423,7 +426,48 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
     let t_units = std::time::Instant::now();
     let units = units(tgt, oids, run.threads);
     let chaos = chaos_seed().filter(|_| !wf.hash_mode());
-    match (chaos, run.pool.as_ref().filter(|_| !wf.hash_mode())) {
+    let hash = wf.hash_mode();
+    match (chaos, run.pool.as_ref()) {
+        (None, Some(pool)) if hash => {
+            // the diagonal hash (docs/plan.md M9 T3): units run
+            // speculatively (stale old cells assumed, every hash operation
+            // logged) at their true starting offsets; in order, each log is
+            // replayed against the real table and the unit committed if every
+            // decision matches, else recomputed from the real state
+            let mut offs = Vec::with_capacity(units.len());
+            let mut off = wf.offset();
+            for u in &units {
+                offs.push(off);
+                for &oid in &oids[u.clone()] {
+                    for (c, _) in tgt.subject_chunks(oid).0 {
+                        off = WordFinder::next_offset(off, c.length, wp.window);
+                    }
+                }
+            }
+            let states: std::sync::Mutex<Vec<(WordFinder, Scratch)>> = std::sync::Mutex::new(Vec::new());
+            sched::ordered(pool, units.len(), 4 * run.threads, |k| {
+                let popped = states.lock().unwrap().pop();
+                let (mut w, mut sc) = popped.unwrap_or_else(|| (new_wf(), Scratch::default()));
+                w.begin_spec_unit(offs[k]);
+                let r = run_unit(&ctx, &mut w, &mut None, &mut sc, &oids[units[k].clone()]);
+                let log = w.take_oplog();
+                states.lock().unwrap().push((w, sc));
+                (r, log)
+            }, |k, (r, log)| {
+                let outs = r?;
+                SPEC_COUNTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                wf.set_offset(offs[k]);
+                let outs = if wf.replay(&log) {
+                    outs
+                } else {
+                    SPEC_COUNTS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    wf.set_offset(offs[k]);
+                    run_unit(&ctx, &mut wf, &mut None, &mut scratch, &oids[units[k].clone()])?
+                };
+                commit(&ctx, obs, &mut writer, dg, saved_total, outs);
+                Ok(())
+            })?;
+        }
         (None, Some(pool)) => {
             // array/exact (no state crosses a unit, docs/plan.md M9 T0):
             // units in parallel, each from a fresh word finder, a window of

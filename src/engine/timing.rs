@@ -25,4 +25,6 @@ pub fn report() {
         let ns = NS[i].load(Relaxed) as f64;
         eprintln!("timing {name:13} {:8.3} s {:5.1}%", ns / 1e9, 100.0 * ns / total);
     }
+    let sc = &super::prelim::SPEC_COUNTS;
+    eprintln!("timing speculative hash units {} recomputed {}", sc[0].load(Relaxed), sc[1].load(Relaxed));
 }
