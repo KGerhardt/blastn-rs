@@ -35,8 +35,7 @@ pub struct NuclDb {
 /// ncbi4na code to blastna (SeqDB_ncbina8_to_blastna8)
 const NCBI4NA_TO_BLASTNA: [u8; 16] = [15, 0, 1, 6, 2, 4, 9, 13, 3, 8, 5, 12, 7, 11, 10, 14];
 
-/// Padding around each unpacked sequence, in bytes.
-pub const PAD: usize = 64;
+pub use crate::packed::PAD;
 
 fn bad(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
@@ -243,7 +242,4 @@ impl NuclDb {
     }
 }
 
-#[inline]
-pub fn base_at(packed: &[u8], pos: usize) -> u8 {
-    (packed[pos / 4] >> (6 - 2 * (pos % 4))) & 3
-}
+pub use crate::packed::base_at;

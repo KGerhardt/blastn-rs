@@ -15,7 +15,8 @@
 //!    the extension if its score reaches the context's cutoff.
 //! 4. Record `last_hit`: the extension's end if kept, else the word's end.
 
-use crate::blastdb::{NuclDb, base_at};
+use crate::blastdb::NuclDb;
+use crate::packed::base_at;
 use crate::query::{AMBIGUOUS, Query};
 use crate::seed::{Extender, Hit, LutType, SeedParams};
 

@@ -458,10 +458,10 @@ impl Lookup {
         let runs: Vec<Vec<(u64, u32)>> = self.plan.templates.iter().map(|t| t.runs()).collect();
         let mut acc = 0u64;
         for i in r0..r0 + w - 1 {
-            acc = acc << 2 | crate::blastdb::base_at(packed, i) as u64;
+            acc = acc << 2 | crate::packed::base_at(packed, i) as u64;
         }
         for pos in r0..=r_end {
-            acc = (acc << 2 | crate::blastdb::base_at(packed, pos + w - 1) as u64) & wmask;
+            acc = (acc << 2 | crate::packed::base_at(packed, pos + w - 1) as u64) & wmask;
             for (k, r) in runs.iter().enumerate() {
                 let key = r.iter().fold(0u64, |c, &(m, sh)| c | (acc & m) >> sh) as usize;
                 let t = &self.tables[k];

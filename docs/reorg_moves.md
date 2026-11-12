@@ -412,3 +412,4 @@ File names are kept, apart from `plan.md`, to keep the link sweep small.
 6. `check_cli.sh` + `instrument_*.py`: copied into `tests/oracle/`; originals in `~/rmfast-work` stay until the user removes them.
 
 Harness (user): e2e gate caches stock outputs keyed by a hash of command line, env and input files; JOBS=4 + nice stay. Later: a small archive of real outputs from a few runs.
+7. Perf mode (2026-11-12): folded into the engine in M8 as (a) an opt-in unsplit-query / exact-diagonal mode and (b) the library-indexed seeder (perf.rs `WordIndex`) as a second engine seeder, chosen by input sizes and gated identical to the scan seeder in that mode. Region streaming (warm-up windows) waits for M9, where it becomes a parallel unit.

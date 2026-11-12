@@ -1196,14 +1196,14 @@ struct ChunkWork {
 
 /// Readable padding around an unpacked subject chunk (the SIMD ungapped
 /// kernel reads fixed-width blocks past both ends).
-const PAD: usize = crate::blastdb::PAD;
+const PAD: usize = crate::packed::PAD;
 
 /// A subject chunk's 2-bit bases unpacked to one byte each, with `PAD`
 /// zero bytes before and after.
 fn unpack_padded(packed: &[u8], len: usize) -> Vec<u8> {
     let mut v = Vec::with_capacity(len + 2 * PAD);
     v.resize(PAD, 0);
-    v.extend((0..len).map(|i| crate::blastdb::base_at(packed, i)));
+    v.extend((0..len).map(|i| crate::packed::base_at(packed, i)));
     v.resize(len + 2 * PAD, 0);
     v
 }

@@ -159,7 +159,7 @@ impl SimdQuery {
     pub fn extend(&self, bases: &[u8], s0: usize, s_len: usize, q_off: usize, s_off: usize, x: i32) -> (i32, i32, i32, i32) {
         debug_assert!(s0 >= 16 && s0 + s_len + 16 <= bases.len());
         // SAFETY: a kernel is only chosen when this CPU has it; all loads
-        // stay within the QPAD / blastdb::PAD padding (checked above)
+        // stay within the QPAD / packed::PAD padding (checked above)
         unsafe {
             match self.kernel {
                 #[cfg(target_arch = "x86_64")]
