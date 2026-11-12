@@ -1,6 +1,6 @@
 # Database sequence filters: plan
 
-**Status (2026-11-11, later):** steps 1–3 and 6 done (`seqdb::IdFilter`, `SeqDb::apply_filter`); e2e `flt/` 92/92. Two warts registered in decisions.md: approximate lengths in filtered statistics, and `gi|` entries dropped from v5 seqidlists. A missing list file is a departure (stock: uncaught exception, exit 255). Next: alias-file keys (step 4), taxonomy filters (step 5).
+**Status (2026-11-11, later):** steps 1–3 and 6 done (`seqdb::IdFilter`, `SeqDb::apply_filter`); e2e `flt/` 92/92. Two warts registered in decisions.md: approximate lengths in filtered statistics, and `gi|` entries dropped from v5 seqidlists. A missing list file is a departure (stock: uncaught exception, exit 255). Step 4 done for `GILIST`/`SEQIDLIST` (scoped to the alias's sequences, combined with a command-line list; `SeqDb::open_filtered` + `apply_filters`); `TILIST`, `TAXIDLIST`, `OIDLIST`, `MIN_SEQ_LENGTH` still refused. Departure: a seqidlist alias beside a database without accession indexes works in blast-rs; stock fails ("Database memory map file error", exit 3). Next: taxonomy filters (step 5).
 
 Written 2026-11-11 from stock blastn 2.17.0 runs on `db16S/16S_ribosomal_RNA`
 (v5, `-parse_seqids`, multi-defline OIDs). Completion audit item 9.

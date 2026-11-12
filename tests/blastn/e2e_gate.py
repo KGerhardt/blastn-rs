@@ -186,6 +186,15 @@ def filter_lists():
         p = os.path.join(d, out)
         if not os.path.exists(p):
             subprocess.run([tool, f"{flag}_in", os.path.join(d, src), f"{flag}_out", p], capture_output=True)
+    # alias databases carrying the lists (GILIST / SEQIDLIST keys)
+    for name, flag, lst in [("sub_seq", "-seqidlist", "seq.bsl"), ("sub_gi", "-gilist", "gi.bgl"),
+                            ("sub_seqtxt", "-seqidlist", "seq3.txt")]:
+        if not os.path.exists(os.path.join(d, name + ".nal")):
+            subprocess.run([tool, "-db", DB["16S"], "-dbtype", "nucl", flag, os.path.join(d, lst), "-out",
+                            os.path.join(d, name), "-title", name], capture_output=True)
+    for name in ["sub_seq", "sub_gi", "sub_seqtxt"]:
+        DB[f"alias_{name}"] = os.path.join(d, name)
+    DB["alias_gi_viral"] = f"{os.path.join(d, 'sub_gi')} {DB['viral']}"
     return d
 
 
@@ -206,6 +215,17 @@ def filter_cases():
             for mts in ["5", "50"]:
                 out.append((f"flt/{task}/{opt}/{f}/mts{mts}", task, "16S", "16S",
                             ["-outfmt", cols, f"-{opt}", os.path.join(d, f), "-max_target_seqs", mts]))
+    # alias files with lists (alone, with a command-line list, beside an
+    # unfiltered database; a seqidlist alias beside a database without
+    # accession indexes fails in stock: a departure, not gated)
+    for task in ["blastn", "megablast"]:
+        for t in ["alias_sub_seq", "alias_sub_gi", "alias_sub_seqtxt", "alias_gi_viral"]:
+            for q in ["16S", "sars2"]:
+                out.append((f"flt/alias/{task}/{t}/{q}", task, q, t, ["-outfmt", cols]))
+        out.append((f"flt/alias/{task}/sub_seq+list", task, "16S", "alias_sub_seq",
+                    ["-outfmt", cols, "-seqidlist", os.path.join(d, "seq3.txt")]))
+        out.append((f"flt/alias/{task}/sub_seq-neg", task, "16S", "alias_sub_seq",
+                    ["-outfmt", cols, "-negative_seqidlist", os.path.join(d, "seq3.txt")]))
     for opt, f in [("seqidlist", "seq3.txt"), ("negative_gilist", "gi3.txt")]:
         out.append((f"flt/ug/{opt}/{f}", "blastn", "16S", "16S", ["-outfmt", cols, f"-{opt}", os.path.join(d, f), "-ungapped"]))
         out.append((f"flt/7/{opt}/{f}", "megablast", "16S", "16S", ["-outfmt", "7 std staxids", f"-{opt}", os.path.join(d, f)]))

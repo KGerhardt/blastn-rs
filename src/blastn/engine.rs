@@ -55,14 +55,15 @@ impl Target {
     pub fn open(r: &Resolved) -> Result<Self, String> {
         Ok(match &r.target {
             CliTarget::Db(name) => {
-                let mut db = SeqDb::open(name).map_err(|e| format!("{DB_ERROR}{e}"))?;
-                if let Some(l) = &r.id_list {
-                    let f = crate::seqdb::IdFilter::read(&l.path, l.kind, l.negative, r.warts_and_all)
-                        .map_err(|e| format!("{DB_ERROR}{e}"))?;
-                    if !f.is_empty() {
-                        db.apply_filter(&f, r.warts_and_all).map_err(|e| format!("{DB_ERROR}{e}"))?;
-                    }
-                }
+                let mut db = SeqDb::open_filtered(name).map_err(|e| format!("{DB_ERROR}{e}"))?;
+                let user = match &r.id_list {
+                    Some(l) => Some(
+                        crate::seqdb::IdFilter::read(&l.path, l.kind, l.negative, r.warts_and_all)
+                            .map_err(|e| format!("{DB_ERROR}{e}"))?,
+                    ),
+                    None => None,
+                };
+                db.apply_filters(user.as_ref(), r.warts_and_all).map_err(|e| format!("{DB_ERROR}{e}"))?;
                 Target::Db(db)
             }
             CliTarget::Subject { path, range } => {

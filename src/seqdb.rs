@@ -428,6 +428,9 @@ const LIST_FILTERS: &[&str] = &["GILIST", "TILIST", "SEQIDLIST", "TAXIDLIST", "O
 struct Resolver {
     roads: Vec<PathBuf>,
     cwd: PathBuf,
+    /// `GILIST` / `SEQIDLIST` keys accepted (the search applies them,
+    /// [`SeqDb::apply_filters`]); otherwise refused like the other lists
+    allow_lists: bool,
 }
 
 impl Resolver {
@@ -438,6 +441,9 @@ impl Resolver {
         }
         let values = read_alias(&with_ext(base, ".nal"))?;
         for k in LIST_FILTERS.iter().chain(&["MIN_SEQ_LENGTH"]) {
+            if self.allow_lists && matches!(*k, "GILIST" | "SEQIDLIST") {
+                continue;
+            }
             if values.contains_key(*k) {
                 return Err(bad(format!(
                     "{}.nal: {k} is not supported by blast-rs (sequence lists filter the database)",
@@ -748,14 +754,25 @@ pub struct Totals {
 }
 
 impl SeqDb {
-    /// Open a `-db` string with the search path BLAST would use.
+    /// Open a `-db` string with the search path BLAST would use. Alias
+    /// files with sequence lists are refused (see [`SeqDb::open_filtered`]).
     pub fn open(db: &str) -> io::Result<Self> {
+        Self::open_with(db, false)
+    }
+
+    /// [`SeqDb::open`] accepting alias files' `GILIST` / `SEQIDLIST`; the
+    /// caller then applies them with [`SeqDb::apply_filters`].
+    pub fn open_filtered(db: &str) -> io::Result<Self> {
+        Self::open_with(db, true)
+    }
+
+    fn open_with(db: &str, allow_lists: bool) -> io::Result<Self> {
         let name = db.trim_matches(' ').to_string();
         let names = split_names(&name);
         if names.is_empty() {
             return Err(bad("No database names given"));
         }
-        let r = Resolver { roads: search_path(), cwd: normalize(Path::new(".")) };
+        let r = Resolver { roads: search_path(), cwd: normalize(Path::new(".")), allow_lists };
         let mut top = AliasNode { file: None, values: BTreeMap::new(), subs: Vec::new(), vols: Vec::new() };
         for x in &names {
             let Some(base) = find_on_path(x, &r.roads) else {
@@ -816,13 +833,53 @@ impl SeqDb {
         in_range && self.filter.as_ref().is_none_or(|f| f.included[oid])
     }
 
-    /// Applies an id list: decides each searched OID's definition lines
-    /// once; the totals then cover the sequences left
+    /// The alias files' sequence lists: per alias node with `GILIST` or
+    /// `SEQIDLIST`, the OID ranges below it, the kind and the file (relative
+    /// paths from the alias file's directory).
+    fn alias_lists(&self) -> Vec<(Vec<(usize, usize)>, IdListKind, PathBuf)> {
+        fn walk(db: &SeqDb, n: &AliasNode, out: &mut Vec<(Vec<(usize, usize)>, IdListKind, PathBuf)>) {
+            for (key, kind) in [("GILIST", IdListKind::Gi), ("SEQIDLIST", IdListKind::Seqid)] {
+                if let Some(v) = n.values.get(key) {
+                    let p = PathBuf::from(v.trim());
+                    let p = match (&n.file, p.is_absolute()) {
+                        (Some(f), false) => f.parent().map(|d| d.join(&p)).unwrap_or(p),
+                        _ => p,
+                    };
+                    out.push((db.node_ranges(n), kind, p));
+                }
+            }
+            for c in &n.subs {
+                walk(db, c, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(self, &self.top, &mut out);
+        out
+    }
+
+    /// Applies the id lists: the alias files' (each on the sequences below
+    /// its alias) and the command line's `user` list. A definition line
+    /// stays when every list that applies keeps it; a sequence is searched
+    /// while it has one left; the totals then cover the sequences left
     /// (`CSeqDBImpl::x_ScanTotals`). `warts`: BLAST scans them with
     /// approximate lengths (`GetSeqLengthApprox`: the packed bytes × 4 plus
     /// `oid & 3` for the last byte, a speed shortcut that shifts the
-    /// statistics); by default the exact lengths.
-    pub fn apply_filter(&mut self, f: &IdFilter, warts: bool) -> Result<(), String> {
+    /// statistics), and drops `gi|` entries from v5 seqidlists; by default
+    /// the exact lengths, and gi entries match gis.
+    pub fn apply_filters(&mut self, user: Option<&IdFilter>, warts: bool) -> Result<(), String> {
+        let mut scoped: Vec<(Option<Vec<(usize, usize)>>, IdFilter)> = Vec::new();
+        for (ranges, kind, path) in self.alias_lists() {
+            let f = IdFilter::read(&path.to_string_lossy(), kind, false, warts)?;
+            if !f.is_empty() {
+                scoped.push((Some(ranges), f));
+            }
+        }
+        if let Some(f) = user.filter(|f| !f.is_empty()) {
+            scoped.push((None, f.clone()));
+        }
+        if scoped.is_empty() {
+            return Ok(());
+        }
         let n = self.num_oids();
         let mut st = FilterState { included: vec![false; n], partial: HashMap::new(), total_length: 0, num_seqs: 0,
                                    max_len: 0, min_len: i32::MAX };
@@ -830,24 +887,35 @@ impl SeqDb {
             if !self.included(oid) {
                 continue;
             }
-            let dls = self.deflines(oid)?;
-            let keep: Vec<bool> = dls.iter().map(|d| f.keeps(d)).collect();
-            if keep.iter().any(|&k| k) {
+            let applies: Vec<&IdFilter> = scoped
+                .iter()
+                .filter(|(r, _)| r.as_ref().is_none_or(|r| r.iter().any(|&(a, b)| oid >= a && oid < b)))
+                .map(|(_, f)| f)
+                .collect();
+            if applies.is_empty() {
+                // no list covers this sequence: kept whole
                 st.included[oid] = true;
-                let len = if warts {
-                    let (v, i) = self.locate(oid);
-                    ((v.packed(i).len() - 1) * 4 + (i & 3)) as i32
-                } else {
-                    self.seq_len(oid) as i32
-                };
-                st.total_length += len as i64;
-                st.max_len = st.max_len.max(len);
-                st.min_len = st.min_len.min(len);
-                st.num_seqs += 1;
+            } else {
+                let dls = self.deflines(oid)?;
+                let keep: Vec<bool> = dls.iter().map(|d| applies.iter().all(|f| f.keeps(d))).collect();
+                if !keep.iter().any(|&k| k) {
+                    continue;
+                }
+                st.included[oid] = true;
                 if keep.iter().any(|&k| !k) {
                     st.partial.insert(oid, keep);
                 }
             }
+            let len = if warts {
+                let (v, i) = self.locate(oid);
+                ((v.packed(i).len() - 1) * 4 + (i & 3)) as i32
+            } else {
+                self.seq_len(oid) as i32
+            };
+            st.total_length += len as i64;
+            st.max_len = st.max_len.max(len);
+            st.min_len = st.min_len.min(len);
+            st.num_seqs += 1;
         }
         self.filter = Some(st);
         Ok(())
