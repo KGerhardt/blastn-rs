@@ -15,7 +15,7 @@ diagonal routine, in that order.
 - Batching into `offset_pairs` never changes the order: a position is
   never split.
 - **Closed form from the reported offsets** (contiguous seeds; checked on
-  53 blastn.digest cases, docs/seed_fm_findings.md): an extender moves a
+  53 blastn.digest cases, docs/research/seed_fm_findings.md): an extender moves a
   hit left by at most `word_size - lut = step - 1`, and never right, so
   `p = ⌈s_off / step⌉ · step` (chunk-relative) and the chain entry is
   `q_off + (p - s_off)`. Within one `p` that is the diagonal order. The
@@ -132,7 +132,7 @@ lookup table and diagonal state.
     `q_off + lut >= query->length`, i.e. for the lookup word that ends the
     last context (the minus strand's end). Such a hit is accepted after
     the left check alone, **without a full word**. It changes the seeds in
-    every OneByte case of the gate (docs/seed_fm_findings.md).
+    every OneByte case of the gate (docs/research/seed_fm_findings.md).
 - **Every other seed is backed by an exact `word_size` match** inside the
   chunk containing its lookup window (blastna query for Direct / MB / Na,
   compressed query for SmallNa). Conversely, every such match yields a
@@ -214,7 +214,7 @@ MB 12/17.
 
 ## Verified by the seed scan port (src/scan.rs, 2026-11-09)
 `tests/blastn/seed_scan_gate.py`, 115 cases, seeds and order hash identical
-per word-finder call (docs/seed_scan_findings.md):
+per word-finder call (docs/research/seed_scan_findings.md):
 - every row above (44 table / width / stride / scanner / extender
   combinations, incl. both Na fallbacks and the overflow);
 - all 12 discontiguous templates and the three two-template pairs, with

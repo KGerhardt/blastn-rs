@@ -1,6 +1,6 @@
 //! ULTRA (github.com/TravisWheelerLab/ULTRA 99418b9, 1.2.2, BSD-3,
 //! vendor/ULTRA) through FFI, only with `--features ultra`
-//! (docs/mask_ultra_windowmasker.md §1). ULTRA's windows are analysed in
+//! (docs/spec/mask_ultra_windowmasker.md §1). ULTRA's windows are analysed in
 //! parallel on the current rayon pool (one single-threaded ULTRA handle per
 //! worker thread) and joined in window order as the single-threaded run
 //! does, so the result equals `ultra -t 1 --disable_streaming_out` with the same settings and never

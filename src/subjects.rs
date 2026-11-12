@@ -1,5 +1,5 @@
 //! `-subject` sequences as BLAST 2.17 builds them into an in-memory
-//! database (docs/subject_mode.md): NCBI's FASTA rules for nucleotide
+//! database (docs/spec/subject_mode.md): NCBI's FASTA rules for nucleotide
 //! input applied to [`crate::fasta`] records, `-subject_loc` cutting,
 //! lower-case masks as scan ranges, the 2-bit sequence the scan reads
 //! (ambiguous bases resolved by `CRandom` seeded with the length) and the

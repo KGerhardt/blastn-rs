@@ -1,4 +1,4 @@
-//! Database sequence filters (docs/db_filters_plan.md): which definition
+//! Database sequence filters (docs/history/db_filters_plan.md): which definition
 //! lines (and so which sequences) a search sees. Kept apart from the
 //! search core: these are labelling features.
 //!
@@ -30,7 +30,7 @@ pub enum IdListKind {
 /// A `-gilist` / `-seqidlist` / `-negative_*` list as SeqDB applies it:
 /// a positive list keeps the definition lines carrying a listed id, a
 /// negative one drops them; a sequence is searched while it has a
-/// definition line left (docs/db_filters_plan.md).
+/// definition line left (docs/history/db_filters_plan.md).
 #[derive(Clone, Debug, Default)]
 pub struct IdFilter {
     pub negative: bool,

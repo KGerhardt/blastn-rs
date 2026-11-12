@@ -1,6 +1,6 @@
 //! SAM: the query is the read (QNAME), the subject the reference (RNAME);
 //! POS 1-based on the subject forward strand; FLAG 16 for minus; the
-//! CIGAR clipped to the whole query (docs/alignment_formats.md).
+//! CIGAR clipped to the whole query (docs/spec/alignment_formats.md).
 //!
 //! Stock BLAST's `-outfmt 17` uses the inverse roles (the query is the
 //! reference); it is read with `blast = true` and the roles swapped back.

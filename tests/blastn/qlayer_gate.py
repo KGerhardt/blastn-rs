@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""qlayer_gate.py: query batching and context layout (docs/query_layer.md
+"""qlayer_gate.py: query batching and context layout (docs/spec/query_layer.md
 §2, §4) — blast-rs's qlayercheck against the instrumented blastn's `P`
 lines (batch, context, offset, length).
 

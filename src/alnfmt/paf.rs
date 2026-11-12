@@ -1,5 +1,5 @@
 //! PAF (minimap2): twelve columns (0-based half-open, target coordinates
-//! on the forward strand) then SAM-style tags (docs/alignment_formats.md).
+//! on the forward strand) then SAM-style tags (docs/spec/alignment_formats.md).
 
 use super::tabular::{derive, value};
 use super::tags::{self, Want};

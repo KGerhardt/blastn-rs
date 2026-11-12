@@ -3,9 +3,9 @@
 //! (`BlastNaWordFinder` in `na_ungapped.c`, the scanners of
 //! `blast_nascan.c`, the tables of `blast_nalookup.c`). The hits come out
 //! in the order BLAST hands them to its diagonal routine, which is what
-//! the `last_hit` bookkeeping downstream depends on (docs/seed_order.md).
+//! the `last_hit` bookkeeping downstream depends on (docs/spec/seed_order.md).
 //!
-//! Track A of the seeding experiments (docs/seed_scan_findings.md). The
+//! Track A of the seeding experiments (docs/research/seed_scan_findings.md). The
 //! table choice and the extenders are `seed.rs`'s, proven on rmblastn; this
 //! module replaces its sorted-index merge with the scan itself, so the
 //! order needs no correction.
@@ -28,7 +28,7 @@ pub struct Template {
 }
 
 /// Templates as `s_FillDiscMBTable` / `ComputeDiscontiguousIndex` read them
-/// (docs/seed_order.md §2): `1` = used base.
+/// (docs/spec/seed_order.md §2): `1` = used base.
 const TEMPLATES: &[(&str, usize, u8, &str)] = &[
     // (name, word size, type: 0 coding / 1 optimal, pattern)
     ("11_16_coding", 11, 0, "1101101101101101"),
@@ -191,7 +191,7 @@ fn extender_name(table: LutType, e: Extender, lut: usize, step: usize) -> &'stat
     }
 }
 
-/// `BLAST_ComplementMaskLocations` (docs/query_layer.md §3.5): the lookup
+/// `BLAST_ComplementMaskLocations` (docs/spec/query_layer.md §3.5): the lookup
 /// segments `[left, right]` (q_off, inclusive) of each valid context, given
 /// each query's masks (plus-strand coordinates, sorted, merged; applied to
 /// both strands). A fully masked context gives the inverted `[e+1, e]`.

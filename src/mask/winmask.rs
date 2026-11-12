@@ -1,6 +1,6 @@
 //! WindowMasker as blastn runs it (`-window_masker_db`, `-window_masker_taxid`),
 //! ported from BLAST 2.17's `algo/winmask` (public domain), see
-//! docs/mask_ultra_windowmasker.md §2.
+//! docs/spec/mask_ultra_windowmasker.md §2.
 //!
 //! - [`WmStats`]: a unit-counts file in any of the four formats
 //!   (`seq_masker_istat_{obinary,bin,ascii,oascii}.cpp`, format discovery as
@@ -17,7 +17,7 @@
 //!   the `-query_loc` range, offset back (blastn for `-strand plus/both`).
 //!   [`WindowMasker::mask_query_blast`] adds blastn's `-strand minus`
 //!   behaviour: reverse complement, coordinates not flipped back (a wart
-//!   candidate, docs/mask_ultra_windowmasker.md §2.6).
+//!   candidate, docs/spec/mask_ultra_windowmasker.md §2.6).
 //!
 //! The masks blastn derives from these replace DUST and lower-case masks
 //! (`CBlastSearchQuery::SetMaskedRegions`); blast-rs unions them by default

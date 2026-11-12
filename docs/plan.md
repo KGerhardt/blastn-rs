@@ -89,7 +89,7 @@ every milestone.
 
 - **Output never depends on the thread count.** BLAST's own does:
   megablast's diagonal hash reuses cells across subjects
-  (`s_BlastDiagHashInsert`, docs/seed_order.md §6), so which subjects a
+  (`s_BlastDiagHashInsert`, docs/spec/seed_order.md §6), so which subjects a
   thread saw before changes later extensions. blast-rs reproduces
   single-thread BLAST for every `-num_threads`. The M9 design has to
   rebuild, or prove irrelevant, the hash state at the start of each unit
@@ -129,7 +129,7 @@ departure is listed here and covered by a test.
    subjects. The output is identical to stock's (stock also skips it); only
    the stderr wording may differ. RMBlast's batch abort is not reproduced.
    Stock BLAST itself is fatal (exit 3) when a query batch holds only
-   empty records, even mid-run (docs/query_layer.md); blast-rs skips them
+   empty records, even mid-run (docs/spec/query_layer.md); blast-rs skips them
    there too.
 2. **Input cleaning option** (`-clean-input`): a
    mode that reports and repairs problem input before searching: empty
@@ -331,7 +331,7 @@ every task, rather than task by task.
 ### M1. Database layer
 
 **Status:** step 1 done 2026-11-09 (`src/seqdb.rs`; rules in
-`docs/seqdb_semantics.md`).
+`docs/spec/seqdb_semantics.md`).
 - **Gate:** `tests/blastn/db_gate.py [--seqs]` compares `dbcheck` with
   stock `blastdbcmd` (`-info`, `-entry all`) and with `blastn.digest`'s `D`
   line. The `D` line comes from `instrument_dbtotals.py` and holds every
@@ -356,7 +356,7 @@ every task, rather than task by task.
   be revised later, and there's likely a better way to store the same
   information, so the writer waits until that format is settled.
 - **Step 3 done** (`src/fasta.rs`, `src/subjects.rs`). `-subject` as
-  BLAST builds it in memory (docs/subject_mode.md):
+  BLAST builds it in memory (docs/spec/subject_mode.md):
   - the one FASTA reader (`needletail`, line structure kept), with NCBI's
     nucleotide transform: residues, masks, comments, `>?N` gap lines, the
     plausibility check;
@@ -396,7 +396,7 @@ every task, rather than task by task.
     `seed_fm`): contiguous seeds from per-chunk-pack FM-indexes, restored
     to BLAST's order by the key `(OID, chunk, ⌈s_off/step⌉, diagonal)`.
     Gate `seed_fm_gate.sh`: 53/53, 26.3 M seeds.
-  - Findings: docs/seed_scan_findings.md, docs/seed_fm_findings.md.
+  - Findings: docs/research/seed_scan_findings.md, docs/research/seed_fm_findings.md.
   - Still to come in seeding: DUST and other query masks through M2,
     multiple batches and query splitting, database masks.
 - **Found on the way:**
@@ -612,9 +612,9 @@ the matrix's ungapped statistics.
      tables), with alpha/beta;
    - no sum statistics: stock blastn `-ungapped` keeps `do_sum_stats=0`
      and has no `-sum_stats` option (corrected 2026-11-09,
-     docs/scoring_stats.md); `link_hsps.c` matters only for rmblastn.
+     docs/spec/scoring_stats.md); `link_hsps.c` matters only for rmblastn.
 
-   Spec: docs/scoring_stats.md (oracle: the C harness in
+   Spec: docs/spec/scoring_stats.md (oracle: the C harness in
    `~/rmfast-work/build/ka_harness`).
 4. **Cutoffs and X-drops:**
    - `BLAST_Cutoffs` (e-value-driven, and the gap trigger at 27 bits);
@@ -680,7 +680,7 @@ multi-batch split case at M6.
      interval-tree containment (min_diag_separation 6). The prelim keeps no
      greedy traceback; the traceback re-runs greedy (corrected 2026-11-09).
 
-   Spec: docs/gapped_extension.md (fuzz oracle: BLAST's own greedy code
+   Spec: docs/spec/gapped_extension.md (fuzz oracle: BLAST's own greedy code
    built standalone in `~/rmfast-work/build/greedy_harness`).
 
    Port it scalar and exact, and verify per HSP. SIMD only where the profile
@@ -846,7 +846,7 @@ Where BLAST couples queries, and what each costs:
 | Batch-level parameters | table type, `lut`, scan step, extender (from the batch's `approx`), diagonal array vs hash (concatenated length > 8000; `hit_len` is a Uint1 in the array): a query's seeds depend on its batch | yes, once the batch is fixed: constants for every task in it |
 | Batch boundaries (`CBatchSizeMixer`) | batch k+1's size comes from batch k's saved ungapped extensions | serial chain, at the seed + ungapped stage only |
 | Shared diagonal state (two-hit) | diagonals are in concatenated query coordinates: a hit in context A's last `window` bases can be the first hit for context B's first `window` bases (also plus/minus of one query) | real, confined to context boundaries |
-| DiagHash cell reuse across subjects (docs/seed_order.md §6; batches over 8000 bp, so most megablast batches) | **real** (corrected 2026-11-10): in one-hit mode a cell is stale once `s_off - level > 1 - word_size`, so a current-subject cell can be taken over while still informative and the diagonal forgets. Which cell an insert takes depends on the bucket chain's layout, and so on how many cells earlier subjects left | see "DiagHash speculation" below |
+| DiagHash cell reuse across subjects (docs/spec/seed_order.md §6; batches over 8000 bp, so most megablast batches) | **real** (corrected 2026-11-10): in one-hit mode a cell is stale once `s_off - level > 1 - word_size`, so a current-subject cell can be taken over while still informative and the diagonal forgets. Which cell an insert takes depends on the bucket chain's layout, and so on how many cells earlier subjects left | see "DiagHash speculation" below |
 | Hit-list heap | top N subjects per query | yes: e-value, score, OID is a total order, so the kept set is arrival-order independent |
 
 Work decomposition:

@@ -1,4 +1,4 @@
-//! Alignment format conversion (docs/alignment_formats.md): one record,
+//! Alignment format conversion (docs/spec/alignment_formats.md): one record,
 //! [`Alignment`], that every format is parsed into and written from.
 //!
 //! Formats: BLAST tabular (`-outfmt 6/7`, [`tabular`]), PAF ([`paf`]),

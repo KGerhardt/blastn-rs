@@ -106,7 +106,7 @@ def cases():
             out.append((f"{task}/{q}/bact", task, q, "bact", []))
             out.append((f"{task}/{q}/bact/minus", task, q, "bact", ["-strand", "minus"]))
     out.append(("blastn/locmix", "blastn", "locmix", "chr21", ["-query_loc", "37-900"]))
-    # -ungapped (docs/ungapped_plan.md): re-evaluation with ambiguities, no
+    # -ungapped (docs/history/ungapped_plan.md): re-evaluation with ambiguities, no
     # sum statistics, prelim qcov reap, no traceback
     u = ["-ungapped"]
     for task in TASKS:
@@ -262,7 +262,7 @@ def filter_lists():
 
 
 def filter_cases():
-    """Database id lists (docs/db_filters_plan.md): positive and negative,
+    """Database id lists (docs/history/db_filters_plan.md): positive and negative,
     gi and seqid, text and binary, multi-defline sequences; every id/title
     column and e-values (statistics over the filtered set)."""
     out = []
@@ -313,7 +313,7 @@ def filter_cases():
 
 
 def dbmask_fixtures():
-    """The masked databases (docs/completion_audit.md item 11), built once
+    """The masked databases (docs/history/completion_audit.md item 11), built once
     with the stock tools from the corpus FASTA: chr_masked (2 sequences,
     dust), chr8_multi / chr8_v4 (8 sequences; dust 11, windowmasker 30,
     lower case 40; format 5 and 4), chr8_named (`-mask_id` names, ids 100
@@ -447,7 +447,7 @@ TAX10 = "staxid ssciname scomname sblastname sskingdom staxids sscinames scomnam
 
 
 def tabular_cases():
-    """M7 (docs/tabular_plan.md): every column, -outfmt 7, taxonomy names
+    """M7 (docs/history/tabular_plan.md): every column, -outfmt 7, taxonomy names
     (taxdb found through BLASTDB, or missing), delimiters, column lists."""
     out = []
     def add(label, task, q, t, extra, **env):
@@ -507,7 +507,7 @@ def tabular_cases():
 
 
 def split_cases():
-    """Query splitting (docs/query_split_plan.md §3): batches over the chunk
+    """Query splitting (docs/spec/query_split_plan.md §3): batches over the chunk
     size, forced small with BLAST's CHUNK_SIZE / BATCH_SIZE /
     OVERLAP_CHUNK_SIZE (passed to both programs)."""
     out = []

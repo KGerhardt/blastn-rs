@@ -12,7 +12,7 @@ lines agree, or when both refuse the input.
 
 Empty records are not covered here: the instrumented build is RMBlast,
 which stops on them, while stock BLAST skips them with a warning (blast-rs
-follows stock; docs/subject_mode.md).
+follows stock; docs/spec/subject_mode.md).
 """
 import os
 import random

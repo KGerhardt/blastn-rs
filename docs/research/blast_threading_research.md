@@ -1,6 +1,6 @@
 # How BLAST+ 2.17 blastn uses threads (research for M9)
 
-Written 2026-11-10 as input to blastn_plan.md "M9. Threads". It describes
+Written 2026-11-10 as input to plan.md "M9. Threads". It describes
 what BLAST does and what that teaches us; it does not redesign M9.
 
 Sources: stock 2.17.0 tree (`~/rmfast-work/ref/blastsrc_full/.../c++/src`).
@@ -118,7 +118,7 @@ Synchronisation points:
   with `low_score_perc`).
 
 The per-thread diagonal state that persists across subjects is the root
-of BLAST's thread-dependent output (blastn_plan.md design rules; DiagHash
+of BLAST's thread-dependent output (plan.md design rules; DiagHash
 reuse, seed_order.md §6). Which subjects a thread sees, and in what
 order, depends on the dynamic OID-chunk schedule.
 

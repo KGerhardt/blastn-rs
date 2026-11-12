@@ -1,6 +1,6 @@
 # Query maskers: what the accuracy evidence says
 
-Research note, 2026-11-09. It follows docs/lowcomplexity_research.md, which
+Research note, 2026-11-09. It follows docs/research/lowcomplexity_research.md, which
 covers the exactness of DUST and SDUST, licences, porting, and timings on
 chr21/E. coli; none of that is repeated here. This note covers a different
 question: **is there evidence that tantan, ULTRA, longdust or WindowMasker

@@ -11,7 +11,7 @@ Three cheap checks were run under `nice`:
 2. **Stock against instrumented.** The same command through stock 2.17.0 gives byte-identical output (69 rows).
 3. **Location and strand options.** Stock `-ungapped` with `-query_loc`, `-subject_loc` and `-strand minus` gives sane coordinates and `gapopen` 0.
 
-## 0. A correction to docs/traceback_output.md first
+## 0. A correction to docs/spec/traceback_output.md first
 
 §1.6 is wrong: **blastn `-ungapped` does not link HSPs.** There are no sum statistics and `link_hsps.c` is not involved.
 - In the C core, `BlastHitSavingOptionsNew` (`core/blast_options.c:1461-1471`) turns `do_sum_stats` on for ungapped searches.
@@ -171,7 +171,7 @@ The branch runs only if `hsp_list->hspcnt > 0`.
 ## 3. Implementation plan, in order
 
 **Step 0: docs.**
-- Fix `docs/traceback_output.md` §1.6 and the §2.3 remark (§0 above).
+- Fix `docs/spec/traceback_output.md` §1.6 and the §2.3 remark (§0 above).
 - Cite the digest evidence (`hit.do_sum_stats=0`).
 - Point §1.6 at this plan.
 
@@ -224,7 +224,7 @@ The branch runs only if `hsp_list->hspcnt > 0`.
 - If ungapped, each list becomes `TbHsp { from_prelim(h), num_ident, edit: Some(vec![(OP_SUB, len)]), evalue, bit_score: params::bit_score(..) }` (recomputed exactly as BLAST does), then `fin[qi].update`. No `obs.traced`.
 - Everything after (`tback_pipe`, `filter_list`, sort, prune, `sort_by_evalue`, `std_row`) is shared.
 
-**Step 6: remove the `-ungapped` refusal.** Then update the module doc comment and `docs/blastn_plan.md` status.
+**Step 6: remove the `-ungapped` refusal.** Then update the module doc comment and `docs/plan.md` status.
 
 **Step 7: gates** (add an ungapped block to `tests/blastn/e2e_gate.py`). Stock ungapped runs are quick.
 

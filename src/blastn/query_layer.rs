@@ -1,4 +1,4 @@
-//! The query layer (docs/query_layer.md, M2): `-query` records as blastn
+//! The query layer (docs/spec/query_layer.md, M2): `-query` records as blastn
 //! reads them, and a batch of them as the engine sees it: the blastna
 //! buffer with its contexts (`-strand`, empty and `-query_loc` ranges), the
 //! per-query masks (every `-mask-algo` masker and lower case, restricted to
@@ -54,7 +54,7 @@ impl QueryRecord {
     }
 }
 
-/// `-query_loc` on one record of `len` bases (docs/query_layer.md §1):
+/// `-query_loc` on one record of `len` bases (docs/spec/query_layer.md §1):
 /// `to` clipped to the end; `from == len` gives an empty range; `from >
 /// len` drops the record.
 pub fn cut(len: usize, loc: Option<frontend::Range>) -> Option<Range<usize>> {
@@ -198,7 +198,7 @@ pub struct QueryBatch {
     pub segments: Vec<(i64, i64)>,
 }
 
-/// One query's masks (docs/query_layer.md §3 steps 1–4): every selected
+/// One query's masks (docs/spec/query_layer.md §3 steps 1–4): every selected
 /// masker on the searched range, plus lower case with `-lcase_masking`,
 /// merged, restricted to the range and shifted to it.
 pub fn query_masks(rec: &QueryRecord, o: &LayerOptions) -> Result<Vec<(u32, u32)>, String> {
@@ -248,7 +248,7 @@ fn hard_mask(q: &mut Query, masks: &[Vec<(u32, u32)>]) {
 }
 
 // ---------------------------------------------------------------------------
-// Query splitting (docs/query_layer.md §5)
+// Query splitting (docs/spec/query_layer.md §5)
 
 /// `SplitQuery_GetOverlapChunkSize`: `$OVERLAP_CHUNK_SIZE` or 100.
 pub fn overlap_size() -> Result<i64, String> {
@@ -416,7 +416,7 @@ pub fn stored_masks(rec: &QueryRecord, o: &LayerOptions) -> Result<Vec<(u32, u32
 }
 
 /// One chunk part's masks, chunk-local, inclusive, as the chunk's setup
-/// sees them (docs/query_layer.md §5 "Masks"):
+/// sees them (docs/spec/query_layer.md §5 "Masks"):
 /// 1. the stored full masks restricted to the chunk interval;
 /// 2. BLAST's own maskers re-run on the chunk interval (DUST with a fresh
 ///    `CRandom`, and WindowMasker), unioned with (1) when DUST found
@@ -550,7 +550,7 @@ mod tests {
 
     #[test]
     fn chunk_plans() {
-        // docs/query_layer.md §5 [verified]: T=3000, C=1200 -> [0,1551) [1451,3000)
+        // docs/spec/query_layer.md §5 [verified]: T=3000, C=1200 -> [0,1551) [1451,3000)
         let c = plan_chunks(&[3000], 1200, 100, true).unwrap();
         assert_eq!(c.iter().map(|x| x.bounds).collect::<Vec<_>>(), vec![(0, 1551), (1451, 3000)]);
         assert_eq!(c[1].parts, vec![ChunkPart { query: 0, from: 1451, to: 2999 }]);

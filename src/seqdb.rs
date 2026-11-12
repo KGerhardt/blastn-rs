@@ -1,5 +1,5 @@
 //! BLAST nucleotide databases as BLAST 2.17's SeqDB opens them for a search
-//! (M1 of docs/blastn_plan.md; the rules are in docs/seqdb_semantics.md):
+//! (M1 of docs/plan.md; the rules are in docs/spec/seqdb_semantics.md):
 //! a `-db` string of one or more names, each a volume (`.nin` / `.nsq` /
 //! `.nhr`, format 4 or 5) or an alias file (`.nal`) listing others; the
 //! volumes in SeqDB's OID order; the alias-file overrides of the totals

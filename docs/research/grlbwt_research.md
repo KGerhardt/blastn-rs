@@ -1,7 +1,7 @@
 # grlBWT and fast FM-index seeding: research notes (2026-11-09)
 
 This informs the deferred item "Revisit the FM-index seeder" (docs/decisions.md).
-Prototype findings are in docs/seed_fm_findings.md and blastn_plan.md M9
+Prototype findings are in docs/research/seed_fm_findings.md and plan.md M9
 ("Large genome"). Reference numbers are in §7. The local microbenchmark is in
 §4; it lives in `/tmp/claude-1000/grlbwt/` (`chase.c`, `lat.c`).
 

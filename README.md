@@ -145,13 +145,15 @@ Other open items:
 
 ## Documents
 
+The full index, current versus history, is [docs/README.md](docs/README.md).
+
 | File | What's in it |
 |---|---|
-| [PLAN.md](PLAN.md) | The original phased plan |
+| [docs/history/PLAN.md](docs/history/PLAN.md) | The original phased plan |
 | [docs/decisions.md](docs/decisions.md) | Ground rules and the decisions behind them |
-| [docs/profile.md](docs/profile.md) | Where rmblastn's CPU goes (callgrind, alligator EDTA calls) |
-| [docs/blast_internals.md](docs/blast_internals.md) | What BLAST 2.17 actually does, with source line references |
-| [docs/design.md](docs/design.md) | Pipeline architecture and exact-mode techniques |
-| [docs/performance_mode.md](docs/performance_mode.md) | Performance-mode design |
-| [docs/research.md](docs/research.md) | Literature and prior art on fast X-drop, seeding and chaining |
-| [docs/blastn_plan.md](docs/blastn_plan.md) | Plan for a general `blastn` replacement (all nucleotide tasks, `-outfmt 6/7`) |
+| [docs/history/profile.md](docs/history/profile.md) | Where rmblastn's CPU goes (callgrind, alligator EDTA calls) |
+| [docs/spec/blast_internals.md](docs/spec/blast_internals.md) | What BLAST 2.17 actually does, with source line references |
+| [docs/history/design.md](docs/history/design.md) | Pipeline architecture and exact-mode techniques |
+| [docs/history/performance_mode.md](docs/history/performance_mode.md) | Performance-mode design |
+| [docs/research/research.md](docs/research/research.md) | Literature and prior art on fast X-drop, seeding and chaining |
+| [docs/plan.md](docs/plan.md) | Plan for a general `blastn` replacement (all nucleotide tasks, `-outfmt 6/7`) |

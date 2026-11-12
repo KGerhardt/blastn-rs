@@ -15,7 +15,7 @@ the gi and the stored title (blastdbcmd -outfmt '%o %T %i %a %g %t'). blast-rs's
 passes when every field agrees, or when both refuse the database.
 
 Fixtures (alias files, symlinked volumes) are written to
-<corpus>/db_alias, and cover docs/seqdb_semantics.md's edge cases.
+<corpus>/db_alias, and cover docs/spec/seqdb_semantics.md's edge cases.
 """
 import os
 import re

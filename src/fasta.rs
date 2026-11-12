@@ -1,4 +1,4 @@
-//! The one FASTA/FASTQ reader (docs/blastn_plan.md, "Design rules"; input
+//! The one FASTA/FASTQ reader (docs/plan.md, "Design rules"; input
 //! it cannot parse is refused, docs/decisions.md): records as
 //! `needletail` emits them, with their line structure kept, for the per-use
 //! transforms (BLAST queries and subjects: [`crate::subjects`]; later

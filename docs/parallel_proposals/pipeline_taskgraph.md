@@ -27,7 +27,7 @@ threading code is written.
 - **Cross-unit state.** Three things carry state from one unit to the next:
   1. the diagonal **offset**: a prefix sum, computed ahead;
   2. the **DiagHash** cell population: speculation plus a validated serial
-     scan, as blastn_plan.md M9 proposes, with a measured recompute count;
+     scan, as plan.md M9 proposes, with a measured recompute count;
   3. the **batch chain**, `CBatchSizeMixer`: serial across batches,
      pipelined so that batch k's gapped, traceback and output fill the
      cores while batch k+1 seeds.
@@ -79,7 +79,7 @@ order (§7).
 - **Edges are data, not barriers.** Batch k+1's setup waits for the *sum*
   of batch k's saved ungapped extensions, i.e. for its S3 units, not for
   S4–S10. So k's gapped stage, traceback and output overlap k+1's
-  seeding. This is blastn_plan.md M9 step 1, made explicit by splitting
+  seeding. This is plan.md M9 step 1, made explicit by splitting
   today's group (phases A+B, `engine.rs:865-1055`) into an S3 task and an
   S4 task.
 - **After a split batch** the next size is `batcher.next(0)`
@@ -108,7 +108,7 @@ genes both cut into ~8×threads pieces.
 |---|---|---|---|
 | `WordFinder.offset` | `ungapped.rs:648-668`: `offset += s_len + window` per chunk, all state cleared when `offset ≥ i32::MAX/4` | prefix sum over the setup's chunk lengths, computed serially before the units start (O(#chunks)). Each unit starts at its own `(offset, cleared?)` | the update depends only on chunk lengths |
 | Diag **array** (query ≤ 8000, `ungapped.rs:600-613`) | `last_hit`/`flag`/`hit_len` from earlier chunks | **no carry**: each unit starts with a zeroed array at its prefix offset | after `offset += s_len + window`, every older entry fails `s_off_pos < last_hit`, has `s_end_pos > last_hit + window`, and fails the neighbour test `off_s_end ≥ s_a` (`ungapped.rs:779-812`). An old `flag`, when set, only takes the same branch. **Must be proven in a gate** (§10 T3), not assumed |
-| Diag **hash** (query > 8000; every RepeatMasker call, since a 60 kb fragment's two strands are 120 kb) | the cell population per bucket (`DiagHash2::insert`, `ungapped.rs:463`) | **speculation + serial validation** (§3.2) | blastn_plan.md M9 "DiagHash speculation" |
+| Diag **hash** (query > 8000; every RepeatMasker call, since a 60 kb fragment's two strands are 120 kb) | the cell population per bucket (`DiagHash2::insert`, `ungapped.rs:463`) | **speculation + serial validation** (§3.2) | plan.md M9 "DiagHash speculation" |
 | `Exact` diags (perf mode) | cleared per chunk (`ungapped.rs:648-668`) | no carry | no carry by construction |
 | Two-hit coupling across context boundaries | inside one scan | stays inside the unit | the unit holds the whole query batch |
 | Batch boundaries | `Batcher` (`batch.rs`) | serial chain on the commit side (§2) | `saved_total` is an integer sum, order-free |
@@ -141,7 +141,7 @@ long-axis list groups (§5.2) supply the parallelism instead.
 
 1. Each prelim unit runs with an unbounded pool of stale "old" cells per
    bucket. At a chunk start every older cell is stale and interchangeable
-   (blastn_plan.md M9). The run never pushes a cell; it records `u_b`, the
+   (plan.md M9). The run never pushes a cell; it records `u_b`, the
    number of old cells it took, for each of the 512 buckets.
 2. A **serial validator** on the commit side keeps the true `L_b`, the
    cell count per bucket. It starts at 0 at every setup start and at every
@@ -182,7 +182,7 @@ Estimates assume no SMT and enough memory bandwidth unless stated.
 | **(1) RepeatMasker rmblastn calls** (60 kb × few, library of 10³–10⁴ consensi, Hash mode), outer parallel | one call per caller thread (MaskerAide `-pa`, `stream_batches` in `rmpr/src/rmfast.rs:1147`, calls inline at `:801`) | the longest call, ~3 s (profile.md median, RMBlast) | per call: none across calls; run tail ≈ one call | 7.5–7.8 | 55–60 (memory bandwidth; thousands of calls/genome make the tail ≪ 1%) |
 | (1') one call, in-call threads | prelim units over library OID ranges | Hash validator + recomputes; lookup build of 120 kb (ms); commit | 3–10% (setup, validator, commit, final per query) | 5–6 | 10–15 (a 3 s call has only ~50 ms per thread at 64) |
 | **(2) many subjects** (16S, 27 k; blastn or megablast, few queries) | prelim units by bases; tback groups by OID | one batch: S3 span + Hash validation (megablast batches > 8000 bp) | lookup build, validator, per-query finish, write: < 2% | 7.3–7.7 | 40–55 (limit: validator chain if recomputes are frequent, else bandwidth) |
-| **(3a) few huge subjects, reads** (2.2 Gb genome, 5 Mb chunks ⇒ ~440 chunks/batch) | prelim units = chunks; tback by (oid, query) list | batch chain: each batch's S3 span = whole db scan / threads (~1.2 s/thread for 2.2 Gb, `blastn_plan.md` M8) | batch boundary dips (~10 batches); Hash recomputes | 7.5 | 45–55 |
+| **(3a) few huge subjects, reads** (2.2 Gb genome, 5 Mb chunks ⇒ ~440 chunks/batch) | prelim units = chunks; tback by (oid, query) list | batch chain: each batch's S3 span = whole db scan / threads (~1.2 s/thread for 2.2 Gb, `plan.md` M8) | batch boundary dips (~10 batches); Hash recomputes | 7.5 | 45–55 |
 | **(3b) few huge subjects, one long query** (ecoli 4.7 Mb vs bact 4 genomes; chr21 vs genome) | Hash mode (query > 8 kb): whole chunks only, so 4–8 S3 units; gapped/traceback via long-axis list groups (§5.2) and speculative DP | S3 of the largest chunk (serial in Hash mode) + the longest list's replay chain | S3 of one chunk ≈ 5 Mb × (0.5 ns + seeds) | 3–5 | 5–10 (bounded by #chunks unless the query is split; split-query chunks are independent setups and multiply the units) |
 | **(4) perf mode**, whole chromosomes vs a library | query regions (1 Mb + warm-up) × 2 strands; then reach groups per subject | the longest *carried group chain* (seams). Regions themselves are embarrassingly parallel | streaming-seeder index build (once per library, shared); final ordering per subject | 7.5 | 50–58 (reported: `performance_mode.md` 38.6 s→5.4 s at 12 threads = 7.1×, before this design) |
 | **(5) many reads vs a db** | as (3a); one scan per batch serves all its queries | batch chain (`CBatchSizeMixer`): a batch's S3 span; k's S4–S10 overlap k+1's S3 | the first small batch (5000 bases, `batch.rs` `new`), boundary dips | 7.5 | 40–55 (fewer, larger batches as the mixer settles; the early tiny batches run at low occupancy) |
@@ -262,7 +262,7 @@ scale it by units.
 | Target (packed db, mmap) | 0.25 B/base (2.2 Gb ⇒ ~550 MB), shared | once per process; `Libraries` shares it across calls (`rmblastn.rs` `Libraries::target`). On cgroups, page cache counts toward the job, so it is part of the budget |
 | Streaming library index (perf mode, rmblastn) | ~4–8 B per indexed position (positions = bases/step) | once per (library, grid), shared, in `Libraries` |
 | Lookup per live setup | sparse chains (e25349d) | at most 2 batches live (k in S4–S10, k+1 in S3), plus split-query chunk setups of the live batch |
-| Per-worker scratch | DiagHash/array, `gapped::Workspace`, lane `Engine` buffers (traceback script bytes grow with alignment length × band) | one set per worker, reused (blastn_plan.md M9 "Memory") |
+| Per-worker scratch | DiagHash/array, `gapped::Workspace`, lane `Engine` buffers (traceback script bytes grow with alignment length × band) | one set per worker, reused (plan.md M9 "Memory") |
 | In-flight unit outputs | unpacked chunk (1 B/base + 2·PAD), inits, wave results | **reorder window**: at most `W = 4·threads` units ahead of the commit head, **and** `bytes_in_flight ≤ 0.5 GB × threads` (a token budget, like MaskerAide's `PENDING_CAP`, `rmfast.rs:1155`) |
 | Traceback subjects | `blastna_search` copies, 64 MB groups (`engine.rs:1134`) | per worker group |
 | Perf mode carried groups | grows with chromosome length (1.04 GB at 5 Mb, 2.76 GB at 38 Mb; performance_mode.md) | **open**: needs the optimistic-groups or speculative-footprints fix before 64-thread whole-genome runs fit 2 GB/thread |
@@ -281,7 +281,7 @@ scale it by units.
   join. Pool selection, in order:
   1. a pool passed in by the caller (the library API, §8);
   2. otherwise one built from `--threads/-num_threads` (all three
-     spellings, blastn_plan.md M9);
+     spellings, plan.md M9);
   3. `-mt_mode` is accepted and ignored.
 - **`engine/sched.rs` (new, ~300 lines):**
   - `Stream<T>`: a reorder buffer keyed by sequence number. `complete(i,

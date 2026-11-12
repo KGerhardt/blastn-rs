@@ -1,7 +1,7 @@
 //! Track B seeding experiment: BLAST 2.17 blastn's contiguous word hits
 //! (what `BlastNaWordFinder` hands the diagonal routine, after the
 //! extender) found with FM-indexes over the database, then put back in
-//! BLAST's order. Findings: docs/seed_fm_findings.md.
+//! BLAST's order. Findings: docs/research/seed_fm_findings.md.
 //!
 //! **Index:** one FM-index per block of subject chunks (`seqdb::chunks`:
 //! 5 Mb, 100-base overlap), so every occurrence comes out in the

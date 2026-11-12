@@ -1,4 +1,4 @@
-//! DUST: one SDUST-derived core, two modes (docs/dust_compat_plan.md).
+//! DUST: one SDUST-derived core, two modes (docs/history/dust_compat_plan.md).
 //!
 //! - [`DustCore::pass`] is lh3/sdust's algorithm (`sdust.c:65-127` and the
 //!   `sdust_core` loop) over 2-bit codes, with fresh state per call and the

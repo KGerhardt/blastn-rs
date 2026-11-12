@@ -368,7 +368,7 @@ if open: segment [left, e]
   - table construction skips it because it is shorter than a word.
   - Abutting masks would yield the same kind of segment, but the C++ merge
     rules them out.
-- **Feeds** `approx`, `max_q_off`, the table choice (docs/seed_order.md §1)
+- **Feeds** `approx`, `max_q_off`, the table choice (docs/spec/seed_order.md §1)
   and per-segment word insertion; `seed.rs::SeedParams::for_query` must
   take the segments, not `Σ(len-1)`.
 
@@ -709,7 +709,7 @@ through seeds (no direct mask hook).
   - `-ungapped` (no split).
 
 ---
-**Addendum (2026-11-09, docs/lowcomplexity_research.md §1):** an exact DUST
+**Addendum (2026-11-09, docs/research/lowcomplexity_research.md §1):** an exact DUST
 port also needs:
 - the random-draw order for N (`c1` before `c2`);
 - the restart passes (`start += w.start()` with an empty perfect list

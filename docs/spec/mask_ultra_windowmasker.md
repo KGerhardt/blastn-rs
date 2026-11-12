@@ -1,7 +1,7 @@
 # ULTRA and WindowMasker as blast-rs maskers
 
 Scoping for two more `Masker` implementations next to `dust`, `sdust`,
-`longdust` and `tantan` (docs/lowcomplexity_research.md §3,
+`longdust` and `tantan` (docs/research/lowcomplexity_research.md §3,
 docs/decisions.md "Query masking modes beyond BLAST's DUST").
 
 - **ULTRA** is an external tool (BSD-3, C++11). It goes in **through FFI**: a

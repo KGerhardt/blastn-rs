@@ -165,7 +165,7 @@ Consequences:
 6. **Chunk failure:** skip a chunk whose `BatchParams` has no valid context (no lookup, merge or digest lines). Other errors still fail. Gate: `nrun`.
 7. **Localization tooling** (§4): a full-run `seedscan` mode (`SEEDSCAN_STAGE=tb`) printing `T` lines (hash recipe as in `src/bin/ungapped.rs`) and the new `H` line.
 8. **Warts** (§5): measure default vs warts on the grid, register the decided ones, implement the defaults behind `r.warts_and_all`.
-9. **Docs:** query_layer.md §5 merge text (minus split point, stale e-value, merge heap), traceback_output.md §2 (split path), blastn_plan.md status.
+9. **Docs:** query_layer.md §5 merge text (minus split point, stale e-value, merge heap), traceback_output.md §2 (split path), plan.md status.
 
 ### Gate cases (blast-rs always `-warts-and-all`)
 - **Single long query** (default batching):

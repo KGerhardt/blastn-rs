@@ -1,4 +1,4 @@
-//! Performance mode (docs/performance_mode.md): BLAST's search with each
+//! Performance mode (docs/history/performance_mode.md): BLAST's search with each
 //! whole sequence as the query, instead of RepeatMasker's 60 kb fragments.
 //! Only the feeding changes; the results are BLAST's.
 //!

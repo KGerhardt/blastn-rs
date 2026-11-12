@@ -1,4 +1,4 @@
-//! Tabular output, `-outfmt 6` and `7` (M7, docs/tabular_plan.md): BLAST's
+//! Tabular output, `-outfmt 6` and `7` (M7, docs/history/tabular_plan.md): BLAST's
 //! `CBlastTabularInfo` for blastn. Every column is a function of the query
 //! record, the target, the hit list and the options; nothing here changes
 //! the search.

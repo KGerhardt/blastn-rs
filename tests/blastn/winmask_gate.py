@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """winmask_gate.py: blast-rs WindowMasker (src/mask/winmask.rs, via the
-winmaskcheck bin) vs BLAST 2.17 (docs/mask_ultra_windowmasker.md §2).
+winmaskcheck bin) vs BLAST 2.17 (docs/spec/mask_ultra_windowmasker.md §2).
 
     winmask_gate.py [--filter REGEX] [--jobs N]
 

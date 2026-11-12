@@ -1,6 +1,6 @@
 //! The HSP writers and pipes other than the collector: culling
 //! (`hspfilter_culling.c`) and best-hit (`hspfilter_besthit.c`), as BLAST
-//! 2.17 runs them for blastn (docs/traceback_output.md §2.2, §2.6).
+//! 2.17 runs them for blastn (docs/spec/traceback_output.md §2.2, §2.6).
 //!
 //! A writer takes each subject's preliminary HSP list (all queries of the
 //! batch) and, at stream close, hands back per-query hit lists. A pipe runs

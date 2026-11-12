@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """dust_gate.py: blast-rs DUST (src/mask/dust.rs, via the dustcheck bin) vs
-blastn's own DUST masks (`-outfmt 11`), docs/dust_compat_plan.md §8.
+blastn's own DUST masks (`-outfmt 11`), docs/history/dust_compat_plan.md §8.
 
     dust_gate.py [--filter REGEX] [--jobs N] [--keep]
 

@@ -75,10 +75,10 @@ Parked, not rejected. Start with the cheap measurements in PLAN.md phase 0.
 
 - **Output independent of thread count.** blast-rs reproduces
   single-thread BLAST for any `-num_threads` (BLAST's own output isn't:
-  docs/seed_order.md §6).
+  docs/spec/seed_order.md §6).
 - **One FASTA reader** (`needletail`) with per-use transforms
   (`src/fasta.rs`; `src/subjects.rs` is the first transform).
-- **Deliberate departures from BLAST** are listed in `blastn_plan.md`.
+- **Deliberate departures from BLAST** are listed in `plan.md`.
   They cover empty records, `-clean-input`, ID lengths, custom matrices,
   scoring with no valid statistics, and `blastn -task rmblastn`.
 - **The database format will be revised** for efficiency once the
@@ -111,7 +111,7 @@ crash or a refusal, is **corrected by default**. **`-warts-and-all`** (also
 Where BLAST doesn't hit the defect, both modes give the same output.
 
 Crashes are not "warts": they have no output to reproduce. They stay
-departures (refused up front or handled; blastn_plan.md, "Deliberate
+departures (refused up front or handled; plan.md, "Deliberate
 departures").
 
 Register of warts (add each one as it is found):
@@ -263,7 +263,7 @@ Each entry: what's open, where it shows up, what decides it.
 |---|---|---|
 | Output depends on `CHUNK_SIZE` (query splitting) | query_split_plan.md §5 | **Possible wart (user, 2026-11-11).** A long query is searched in chunks, and the result depends on the chunk size (16S, mts 100: 210 of 400 rows differ at `CHUNK_SIZE=1200`, 26 at 2000), so a query's hits depend on its length relative to the chunk size. Reproduced in both modes for now (the default splits as BLAST does). Candidate causes D1–D6 in query_split_plan.md; deciding it needs the evidence the warts rule asks for. A correction would search unsplit (performance mode) or fix the merge. |
 | Writing `-parse_seqids` databases (ID parsing with NCBI's accession table, `.nog/.nos/.not/.nnd/.nni`, LMDB accession tables) | M1 step 2b | **Deferred** until the revised database format is settled. Reading them is done. |
-| Revised database format (storage of sequences, ids, lookups; FM-index vs sorted index per seed kind) | M1 step 5, later | Open, with measured recommendations from the seeding tracks (docs/seed_fm_findings.md): keep the 2-bit sequence (with makeblastdb's random substitutes) as the source of truth; contiguous seeds from FM-indexes (SA-IS) over large packs (hundreds of Mb or one per volume; the ~5 Mb packs recommended from small databases multiply search cost by the pack count, measured on a 2.16 Gb genome), SA sample 8–16 for seed-heavy databases (~0.8–1.2 B/base); spaced (dc-megablast) seeds from a per-template sorted index (4–8 B/base) or BLAST's scan, not the FM-index (140–780x slower); no index per short sequence. Next: de-duplicate locates on conserved runs. |
+| Revised database format (storage of sequences, ids, lookups; FM-index vs sorted index per seed kind) | M1 step 5, later | Open, with measured recommendations from the seeding tracks (docs/research/seed_fm_findings.md): keep the 2-bit sequence (with makeblastdb's random substitutes) as the source of truth; contiguous seeds from FM-indexes (SA-IS) over large packs (hundreds of Mb or one per volume; the ~5 Mb packs recommended from small databases multiply search cost by the pack count, measured on a 2.16 Gb genome), SA sample 8–16 for seed-heavy databases (~0.8–1.2 B/base); spaced (dc-megablast) seeds from a per-template sorted index (4–8 B/base) or BLAST's scan, not the FM-index (140–780x slower); no index per short sequence. Next: de-duplicate locates on conserved runs. |
 | Empty FASTA records in `-subject` / queries | M1 step 3, M2 | Follow stock BLAST: skip with a warning, keep the OID, count it in the totals. The RMBlast oracle stops on them, so the gate needs stock BLAST (e-values / D totals). |
 | One sequence-source interface for databases and `-subject` | M1 → M4 | Do it when the search reads subjects; a subject set is an in-memory volume. |
 | Scan semantics of BLAST's inverted mask ranges (`(b_i, a_i)` from doubled masks) | M4 | Reproduced as data; how the scanner treats them is decided by the M4 seed digests. |
@@ -274,7 +274,7 @@ Each entry: what's open, where it shows up, what decides it.
 | RMBlast's extra tabular columns (`kdiv`, `cpg_kdiv`, `perc_sub`, …) in blastn mode | M7 | **Decided (superset rule):** printed in every mode, as RMBlast's blastn does. Stock ignores them as unknown names, so a command line asking for them gives more columns than stock. |
 | Effective search space overflow | M3 | **Decided:** corrected by default; reproduced under `-warts-and-all` (see "Warts-and-all mode"). |
 | Batches made only of empty query records (stock: fatal, exit 3, even mid-run) | M2 | Departure 1 already says empty records are skipped cleanly; this extends it. Gate on stock. |
-| Revisit the FM-index seeder | after the pipeline works | **Deferred (user, 2026-11-09): the scan is the seeder; FM later.** Our FM-index is a first prototype: ~19–40 ns per LF step is far from tuned implementations, so the 2.16 Gb result (docs/blastn_plan.md M9) measures our code more than the technique. Researched (docs/grlbwt_research.md):
+| Revisit the FM-index seeder | after the pipeline works | **Deferred (user, 2026-11-09): the scan is the seeder; FM later.** Our FM-index is a first prototype: ~19–40 ns per LF step is far from tuned implementations, so the 2.16 Gb result (docs/plan.md M9) measures our code more than the technique. Researched (docs/research/grlbwt_research.md):
 - **grlBWT** only *builds* a run-length BWT of highly repetitive collections (GPL-3). It gives no locate or text access and gains nothing on a single genome, so it isn't worth a prototype.
 - The "easy flanking sequence" idea most likely matches bidirectional FMD-indexes (BWA-MEM, ropebwt3, b-move, move-rb), or GBWT. Our 2-bit sequence already gives the flanks.
 

@@ -8,7 +8,7 @@ reorg target (reorg_moves.md §1.5), and the design is written against
 those names.
 
 Lens: a **subject unit** (an OID range, or one 5 Mb subject chunk) is the
-parallel unit, and **queries are the reduction axis** (blastn_plan.md M9).
+parallel unit, and **queries are the reduction axis** (plan.md M9).
 The lens is dropped in three places: perf mode (query regions, §6), split
 queries (chunk setups, §3.3), and huge single (query, subject) pairs
 (interaction groups, §3.6).
@@ -138,7 +138,7 @@ finished).**
      from the unit's own last cells;
    - recomputed unit: from the exact run.
 
-Why this beats the plan's per-bucket-count rule (blastn_plan.md M9 item
+Why this beats the plan's per-bucket-count rule (plan.md M9 item
 4):
 - **Counts only:** "invalid if any `u_b > L_b`" fails on almost every
   early unit when per-bucket demand is spread out. With 512 buckets a

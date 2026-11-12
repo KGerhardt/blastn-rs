@@ -7,7 +7,7 @@ statistics against BLAST's own, bit for bit.
 Oracle: ~/rmfast-work/build/ka_harness/ka, a C harness that calls BLAST's
 BlastSetup_ScoreBlkInit and Blast_GetNuclAlphaBeta from the instrumented
 build's libblast and prints the matrix, the ideal / ungapped / gapped KA
-blocks per strand, alpha and beta with %.17g (docs/scoring_stats.md §6).
+blocks per strand, alpha and beta with %.17g (docs/spec/scoring_stats.md §6).
 blast-rs: the `kacheck` binary, same output. Every line must be identical,
 except alphabeta lines for pairs BLAST can't look up (the harness then
 prints uninitialised memory; kacheck prints "unsupported").

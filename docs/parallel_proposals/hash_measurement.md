@@ -13,7 +13,7 @@ unlimited supply of stale cells left by earlier units, taken in order, never
 a push. Both see every seed; per unit (consecutive subject chunks):
 
 - **count rule fails**: some bucket took more old cells than the real chain
-  held (blastn_plan.md M9 per-bucket leftover-cell counts);
+  held (plan.md M9 per-bucket leftover-cell counts);
 - **raw reads differ**: any hash lookup returned different raw values;
 - **results differ**: the unit's ungapped extensions differ (a recompute is
   really needed: ground truth).

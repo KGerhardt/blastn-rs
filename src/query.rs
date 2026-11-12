@@ -89,7 +89,7 @@ impl Query {
         Query { buf, contexts }
     }
 
-    /// As blastn lays out a batch with `-strand` (docs/query_layer.md §2):
+    /// As blastn lays out a batch with `-strand` (docs/spec/query_layer.md §2):
     /// two contexts per query, the unused strand's of length 0, which
     /// takes no sentinel and shares its offset with the next context.
     pub fn from_seqs_strands<S: AsRef<[u8]>>(seqs: &[S], plus: bool, minus: bool) -> Self {

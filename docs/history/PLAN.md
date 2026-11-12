@@ -24,7 +24,7 @@ and the captured calls.
 4. **Microbenchmark** of `s_NuclUngappedExtendExact` alone on the captured
    seeds: the baseline ns/extension to beat.
 
-Output: numbers written into `docs/profile.md`, and a go/no-go on phase 1.
+Output: numbers written into `docs/history/profile.md`, and a go/no-go on phase 1.
 
 ## Phase 1: exact ungapped kernel in Rust, inside rmblastn
 

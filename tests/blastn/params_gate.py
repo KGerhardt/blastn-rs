@@ -6,7 +6,7 @@ hit-saving cutoffs, effective lengths) against BLAST's, for blastn.
 
 Oracle: the instrumented blastn (blastn.digest, RMB_DIGEST) on a query and
 a -subject that it hits, so every stage runs. From the digest, the first
-batch's lines (docs/scoring_stats.md §4, §6):
+batch's lines (docs/spec/scoring_stats.md §4, §6):
   P   per context: ungapped cutoff, X-drop      (BlastInitialWordParameters)
   E   per context: search space, adjustment, valid, hit cutoff, gapped block
   EP  gap_x_dropoff_final, round_down           (traceback)

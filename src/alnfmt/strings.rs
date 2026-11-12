@@ -1,6 +1,6 @@
 //! Per-alignment strings: CIGAR (`M` or `=`/`X`), BLAST's BTOP and
 //! qseq/sseq, minimap2's `cs`, SAM's `MD`. Each is parsed into and written
-//! from the record's edit script (docs/alignment_formats.md).
+//! from the record's edit script (docs/spec/alignment_formats.md).
 
 use super::{complement, edits_from_columns, err, Alignment, Column, Edit, Op, Result};
 

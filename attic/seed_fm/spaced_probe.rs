@@ -1,7 +1,7 @@
 //! spaced_probe: cost of finding discontiguous-megablast template matches
 //! (spaced seeds) with an FM-index (backtracking over don't-care
 //! positions) versus a sorted index keyed by the template's bases.
-//! A measurement prototype for docs/seed_fm_findings.md, not a seeder: it
+//! A measurement prototype for docs/research/seed_fm_findings.md, not a seeder: it
 //! counts matching (query window, subject position) pairs both ways and
 //! checks the two counts agree.
 //!

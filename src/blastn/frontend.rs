@@ -24,7 +24,7 @@
 //! - [`Class::Engine`]: scoring BLAST can't compute statistics for (3),
 //!   after the `O` dump.
 //!
-//! blast-rs's own verdicts (see docs/blastn_plan.md, "Deliberate
+//! blast-rs's own verdicts (see docs/plan.md, "Deliberate
 //! departures"): [`Class::NoStatistics`] refuses reward/penalty scoring
 //! whose expected score is not negative (BLAST behaves per query and can
 //! crash), and [`Class::NotPorted`] refuses options outside blast-rs's
@@ -199,7 +199,7 @@ pub struct Resolved {
     /// the thread count blast-rs's own parallel stages use: `-threads`
     /// (`--threads`), else `-num_threads` as given (also with `-subject`,
     /// where BLAST forces 1), capped at the CPU count; results never depend
-    /// on it (docs/blastn_plan.md M8)
+    /// on it (docs/plan.md M8)
     pub threads: usize,
     pub mt_mode: i32,
     /// `-searchsp` was given: BLAST then sets `OLD_FSC=true` in its
@@ -212,7 +212,7 @@ pub struct Resolved {
     pub warts_and_all: bool,
     /// `-perf-mode` (blast-rs): each query searched alone and whole (no
     /// query splitting), with exact per-diagonal state in the word finder
-    /// (docs/performance_mode.md; a departure, decisions.md)
+    /// (docs/history/performance_mode.md; a departure, decisions.md)
     pub perf_mode: bool,
     /// the query maskers (`-mask-algo` and their options; `dust` from
     /// `-dust`)
@@ -886,7 +886,7 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
         Some(format!("-outfmt {fmt} is not supported by blast-rs (only 6, 7, 10 and 20)"))
     } else if program == Program::Blastn && (a.given("mask_level") || a.given("mask_level_algo")) {
         // RMBlast's options in the blastn program: accepted until now but
-        // not wired into the engine (docs/completion_audit.md §2.2)
+        // not wired into the engine (docs/history/completion_audit.md §2.2)
         Some("-mask_level is not implemented in the blastn program yet".into())
     } else if program == Program::Blastn && a.flag("complexity_adjust") {
         Some("-complexity_adjust is not implemented in the blastn program yet".into())

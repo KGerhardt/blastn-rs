@@ -101,7 +101,7 @@ composition never depends on hits): batches are independent tasks.
 |---|---|---|---|
 | Array (concat ≤ 8000) | none that matters: `offset += s_len + window` (ungapped.rs:514) puts every old `last_hit` (≤ old offset + s_len) at least `window` below any new `s_end_pos`, so old cells act as empty | empty table, `offset` = prefix sum of `(clen + window)` with BLAST's `INT4_MAX/4` resets (computable from lengths before the search) | property test: random unit cuts vs serial, all tables/strides |
 | Exact (perf mode) | none (cleared per subject, ungapped.rs:514 via `ExactDiags::clear` :432) | empty | trivial |
-| Hash (concat > 8000) | the bucket chains: all cells stale at a subject start, so the history is 512 per-bucket cell counts `L_b` (blastn_plan.md M9 "DiagHash speculation") | **handed over** (512 counts) when the predecessor finished; else speculative: `L = ∞`, record per-subject depth `U_s,b` | §3.2 |
+| Hash (concat > 8000) | the bucket chains: all cells stale at a subject start, so the history is 512 per-bucket cell counts `L_b` (plan.md M9 "DiagHash speculation") | **handed over** (512 counts) when the predecessor finished; else speculative: `L = ∞`, record per-subject depth `U_s,b` | §3.2 |
 
 ### 3.2 DiagHash: speculation per subject, not per unit
 
@@ -352,7 +352,7 @@ lookup (small), V, final sort. Tail per batch ≈ one unit.
 
 **(3a) reads vs 2.2 Gb (84 seqs).** 440 × 5 Mb chunk units per batch
 (seed_order.md §3 chunking resets the state); scan ≈ 1.2 s/thread per pass
-(blastn_plan.md M8) / 64. Batches: mixer chain; pipelined B/C. Traceback:
+(plan.md M8) / 64. Batches: mixer chain; pipelined B/C. Traceback:
 windowed subject decode (§6) else 64 × 250 MB.
 
 **(3b) one bacterial genome vs 4 genomes (megablast).** Few units: phase A
@@ -467,7 +467,7 @@ measure, not assume.
 | 9 | quiet-point sub-chunks (only if 3b-type workloads matter) | chaos | overrun cost, rarity of quiet points for word 11 |
 
 Main risks: (a) the DiagHash argument must be proved by test before step 3
-ships (blastn_plan.md marks it "real"); (b) the batch chain bounds many-batch
+ships (plan.md marks it "real"); (b) the batch chain bounds many-batch
 runs on few-subject dbs (3b with reads): only quiet points or more chunks
 help; (c) memory bandwidth at 64 threads; (d) footprint rule completeness:
 `purge_common_endpoints` (gapped.rs:656) and traceback containment must be

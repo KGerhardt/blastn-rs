@@ -21,7 +21,7 @@ import sys
 
 matrix, bdir, odir = sys.argv[1:4]
 sdir = sys.argv[4] if len(sys.argv) > 4 else None
-# cases blast-rs handles differently on purpose (docs/blastn_plan.md,
+# cases blast-rs handles differently on purpose (docs/plan.md,
 # "Deliberate departures"), as a regex on the case line
 departure_re = re.compile(os.environ['DEPARTURES']) if os.environ.get('DEPARTURES') else None
 

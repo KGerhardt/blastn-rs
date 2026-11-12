@@ -1,7 +1,7 @@
 //! Greedy gapped extension (megablast's default; `greedy_align.c` and
 //! `BLAST_GreedyGappedAlignment` in `blast_gapalign.c`, BLAST 2.17),
 //! score-only as the preliminary stage runs it. A literal scalar port:
-//! docs/gapped_extension.md §2 lists every rule kept here (the sentinel
+//! docs/spec/gapped_extension.md §2 lists every rule kept here (the sentinel
 //! writes, `>=` vs `>`, the clamps, the seed estimate).
 //!
 //! Sequences: the query context in blastna codes and the subject as bases

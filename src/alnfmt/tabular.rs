@@ -71,7 +71,7 @@ pub const COLUMNS: [(&str, &str); 63] = [
     // blast-rs extensions: PAF/SAM-style CIGAR
     ("cigar", "CIGAR"),
     ("cigar_eqx", "CIGAR (=/X)"),
-    // converter columns (not blastn's; docs/alignment_formats.md): edit
+    // converter columns (not blastn's; docs/spec/alignment_formats.md): edit
     // distances and identity under explicit names
     ("NM_S", "NM_S"),
     ("NM_B", "NM_B"),

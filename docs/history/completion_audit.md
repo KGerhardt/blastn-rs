@@ -8,7 +8,7 @@ Command shorthands:
 - `SG` = `~/rmfast-work/seed_scan_gate`
 - `C` = `~/rmfast-work/blastn-corpus` (commands run from inside it)
 
-Query splitting and full tabular output (M7) have their own plans: docs/query_split_plan.md and docs/tabular_plan.md.
+Query splitting and full tabular output (M7) have their own plans: docs/spec/query_split_plan.md and docs/history/tabular_plan.md.
 
 **Bottom line.** On every option set blast-rs accepts, the search engine matched stock wherever it was tested:
 - all tasks, `-subject` / `-subject_loc`;
@@ -113,7 +113,7 @@ The blockers are elsewhere:
    - Stock prints the rows and a warning.
 3. **Headerless FASTA is rejected.**
    - Repro: `printf "ACGTACGTACGGGATTACAGATTACAGGGCCCATTAGGACCATTTAGACCCGATTAAGACCAGATTTAAACC\n" | O -task blastn -db db/viral -outfmt 6` exits 3.
-   - Stock prints 2 rows for `Query_1`. docs/query_layer.md marks stock's behaviour [verified].
+   - Stock prints 2 rows for `Query_1`. docs/spec/query_layer.md marks stock's behaviour [verified].
 4. **FASTQ is parsed as FASTQ.**
    - Repro: `printf "@r1\n<180bp>\n+\n<quals>\n" | O -task blastn -db db/viral -outfmt 6` reports `r1` with qstart 1.
    - Stock reports `Query_1`, qstart 2, e-value 2.08e-90 vs 2.07e-90, plus 3 warnings.
@@ -187,7 +187,7 @@ The id formatting belongs to M7. The duplicate-id sequence substitution is searc
 malformed-input rule), 3 (`-parse_deflines`, partial), 4 (exit codes: database
 errors exit 2, `-out` checked first), 5 (`-use_index`/`-index_name`/`-html`
 accepted as stock does), 6 (CSV 10/20), 13 (output streamed per batch), 9
-(id lists and alias lists, docs/db_filters_plan.md), 10 (taxonomy filters,
+(id lists and alias lists, docs/history/db_filters_plan.md), 10 (taxonomy filters,
 `src/dbfilter.rs`), 11 (database masks, `src/dbmask.rs`), 15 (spot checks:
 e2e `spot/`, 126 cases). Deferred by the user: 12 (`-filtering_db`, a query
 mask step, after the engine and threading). Item 2 is M8 (rmblastn into the
@@ -277,4 +277,4 @@ Dependencies: items 3, 5, 6, 7 and 8 sit on M7's ids and columns. Items 9–12 a
 4. Is pairwise `-outfmt 0` (the default) in scope? Which structured formats matter (XML 5, SAM 17)?
 5. `ids_ps` stock crash: a departure? Which output is the reference for subjects stock reports as `Unknown`?
 6. Sequence-list filters: which db length and count stock uses for e-values under `-gilist`/`-seqidlist`/`-taxids` (verify before implementing).
-7. Stale docs: docs/blastn_plan.md line 4 ("Next: M1"); the comment in `src/bin/blastn.rs` saying the engine is unported.
+7. Stale docs: docs/plan.md line 4 ("Next: M1"); the comment in `src/bin/blastn.rs` saying the engine is unported.

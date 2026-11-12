@@ -4,7 +4,7 @@
 //! X-drops, as BLAST 2.17 (with the RMBlast 2.17.1 patch) derives them in
 //! `BlastSetup_ScoreBlkInit`, `BLAST_CalcEffLengths`,
 //! `BlastHitSavingParametersUpdate`, `BlastInitialWordParametersNew/Update`
-//! and `BlastExtensionParametersNew` (docs/scoring_stats.md §2-4).
+//! and `BlastExtensionParametersNew` (docs/spec/scoring_stats.md §2-4).
 //!
 //! One derivation serves both scoring systems; they differ only where BLAST
 //! makes them differ:

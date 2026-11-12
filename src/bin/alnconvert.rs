@@ -1,5 +1,5 @@
 //! alnconvert: converts alignments between BLAST tabular, PAF and SAM
-//! (docs/alignment_formats.md).
+//! (docs/spec/alignment_formats.md).
 //!
 //! alnconvert --from <fmt> --to <fmt> [--fields "<spec>"] [--out-fields "<spec>"]
 //!            [--query-fasta f] [--subject-fasta f] [--keep-case] [--strict] < in > out

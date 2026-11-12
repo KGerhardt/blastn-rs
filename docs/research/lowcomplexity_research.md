@@ -1,6 +1,6 @@
 # Low-complexity masking: BLAST's DUST and the alternatives
 
-Research note, 2026-11-09. Scope: (1) check docs/query_layer.md §3.1–3.2
+Research note, 2026-11-09. Scope: (1) check docs/spec/query_layer.md §3.1–3.2
 against `symdust.cpp`, (2) survey other low-complexity and tandem-repeat
 maskers, (3) recommend modes, (4) one small experiment.
 Experiments were run in `/tmp/claude-1000/lowcomp/` (single-threaded, `nice`).
@@ -164,7 +164,7 @@ Notes:
       (trf-alternatives memory);
     - Kmask: no code or licence;
     - WindowMasker's `-window_masker_db`: BLAST parity, already listed as
-      "later, if asked" in blastn_plan.md.
+      "later, if asked" in plan.md.
   - Also offer `-mask-out FILE`, a BED of the final per-query masks. It
     makes every mode inspectable and is the natural regression oracle. For
     `dust` it must equal `-outfmt 11`'s list, whole-query masks included.
@@ -174,7 +174,7 @@ Notes:
   - makeblastdb stores per-OID masks tagged with an `EBlast_filter_program`
     id: dust 10, windowmasker 30, repeat 40, and **other 100–254**, which
     `mask_info_registry` assigns with an options string;
-  - `blastn -db_soft_mask/-db_hard_mask ID` applies them (docs/seed_order.md
+  - `blastn -db_soft_mask/-db_hard_mask ID` applies them (docs/spec/seed_order.md
     §7).
 - So `makeblastdb -mask-algo sdust|longdust|tantan` can write masks as
   algorithm "other" with a descriptive options string. Stock blastn can then

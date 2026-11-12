@@ -5,7 +5,7 @@
 //!
 //! - [`dust`]: BLAST's DUST (`CSymDustMasker`) as an SDUST-derived core plus
 //!   the NCBI compatibility layer (`dust`, the default), and the SDUST mode
-//!   on the same core (`sdust`) (docs/dust_compat_plan.md).
+//!   on the same core (`sdust`) (docs/history/dust_compat_plan.md).
 //! - [`longdust`]: lh3's longdust, FFI (MIT), always built.
 //! - [`tantan`]: Frith's tantan, FFI (GPL-3), `--features tantan`.
 //! - [`ultra`]: ULTRA, FFI (BSD-3, C++), `--features ultra`.

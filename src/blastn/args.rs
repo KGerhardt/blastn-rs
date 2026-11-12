@@ -214,7 +214,7 @@ pub const OPTIONS: &[Desc] = &[
     flag("clean-input"),
     flag("warts-and-all"),
     // performance mode: each query searched alone and whole (no BLAST
-    // query splitting), exact per-diagonal state (docs/performance_mode.md)
+    // query splitting), exact per-diagonal state (docs/history/performance_mode.md)
     flag("perf-mode"),
     // query maskers (src/mask): a union of the listed algorithms; `dust`
     // takes its parameters from BLAST's -dust

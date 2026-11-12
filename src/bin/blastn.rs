@@ -1,4 +1,4 @@
-//! blastn: blast-rs's general blastn (docs/blastn_plan.md). So far the
+//! blastn: blast-rs's general blastn (docs/plan.md). So far the
 //! front end: BLAST 2.17's command line, task defaults and option checks,
 //! with BLAST's verdicts and exit codes. Accepted command lines stop with
 //! an error until the search engine is ported (milestones M1-M6).

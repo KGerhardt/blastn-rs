@@ -207,13 +207,13 @@ Identity counting is not badly duplicated: `traceback::identities_len/raw` are t
   - `blastn/mod.rs` ("so far the front end (M0.6)");
   - `bin/blastn.rs`;
   - `query_layer.rs` "Not here yet";
-  - the `blastn_plan.md` status line ("M0 done … Next: M1") and its "What we have vs. what's new" table;
+  - the `plan.md` status line ("M0 done … Next: M1") and its "What we have vs. what's new" table;
   - `engine.rs` ("Not yet … query splitting").
 - **Stale or superseded docs:**
-  - `PLAN.md` (2026-09-28) and `docs/design.md` ("a trait per stage", never built that way): history.
-  - `docs/profile.md` and `docs/performance_mode.md` (2026-09-30): history of the rmblastn port.
-  - `docs/ungapped_plan.md` and `docs/dust_compat_plan.md`: done plans.
-  - `docs/scoring_stats.md` ("RMBlast matrix scoring keeps its own path; see §7"): superseded by `derive_batch`.
+  - `PLAN.md` (2026-09-28) and `docs/history/design.md` ("a trait per stage", never built that way): history.
+  - `docs/history/profile.md` and `docs/history/performance_mode.md` (2026-09-30): history of the rmblastn port.
+  - `docs/history/ungapped_plan.md` and `docs/history/dust_compat_plan.md`: done plans.
+  - `docs/spec/scoring_stats.md` ("RMBlast matrix scoring keeps its own path; see §7"): superseded by `derive_batch`.
 - **Gate scratch defaults to `/tmp/claude-1000/...`:** `db_gate.py:30`, `ka_gate.py:23`, `params_gate.py:31`, `subject_gate.py:27`, `check_cli.sh`.
 
 ### 2.7 Naming
@@ -309,7 +309,7 @@ docs/
   README.md        index: what each doc is, current or history
   architecture.md  current module map (kept current)
   decisions.md     rules + warts register
-  plan.md          <- blastn_plan.md (status header fixed, done milestones condensed)
+  plan.md          <- plan.md (status header fixed, done milestones condensed)
   spec/            BLAST behaviour reproduced: blast_internals, seqdb_semantics, subject_mode, query_layer, scoring_stats,
                    seed_order, gapped_extension, traceback_output, dust, windowmasker
   research/        research, lowcomplexity_research, masking_accuracy_research, grlbwt_research,

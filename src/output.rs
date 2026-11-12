@@ -235,7 +235,7 @@ fn c_exp(x: f64, digits: usize) -> String {
     format!("{m}e{}{:02}", if e < 0 { '-' } else { '+' }, e.abs())
 }
 
-/// A tabular e-value (`CBlastTabularInfo::SetScores`; docs/traceback_output.md §3.4).
+/// A tabular e-value (`CBlastTabularInfo::SetScores`; docs/spec/traceback_output.md §3.4).
 pub fn tabular_evalue(e: f64) -> String {
     if e < 1.0e-180 {
         "0.0".into()
@@ -252,7 +252,7 @@ pub fn tabular_evalue(e: f64) -> String {
     }
 }
 
-/// A tabular bit score (docs/traceback_output.md §3.4).
+/// A tabular bit score (docs/spec/traceback_output.md §3.4).
 pub fn tabular_bit_score(b: f64) -> String {
     if b > 99999.0 {
         c_exp(b, 3)

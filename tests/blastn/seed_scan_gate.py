@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Seeding gate (track A, docs/seed_scan_findings.md): BLAST's seeds for
+"""Seeding gate (track A, docs/research/seed_scan_findings.md): BLAST's seeds for
 blastn command lines, from blast-rs's port of BLAST's own scan
 (`seedscan`, src/scan.rs), against the instrumented blastn's RMB_DIGEST.
 
@@ -9,7 +9,7 @@ For each case, blastn.digest (-num_threads 1, BATCH_SIZE large so the query
 file is one batch) writes one line per word-finder call with seeds:
 `batch qlen oid seeds seed_hash ...`; seedscan prints the same first five
 columns. A case passes when the line lists are identical. The cases cover
-every row of docs/seed_order.md's "Reachable combinations" table (each
+every row of docs/spec/seed_order.md's "Reachable combinations" table (each
 table kind, width, stride, scanner and extender), plus ambiguous query
 bases, multi-query batches, the SmallNa overflow fallback, short subjects,
 -subject, and subjects over 5 Mb (two chunks) from a database and from
@@ -441,7 +441,7 @@ CASES += [
 
 EXTRA_Q = {'16S': f'{C}/q/16S_q.fa', 'reads': f'{C}/q/reads_short.fa'}
 
-# docs/seed_order.md, "Reachable combinations" (contiguous rows):
+# docs/spec/seed_order.md, "Reachable combinations" (contiguous rows):
 # (table, lut, step, scanner, extender)
 EXPECTED = {
     ('SmallNa', 4, 1, 'SmallNa_4_1', 'Direct'), ('SmallNa', 5, 1, 'SmallNa_5_1', 'Direct'),

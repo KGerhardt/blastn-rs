@@ -130,7 +130,7 @@ No `link_hsp_params` for gapped blastn, so:
 `traceback.rs traceback_list_with` already does 1–4 without `round_down`.
 
 ### 1.6 Ungapped (`-ungapped`)
-**Corrected 2026-11-11** (docs/ungapped_plan.md §0; implemented in the
+**Corrected 2026-11-11** (docs/history/ungapped_plan.md §0; implemented in the
 engine): blastn `-ungapped` does **not** link HSPs. The C++ API never sets
 `do_sum_stats` for blastn (`hit.do_sum_stats=0` in the options digest), so
 `link_hsp_params` is NULL, e-values are plain `Blast_HSPListGetEvalues` with
@@ -524,7 +524,7 @@ saccver, sgi), `x_SetSubjectIds` (sall*), and
   | empty | `gnl\|BL_ORD_ID\|4` | `N/A` |
 
   For the empty title, sacc/saccver/sallacc are `BL_ORD_ID:4` and sgi is `0`.
-- The OID is the global one (SeqDB's rewrite, `docs/seqdb_semantics.md`).
+- The OID is the global one (SeqDB's rewrite, `docs/spec/seqdb_semantics.md`).
 
 (b) **`-parse_seqids` database:**
 - The Seq-align carries the id of §2.9: the first gi of any defline, else the

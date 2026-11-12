@@ -167,7 +167,7 @@ mod tests {
 
     #[test]
     fn forty_reads() {
-        // docs/query_layer.md §4 [verified]: 40 x 300 bp against the same
+        // docs/spec/query_layer.md §4 [verified]: 40 x 300 bp against the same
         // 40 reads as -subject (total 12,000): batch 0 = 17 queries
         let mut m = BatchSizeMixer::new(1_000_000, 12_000);
         assert_eq!(take_batch(&[300; 40], m.batch_size(None)), 17);

@@ -6,7 +6,7 @@
 //!   batch qlen oid seeds seed_hash exts ext_hash saved   (per subject chunk)
 //!   G  oid inits in_hash tries try_hash hsps out_hash xdrop go ge sep greedy cut_lo cut_hi cut_hash
 //!
-//! Scope (docs/seed_scan_findings.md): run BLAST with BATCH_SIZE large so
+//! Scope (docs/research/seed_scan_findings.md): run BLAST with BATCH_SIZE large so
 //! the query file is one batch. SEEDSCAN_PROGRAM=rmblastn resolves the
 //! command line as RMBlast's rmblastn program.
 

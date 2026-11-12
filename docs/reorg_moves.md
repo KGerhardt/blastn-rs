@@ -1,7 +1,7 @@
 # Structural reorganisation: move-by-move plan
 
 Planning only, written 2026-11-12 against `develop` @ 11ec92c. The target and
-reasons are in docs/architecture_audit.md §3–4 and docs/decisions.md
+reasons are in docs/history/architecture_audit.md §3–4 and docs/decisions.md
 ("Completion scope and organisation"). This file gives the moves.
 
 **Precondition: M8 is finished**, called `M8END` below. M8 deletes `search.rs`,
@@ -380,13 +380,13 @@ Checkpoint ★ = T2 (full). Never run two gates at once, and never run T2 alongs
 | `tests/gapped_random.rs:8,106,155`, `tests/xdrop_simd_random.rs:6` | `blast_rs::{gapped, gapped_simd, query, matrix, ungapped, xdrop_simd}` | S-phase | sweep (aliases keep them working until then) |
 | 44 src/tests files | `docs/<name>.md` in comments | B1 | B3 sed |
 | `~/rmfast-work/rs/rmpr/tools/update_blast_rs.sh` | copies `Cargo.toml Cargo.lock build.rs src vendor README.md` | never (internal moves) | none; API aliases kept, no explicit `[[test]]` |
-| memory notes / `blastn_plan.md` that name `tests/blastn/...` and `src/blastn/engine.rs` | doc text | B2/D1 | sed |
+| memory notes / `plan.md` that name `tests/blastn/...` and `src/blastn/engine.rs` | doc text | B2/D1 | sed |
 
 ### 4.2 Docs map (B1)
 
 | Target | Files |
 |---|---|
-| `docs/` (top) | `README.md` (new, B4), `architecture.md` (new, D1), `decisions.md`, `plan.md` ← `blastn_plan.md`, `reorg_moves.md` (this file; → history when done) |
+| `docs/` (top) | `README.md` (new, B4), `architecture.md` (new, D1), `decisions.md`, `plan.md` ← `plan.md`, `reorg_moves.md` (this file; → history when done) |
 | `docs/spec/` | `blast_internals`, `seqdb_semantics`, `subject_mode`, `query_layer`, `query_split_plan` (D1–D6 still open), `scoring_stats`, `seed_order`, `gapped_extension`, `traceback_output`, `mask_ultra_windowmasker`, `alignment_formats` |
 | `docs/research/` | `research`, `lowcomplexity_research`, `masking_accuracy_research`, `grlbwt_research`, `blast_threading_research`, `seed_fm_findings`, `seed_scan_findings` |
 | `docs/history/` | `PLAN.md` (root), `design`, `profile`, `performance_mode`, `ungapped_plan`, `dust_compat_plan`, `completion_audit`, `architecture_audit`, `db_filters_plan`, `tabular_plan` (decisions.md links it for W1–W4: update the link) |
@@ -405,7 +405,7 @@ File names are kept, apart from `plan.md`, to keep the link sweep small.
 ### 5.1 Decisions (user, 2026-11-12)
 
 1. `compat.rs` + `compat_run`: **deleted** in M8 (no port).
-2. FM seeder (`seed_fm.rs`, `fmindex.rs`, `sais.rs`, their bins): **deprecated**, moved out of the build to `attic/seed_fm/` (not a module, not compiled) with a README: the experiment has not worked yet (locate-dominated, slower than the scan; see docs/seed_fm_findings.md and decisions.md open topics).
+2. FM seeder (`seed_fm.rs`, `fmindex.rs`, `sais.rs`, their bins): **deprecated**, moved out of the build to `attic/seed_fm/` (not a module, not compiled) with a README: the experiment has not worked yet (locate-dominated, slower than the scan; see docs/research/seed_fm_findings.md and decisions.md open topics).
 3. Driverless experiments (grouped DP/traceback, `run_subject_ref`, `GROUPS`/`TB_*` counters): same treatment as 2, to `attic/` with a note that they have not worked yet.
 4. Gate checkers: kept as separate bins behind the `devtools` feature.
 5. `bin/ungapped`: dropped; check_cli + seed_scan_gate are the rmblastn gates (rebuildable on the engine observer if needed).

@@ -1,4 +1,4 @@
-//! SAM/PAF optional fields shared by both formats (docs/alignment_formats.md).
+//! SAM/PAF optional fields shared by both formats (docs/spec/alignment_formats.md).
 //! Two-letter tags keep their standard meanings only: `NM:i` (mismatches +
 //! gap bases), `AS:i`, `cg:Z` (PAF), `cs:Z`, `MD:Z` (SAM), plus `EV:f` and
 //! `BS:f` (as in stock BLAST's own SAM). Everything else, percent identity

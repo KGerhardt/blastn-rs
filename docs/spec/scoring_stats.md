@@ -186,7 +186,7 @@ When a context is invalid **[verified]**:
   under 1/-2 or 1/-1: hi ≤ 0);
 - any pair with avg ≥ 0, i.e. reward + 3·penalty ≥ 0 on A/C/G/T. For an
   exact 0 (3/-1, 6/-2), FP noise decides each strand separately
-  (blastn_plan.md §"Why stock crashes"). blast-rs refuses these pairs up
+  (plan.md §"Why stock crashes"). blast-rs refuses these pairs up
   front (departure 5, `frontend.rs`).
 
 The **ideal block** (`Blast_ScoreBlkKbpIdealCalc`: standard composition on
@@ -465,7 +465,7 @@ bits (= score 33); raw 31 gives 2.6 and 29.2.
 - **[verified]** `-task blastn -ungapped`: raw 28 gives 7.1 / 26.9, raw 29
   gives 3.8 / 27.8. These equal `searchsp·exp(-λu·S + logKu)` with no
   decay divisor and no rounding.
-- **This corrects blastn_plan.md M3 item 3:** sum statistics are not on for
+- **This corrects plan.md M3 item 3:** sum statistics are not on for
   ungapped blastn. They matter only for blast-rs's rmblastn mode
   (`-sum_stats`), where `link_hsps.c` applies:
   - `s_BlastEvenGapLinkHSPs`, since blastn's `longest_intron` is 0;

@@ -3,7 +3,7 @@
 Read from `objtools/blast/seqdb_reader/` (RMBlast 2.17.1 tree,
 `~/rmfast-work/build/rmblast-instr/c++/src`) on 2026-11-09, with points marked
 **[verified]** checked on toy databases with the built binaries. Basis for
-M1 (database layer) of `blastn_plan.md`.
+M1 (database layer) of `plan.md`.
 
 ## Call path
 - blastn trims leading and trailing spaces from `-db` (`NStr::TruncateSpaces`,

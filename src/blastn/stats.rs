@@ -1,5 +1,5 @@
 //! Scoring and Karlin-Altschul statistics for reward/penalty blastn (M3),
-//! a literal port of BLAST 2.17's `blast_stat.c` (docs/scoring_stats.md).
+//! a literal port of BLAST 2.17's `blast_stat.c` (docs/spec/scoring_stats.md).
 //! The ungapped statistics depend on floating-point operation order, so
 //! the loops, operation order and the helpers (`BLAST_Expm1`, `BLAST_Powi`,
 //! `BLAST_Nint`) follow the C code exactly; libm's `exp` / `log` are the
