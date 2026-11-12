@@ -1,7 +1,7 @@
 # attic: code kept out of the build
 
 Nothing here is compiled or reached by the crate. These are experiments and
-superseded drivers kept for reference (user decision 2026-11-12, docs/reorg_moves.md §5.1).
+superseded drivers kept for reference (user decision 2026-11-12, docs/history/reorg_moves.md §5.1).
 Each worked as described at the commit that moved it (git log -- attic/).
 
 | Directory | What | Status |

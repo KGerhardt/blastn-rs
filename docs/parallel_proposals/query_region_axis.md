@@ -7,7 +7,7 @@ subject axis is better (most default-mode work). Code citations are to the
 working tree of 2026-11-12 (after 44a0d4b; `engine.rs` = `src/blastn/engine.rs`,
 which is being edited, so line numbers drift: item names are the anchors).
 `perf.rs` citations are to `git show 44a0d4b:src/perf.rs` (moved to `attic/`).
-Module names are the reorg targets (docs/reorg_moves.md §1): `engine/{setup,
+Module names are the reorg targets (docs/history/reorg_moves.md §1): `engine/{setup,
 prelim,tback,select}.rs`, `seed/{scan,lookup,sparse}.rs`, `extend/{ungapped,
 gapped/{waves,tree,…}}.rs`, `traceback/`, `hits/{list,writers,merge,hspfilter}.rs`,
 `query/{layer,batch}.rs`, `db/{target,view}.rs`. New: `engine/exec.rs`

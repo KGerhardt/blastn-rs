@@ -2,7 +2,7 @@
 
 Proposal, 2026-11-12. Lens: the pipeline (stages, units, ordered commits,
 SIMD waves). Where a plain data-parallel split is simpler, this proposal
-uses it and says so. Written against the target tree (docs/reorg_moves.md
+uses it and says so. Written against the target tree (docs/history/reorg_moves.md
 §1.5, architecture_audit.md §3): `engine/{mod,target,setup,prelim,tback,
 observer,select}.rs`, `hits/*`, `extend/gapped/{prelim,lanes,waves}.rs`,
 `traceback/*`, `seed/{lookup,scan}.rs`. Current-code citations are

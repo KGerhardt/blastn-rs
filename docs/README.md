@@ -10,7 +10,6 @@ superseded; their statements describe the code as it was when written.
 |---|---|
 | [plan.md](plan.md) | The blastn generalisation plan: milestones M0–M9, deliberate departures, design rules |
 | [decisions.md](decisions.md) | Every user decision and its reason: identical output, warts-and-all, kernel selection, performance mode, open topics |
-| [reorg_moves.md](reorg_moves.md) | The structural reorganisation, move by move (goes to `history/` when done) |
 | [architecture.md](architecture.md) | The module map, layer order, public API, programs and features, and where a search goes |
 | [parallel_proposals/](parallel_proposals/README.md) | M9 threading: three proposals, the user's decisions, the DiagHash measurement |
 
@@ -48,5 +47,5 @@ superseded; their statements describe the code as it was when written.
 [profile.md](history/profile.md), [performance_mode.md](history/performance_mode.md),
 [ungapped_plan.md](history/ungapped_plan.md), [dust_compat_plan.md](history/dust_compat_plan.md),
 [completion_audit.md](history/completion_audit.md), [architecture_audit.md](history/architecture_audit.md),
-[db_filters_plan.md](history/db_filters_plan.md), [tabular_plan.md](history/tabular_plan.md)
+[db_filters_plan.md](history/db_filters_plan.md), [tabular_plan.md](history/tabular_plan.md), [reorg_moves.md](history/reorg_moves.md) (the reorganisation, done 2026-11-12)
 (still the reference for warts W1–W4).
