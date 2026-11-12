@@ -301,18 +301,58 @@ struct HashCell2 {
 }
 
 /// `BLAST_DiagHash` with every field (two-hit needs `hit_len`, `hit_saved`).
+///
+/// Measurement only (`spec`, M9 design): the table as a unit run
+/// speculatively sees it, every bucket's chain an unlimited supply of
+/// stale cells left by earlier units (taken in order, never a push);
+/// `spec_old[b]` holds the ones taken so far. `reads` folds every lookup
+/// and its result when `count_reads` is set.
 struct DiagHash2 {
     backbone: Vec<u32>,
     cells: Vec<HashCell2>,
+    spec: bool,
+    spec_old: Vec<Vec<HashCell2>>,
+    count_reads: bool,
+    reads: std::cell::Cell<u64>,
 }
 
 impl DiagHash2 {
     fn new() -> Self {
-        DiagHash2 { backbone: vec![0; 512], cells: vec![HashCell2::default()] }
+        DiagHash2 { backbone: vec![0; 512], cells: vec![HashCell2::default()], spec: false, spec_old: Vec::new(),
+                    count_reads: false, reads: std::cell::Cell::new(0) }
     }
     fn clear(&mut self) {
         self.backbone.fill(0);
         self.cells.truncate(1);
+        for v in self.spec_old.iter_mut() {
+            v.clear();
+        }
+    }
+    /// Start a speculative unit (measurement).
+    fn spec_reset(&mut self) {
+        self.spec = true;
+        self.spec_old = vec![Vec::new(); 512];
+    }
+    /// Per bucket: cells in the real chain (measurement).
+    fn chain_lengths(&self) -> Vec<u32> {
+        (0..512)
+            .map(|b| {
+                let (mut n, mut i) = (0u32, self.backbone[b]);
+                while i != 0 {
+                    n += 1;
+                    i = self.cells[i as usize].next;
+                }
+                n
+            })
+            .collect()
+    }
+    #[inline]
+    fn note_read(&self, diag: i32, r: Option<(i32, i32, bool)>) {
+        if self.count_reads {
+            let v = r.map_or(0x5555u64, |(l, n, s)| (l as u32 as u64) << 32 ^ (n as u32 as u64) << 1 ^ s as u64);
+            let h = (self.reads.get() ^ (diag as u32 as u64) ^ v.rotate_left(17)).wrapping_mul(0x0000_0100_0000_01B3);
+            self.reads.set(h);
+        }
     }
     #[inline]
     fn bucket(diag: i32) -> usize {
@@ -320,6 +360,18 @@ impl DiagHash2 {
     }
     /// `s_BlastDiagHashRetrieve`: (level, hit_len, hit_saved)
     fn get(&self, diag: i32) -> Option<(i32, i32, bool)> {
+        let r = self.get_inner(diag);
+        self.note_read(diag, r);
+        r
+    }
+    #[inline]
+    fn get_inner(&self, diag: i32) -> Option<(i32, i32, bool)> {
+        if self.spec {
+            return self.spec_old[Self::bucket(diag)]
+                .iter()
+                .find(|c| c.diag == diag)
+                .map(|c| (c.level, c.hit_len, c.hit_saved));
+        }
         let mut i = self.backbone[Self::bucket(diag)];
         while i != 0 {
             let c = &self.cells[i as usize];
@@ -333,6 +385,20 @@ impl DiagHash2 {
     /// `s_BlastDiagHashInsert`
     fn insert(&mut self, diag: i32, level: i32, len: i32, hit_saved: bool, s_off: i32, window: i32) {
         let b = Self::bucket(diag);
+        if self.spec {
+            for c in self.spec_old[b].iter_mut() {
+                if c.diag == diag || s_off - c.level > window {
+                    c.diag = diag;
+                    c.level = bits31(level);
+                    c.hit_len = len;
+                    c.hit_saved = hit_saved;
+                    return;
+                }
+            }
+            // the next stale placeholder of the old region
+            self.spec_old[b].push(HashCell2 { diag, level: bits31(level), hit_len: len, hit_saved, next: 0 });
+            return;
+        }
         let mut i = self.backbone[b];
         while i != 0 {
             let c = &mut self.cells[i as usize];
@@ -485,6 +551,48 @@ impl<'a> WordFinder<'a> {
         let prof = simd.is_none().then(|| Profile::new(q, &matrix));
         WordFinder { q, lookup, wp, matrix, table: nucl_score_table(reward, penalty), cut, diags, offset: wp.window,
                      simd, prof }
+    }
+
+    /// Measurement (M9 design, `BLAST_RS_HASHSTAT`): whether the word
+    /// finder keeps BLAST's diagonal hash.
+    pub fn hash_mode(&self) -> bool {
+        matches!(self.diags, Diags2::Hash(_))
+    }
+
+    /// Measurement: fold every hash lookup into `reads()`.
+    pub fn count_reads(&mut self) {
+        if let Diags2::Hash(h) = &mut self.diags {
+            h.count_reads = true;
+        }
+    }
+
+    /// Measurement: the folded hash lookups so far.
+    pub fn reads(&self) -> u64 {
+        if let Diags2::Hash(h) = &self.diags { h.reads.get() } else { 0 }
+    }
+
+    /// Measurement: restart `reads()`.
+    pub fn reset_reads(&mut self) {
+        if let Diags2::Hash(h) = &mut self.diags {
+            h.reads.set(0);
+        }
+    }
+
+    /// Measurement: start a speculative unit (see `DiagHash2`).
+    pub fn spec_unit(&mut self) {
+        if let Diags2::Hash(h) = &mut self.diags {
+            h.spec_reset();
+        }
+    }
+
+    /// Measurement: per bucket, old cells a speculative unit took.
+    pub fn spec_taken(&self) -> Vec<u32> {
+        if let Diags2::Hash(h) = &self.diags { h.spec_old.iter().map(|v| v.len() as u32).collect() } else { vec![] }
+    }
+
+    /// Measurement: per bucket, cells in the real chain.
+    pub fn chain_lengths(&self) -> Vec<u32> {
+        if let Diags2::Hash(h) = &self.diags { h.chain_lengths() } else { vec![] }
     }
 
     /// Switch to exact per-diagonal state (an experiment, not BLAST's).
