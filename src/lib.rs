@@ -10,9 +10,7 @@ pub mod alnfmt;
 pub mod blastn;
 pub mod db;
 pub mod digest;
-pub mod gapped;
-pub mod gapped_simd;
-pub mod greedy;
+pub mod extend;
 pub mod output;
 pub mod query;
 pub mod rmblastn;
@@ -20,8 +18,6 @@ pub mod scoring;
 pub mod seed;
 pub mod seq;
 pub mod traceback;
-pub mod ungapped;
-pub mod xdrop_simd;
 
 // the stable public path (MaskerAide)
 pub use db::makeblastdb;
@@ -32,3 +28,5 @@ pub use seq::{crandom, fasta, packed};
 pub use query::{batch, mask};
 pub use scoring::{matrix, nucl_ka, params, rmblast_ka};
 pub use seed::scan;
+pub use extend::gapped::{self as gapped, greedy, lanes as gapped_simd};
+pub use extend::{ungapped, xdrop_simd};

@@ -27,6 +27,9 @@
 //! The output is the HSP list in save order, before
 //! `Blast_HSPListPurgeHSPsWithCommonEndpoints`.
 
+pub mod greedy;
+pub mod lanes;
+
 use crate::query::Query;
 use std::cmp::Ordering;
 
