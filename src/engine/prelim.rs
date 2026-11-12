@@ -280,10 +280,22 @@ pub(crate) fn run_unit<'w>(ctx: &Ctx, wf: &mut WordFinder<'w>, hs: &mut Option<h
             if !o.gapped_calculation && !list.is_empty() {
                 // s_BlastSearchEngine, ungapped: re-evaluation with
                 // ambiguities on the whole subject, e-values again
-                let sb = tgt.blastna_search(oid);
                 let hsps: Vec<Hsp> = list.iter().map(|p| p.h).collect();
-                list = traceback::reevaluate_ungapped_list(&matrix, &bp.context.cutoff, o.percent_identity, q,
-                                                           setup.nomask.as_deref(), &sb, &hsps)
+                // decoded only over the HSPs' extents (all the re-evaluation
+                // reads: decode_ranges.md §2.1)
+                let check = std::env::var_os("BLAST_RS_WINDOW_CHECK").is_some();
+                let windows: Vec<(usize, usize)> =
+                    hsps.iter().map(|h| (h.s_off.max(0) as usize, h.s_end.max(0) as usize)).collect();
+                let sb = tgt.blastna_search_windows(oid, &windows, check);
+                let reeval = |sb: &[u8]| {
+                    traceback::reevaluate_ungapped_list(&matrix, &bp.context.cutoff, o.percent_identity, q,
+                                                        setup.nomask.as_deref(), sb, &hsps)
+                };
+                let r = reeval(&sb);
+                if check {
+                    assert!(r == reeval(&tgt.blastna_search(oid)), "BLAST_RS_WINDOW_CHECK: windowed re-evaluation differs");
+                }
+                list = r
                     .into_iter()
                     .map(|t| {
                         let h = t.coords();

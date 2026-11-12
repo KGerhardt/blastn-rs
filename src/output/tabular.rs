@@ -367,9 +367,11 @@ pub struct Row {
 
 impl Row {
     /// `res`: the query record's residues; `lf`, `ql`: the searched range's
-    /// start and length; `s`: the subject (blastna between sentinels);
-    /// `so`: the searched range's offset in the subject.
-    pub fn new(h: &TbHsp, res: &[u8], lf: usize, ql: usize, s: &[u8], so: i32) -> Self {
+    /// start and length; `s`: the subject from position `base` (blastna,
+    /// a sentinel before: position k is `s[k - base + 1]`; the HSP's own
+    /// subject range is all it reads); `so`: the searched range's offset in
+    /// the subject.
+    pub fn new(h: &TbHsp, res: &[u8], lf: usize, ql: usize, s: &[u8], base: i32, so: i32) -> Self {
         let minus = h.context % 2 == 1;
         let qletter = |p: i32| -> u8 {
             let p = p as usize;
@@ -384,7 +386,7 @@ impl Row {
         let (mut qi, mut si) = (h.q_off, h.s_off);
         for &(op, num) in h.edit.as_deref().unwrap_or(&[]) {
             for _ in 0..num {
-                let sl = |si: i32| LETTER[s[(si + 1) as usize] as usize];
+                let sl = |si: i32| LETTER[s[(si - base + 1) as usize] as usize];
                 match op {
                     OP_SUB => {
                         qa.push(qletter(qi));
@@ -986,12 +988,6 @@ impl<'a> TabularWriter<'a> {
             names.insert(o, tx);
         }
     }
-    let sblastna: HashMap<u32, Vec<u8>> = if let Some(pool) = par {
-        use rayon::prelude::*;
-        pool.install(|| oids.par_iter().map(|&o| (o, tgt.blastna(o as usize))).collect())
-    } else {
-        oids.iter().map(|&o| (o, tgt.blastna(o as usize))).collect()
-    };
     let (subjects, names) = (&*subjects, &*names);
     let fmt = |&(rec, l, lf, ql, lf_cov): &(&QueryRecord, &crate::hits::HitList, usize, usize, usize)| -> Vec<u8> {
         let mut out: Vec<u8> = Vec::new();
@@ -999,9 +995,16 @@ impl<'a> TabularWriter<'a> {
         let qi = &qids[rec.n - 1];
         let si = &subjects[&l.oid];
         let tx = &names[&l.oid];
-        let s = &sblastna[&l.oid];
         let so = tgt.offset(l.oid as usize);
-        let rows: Vec<Row> = l.hsps.iter().map(|h| Row::new(h, &rec.residues, lf, ql, s, so)).collect();
+        // each HSP's own subject range, decoded (never the whole subject)
+        let rows: Vec<Row> = l
+            .hsps
+            .iter()
+            .map(|h| {
+                let w = tgt.blastna_window(l.oid as usize, h.s_off as usize, h.s_end as usize);
+                Row::new(h, &rec.residues, lf, ql, &w, h.s_off, so)
+            })
+            .collect();
         let covs = if cols.contains(&Col::Qcovs) {
             let rs: Vec<(u32, u32)> = rows.iter().map(|x| x.q_range()).collect();
             qcovs(&rs, lf_cov)

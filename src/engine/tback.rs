@@ -90,10 +90,49 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
             oids: Vec<u32>,
             lists: Vec<(usize, u32, usize, Vec<Hsp>)>,
         }
+        // the subjects decoded only where the traceback can read
+        // (decode_ranges.md §2.2: every read of an HSP's traceback lies in
+        // [s_off - P, s_end + P), P = 2 * context length + MAX_TOTAL_GAPS + 2,
+        // for subjects of at least MAX_SUBJECT_OFFSET; shorter ones whole)
+        let check = std::env::var_os("BLAST_RS_WINDOW_CHECK").is_some();
+        let decode = |g: &Group, si: usize, poison: bool| -> Vec<u8> {
+            let oid = g.oids[si] as usize;
+            let n = tgt.len(oid);
+            if n < 90_000 {
+                return tgt.blastna_search(oid);
+            }
+            let mut w: Vec<(usize, usize)> = Vec::new();
+            for (k, _, _, l) in &g.lists {
+                if *k != si {
+                    continue;
+                }
+                for h in l {
+                    let p = 2 * q.contexts[h.context as usize].len as i64 + 3000 + 2;
+                    w.push(((h.s_off as i64 - p).max(0) as usize, (h.s_end as i64 + p).min(n as i64) as usize));
+                }
+            }
+            w.sort_unstable();
+            let mut merged: Vec<(usize, usize)> = Vec::new();
+            for (a, b) in w {
+                match merged.last_mut() {
+                    Some(m) if a <= m.1 + 1024 => m.1 = m.1.max(b),
+                    _ => merged.push((a, b)),
+                }
+            }
+            tgt.blastna_search_windows(oid, &merged, poison)
+        };
         let trace = |g: &Group, eng: &mut crate::extend::gapped::lanes::Engine| {
-            let sbs: Vec<Vec<u8>> = g.oids.iter().map(|&oid| tgt.blastna_search(oid as usize)).collect();
+            let sbs: Vec<Vec<u8>> = (0..g.oids.len()).map(|si| decode(g, si, check)).collect();
             let refs: Vec<(&[u8], &[Hsp])> = g.lists.iter().map(|(si, _, _, l)| (&sbs[*si][..], &l[..])).collect();
-            traceback::traceback_waves(eng, &tp, q, setup.nomask.as_deref(), &refs)
+            let r = traceback::traceback_waves(eng, &tp, q, setup.nomask.as_deref(), &refs);
+            if check {
+                // the same group traced on whole subjects must agree
+                let whole: Vec<Vec<u8>> = g.oids.iter().map(|&oid| tgt.blastna_search(oid as usize)).collect();
+                let wrefs: Vec<(&[u8], &[Hsp])> = g.lists.iter().map(|(si, _, _, l)| (&whole[*si][..], &l[..])).collect();
+                let r2 = traceback::traceback_waves(eng, &tp, q, setup.nomask.as_deref(), &wrefs);
+                assert!(r.iter().zip(&r2).all(|(a, b)| a.0 == b.0), "BLAST_RS_WINDOW_CHECK: windowed traceback differs");
+            }
+            r
         };
         // the groups, in BLAST's order
         let mut groups: Vec<Group> = Vec::new();

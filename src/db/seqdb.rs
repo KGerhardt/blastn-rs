@@ -769,6 +769,27 @@ impl SeqDb {
         s
     }
 
+    /// [`Self::blastna`] for subject positions `from..to` only (clamped to
+    /// the sequence): the 2-bit bases and the ambiguity runs overlapping
+    /// the window, between sentinels; position k is `window[k - from + 1]`.
+    pub fn blastna_window(&self, oid: usize, from: usize, to: usize) -> Vec<u8> {
+        let (v, i) = self.locate(oid);
+        let n = v.seq_len(i);
+        let (from, to) = (from.min(n), to.min(n).max(from.min(n)));
+        let p = v.packed(i);
+        let mut s = Vec::with_capacity(to - from + 2);
+        s.push(15);
+        s.extend((from..to).map(|k| (p[k / 4] >> (6 - 2 * (k % 4))) & 3));
+        s.push(15);
+        for (pos, len, code) in v.ambiguities(i) {
+            let (a, b) = ((pos as usize).max(from), (pos as usize + len as usize).min(to));
+            if a < b {
+                s[a - from + 1..b - from + 1].fill(NCBI4NA_TO_BLASTNA[code as usize]);
+            }
+        }
+        s
+    }
+
     pub fn header(&self, oid: usize) -> &[u8] {
         let (v, i) = self.locate(oid);
         v.header(i)
