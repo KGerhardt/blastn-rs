@@ -831,6 +831,54 @@ count. BLAST's own threading (OpenMP over subject batches in traceback,
 split-by-database or split-by-query modes, `-mt_mode` heuristics) is not
 reproduced; `-mt_mode` is accepted and ignored.
 
+**The plan (2026-11-12): merged from docs/parallel_proposals/ (three
+independent proposals), the user's decisions there (README.md) and the
+DiagHash measurement (hash_measurement.md).** The preliminary design below
+is kept for its reasoning; where they differ, this plan wins.
+
+- **Units.** A setup's subject chunks, in runs sized by bases, are the
+  parallel unit of the preliminary stage (`engine::prelim::run_setup`
+  split into `run_unit`); queries are the reduction axis. Traceback runs
+  as groups of (subject, query) lists (`engine::tback`). Perf mode cuts
+  along the query instead (regions with warm-up), the only place the query
+  axis is the unit.
+- **Identity.** Every order-dependent effect (hit-list heap updates,
+  chunk and split merges, culling/best-hit pipes, observer events, the
+  digest counters, output) is applied in BLAST's order by a sequencer: a
+  reorder buffer per stream (`engine/sched.rs`), drained by whichever
+  thread completes the head unit. Output never depends on the thread count.
+- **Diagonal state across units.** Array (concatenated query ≤ 8000) and
+  exact (perf mode) carry nothing a later unit can read: a unit starts
+  from a fresh table (proved by an assertion mode first). The hash carries
+  bucket-chain layout: units run speculatively when their predecessor is
+  unfinished, logging their hash lookups; a serial pass validates by
+  comparing *decisions* (a stale cell decides like a miss), recomputing
+  the rare unit that changed (measured: 0–0.3% per chunk, 0.4–2.3% for
+  100 kb–1 Mb units). The per-bucket count rule is dropped (user). Fallback
+  if recomputes are common in some run (user): parallel scan, serial hash
+  step in subject order, the rest parallel.
+- **Scheduler.** One rayon pool: the caller's (library API) or one from
+  `-threads`/`--threads`/`-num_threads`; units spawned ahead in a bounded
+  window (memory: 2 GB/thread on Anvil), downstream work spawned after a
+  drain so it runs first. Choices (unit size, speculation, kernel) by input
+  properties or in-run measurement only (decisions.md "Kernel selection").
+- **MaskerAide (user).** `rmblastn::call` stays; a variant takes the
+  caller's pool, so idle workers help inside calls without oversubscribing.
+
+**Stages (each gated identical with the full set, plus a thread grid
+1/2/3/8/N and a 1-thread chaos schedule):**
+
+| # | Work | Extra gate |
+|---|---|---|
+| T0 | Assertion mode: every chunk also run from fresh diagonal state (array/exact) and compared | counters = 0 differences on the corpus |
+| T1 | Units explicit at one thread: `run_unit(setup, chunks, start) -> UnitOut`, events as data, the sequencer, a chaos schedule (random order, one core) | identical in chaos mode |
+| T2 | The pool and `--threads`: prelim units in parallel for array/exact setups; traceback groups in parallel; per-query pipes and formatting in parallel | thread grid |
+| T3 | Hash speculation with the decision-level validator (or the serial-hash fallback) | grid + chaos; recompute counters |
+| T4 | Batch pipelining (seeding of batch k+1 alongside the later stages of k), split-query setups concurrent | grid incl. split cases |
+| T5 | `rmblastn::call` with a caller pool; library index shared through `Libraries` | `tests/api.rs`, check_cli |
+| T6 | Few-unit cases: sub-chunk regions (array/exact), interaction groups of one huge list | chaos with random cut points |
+| T7 | Perf mode: query regions with warm-up, the streaming library seeder, the memory fix chosen after measuring the candidates (user) | region-size and thread independence, check_cli -perf-mode |
+
 **Preliminary design (2026-11-10; revisit once M4–M6 exist).**
 
 Queries are logically independent, but BLAST shares one lookup table and
