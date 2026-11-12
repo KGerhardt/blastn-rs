@@ -4,14 +4,7 @@
 
 use std::{fs, io, path::Path};
 
-/// blastna: A C G T R Y M K W S B D H V N, then the gap code.
-const BLASTNA: &[u8; 16] = b"ACGTRYMKWSBDHVN-";
-/// complement of each blastna code
-pub const BLASTNA_COMPLEMENT: [u8; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 13, 12, 11, 10, 14, 15];
-/// separates contexts (BLAST's kNuclSentinel)
-pub const SENTINEL: u8 = 15;
-/// codes above 3 are ambiguous (BLAST2NA_MASK)
-pub const AMBIGUOUS: u8 = 0xfc;
+pub use crate::seq::alphabet::{AMBIGUOUS, BLASTNA_COMPLEMENT, SENTINEL, encode};
 
 pub struct Context {
     /// q_off of the context's first base
@@ -34,13 +27,6 @@ pub struct Query {
     /// leading sentinel, then each context followed by a sentinel
     pub buf: Vec<u8>,
     pub contexts: Vec<Context>,
-}
-
-/// An IUPAC letter in blastna (anything else is N).
-pub fn encode(c: u8) -> u8 {
-    let c = c.to_ascii_uppercase();
-    let c = if c == b'U' { b'T' } else { c };
-    BLASTNA.iter().position(|&b| b == c).map_or(14, |i| i as u8)
 }
 
 /// Each sequence of a FASTA file, in blastna.

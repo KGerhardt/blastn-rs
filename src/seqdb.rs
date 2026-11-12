@@ -194,8 +194,7 @@ pub fn decode_ambiguities(raw: &[u8]) -> Vec<(u32, u32, u8)> {
     out
 }
 
-/// ncbi4na code to IUPAC letter
-const NCBI4NA_IUPAC: &[u8; 16] = b"-ACMGRSVTWYHKDBN";
+use crate::seq::alphabet::{NCBI4NA_IUPAC, NCBI4NA_TO_BLASTNA};
 
 // ---------------------------------------------------------------- names
 
@@ -756,7 +755,6 @@ impl SeqDb {
     /// The sequence in blastna with its true ambiguity codes, between two
     /// sentinels (15): what the traceback reads (`sequence_start`).
     pub fn blastna(&self, oid: usize) -> Vec<u8> {
-        const NCBI4NA_TO_BLASTNA: [u8; 16] = [15, 0, 1, 6, 2, 4, 9, 13, 3, 8, 5, 12, 7, 11, 10, 14];
         let (v, i) = self.locate(oid);
         let n = v.seq_len(i);
         let p = v.packed(i);
