@@ -190,22 +190,7 @@ pub fn query_contexts(q: &Query) -> Vec<ContextIn> {
     q.contexts
         .iter()
         .map(|c| {
-            let counts = match &q.packed {
-                None => residue_counts(&q.buf[c.start + 1..c.start + 1 + c.len]),
-                // a packed query: the plus strand's counts, complemented for minus
-                Some(seq) => {
-                    let plus = seq.counts();
-                    if c.start == 0 {
-                        plus
-                    } else {
-                        let mut m = [0u64; 16];
-                        for (code, &n) in plus.iter().enumerate() {
-                            m[crate::query::BLASTNA_COMPLEMENT[code] as usize] += n;
-                        }
-                        m
-                    }
-                }
-            };
+            let counts = residue_counts(&q.buf[c.start + 1..c.start + 1 + c.len]);
             ContextIn { counts, len: c.len }
         })
         .collect()

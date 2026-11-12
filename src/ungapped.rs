@@ -15,31 +15,8 @@
 //!    the extension if its score reaches the context's cutoff.
 //! 4. Record `last_hit`: the extension's end if kept, else the word's end.
 
-use crate::blastdb::NuclDb;
 use crate::packed::base_at;
-use crate::query::{AMBIGUOUS, Query};
-use crate::seed::{Extender, Hit, LutType, SeedParams};
-
-/// Search parameters for one batch: the blastna matrix (`m[q][s]`) and each
-/// context's X-drop and ungapped cutoff.
-pub struct UngappedParams {
-    pub matrix: [[i32; 16]; 16],
-    pub x_dropoff: Vec<i32>,
-    pub cutoff: Vec<i32>,
-}
-
-/// One extension, as the RMB_DIGEST ext hash sees it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Extension {
-    pub oid: u32,
-    pub q_off: i32,
-    pub s_off: i32,
-    pub saved: bool,
-    pub q_start: i32,
-    pub s_start: i32,
-    pub length: i32,
-    pub score: i32,
-}
+use crate::query::Query;
 
 /// `s_NuclUngappedExtendExact`: X-drop extension left, then right, from
 /// (q_off, s_off), one base at a time with the full matrix. `x` is the
@@ -159,112 +136,6 @@ fn bits31(v: i32) -> i32 {
 
 /// `kQueryLenForHashTable`
 const QUERY_LEN_FOR_HASH: usize = 8000;
-
-/// rmblastn's word table: no query masks, so the lookup table holds every
-/// ambiguity-free `lut`-long word of each context at least `word_size`
-/// long; a word is listed at `q_pos` when the query bases there equal it.
-pub struct ContextWords<'a> {
-    pub q: &'a Query,
-    pub word_size: usize,
-    pub lut: usize,
-}
-
-impl WordTable for ContextWords<'_> {
-    fn listed(&self, code: u64, q_pos: usize) -> bool {
-        let q = self.q;
-        let c = &q.contexts[q.contexts.partition_point(|c| c.start <= q_pos) - 1];
-        if c.len < self.word_size || q_pos + self.lut > c.start + c.len {
-            return false;
-        }
-        (0..self.lut).all(|k| {
-            let b = q.at(q_pos + k);
-            b & AMBIGUOUS == 0 && b as u64 == (code >> (2 * (self.lut - 1 - k))) & 3
-        })
-    }
-}
-
-/// Run the ungapped stage over one batch's hits (in BLAST's order). Returns
-/// every extension performed, in order.
-pub fn run_batch(db: &NuclDb, q: &Query, sp: &SeedParams, up: &UngappedParams, hits: &[Hit]) -> Vec<Extension> {
-    let mut out = Vec::new();
-    let table = ContextWords { q, word_size: sp.word_size, lut: sp.lut };
-    Ungapped::new(q, sp, up, &table).run(db, 0..db.num_seqs(), hits, &mut out);
-    out
-}
-
-/// rmblastn's ungapped stage of one query batch on the shared
-/// [`WordFinder`] (one-hit, matrix-only exact extensions), run over the
-/// library's subjects in order, a range of them at a time (the diagonal
-/// state and subject offset carry from one range to the next, as from one
-/// subject to the next).
-pub struct Ungapped<'a> {
-    wf: WordFinder<'a>,
-    next_oid: usize,
-}
-
-impl<'a> Ungapped<'a> {
-    pub fn new(q: &'a Query, sp: &'a SeedParams, up: &'a UngappedParams, table: &'a dyn WordTable) -> Self {
-        Self::with_diagonals(q, sp, up, table, false)
-    }
-
-    /// `exact`: keep every diagonal exactly instead of BLAST's table (an
-    /// experiment; not rmblastn's behaviour).
-    pub fn with_diagonals(q: &'a Query, sp: &'a SeedParams, up: &'a UngappedParams, table: &'a dyn WordTable,
-                          exact: bool) -> Self {
-        let wp = NaWordParams {
-            word_length: sp.word_size as i32,
-            lut_word_length: sp.lut as i32,
-            window: 0,
-            scan_range: 0,
-            // rmblastn re-checks words only on small tables
-            masked_locations: sp.table == LutType::SmallNa && sp.word_size > sp.lut,
-            check_masks: sp.table == LutType::SmallNa && sp.extender != Extender::Direct,
-            exact_extension: true,
-        };
-        let cut = NaCutoffs { x_dropoff: up.x_dropoff.clone(), cutoff: up.cutoff.clone(), reduced: up.cutoff.clone() };
-        let mut wf = WordFinder::new(q, table, wp, up.matrix, 0, 0, cut);
-        if exact {
-            wf.exact_diagonals();
-        }
-        Ungapped { wf, next_oid: 0 }
-    }
-
-    /// Extend `hits` (BLAST's order, all within `oids`), appending every
-    /// extension performed to `out`. Ranges must follow on from the last.
-    pub fn run(&mut self, db: &NuclDb, oids: std::ops::Range<usize>, hits: &[Hit], out: &mut Vec<Extension>) {
-        assert_eq!(oids.start, self.next_oid, "subject ranges must be consecutive");
-        self.next_oid = oids.end;
-        let mut h = 0;
-        for oid in oids {
-            let s_len = db.len(oid);
-            let subj = SubjectView { packed: db.packed(oid), len: s_len, bases: Some(db.bases(oid)),
-                                     padded: Some(db.bases_padded(oid)) };
-            while h < hits.len() && hits[h].oid as usize == oid {
-                let hit = &hits[h];
-                h += 1;
-                if let Some(e) = self.wf.hit(&subj, hit.q_off, hit.s_off, s_len as u32) {
-                    out.push(Extension {
-                        oid: oid as u32,
-                        q_off: e.q_off,
-                        s_off: e.s_off,
-                        saved: e.saved,
-                        q_start: e.q_start,
-                        s_start: e.s_start,
-                        length: e.length,
-                        score: e.score,
-                    });
-                }
-            }
-            self.wf.subject_done(s_len);
-        }
-        assert_eq!(h, hits.len(), "hits outside the subject range");
-    }
-}
-
-// ---------------------------------------------------------------------------
-// The general blastn word finder (M4): every task, one-hit and two-hit, both
-// diagonal containers, `s_TypeOfWord` against the real lookup table, and both
-// ungapped extensions. Seeds come from `scan::Lookup::scan` in BLAST's order.
 
 /// The lookup table as the word finder asks it (`s_IsSeedMasked`'s lookup
 /// callback): is query offset `q_pos` listed under the `lut`-long word
@@ -610,13 +481,8 @@ impl<'a> WordFinder<'a> {
                 len,
             }
         };
-        let (simd, prof) = if q.packed.is_none() {
-            let simd = crate::xdrop_simd::SimdQuery::new(&q.buf, q.blast_len(), &matrix, &cut.x_dropoff);
-            let prof = simd.is_none().then(|| Profile::new(q, &matrix));
-            (simd, prof)
-        } else {
-            (None, None)
-        };
+        let simd = crate::xdrop_simd::SimdQuery::new(&q.buf, q.blast_len(), &matrix, &cut.x_dropoff);
+        let prof = simd.is_none().then(|| Profile::new(q, &matrix));
         WordFinder { q, lookup, wp, matrix, table: nucl_score_table(reward, penalty), cut, diags, offset: wp.window,
                      simd, prof }
     }

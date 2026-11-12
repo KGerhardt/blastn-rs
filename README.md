@@ -12,11 +12,12 @@ blastn only.
   [MaskerAide](https://github.com/KGerhardt/MaskerAide) runs its searches in
   process on this mode, and a drop-in `rmblastn` program serves stock
   RepeatMasker.
-- **Performance mode** (`perf`): each whole sequence is one query, as if
-  rmblastn were given that sequence alone. The algorithm is BLAST's, only the
-  feeding changes. It streams long sequences in parallel regions with bounded
-  memory, and is exact relative to rmblastn on the whole sequence. Not yet
-  wired into MaskerAide.
+- **Performance mode** (`-perf-mode`, opt-in): each query is searched alone
+  and whole (no BLAST query splitting), with exact per-diagonal state; a
+  departure registered in docs/decisions.md, identical to rmblastn on every
+  captured RepeatMasker call. Region streaming and the streaming library
+  seeder of the earlier `perf` pipeline (now in `attic/perf_mode/`) return with
+  threading (M9). Not yet wired into MaskerAide.
 
 ## Results
 

@@ -19,42 +19,21 @@ pub struct Context {
     pub len: usize,
 }
 
-/// Fast access to a query's codes near one place (`Query::coder`).
-pub enum QCode<'a> {
-    Bytes(&'a [u8]),
-    Packed { q: &'a Query, seq: &'a crate::packed::PackedSeq, len: isize, lo: isize, hi: isize },
-}
+/// Fast access to a query's codes (`Query::coder`).
+pub struct QCode<'a>(&'a [u8]);
 
 impl QCode<'_> {
     /// `Query::code(p)`
     #[inline(always)]
     pub fn get(&self, p: usize) -> u8 {
-        match *self {
-            QCode::Bytes(b) => b[p],
-            QCode::Packed { q, seq, len, lo, hi } => {
-                let pi = p as isize;
-                if pi >= lo && pi < hi {
-                    if pi <= len {
-                        seq.base2_at(p - 1)
-                    } else {
-                        3 - seq.base2_at((len - 1 - (pi - len - 2)) as usize)
-                    }
-                } else {
-                    q.code(p)
-                }
-            }
-        }
+        self.0[p]
     }
 }
 
 pub struct Query {
-    /// leading sentinel, then each context followed by a sentinel (empty
-    /// for a packed query)
+    /// leading sentinel, then each context followed by a sentinel
     pub buf: Vec<u8>,
     pub contexts: Vec<Context>,
-    /// a single sequence held 2-bit packed instead of `buf`: same layout
-    /// (plus strand, then its reverse complement), decoded on request
-    pub packed: Option<std::sync::Arc<crate::packed::PackedSeq>>,
 }
 
 /// An IUPAC letter in blastna (anything else is N).
@@ -107,7 +86,7 @@ impl Query {
             buf.extend(s.iter().rev().map(|&b| BLASTNA_COMPLEMENT[b as usize]));
             buf.push(SENTINEL);
         }
-        Query { buf, contexts, packed: None }
+        Query { buf, contexts }
     }
 
     /// As blastn lays out a batch with `-strand` (docs/query_layer.md §2):
@@ -133,65 +112,24 @@ impl Query {
                 buf.push(SENTINEL);
             }
         }
-        Query { buf, contexts, packed: None }
-    }
-
-    /// One sequence as a query, held packed: contexts as `from_seqs` lays
-    /// them out (plus at 0, minus at len + 1), bases decoded on request.
-    pub fn from_packed(seq: std::sync::Arc<crate::packed::PackedSeq>) -> Self {
-        let len = seq.len();
-        let contexts = vec![Context { start: 0, len }, Context { start: len + 1, len }];
-        Query { buf: Vec::new(), contexts, packed: Some(seq) }
+        Query { buf, contexts }
     }
 
     /// BLAST's `query->length`: the contexts and the sentinels between them
     pub fn blast_len(&self) -> usize {
-        match &self.packed {
-            Some(s) => 2 * s.len() + 1,
-            None => self.buf.len() - 2,
-        }
+        self.buf.len() - 2
     }
 
     /// The code at buffer index `p` (q_off p - 1): sentinels at 0 and after
-    /// each context; works for packed queries too.
+    /// each context.
     #[inline]
     pub fn code(&self, p: usize) -> u8 {
-        match &self.packed {
-            None => self.buf[p],
-            Some(s) => {
-                let len = s.len();
-                if p == 0 || p == len + 1 || p >= 2 * len + 2 {
-                    SENTINEL
-                } else if p <= len {
-                    s.code(p - 1)
-                } else {
-                    BLASTNA_COMPLEMENT[s.code(len - 1 - (p - len - 2)) as usize]
-                }
-            }
-        }
+        self.buf[p]
     }
 
-    /// A fast accessor for buffer indexes near `around` (`QCode::get`): for
-    /// a packed query, the run-free stretch around it decodes from the
-    /// 2-bit data alone.
-    pub fn coder(&self, around: usize) -> QCode<'_> {
-        match &self.packed {
-            None => QCode::Bytes(&self.buf),
-            Some(seq) => {
-                let len = seq.len() as isize;
-                let p = around as isize;
-                let (lo, hi) = if p >= 1 && p <= len {
-                    let (lo, hi) = seq.clean_around((p - 1) as usize);
-                    (lo as isize + 1, hi as isize + 1)
-                } else if p >= len + 2 && p <= 2 * len + 1 {
-                    let (lo, hi) = seq.clean_around((len - 1 - (p - len - 2)) as usize);
-                    (len + 2 + len - hi as isize, len + 2 + len - lo as isize)
-                } else {
-                    (0, 0)
-                };
-                QCode::Packed { q: self, seq, len, lo, hi }
-            }
-        }
+    /// A fast accessor for buffer indexes (`QCode::get`).
+    pub fn coder(&self, _around: usize) -> QCode<'_> {
+        QCode(&self.buf)
     }
 
     /// blastna code at q_off

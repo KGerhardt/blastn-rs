@@ -28,7 +28,6 @@
 //! `Blast_HSPListPurgeHSPsWithCommonEndpoints`.
 
 use crate::query::Query;
-use crate::ungapped::Extension;
 use std::cmp::Ordering;
 
 /// Gapped-stage parameters: raw scores, as rmblastn uses them
@@ -67,13 +66,6 @@ pub struct InitHsp {
     pub s_start: i32,
     pub length: i32,
     pub score: i32,
-}
-
-impl From<&Extension> for InitHsp {
-    fn from(e: &Extension) -> Self {
-        InitHsp { q_off: e.q_off, s_off: e.s_off, q_start: e.q_start, s_start: e.s_start,
-                  length: e.length, score: e.score }
-    }
 }
 
 /// `score_compare_match`
@@ -284,10 +276,6 @@ fn align<const STATS: bool>(ws: &mut Workspace, dp: &[[i32; 16]; 16], n: i32, m:
 pub enum QSrc {
     /// `b(i) = *p.offset(i * step)`
     Bytes { p: *const u8, step: isize },
-    /// `b(i) = query.code(origin + i * step)`; buffer indexes in
-    /// [clean_lo, clean_hi) hold no ambiguity code (decoded from the 2-bit
-    /// data alone); `len` is the sequence's length
-    Packed { seq: *const crate::packed::PackedSeq, len: isize, origin: isize, step: isize, clean_lo: isize, clean_hi: isize },
 }
 
 impl QSrc {
@@ -300,59 +288,15 @@ impl QSrc {
         unsafe {
             match *self {
                 QSrc::Bytes { p, step } => *p.offset(i * step),
-                QSrc::Packed { seq, len, origin, step, clean_lo, clean_hi } => {
-                    let p = origin + i * step;
-                    if p >= clean_lo && p < clean_hi {
-                        // plus context at 1..=len, minus at len+2..=2len+1
-                        if p <= len {
-                            (*seq).base2_at((p - 1) as usize)
-                        } else {
-                            3 - (*seq).base2_at((len - 1 - (p - len - 2)) as usize)
-                        }
-                    } else {
-                        packed_code(&*seq, p)
-                    }
-                }
             }
         }
-    }
-}
-
-/// `Query::code` for a packed sequence (sentinels, runs).
-#[cold]
-fn packed_code(seq: &crate::packed::PackedSeq, p: isize) -> u8 {
-    let len = seq.len() as isize;
-    if p <= 0 || p == len + 1 || p >= 2 * len + 2 {
-        crate::query::SENTINEL
-    } else if p <= len {
-        seq.code((p - 1) as usize)
-    } else {
-        crate::query::BLASTNA_COMPLEMENT[seq.code((len - 1 - (p - len - 2)) as usize) as usize]
     }
 }
 
 /// The query source of a DP starting at buffer index `start` and stepping
 /// by `step` (+1 right, -1 left).
 pub(crate) fn qsrc(q: &Query, start: usize, step: isize) -> QSrc {
-    match &q.packed {
-        None => QSrc::Bytes { p: q.buf.as_ptr().wrapping_add(start), step },
-        Some(seq) => {
-            let len = seq.len() as isize;
-            let p = start as isize;
-            // the clean stretch around the start, in buffer indexes
-            let (clean_lo, clean_hi) = if p >= 1 && p <= len {
-                let (lo, hi) = seq.clean_around((p - 1) as usize);
-                (lo as isize + 1, hi as isize + 1)
-            } else if p >= len + 2 && p <= 2 * len + 1 {
-                let (lo, hi) = seq.clean_around((len - 1 - (p - len - 2)) as usize);
-                // plus [lo, hi) is minus [len - hi, len - lo)
-                (len + 2 + len - hi as isize, len + 2 + len - lo as isize)
-            } else {
-                (0, 0)
-            };
-            QSrc::Packed { seq: &**seq, len, origin: p, step, clean_lo, clean_hi }
-        }
-    }
+    QSrc::Bytes { p: q.buf.as_ptr().wrapping_add(start), step }
 }
 
 /// One X-drop DP (one half of a gapped extension) as data: B (query) is
@@ -382,7 +326,7 @@ impl DpTask {
             sl -= 4;
         }
         let base = ctx_start + 1;
-        assert!((q.packed.is_some() || base + q_len as usize + 1 <= q.buf.len())
+        assert!((base + q_len as usize + 1 <= q.buf.len())
                 && (0..=s_len).contains(&sl) && (0..=q_len).contains(&ql));
         let lb = base + ql as usize;
         let sp = sb.as_ptr();
@@ -636,10 +580,6 @@ pub fn dyn_prog<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, q: &Qu
     return dyn_prog_ref::<STATS>(ws, gp, q, ctx_start, q_len, sb, q_off, s_off, ungapped_score);
     #[cfg(target_arch = "x86_64")]
     {
-        // the assembly loop reads query bytes; a packed query decodes per base
-        if q.packed.is_some() {
-            return dyn_prog_ref::<STATS>(ws, gp, q, ctx_start, q_len, sb, q_off, s_off, ungapped_score);
-        }
         let x = gp.x_dropoff.min(ungapped_score);
         let s_len = sb.len() as i32;
         let adj = 4 - s_off % 4;
@@ -1196,136 +1136,6 @@ pub fn run_subject<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, q: 
         (dyn_prog::<STATS>(ws, gp, q, st.cs as usize, st.clen, sb, st.q_off, st.s_off, st.tmp.score),
          (st.q_off, st.s_off))
     })
-}
-
-/// How far (query positions) a gapped extension from a seed on a subject of
-/// `s_len` bases can reach on either side: the subject's length, plus the
-/// most query bases gaps can add, since a cell is only explored while its
-/// score is within the X-drop of the best (each subject base can earn at
-/// most the largest match score; each inserted query base costs at least
-/// gap_extend).
-pub fn reach(gp: &GappedParams, s_len: usize) -> i64 {
-    let maxpos = gp.dp[..4].iter().flat_map(|r| r[..4].iter()).copied().max().unwrap_or(0).max(1) as i64;
-    let ge = gp.gap_extend.max(1) as i64;
-    let s = s_len as i64 + 1;
-    s + (s * maxpos + gp.x_dropoff.max(gp.gap_open + gp.gap_extend) as i64) / ge + 8
-}
-
-/// Experiment counter: groups formed by `run_subject_grouped`.
-pub static GROUPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Initial HSPs (sorted) split into groups whose possible extents don't
-/// overlap on the query; each group's members in sorted order.
-pub fn groups(gp: &GappedParams, s_len: usize, inits: &[InitHsp]) -> Vec<Vec<usize>> {
-    let r = reach(gp, s_len);
-    // components over query intervals (concatenated coordinates)
-    let mut order: Vec<usize> = (0..inits.len()).collect();
-    order.sort_by_key(|&i| inits[i].q_start);
-    let mut group = vec![0usize; inits.len()];
-    let (mut g, mut hi) = (0usize, i64::MIN);
-    for (k, &i) in order.iter().enumerate() {
-        let (lo, top) = (inits[i].q_start as i64 - r, (inits[i].q_start + inits[i].length) as i64 + r);
-        if k > 0 && lo > hi {
-            g += 1;
-        }
-        hi = if k == 0 || lo > hi { top } else { hi.max(top) };
-        group[i] = g;
-    }
-    let mut members: Vec<Vec<usize>> = vec![Vec::new(); if inits.is_empty() { 0 } else { g + 1 }];
-    for i in 0..inits.len() {
-        members[group[i]].push(i); // keeps sorted (BLAST) order within a group
-    }
-    members
-}
-
-/// Experiment: `run_subject` with the initial HSPs split into groups that
-/// can't interact (their possible extents, `reach` around each ungapped
-/// alignment, don't overlap on the query), each group replayed on its own
-/// tree over the whole query range, and the results merged back into
-/// BLAST's order. Should equal `run_subject` exactly.
-pub fn run_subject_grouped(ws: &mut Workspace, gp: &GappedParams, q: &Query, sb: &[u8],
-                           inits: &mut [InitHsp]) -> (Vec<Try>, Vec<Hsp>) {
-    inits.sort_by(compare_init);
-    let members = groups(gp, sb.len(), inits);
-    GROUPS.fetch_add(members.len() as u64, std::sync::atomic::Ordering::Relaxed);
-    // (global init index, try, hsp)
-    let mut tries: Vec<Try> = Vec::new();
-    let mut kept: Vec<(i32, Hsp)> = Vec::new();
-    for m in &members {
-        let sub: Vec<InitHsp> = m.iter().map(|&i| inits[i]).collect();
-        let (t, h) = replay(gp, q, sb.len(), &sub, |_, st| {
-            (dyn_prog::<false>(ws, gp, q, st.cs as usize, st.clen, sb, st.q_off, st.s_off, st.tmp.score),
-             (st.q_off, st.s_off))
-        });
-        let mut hi = 0;
-        for mut x in t {
-            x.index = m[x.index as usize] as i32;
-            if x.saved {
-                kept.push((x.index, h[hi]));
-                hi += 1;
-            }
-            tries.push(x);
-        }
-    }
-    tries.sort_by_key(|t| t.index);
-    kept.sort_by_key(|k| k.0);
-    (tries, kept.into_iter().map(|k| k.1).collect())
-}
-
-/// `run_subject` on the reference DP (`dyn_prog_ref`), for measurements.
-pub fn run_subject_ref<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, q: &Query, sb: &[u8],
-                                          inits: &mut [InitHsp]) -> (Vec<Try>, Vec<Hsp>) {
-    inits.sort_by(compare_init);
-    replay(gp, q, sb.len(), inits, |_, st| {
-        (dyn_prog_ref::<STATS>(ws, gp, q, st.cs as usize, st.clen, sb, st.q_off, st.s_off, st.tmp.score),
-         (st.q_off, st.s_off))
-    })
-}
-
-/// The gapped stage for many subjects at once, with every initial HSP's DPs
-/// run up front in SIMD lanes (`gapped_simd`); the tree logic then replays
-/// per subject. About 1% of initial HSPs end up skipped by the tree, so
-/// that much DP work is wasted. `subjects` pairs each subject's bases with
-/// its initial HSPs (sorted here); results are in the same order.
-pub fn run_subjects_simd(eng: &mut crate::gapped_simd::Engine, ws: &mut Workspace, gp: &GappedParams, q: &Query,
-                         subjects: &mut [(&[u8], Vec<InitHsp>)]) -> Vec<(Vec<Try>, Vec<Hsp>)> {
-    // every DP: (left task index, right task index or usize::MAX, ql, sl)
-    let mut tasks = Vec::new();
-    let mut slots = Vec::new();
-    for (sb, inits) in subjects.iter_mut() {
-        inits.sort_by(compare_init);
-        for ih in inits.iter() {
-            let st = start_of(q, ih, false);
-            let (l, r, ql, sl) = DpTask::pair(gp, q, st.cs as usize, st.clen, sb, st.q_off, st.s_off, st.tmp.score);
-            let li = tasks.len();
-            tasks.push(l);
-            let ri = r.map_or(usize::MAX, |r| {
-                tasks.push(r);
-                tasks.len() - 1
-            });
-            slots.push((li, ri, ql, sl));
-        }
-    }
-    let mut res = vec![(0, 0, 0); tasks.len()];
-    crate::gapped_simd::run(eng, ws, gp, &tasks, &mut res);
-    let mut out = Vec::with_capacity(subjects.len());
-    let mut at = 0;
-    for (sb, inits) in subjects.iter() {
-        let slots = &slots[at..at + inits.len()];
-        at += inits.len();
-        out.push(replay(gp, q, sb.len(), inits, |index, st| {
-            let (li, ri, ql, sl) = slots[index];
-            let (left, qb, sbl) = res[li];
-            let (right, q_stop, s_stop) = if ri == usize::MAX {
-                (0, ql, sl)
-            } else {
-                let (r, qf, sf) = res[ri];
-                (r, ql + qf, sl + sf)
-            };
-            ((left + right, ql - qb, q_stop, sl - sbl, s_stop), (st.q_off, st.s_off))
-        }));
-    }
-    out
 }
 
 /// Wave scheduler counters: (rounds, rounds on lanes, extensions on

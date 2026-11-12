@@ -3,7 +3,7 @@
 Branch `seed-fm`. Code: `src/sais.rs` (SA-IS), `src/fmindex.rs`
 (FM-index), `src/seed_fm.rs` (seeder), `src/bin/seed_fm.rs` (checker),
 `src/bin/spaced_probe.rs` (spaced-seed measurement). Gate:
-`tests/blastn/seed_fm_gate.sh` with `seed_fm_cases.tsv` and
+`attic/seed_fm/seed_fm_gate.sh` with `seed_fm_cases.tsv` and
 `seed_fm_query.py`.
 
 ## Answer
@@ -135,7 +135,7 @@ is necessary.
   - The non-Direct Na rows are not gated.
 
 ## Gate
-- **Command:** `tests/blastn/seed_fm_gate.sh`, 53 cases, all identical.
+- **Command:** `attic/seed_fm/seed_fm_gate.sh`, 53 cases, all identical.
 - **Settings:** `-dust no`, `-num_threads 1`, both strands, single batch.
 - **Coverage, viral (37 cases):**
   - ws 4–8 Direct, SmallNa 6/2 7/2 7/3 7/4 8/2 8/3 8/5 8/8 8/9 8/21,
@@ -340,8 +340,8 @@ The other 39 cases each take 1–150 ms. Every case's output is in
 ## Reproducing
 ```
 CARGO_TARGET_DIR=~/rmfast-work/build/target-seed-fm nice cargo build -j 4 --release
-tests/blastn/seed_fm_gate.sh                 # 53 cases; digests cached in ~/rmfast-work/seed-fm-gate/dg
-SEED_FM_ARGS="--layout chunk" FILTER='^b_' tests/blastn/seed_fm_gate.sh
+attic/seed_fm/seed_fm_gate.sh                 # 53 cases; digests cached in ~/rmfast-work/seed-fm-gate/dg
+SEED_FM_ARGS="--layout chunk" FILTER='^b_' attic/seed_fm/seed_fm_gate.sh
 SEED_FM_NO_TAIL=1 / SEED_FM_GLOBAL_GRID=1    # the ablations above
 seed_fm <db> <q.fa> <ws> [digest] [--layout chunk|pack|volume] [--sample N] [--repeat N]
 spaced_probe <db> <q.fa> 101101100101101101

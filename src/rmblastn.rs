@@ -5,30 +5,12 @@
 //! libraries in a [`Libraries`] cache.
 //!
 //! The search is the one engine (`blastn::engine`, task rmblastn) with
-//! BLAST's front end; `BLAST_RS_LEGACY=1` selects the previous pipeline
-//! (`search.rs`) while the two are compared (M8), with the support list
-//! below.
-//!
-//! Supported: the options RepeatMasker passes (`-db -query -matrix -gapopen
-//! -gapextend -word_size -xdrop_ungap -xdrop_gap -xdrop_gap_final
-//! -min_raw_gapped_score -complexity_adjust -dust no -mask_level 101
-//! -num_alignments -num_threads -mt_mode -outfmt`), plus `-evalue` and
-//! `-out`; `-outfmt` must be one of RepeatMasker's two column lists.
-//! Anything else is refused with an error rather than searched
-//! differently. RepeatMasker retries a failed call with a larger word size
-//! or smaller bandwidth; none of the refusals depend on those, so a refused
-//! call fails on every retry.
+//! BLAST's front end: rmblastn's options, verdicts and exit codes.
 
-use crate::{
-    blastn::{engine::Target, frontend::Resolved},
-    output::first_token,
-    query::parse_fasta,
-    search::{self, Library, SearchParams, Workspace},
-};
+use crate::blastn::{engine::Target, frontend::Resolved};
 use std::{
-    cell::RefCell,
     collections::HashMap,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Mutex},
 };
 
@@ -38,16 +20,11 @@ pub fn version() -> String {
     format!("rmblastn: 2.17.1+\n Package: blast 2.17.0 (blast_rs {})", env!("CARGO_PKG_VERSION"))
 }
 
-/// RepeatMasker's tabular columns, with and without the aligned sequences.
-const COLUMNS: &str = "6 score perc_sub perc_query_gap perc_db_gap qseqid qstart qend qlen sstrand sseqid sstart send \
-                       slen kdiv cpg_kdiv transi transv cpg_sites qseq sseq";
-
 /// Opened libraries by `-db` path, shared by every call (and thread) that
 /// names the same one. A database rebuilt at the same path (its `.nsq`
 /// size or modification time changed) is opened again.
 #[derive(Default)]
 pub struct Libraries {
-    open: Mutex<HashMap<(PathBuf, Option<(u64, std::time::SystemTime)>), Arc<Library>>>,
     targets: Mutex<HashMap<(String, Option<(u64, std::time::SystemTime)>), Arc<Target>>>,
 }
 
@@ -71,22 +48,6 @@ impl Libraries {
         let t = Arc::new(Target::open(r)?);
         Ok(self.targets.lock().unwrap().entry(key).or_insert(t).clone())
     }
-
-    /// The library at `prefix`, opened and indexed on first use.
-    pub fn get(&self, prefix: &Path) -> std::io::Result<Arc<Library>> {
-        let key = (prefix.to_path_buf(), stamp(prefix));
-        if let Some(l) = self.open.lock().unwrap().get(&key) {
-            return Ok(l.clone());
-        }
-        // opened outside the lock (indexing takes a while); a concurrent
-        // first use of the same library may open it twice, keeping one
-        let l = Arc::new(Library::open(prefix)?);
-        Ok(self.open.lock().unwrap().entry(key).or_insert(l).clone())
-    }
-}
-
-thread_local! {
-    static WORKSPACE: RefCell<Workspace> = RefCell::new(Workspace::default());
 }
 
 /// The value of option `name` ("-name value" or "-name=value").
@@ -118,9 +79,6 @@ pub fn query_path(args: &[String]) -> Option<&str> {
 /// matrix directory (`$BLASTMAT`), and the query FASTA text. Returns the
 /// tabular rows, or the error rmblastn would exit on.
 pub fn call(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries) -> Result<Vec<u8>, String> {
-    if std::env::var_os("BLAST_RS_LEGACY").is_some() {
-        return call_legacy(args, matrix_dir, query, libs);
-    }
     use crate::blastn::{engine, frontend, query_layer, tabular};
     let mut r = frontend::resolve_program(frontend::Program::Rmblastn, args).map_err(|e| e.msg)?;
     r.matrix_dir = Some(matrix_dir.to_string_lossy().into_owned());
@@ -138,50 +96,4 @@ pub fn call(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries) 
     })?;
     tw.finish(&mut out);
     Ok(out)
-}
-
-/// The previous pipeline (`search.rs`), for comparison until it is deleted.
-pub fn call_legacy(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries) -> Result<Vec<u8>, String> {
-    let p = SearchParams::from_rmblastn_args(args, matrix_dir)?;
-    let db = opt(args, "-db").ok_or("-db is required")?;
-    let lib = libs.get(Path::new(db)).map_err(|e| format!("cannot open database {db}: {e}"))?;
-
-    // output columns: RepeatMasker's list, or the same without qseq sseq
-    let fmt = opt(args, "-outfmt").ok_or("-outfmt is required (RepeatMasker's tabular columns)")?;
-    let fmt = fmt.split_whitespace().collect::<Vec<_>>().join(" ");
-    let with_seqs = if fmt == COLUMNS {
-        true
-    } else if fmt == COLUMNS.strip_suffix(" qseq sseq").unwrap() {
-        false
-    } else {
-        return Err(format!("-outfmt \"{fmt}\" is not supported (only RepeatMasker's column lists)"));
-    };
-    // hit lists are never pruned: refuse a limit that could prune
-    // (rmblastn's default is 500)
-    let limit: i64 = match opt(args, "-num_alignments") {
-        Some(v) => v.parse().map_err(|_| format!("bad -num_alignments {v}"))?,
-        None => 500,
-    };
-    if limit < lib.db.num_seqs() as i64 {
-        return Err(format!("-num_alignments {limit} is below the database's {} sequences (hit-list pruning is not \
-                            ported)", lib.db.num_seqs()));
-    }
-
-    let (titles, seqs) = parse_fasta(query);
-    let qs: Vec<&[u8]> = seqs.iter().map(|s| &s[..]).collect();
-    let ids: Vec<&[u8]> = titles.iter().map(|t| first_token(t)).collect();
-    let hits = WORKSPACE.with_borrow_mut(|w| search::search_call_with(&lib, &p, &qs, w, &mut ()));
-    let mut rows = Vec::new();
-    search::write_tabular(&mut rows, &lib, &ids, &qs, &hits);
-    if !with_seqs {
-        // drop the last two columns of each row
-        let mut cut = Vec::with_capacity(rows.len());
-        for line in rows.split_inclusive(|&b| b == b'\n') {
-            let tabs: Vec<usize> = line.iter().enumerate().filter(|(_, b)| **b == b'\t').map(|(i, _)| i).collect();
-            cut.extend_from_slice(&line[..tabs[tabs.len() - 2]]);
-            cut.push(b'\n');
-        }
-        rows = cut;
-    }
-    Ok(rows)
 }

@@ -288,7 +288,7 @@ Revisit in this order, behind the existing gate:
 Expected result:
 - the zebra finch genome reaches parity with the scan at best;
 - FM should clearly win on nt-scale databases with modest query sets (one scan pass of 1.5 Tbp is ~800 s);
-- move-r-style locate only for highly redundant collections. The exact order key `(OID, chunk, ⌈s_off/step⌉, diagonal)` and the gate (tests/blastn/seed_fm_gate.sh) stay valid for any index. |
+- move-r-style locate only for highly redundant collections. The exact order key `(OID, chunk, ⌈s_off/step⌉, diagonal)` and the gate (attic/seed_fm/seed_fm_gate.sh) stay valid for any index. |
 | Query masking modes beyond BLAST's DUST (superset) | M2 | **Decided (user, 2026-11-09):**
 - **`dust`:** a faithful port of BLAST's DUST, the default.
 - **`sdust`:** Heng Li's SDUST.
