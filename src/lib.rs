@@ -9,6 +9,7 @@
 pub mod blastn;
 pub mod db;
 pub mod digest;
+pub mod engine;
 pub mod extend;
 pub mod hits;
 pub mod output;

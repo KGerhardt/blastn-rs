@@ -24,15 +24,25 @@
 //! An [`Observer`] sees each stage's output for the digest gates.
 
 
+pub mod hashstat;
+pub mod observer;
+mod prelim;
+mod setup;
+mod target;
+
+pub use observer::*;
+use prelim::*;
+use setup::*;
+pub use target::DB_ERROR;
+
 use crate::hits::*;
 pub use crate::hits::QueryHits;
 
-use super::frontend::{Resolved, Strand, Target as CliTarget, Task};
-use super::options::GREEDY;
-use super::query_layer::{self, LayerOptions, QueryBatch, QueryRecord};
-use super::stats::RpMatrix;
+use crate::blastn::frontend::{Resolved, Strand, Target as CliTarget, Task};
+use crate::blastn::options::GREEDY;
+use crate::query::layer::{self as query_layer, LayerOptions, QueryBatch, QueryRecord};
+use crate::scoring::ka::RpMatrix;
 use crate::batch::{Batcher, take_batch};
-use crate::digest::mix;
 use crate::gapped::{self, GappedParams, Hsp, InitHsp};
 use crate::greedy::GreedyScoring;
 use crate::matrix::NuclMatrix;
@@ -44,119 +54,7 @@ use crate::subjects;
 use crate::traceback::{self, TbHsp, TbParams, TbTry};
 use crate::ungapped::{NaCutoffs, NaWordParams, SubjectView, WordFinder};
 
-/// The prefix of a database error (BLAST's `BLAST Database error: `, exit
-/// status 2).
-pub const DB_ERROR: &str = "BLAST Database error: ";
-
 pub use crate::db::target::Target;
-
-impl Target {
-    pub fn open(r: &Resolved) -> Result<Self, String> {
-        Ok(match &r.target {
-            CliTarget::Db(name) => {
-                let mut db = SeqDb::open_filtered(name).map_err(|e| format!("{DB_ERROR}{e}"))?;
-                // the database filters (crate::dbfilter)
-                let ids = match &r.id_list {
-                    Some(l) => Some(
-                        crate::seqdb::IdFilter::read(&l.path, l.kind, l.negative, r.warts_and_all)
-                            .map_err(|e| format!("{DB_ERROR}{e}"))?,
-                    ),
-                    None => None,
-                };
-                let tax = match &r.tax {
-                    Some(t) => {
-                        if db.volumes.iter().any(|v| v.version == 4) {
-                            return Err(format!("{DB_ERROR}Taxonomy filtering is not supported in v4 BLAST dbs"));
-                        }
-                        let list: Vec<String> = match &t.ids {
-                            super::frontend::TaxIds::Inline(v) => {
-                                v.split(',').filter(|x| !x.is_empty()).map(String::from).collect()
-                            }
-                            super::frontend::TaxIds::File(p) => crate::dbfilter::TaxFilter::read_list(p)?,
-                        };
-                        Some(crate::dbfilter::TaxFilter::new(&list, t.negative, t.exact, r.warts_and_all)?)
-                    }
-                    None => None,
-                };
-                let mut user: Vec<&dyn crate::seqdb::DeflineFilter> = Vec::new();
-                if let Some(f) = &ids {
-                    user.push(f);
-                }
-                if let Some(f) = &tax {
-                    user.push(f);
-                }
-                db.apply_filters(&user, r.warts_and_all).map_err(|e| format!("{DB_ERROR}{e}"))?;
-                // TaxIdsToOids: a positive taxonomy list matching no sequence
-                // is an error (a negative one only warns)
-                if tax.as_ref().is_some_and(|t| !t.taxids.is_empty() && !t.negative) && db.totals().num_seqs == 0 {
-                    let base = name.rsplit('/').next().unwrap_or(name);
-                    return Err(format!("{DB_ERROR}Taxonomy ID(s) not found in the {base} database."));
-                }
-                if let Some(m) = &r.db_mask {
-                    db.masks = crate::dbmask::DbMasks::open(&db, m)?;
-                }
-                Target::Db(db)
-            }
-            CliTarget::Subject { path, range } => {
-                let raw = crate::fasta::read_file(std::path::Path::new(path))?;
-                if raw.is_empty() {
-                    return Err(format!("{path}: the -subject file holds no sequences"));
-                }
-                let mut rep = subjects::ReadReport::default();
-                let recs = subjects::ncbi_nucleotide(&raw, &mut rep)?;
-                if r.parse_deflines {
-                    for x in &recs {
-                        let d = crate::db::seqid::reader_title(&x.defline);
-                        let id = d.split(|&c| c <= 0x20).next().unwrap_or(&[]);
-                        if !id.is_empty() {
-                            crate::defline::parse_fasta_ids(&String::from_utf8_lossy(id))?;
-                        }
-                    }
-                }
-                Target::Subjects(subjects::build(&recs, range.map(|x| (x.from, x.to)), r.lcase_masking)?)
-            }
-        })
-    }
-}
-
-/// One subject chunk's word-finder digest (the RMB_DIGEST subject line).
-#[derive(Clone, Debug)]
-pub struct ChunkDigest {
-    pub batch: i64,
-    pub qlen: usize,
-    pub oid: usize,
-    pub seeds: u64,
-    pub seed_hash: u64,
-    pub exts: u64,
-    pub ext_hash: u64,
-    pub saved: u64,
-}
-
-/// Stage outputs for the digest gates.
-#[allow(unused_variables)]
-pub trait Observer {
-    /// whether this observer reads the per-chunk seed/extension digests
-    /// (`chunk`); when false the engine doesn't compute them
-    const DIGESTS: bool = false;
-    /// a setup's lookup table (per batch, or per chunk of a split batch)
-    fn lookup(&mut self, plan: &crate::scan::Plan) {}
-    fn chunk(&mut self, d: &ChunkDigest) {}
-    /// the prelim gapped stage of one subject chunk: inits sorted, tries,
-    /// HSPs, and the parameters
-    fn gapped(&mut self, oid: usize, inits: &[InitHsp], tries: &[gapped::Try], hsps: &[Hsp], gp: &GappedParams,
-              cut: (i32, i32, u64)) {
-    }
-    /// a subject's prelim list as written to the hit-list stream (`U`)
-    fn prelim(&mut self, oid: u32, list: &[Hsp]) {}
-    fn traced(&mut self, oid: u32, query: u32, tries: &[TbTry], hsps: &[TbHsp]) {}
-}
-
-impl Observer for () {}
-
-/// `O::DIGESTS` for an `impl Observer` argument (constant per instantiation).
-fn digests<O: Observer>(_: &O) -> bool {
-    O::DIGESTS
-}
 
 /// Engine options outside the command line.
 #[derive(Clone, Copy, Debug, Default)]
@@ -168,11 +66,6 @@ pub struct RunOptions {
 
 // ---------------------------------------------------------------------------
 // the search
-
-struct GapSetup {
-    gp: GappedParams,
-    cut: (i32, i32, u64),
-}
 
 /// What [`run_with`] hands each finished query batch to: the target, every
 /// query record of the run, the batch's record range, and its records' hit
@@ -194,7 +87,7 @@ pub fn run(r: &Resolved, opts: RunOptions, obs: &mut impl Observer) -> Result<(V
 /// as the batch is done (streamed output). Returns the query records.
 pub fn run_with(r: &Resolved, opts: RunOptions, obs: &mut impl Observer, sink: &mut BatchSink)
                 -> Result<Vec<QueryRecord>, String> {
-    let recs = super::frontend::read_for(r)?;
+    let recs = crate::blastn::frontend::read_for(r)?;
     let tgt = Target::open(r)?;
     run_on(r, recs, &tgt, opts, obs, sink)
 }
@@ -207,7 +100,7 @@ pub fn run_on(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOptio
     let o = &r.core;
     if r.parse_deflines {
         // refuse ids -parse_deflines can't read before searching
-        super::tabular::QueryIds::all(&recs, true)?;
+        crate::output::tabular::QueryIds::all(&recs, true)?;
     }
     let lo = LayerOptions::from_resolved(r);
     let totals = tgt.totals();
@@ -692,155 +585,3 @@ pub fn run_on(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOptio
     Ok(recs)
 }
 
-/// One subject chunk between the two phases of a group (`run_on`).
-struct ChunkWork {
-    offset: i32,
-    overlap: i32,
-    clen: usize,
-    unpacked: Option<Vec<u8>>,
-    inits: Vec<InitHsp>,
-    digest: Option<ChunkDigest>,
-    had_inits: bool,
-    /// the gapped DPs ran in the group's lanes
-    in_lanes: bool,
-}
-
-/// Readable padding around an unpacked subject chunk (the SIMD ungapped
-/// kernel reads fixed-width blocks past both ends).
-const PAD: usize = crate::packed::PAD;
-
-/// A subject chunk's 2-bit bases unpacked to one byte each, with `PAD`
-/// zero bytes before and after.
-fn unpack_padded(packed: &[u8], len: usize) -> Vec<u8> {
-    let mut v = Vec::with_capacity(len + 2 * PAD);
-    v.resize(PAD, 0);
-    v.extend((0..len).map(|i| crate::packed::base_at(packed, i)));
-    v.resize(len + 2 * PAD, 0);
-    v
-}
-
-fn build_lookup(q: &crate::query::Query, o: &super::options::CoreOptions, segs: &[(i64, i64)]) -> Result<Lookup, String> {
-    let ws = o.word_size as usize;
-    Ok(if o.mb_template_length > 0 {
-        let len = o.mb_template_length as usize;
-        let ts = match o.mb_template_type {
-            2 => vec![Template::get(ws, len, 0), Template::get(ws, len, 1)],
-            t => vec![Template::get(ws, len, t as u8)],
-        };
-        let ts: Vec<Template> = ts.into_iter().collect::<Option<_>>().ok_or("no such discontiguous template")?;
-        Lookup::discontiguous(q, ws, ts, segs)
-    } else {
-        Lookup::contiguous(q, ws, segs)
-    })
-}
-
-/// Measurement for the M9 design (docs/parallel_proposals/README.md item
-/// 4): with `BLAST_RS_HASHSTAT=<unit bases>` (0: one unit per subject
-/// chunk), a shadow word finder runs every unit of consecutive subject
-/// chunks speculatively (BLAST's diagonal hash as if earlier units had
-/// left unlimited stale cells) next to the real one. Per unit: whether the
-/// per-bucket count rule fails (some bucket took more old cells than the
-/// real chain had), whether any hash lookup returned something else (what
-/// op-log replay validation checks), and whether the unit's ungapped
-/// results differ (a recompute is really needed). Output never changes.
-pub mod hashstat {
-    use crate::ungapped::{NaExtension, SubjectView, WordFinder};
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-
-    /// (units, units starting a setup, count rule fails, reads differ,
-    /// results differ; the same four for units after the first of a setup)
-    pub static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
-
-    pub struct Stat<'a> {
-        spec: WordFinder<'a>,
-        unit_bases: u64,
-        acc: u64,
-        open: bool,
-        first: bool,
-        started: bool,
-        l: Vec<u32>,
-        out_real: u64,
-        out_spec: u64,
-        real_reads: u64,
-    }
-
-    fn fold(h: u64, e: Option<NaExtension>) -> u64 {
-        let v = e.map_or(0x9E37u64, |e| {
-            [e.q_off, e.s_off, e.saved as i32, e.q_start, e.s_start, e.length, e.score]
-                .iter()
-                .fold(0u64, |x, &y| (x ^ y as u32 as u64).wrapping_mul(0x0000_0100_0000_01B3))
-        });
-        (h ^ v).wrapping_mul(0x0000_0100_0000_01B3).rotate_left(5)
-    }
-
-    impl<'a> Stat<'a> {
-        pub fn new(wf: &mut WordFinder<'a>, mk: impl FnOnce() -> WordFinder<'a>) -> Option<Self> {
-            let unit_bases: u64 = std::env::var("BLAST_RS_HASHSTAT").ok()?.parse().ok()?;
-            if !wf.hash_mode() {
-                return None;
-            }
-            wf.count_reads();
-            let mut spec = mk();
-            spec.count_reads();
-            Some(Stat { spec, unit_bases, acc: 0, open: false, first: true, started: false, l: Vec::new(),
-                        out_real: 0, out_spec: 0, real_reads: 0 })
-        }
-
-        pub fn chunk_start(&mut self, wf: &mut WordFinder<'a>, len: u64) {
-            if !self.open || self.acc >= self.unit_bases {
-                self.close();
-                self.first = !self.started;
-                self.started = true;
-                self.l = wf.chain_lengths();
-                wf.reset_reads();
-                self.spec.spec_unit();
-                self.spec.reset_reads();
-                (self.out_real, self.out_spec, self.acc, self.real_reads, self.open) = (0, 0, 0, 0, true);
-            }
-            self.acc += len;
-        }
-
-        pub fn seed(&mut self, view: &SubjectView, qo: u32, so: u32, range: u32, real: Option<NaExtension>) {
-            let e2 = self.spec.hit(view, qo, so, range);
-            self.out_real = fold(self.out_real, real);
-            self.out_spec = fold(self.out_spec, e2);
-        }
-
-        pub fn chunk_end(&mut self, wf: &WordFinder<'a>, len: i32) {
-            self.spec.subject_done_len(len);
-            self.real_reads = wf.reads();
-        }
-
-        fn close(&mut self) {
-            if !self.open {
-                return;
-            }
-            self.open = false;
-            let taken = self.spec.spec_taken();
-            let count_fail = taken.iter().zip(&self.l).any(|(u, l)| u > l);
-            let read_diff = self.real_reads != self.spec.reads();
-            let out_diff = self.out_real != self.out_spec;
-            let base = if self.first { 0 } else { 4 };
-            COUNTS[base].fetch_add(1, Relaxed);
-            COUNTS[base + 1].fetch_add(count_fail as u64, Relaxed);
-            COUNTS[base + 2].fetch_add(read_diff as u64, Relaxed);
-            COUNTS[base + 3].fetch_add(out_diff as u64, Relaxed);
-        }
-    }
-
-    impl Drop for Stat<'_> {
-        fn drop(&mut self) {
-            self.close();
-        }
-    }
-
-    /// The counters on stderr when `BLAST_RS_HASHSTAT` is set.
-    pub fn report() {
-        if std::env::var_os("BLAST_RS_HASHSTAT").is_none() {
-            return;
-        }
-        let c: Vec<u64> = COUNTS.iter().map(|x| x.load(Relaxed)).collect();
-        eprintln!("hashstat first-units {} count-fail {} read-diff {} out-diff {} | later-units {} count-fail {} \
-                   read-diff {} out-diff {}", c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]);
-    }
-}

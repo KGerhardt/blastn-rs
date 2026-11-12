@@ -5,16 +5,7 @@
 
 use std::{fs, io};
 
-/// One fold: `h = mix(h ^ v)`, mix being the splitmix64 finalizer.
-#[inline]
-pub fn mix(h: u64, v: u32) -> u64 {
-    let mut h = h ^ v as u64;
-    h ^= h >> 30;
-    h = h.wrapping_mul(0xbf58476d1ce4e5b9);
-    h ^= h >> 27;
-    h = h.wrapping_mul(0x94d049bb133111eb);
-    h ^ (h >> 31)
-}
+pub use crate::engine::observer::mix;
 
 /// A digest file line: `batch qlen oid seeds seed_hash exts ext_hash saved`.
 #[derive(Clone, Debug, PartialEq, Eq)]

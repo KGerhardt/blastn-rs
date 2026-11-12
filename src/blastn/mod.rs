@@ -5,7 +5,6 @@
 
 pub mod args;
 pub mod cli;
-pub mod engine;
 pub mod frontend;
 pub mod options;
 
@@ -13,3 +12,4 @@ pub mod options;
 pub use crate::query::layer as query_layer;
 pub use crate::scoring::ka as stats;
 pub use crate::output::tabular;
+pub use crate::engine;
