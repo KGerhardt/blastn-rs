@@ -15,14 +15,15 @@ pub mod extend;
 pub mod hits;
 pub mod output;
 pub mod query;
-pub mod rmblastn;
+pub mod repeatmasker;
 pub mod scoring;
 pub mod seed;
 pub mod seq;
 pub mod traceback;
 
-// the stable public path (MaskerAide)
+// the stable public paths (MaskerAide)
 pub use db::makeblastdb;
+pub use repeatmasker::rmblastn;
 
 // old paths, until the path sweep (docs/reorg_moves.md S1-S6)
 pub use db::{defline, filter as dbfilter, mask as dbmask, seqdb, subjects};
