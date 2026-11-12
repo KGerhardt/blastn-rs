@@ -35,8 +35,7 @@ fn main() {
             raw.push(blast_rs::matrix::iupac_to_blastna(c) as u8);
         }
     }
-    const COMP: [u8; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 13, 12, 11, 10, 14, 15];
-    let minus: Vec<u8> = raw.iter().rev().map(|&c| COMP[c as usize]).collect();
+    let minus: Vec<u8> = raw.iter().rev().map(|&c| blast_rs::seq::alphabet::BLASTNA_COMPLEMENT[c as usize]).collect();
     let contexts = [raw.clone(), minus];
 
     let mat = RpMatrix::new(reward, penalty);

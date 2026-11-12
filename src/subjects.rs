@@ -16,8 +16,7 @@ fn ncbi4na(c: u8) -> u8 {
     }
 }
 
-/// ncbi4na to blastna (`NCBI4NA_TO_BLASTNA`)
-const NCBI4NA_TO_BLASTNA: [u8; 16] = [15, 0, 1, 6, 2, 4, 9, 13, 3, 8, 5, 12, 7, 11, 10, 14];
+use crate::seq::alphabet::NCBI4NA_TO_BLASTNA;
 
 /// One sequence after NCBI's nucleotide FASTA rules.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

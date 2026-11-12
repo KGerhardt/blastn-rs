@@ -438,17 +438,7 @@ impl SubjectInfo {
 // ---------------------------------------------------------------------------
 // one row
 
-/// blastna code to IUPAC letter
-const LETTER: &[u8; 16] = b"ACGTRYMKWSBDHVN-";
-
-fn complement(c: u8) -> u8 {
-    match c {
-        b'A' => b'T', b'T' => b'A', b'C' => b'G', b'G' => b'C',
-        b'R' => b'Y', b'Y' => b'R', b'M' => b'K', b'K' => b'M',
-        b'B' => b'V', b'V' => b'B', b'D' => b'H', b'H' => b'D',
-        other => other,
-    }
-}
+use crate::seq::alphabet::{BLASTNA as LETTER, iupac_complement as complement};
 
 /// One HSP as printed: the aligned strings with the query on its plus
 /// strand (a minus-strand HSP reversed and complemented), and per column

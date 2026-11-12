@@ -20,3 +20,14 @@ pub fn encode(c: u8) -> u8 {
     let c = if c == b'U' { b'T' } else { c };
     BLASTNA.iter().position(|&b| b == c).map_or(14, |i| i as u8)
 }
+
+/// The IUPAC letter's complement (W, S, N and anything else unchanged);
+/// for output columns. (`mask/dust.rs` keeps its own: it also maps U.)
+pub fn iupac_complement(c: u8) -> u8 {
+    match c {
+        b'A' => b'T', b'T' => b'A', b'C' => b'G', b'G' => b'C',
+        b'R' => b'Y', b'Y' => b'R', b'M' => b'K', b'K' => b'M',
+        b'B' => b'V', b'V' => b'B', b'D' => b'H', b'H' => b'D',
+        other => other,
+    }
+}
