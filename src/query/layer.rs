@@ -182,6 +182,13 @@ pub fn query_masks(rec: &QueryRecord, o: &LayerOptions) -> Result<Vec<(u32, u32)
 
 /// Lays out `recs` as one batch.
 pub fn build(recs: &[&QueryRecord], o: &LayerOptions) -> Result<QueryBatch, String> {
+    let stored: Vec<Vec<(u32, u32)>> = recs.iter().map(|r| stored_masks(r, o)).collect::<Result<_, _>>()?;
+    build_masked(recs, &stored, o)
+}
+
+/// [`build`] with each record's [`stored_masks`] already computed (they are
+/// computed once per record and shared with the chunk setups).
+pub fn build_masked(recs: &[&QueryRecord], stored: &[Vec<(u32, u32)>], o: &LayerOptions) -> Result<QueryBatch, String> {
     let seqs: Vec<Vec<u8>> = recs
         .iter()
         .map(|r| match &r.range {
@@ -190,7 +197,15 @@ pub fn build(recs: &[&QueryRecord], o: &LayerOptions) -> Result<QueryBatch, Stri
         })
         .collect();
     let mut query = Query::from_seqs_strands(&seqs, o.strand != Strand::Minus, o.strand != Strand::Plus);
-    let masks: Vec<Vec<(u32, u32)>> = recs.iter().map(|r| query_masks(r, o)).collect::<Result<_, _>>()?;
+    // query_masks: the stored masks shifted to the searched range
+    let masks: Vec<Vec<(u32, u32)>> = recs
+        .iter()
+        .zip(stored)
+        .map(|(r, m)| {
+            let from = r.range.as_ref().map_or(0, |x| x.start as u32);
+            m.iter().map(|&(a, b)| (a - from, b - from)).collect()
+        })
+        .collect();
     let segments = lookup_segments(&query, &masks);
     let mut nomask = None;
     if !o.soft_masking && masks.iter().any(|m| !m.is_empty()) {

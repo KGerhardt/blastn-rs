@@ -81,6 +81,15 @@ impl Run {
         Ok(Run { lo, space, user_matrix, matrix, mega, db_total, chunk, overlap, pool, threads })
     }
 
+    /// `f` over `items` in order, on the pool when there is one.
+    pub(crate) fn map<T: Sync, R: Send>(&self, items: &[T], f: impl Fn(&T) -> R + Sync + Send) -> Vec<R> {
+        use rayon::prelude::*;
+        match &self.pool {
+            Some(p) if items.len() > 1 => p.install(|| items.par_iter().map(f).collect()),
+            _ => items.iter().map(f).collect(),
+        }
+    }
+
     /// The scoring parameters (they borrow the matrix).
     pub(crate) fn scoring<'a>(&'a self, o: &'a crate::cli::options::CoreOptions) -> params::Scoring<'a> {
         params::Scoring::from_core(o, self.user_matrix.as_ref().map(|(n, m)| (n.as_str(), m)))

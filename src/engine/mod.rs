@@ -138,7 +138,11 @@ pub fn run_on(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOptio
         let kept: Vec<&QueryRecord> = idx.iter().map(|&i| &recs[i]).collect();
         let qlens: Vec<usize> = kept.iter().map(|x| x.len()).collect();
         let plan = if r.perf_mode { None } else { query_layer::plan_chunks(&qlens, chunk, overlap, o.gapped_calculation) };
-        let full = query_layer::build(&kept, &lo)?;
+        // each record's masks once (DUST etc.), records in parallel; the
+        // full setup and every chunk setup share them
+        let stored: Vec<Vec<(u32, u32)>> =
+            run.map(&kept, |x| query_layer::stored_masks(x, lo)).into_iter().collect::<Result<_, _>>()?;
+        let full = query_layer::build_masked(&kept, &stored, lo)?;
         // a split batch: the full setup (traceback, statistics), then each
         // chunk's own (prelim_stage.cpp CBlastPrelimSearch::Run)
         let (setups, chunk_sp, full_setup, ctxs): (Vec<QueryBatch>, Vec<i64>, Option<(BatchParams, QueryBatch)>,
@@ -147,9 +151,10 @@ pub fn run_on(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOptio
             Some(chunks) => {
                 let bp = params::derive_batch(&scoring, &params::query_contexts(&full.query), &space)?;
                 let sp = if o.searchsp_eff == 0 { bp.stats.eff_searchsp.iter().map(|&x| x as i64).collect() } else { vec![] };
-                let stored: Vec<Vec<(u32, u32)>> =
-                    kept.iter().map(|x| query_layer::stored_masks(x, &lo)).collect::<Result<_, _>>()?;
-                let s = chunks.iter().map(|c| query_layer::build_chunk(&kept, &stored, c, &lo)).collect::<Result<_, _>>()?;
+                let s = run
+                    .map(chunks, |c| query_layer::build_chunk(&kept, &stored, c, lo))
+                    .into_iter()
+                    .collect::<Result<_, _>>()?;
                 let ctxs = query_layer::chunk_contexts(chunks, &qlens, r.strand, overlap);
                 (s, sp, Some((bp, full)), ctxs)
             }
