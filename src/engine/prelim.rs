@@ -384,7 +384,11 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
     let nq = setup.records.len();
     let mut writer = Writer::new(o, nq, r.warts_and_all);
     let t = std::time::Instant::now();
-    let lookup = build_lookup(q, o, &setup.segments)?;
+    // inside the run's pool the table is built in parallel (identical)
+    let lookup = match &run.pool {
+        Some(p) => p.install(|| build_lookup(q, o, &setup.segments))?,
+        None => build_lookup(q, o, &setup.segments)?,
+    };
     timing::add(3, t);
     obs.lookup(&lookup.plan);
     let (lut_wl, wl) = lookup.word_lengths();
