@@ -54,6 +54,9 @@ DM = f"{C}/db_mask"
 DB.update({"dm_chr": f"{DM}/chr_masked", "dm_multi": f"{DM}/chr8_multi", "dm_v4": f"{DM}/chr8_v4",
            "dm_named": f"{DM}/chr8_named", "dm_mv": f"{DM}/chr8_mv", "dm_edge": f"{DM}/bact_edge"})
 Q["dmq"] = f"{DM}/dmq.fa"
+AM = f"{C}/db_amb"
+DB.update({"amb": f"{AM}/amb", "amb_dust": f"{AM}/amb_dust"})
+Q["ambq"] = f"{AM}/ambq.fa"
 
 TASKS = ["blastn", "blastn-short", "dc-megablast", "megablast"]
 
@@ -181,6 +184,7 @@ def cases():
     out += tabular_cases()
     out += filter_cases()
     out += dbmask_cases()
+    out += amb_cases()
     out += spot_cases()
     return out
 
@@ -437,6 +441,94 @@ def dbmask_cases():
                         ("nomask0", "chr21", ["-db_hard_mask", "0"]), ("nomask_n1", "chr21", ["-db_hard_mask", "-1"]),
                         ("subject", "subj:sars1", ["-db_soft_mask", "11"])]:
         out.append((f"dbm/err/{lab}", "megablast", "trN", db, ex))
+    return out
+
+
+def amb_fixtures():
+    """Ambiguous subjects long enough for windowed decoding (>= 90 kb), built
+    once with the stock tools (docs/plans/decode_free_traceback.md step 0):
+    amb_short (NC_002516.2, 6.26 Mb: IUPAC runs of 1-15, all 11 codes, about
+    1 per 90 bases, runs at 0, at the end and straddling the 5 Mb chunk
+    boundary: makeblastdb's short format), amb_long (the same genome with N
+    runs of 16, 4095, 4096, 4097, 10000: long format, split runs), amb_big
+    (the four bact genomes, ~20 Mb, sprinkled codes: long format by length,
+    positions past 2^24), amb_60k (60 kb, the whole-subject path); amb_dust
+    the same database with dust masks (-db_hard_mask). The query ambq.fa:
+    unambiguous slices of the original genomes over ambiguous regions."""
+    import random
+    os.makedirs(AM, exist_ok=True)
+    if os.path.exists(f"{AM}/amb_dust.nin") and os.path.exists(Q["ambq"]):
+        return
+    bin_ = os.path.dirname(STOCK)
+    run = lambda *a: subprocess.run(["nice", *a], cwd=AM, capture_output=True, check=True)
+    gen = {}
+    name = None
+    for l in open(f"{C}/dbfa/bact.fa"):
+        l = l.strip()
+        if l.startswith(">"):
+            name = l[1:].split()[0]
+            gen[name] = []
+        elif l:
+            gen[name].append(l)
+    gen = {n: "".join(x).upper() for n, x in gen.items()}
+    rnd = random.Random(20261113)
+    codes = "RYSWKMBDHVN"
+
+    def sprinkle(x, every):
+        x = list(x)
+        k = rnd.randrange(every)
+        while k < len(x):
+            n = rnd.randint(1, 15)
+            c = rnd.choice(codes)
+            for j in range(k, min(len(x), k + n)):
+                x[j] = c
+            k += n + rnd.randrange(2 * every)
+        return x
+
+    pa = gen["NC_002516.2"]
+    a = sprinkle(pa, 90)
+    for lo, hi, c in [(0, 3, "N"), (len(a) - 2, len(a), "Y"), (4999990, 5000010, "N"), (5000000 - 1, 5000001, "R")]:
+        for j in range(lo, hi):
+            a[j] = c
+    b = list(pa)
+    runs = [(200000, 16), (400000, 4095), (600000, 4096), (800000, 4097), (1000000, 10000), (4997000, 6000)]
+    for at, n in runs:
+        for j in range(at, at + n):
+            b[j] = "N"
+    big = sprinkle("".join(gen[n] for n in gen), 400)
+    small = sprinkle(gen["NC_000913.3"][100000:160000], 60)
+    recs = [("amb_short", "".join(a)), ("amb_long", "".join(b)), ("amb_big", "".join(big)), ("amb_60k", "".join(small))]
+    with open(f"{AM}/amb.fa", "w") as f:
+        for n, x in recs:
+            f.write(f">{n}\n" + "".join(x[j:j + 80] + "\n" for j in range(0, len(x), 80)))
+    run(os.path.join(bin_, "makeblastdb"), "-in", "amb.fa", "-dbtype", "nucl", "-out", "amb")
+    run(os.path.join(bin_, "dustmasker"), "-in", "amb.fa", "-outfmt", "maskinfo_asn1_bin", "-out", "amb.dust.asnb")
+    run(os.path.join(bin_, "makeblastdb"), "-in", "amb.fa", "-dbtype", "nucl", "-out", "amb_dust",
+        "-mask_data", "amb.dust.asnb")
+    # queries: original (unambiguous) bases over ambiguous subject regions
+    off_big = sum(len(gen[n]) for n in list(gen)[:3])  # NC_002516.2 starts here in amb_big
+    qs = [("q_short_a", pa[150000:153000]), ("q_short_edge", pa[4998000:5002000]), ("q_short_end", pa[-2500:]),
+          ("q_short_head", pa[:2500]), ("q_long_16", pa[199000:201500]), ("q_long_4095", pa[399000:405000]),
+          ("q_long_4097", pa[799500:805000]), ("q_long_10k", pa[999000:1012000]),
+          ("q_big_far", pa[off_big - off_big + 900000:off_big - off_big + 903000]),
+          ("q_big_past24", "".join(gen[n] for n in gen)[16900000:16903000]),
+          ("q_60k", gen["NC_000913.3"][120000:123000])]
+    with open(Q["ambq"], "w") as f:
+        for n, x in qs:
+            f.write(f">{n}\n" + "".join(x[j:j + 80] + "\n" for j in range(0, len(x), 80)))
+
+
+def amb_cases():
+    """Ambiguous long subjects: every gapped task, -ungapped, -db_hard_mask,
+    with the identity and sequence columns."""
+    amb_fixtures()
+    cols = "6 std nident positive qseq sseq btop"
+    out = []
+    for task in ["blastn", "megablast", "dc-megablast"]:
+        out.append((f"amb/{task}", task, "ambq", "amb", ["-outfmt", cols]))
+        out.append((f"amb/{task}/ug", task, "ambq", "amb", ["-outfmt", cols, "-ungapped"]))
+        out.append((f"amb/{task}/hard", task, "ambq", "amb_dust", ["-outfmt", cols, "-db_hard_mask", "11"]))
+        out.append((f"amb/{task}/minus", task, "ambq", "amb", ["-outfmt", cols, "-strand", "minus"]))
     return out
 
 

@@ -42,6 +42,10 @@ CONF = ("conformance", ["bash", "-c", f"JOBS=4 {' '.join(NICE)} bash {HERE}/conf
 SETS = {
     "quick": [LIB, ("frontend", NICE + ["bash", f"{HERE}/frontend.sh"]), G("ka"), G("e2e", "--jobs", "4", "--sample", "20"),
               cli("alu_chr21_1M")],
+    # windowed subject decoding checked against whole-subject decoding
+    # (BLAST_RS_WINDOW_CHECK) over the whole e2e corpus, amb/ included
+    "windowcheck": [("e2e windowcheck", ["env", "BLAST_RS_WINDOW_CHECK=1"] + PY + [f"{HERE}/e2e.py", "--jobs", "4"]),
+                    ("check_cli gator_slice windowcheck", ["env", "BLAST_RS_WINDOW_CHECK=1"] + cli("gator_slice")[1])],
     "full": [TESTS, G("qlayer"), G("params"), G("ka"), G("db"), G("subject"), G("dust"), G("mask"), G("winmask"),
              ("frontend", NICE + ["bash", f"{HERE}/frontend.sh"]), CONF, G("seed_scan"), G("e2e", "--jobs", "4"),
              cli("gator_slice"), cli("alu_chr21_1M"), cli("contigs_chr21_400x5k")],
