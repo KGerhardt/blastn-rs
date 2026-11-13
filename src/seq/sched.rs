@@ -8,6 +8,36 @@
 // ---------------------------------------------------------------------------
 // caller-first (docs/parallel_proposals/scheduling.md, plan M9 step 6)
 
+thread_local! {
+    /// How many items of parallel streams this thread is running inside.
+    static IN_ITEM: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Marks this thread as running an item of a stream that has helpers.
+struct ItemGuard;
+
+impl ItemGuard {
+    fn enter() -> Self {
+        IN_ITEM.with(|c| c.set(c.get() + 1));
+        ItemGuard
+    }
+}
+
+impl Drop for ItemGuard {
+    fn drop(&mut self) {
+        IN_ITEM.with(|c| c.set(c.get() - 1));
+    }
+}
+
+/// Whether this thread is inside an item that runs alongside others (a
+/// stream with helpers). Join-based parallelism (`par_iter`, parallel
+/// sorts) must not start there: a thread waiting in a join runs other
+/// queued work, which may be another item's whole search, and stalls its
+/// own item behind it. See [`crate::seq::pool::join_ok`].
+pub(crate) fn in_item() -> bool {
+    IN_ITEM.with(|c| c.get() > 0)
+}
+
 const FREE: u8 = 0;
 const REAL: u8 = 1;
 const SPEC: u8 = 2;
@@ -52,7 +82,10 @@ impl<X> Shared<X> {
     /// result.
     fn run_spec<F: Fn(usize) -> X>(&self, k: usize, spec: &F) {
         use std::sync::atomic::Ordering::*;
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| spec(k)));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = ItemGuard::enter();
+            spec(k)
+        }));
         let st = match r {
             Ok(x) => {
                 *self.slots[k].out.lock().unwrap_or_else(|e| e.into_inner()) = Some(x);
@@ -202,7 +235,10 @@ where
                         stats.merged += (m - k - 1) as u64;
                     }
                 }
-                step(k..m, x)?;
+                {
+                    let _g = ItemGuard::enter();
+                    step(k..m, x)?;
+                }
                 k = m;
                 spawn_up_to(&mut stats);
             }

@@ -25,7 +25,7 @@ fn write_masks(r: &Resolved, path: &str) -> Result<(), String> {
     // records in parallel on the run's pool (and, inside ULTRA, windows);
     // serial at one thread (never rayon's global pool); input order
     let one = |rec| query_layer::query_masks(rec, &lo);
-    let masks: Vec<Vec<(u32, u32)>> = if rayon::current_thread_index().is_some() {
+    let masks: Vec<Vec<(u32, u32)>> = if blast_rs::seq::pool::join_ok() {
         recs.par_iter().map(one).collect::<Result<_, String>>()?
     } else {
         recs.iter().map(one).collect::<Result<_, String>>()?

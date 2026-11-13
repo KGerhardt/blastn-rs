@@ -181,7 +181,7 @@ fn collect_words(q: &Query, segs: &[(i64, i64)], width: usize, min_seg: usize,
             }
         }
     };
-    let threads = rayon::current_thread_index().map(|_| rayon::current_num_threads()).unwrap_or(1);
+    let threads = if crate::seq::pool::join_ok() { rayon::current_num_threads() } else { 1 };
     if threads <= 1 {
         let mut words = Vec::new();
         windows(q, segs, width, min_seg, |st| words.push(key(st) << 32 | st as u64));

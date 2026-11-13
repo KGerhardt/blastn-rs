@@ -30,6 +30,13 @@ pub fn pin_global() {
     let _ = rayon::ThreadPoolBuilder::new().num_threads(1).build_global();
 }
 
+/// Whether join-based parallelism (`par_iter`, parallel sorts) may start
+/// here: on a worker of a pool, and not inside an item that runs alongside
+/// other items (`seq::sched::in_item`).
+pub fn join_ok() -> bool {
+    rayon::current_thread_index().is_some() && !crate::seq::sched::in_item()
+}
+
 /// The threads a run may use: the pool helper jobs go to (the process's
 /// or a caller's) and how many may help at once besides the calling
 /// thread. One thread: no pool, no helpers.

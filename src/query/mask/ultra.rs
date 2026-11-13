@@ -169,7 +169,7 @@ mod imp {
         // worker, so memory is bounded by the run's threads. Outside a pool
         // (one thread) rayon would fall back to its global pool, one thread
         // and one handle per CPU.
-        let lists: Vec<usize> = if rayon::current_thread_index().is_some() {
+        let lists: Vec<usize> = if crate::seq::pool::join_ok() {
             wins.par_iter().enumerate().map(window).collect::<Result<_, String>>()?
         } else {
             wins.iter().enumerate().map(window).collect::<Result<_, String>>()?
