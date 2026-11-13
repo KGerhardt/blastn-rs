@@ -8,6 +8,9 @@
 //! BLAST's front end: rmblastn's options, verdicts and exit codes.
 
 use crate::{engine::Target, cli::frontend::Resolved};
+pub use super::hits::{Dec2, RmAlignment, RmHit, RmHits, RmQuery, RmSubject};
+pub use crate::output::tabular::{Col, parse_columns};
+use super::hits::HitsBuilder;
 use std::{
     collections::HashMap,
     path::Path,
@@ -117,7 +120,7 @@ pub fn query_path(args: &[String]) -> Option<&str> {
 /// With `-num_threads N` (> 1) the search uses up to N threads: the calling
 /// thread and helpers from the process's pool of N workers.
 pub fn call(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries) -> Result<Vec<u8>, String> {
-    call_with(args, matrix_dir, query, libs, None)
+    call_with(args, matrix_dir, query, libs, None, Text)
 }
 
 /// [`call`] with helpers from the caller's `pool` instead (re-exported as
@@ -129,7 +132,23 @@ pub fn call(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries) 
 /// without oversubscribing it. Output is the same as [`call`]'s.
 pub fn call_in(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries, pool: &rayon::ThreadPool)
                -> Result<Vec<u8>, String> {
-    call_with(args, matrix_dir, query, libs, Some(pool))
+    call_with(args, matrix_dir, query, libs, Some(pool), Text)
+}
+
+/// [`call`] returning the rows as typed hits ([`RmHits`]) instead of text:
+/// the same search, option verdicts and errors; every value is the one
+/// the row prints ([`RmHits::write_tabular`] prints `call`'s bytes). The
+/// alignments are kept when `-outfmt` lists `qseq`, `sseq` or `btop`.
+/// `-out` is refused (the hits are returned) and so is an `-outfmt` other
+/// than 6.
+pub fn call_hits(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries) -> Result<RmHits, String> {
+    call_with(args, matrix_dir, query, libs, None, Hits)
+}
+
+/// [`call_hits`] with helpers from the caller's `pool`, as [`call_in`].
+pub fn call_hits_in(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries, pool: &rayon::ThreadPool)
+                    -> Result<RmHits, String> {
+    call_with(args, matrix_dir, query, libs, Some(pool), Hits)
 }
 
 /// One call of [`call_many`]: what [`call`] takes.
@@ -150,8 +169,17 @@ pub struct Call<'a> {
 /// `.nsq` size), which keeps that tail short. Output is the same as
 /// running the calls one by one.
 pub fn call_many(calls: &[Call], libs: &Libraries, pool: &rayon::ThreadPool) -> Vec<Result<Vec<u8>, String>> {
-    let out: Vec<Mutex<Option<Result<Vec<u8>, String>>>> = calls.iter().map(|_| Mutex::new(None)).collect();
-    call_each(calls, libs, pool, |i, r| *out[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(r));
+    many(calls, libs, pool, Text)
+}
+
+/// [`call_many`] returning typed hits ([`call_hits`]).
+pub fn call_hits_many(calls: &[Call], libs: &Libraries, pool: &rayon::ThreadPool) -> Vec<Result<RmHits, String>> {
+    many(calls, libs, pool, Hits)
+}
+
+fn many<S: Sink>(calls: &[Call], libs: &Libraries, pool: &rayon::ThreadPool, sink: S) -> Vec<Result<S::Out, String>> {
+    let out: Vec<Mutex<Option<Result<S::Out, String>>>> = calls.iter().map(|_| Mutex::new(None)).collect();
+    each(calls, libs, pool, sink, |i, r| *out[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(r));
     out.into_iter()
         .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()).unwrap_or_else(|| Err("call not run".into())))
         .collect()
@@ -163,6 +191,17 @@ pub fn call_many(calls: &[Call], libs: &Libraries, pool: &rayon::ThreadPool) -> 
 /// nothing accumulates. Scheduling as in [`call_many`].
 pub fn call_each(calls: &[Call], libs: &Libraries, pool: &rayon::ThreadPool,
                  done: impl Fn(usize, Result<Vec<u8>, String>) + Sync) {
+    each(calls, libs, pool, Text, done)
+}
+
+/// [`call_each`] returning typed hits ([`call_hits`]).
+pub fn call_hits_each(calls: &[Call], libs: &Libraries, pool: &rayon::ThreadPool,
+                      done: impl Fn(usize, Result<RmHits, String>) + Sync) {
+    each(calls, libs, pool, Hits, done)
+}
+
+fn each<S: Sink>(calls: &[Call], libs: &Libraries, pool: &rayon::ThreadPool, sink: S,
+                 done: impl Fn(usize, Result<S::Out, String>) + Sync) {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     let size = |c: &Call| {
         let db = opt(c.args, "-db").map_or(0, |d| {
@@ -178,10 +217,7 @@ pub fn call_each(calls: &[Call], libs: &Libraries, pool: &rayon::ThreadPool,
     let work = || loop {
         let Some(&i) = order.get(next.fetch_add(1, Relaxed)) else { break };
         let c = &calls[i];
-        let r = call_in(c.args, c.matrix_dir, c.query, libs, pool).map(|mut v| {
-            v.shrink_to_fit();
-            v
-        });
+        let r = call_with(c.args, c.matrix_dir, c.query, libs, Some(pool), sink).map(S::shrink);
         done(i, r);
     };
     pool.in_place_scope(|s| {
@@ -191,11 +227,59 @@ pub fn call_each(calls: &[Call], libs: &Libraries, pool: &rayon::ThreadPool,
     });
 }
 
-fn call_with(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries, pool: Option<&rayon::ThreadPool>)
-             -> Result<Vec<u8>, String> {
+/// What a call returns: tabular text, or typed hits.
+trait Sink: Copy + Sync {
+    type Out: Send;
+    /// typed hits (else text)
+    const HITS: bool;
+    fn finish(text: Vec<u8>, hits: RmHits) -> Self::Out;
+    fn shrink(o: Self::Out) -> Self::Out;
+}
+
+#[derive(Clone, Copy)]
+struct Text;
+#[derive(Clone, Copy)]
+struct Hits;
+
+impl Sink for Text {
+    type Out = Vec<u8>;
+    const HITS: bool = false;
+    fn finish(text: Vec<u8>, _: RmHits) -> Vec<u8> {
+        text
+    }
+    fn shrink(mut v: Vec<u8>) -> Vec<u8> {
+        v.shrink_to_fit();
+        v
+    }
+}
+
+impl Sink for Hits {
+    type Out = RmHits;
+    const HITS: bool = true;
+    fn finish(_: Vec<u8>, hits: RmHits) -> RmHits {
+        hits
+    }
+    fn shrink(mut h: RmHits) -> RmHits {
+        h.hits.shrink_to_fit();
+        h
+    }
+}
+
+fn call_with<S: Sink>(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries,
+                      pool: Option<&rayon::ThreadPool>, _sink: S) -> Result<S::Out, String> {
     use crate::{engine, cli::frontend, query::layer as query_layer, output::tabular, seq::pool::Threads};
     let mut r = frontend::resolve_program(frontend::Program::Rmblastn, args).map_err(|e| e.msg)?;
     r.matrix_dir = Some(matrix_dir.to_string_lossy().into_owned());
+    let hits = S::HITS;
+    let cols = tabular::parse_columns(&r.outfmt.columns);
+    if hits {
+        if out_path(args).is_some() {
+            return Err("call_hits returns its hits: -out is not accepted".into());
+        }
+        if r.outfmt.kind != 6 {
+            return Err(format!("call_hits needs -outfmt 6, not {}", r.outfmt.kind));
+        }
+    }
     let tgt = libs.target(&r)?;
     let recs = query_layer::read_bytes_rmblast(query, r.query_loc);
     let db_arg = match &r.target {
@@ -208,10 +292,16 @@ fn call_with(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries,
     };
     let mut tw = tabular::TabularWriter::new(&r, &db_arg).with_threads(th.clone());
     let mut out = Vec::new();
-    tw.start(&mut out);
-    engine::run_on_in(&r, recs, &tgt, engine::RunOptions::default(), th, &mut (), &mut |t, recs, range, hits| {
-        tw.batch(&mut out, t, recs, range, &hits)
+    let keep = cols.iter().any(|c| matches!(c, tabular::Col::Qseq | tabular::Col::Sseq | tabular::Col::Btop));
+    let mut b = HitsBuilder::new(keep);
+    if !hits {
+        tw.start(&mut out);
+    }
+    engine::run_on_in(&r, recs, &tgt, engine::RunOptions::default(), th, &mut (), &mut |t, recs, range, qh| {
+        if hits { tw.hits_batch(&mut b, t, recs, range, &qh) } else { tw.batch(&mut out, t, recs, range, &qh) }
     })?;
-    tw.finish(&mut out);
-    Ok(out)
+    if !hits {
+        tw.finish(&mut out);
+    }
+    Ok(S::finish(out, b.out))
 }

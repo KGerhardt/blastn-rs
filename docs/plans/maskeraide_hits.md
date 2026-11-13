@@ -5,7 +5,14 @@ replace the tabular text that blast-rs formats today and that MaskerAide
 parses back (`ncbi::parse_tab`). MaskerAide's outputs (.cat, .out, .align,
 .tbl, .masked) must stay byte-identical to stock RepeatMasker.
 
-This is a proposal only. No code was changed in either repository.
+**Status (2026-11-13): the blast-rs side is done (phase 1).**
+- Code: `src/repeatmasker/hits.rs` (`Dec2`, `RmAlignment`, `RmHits`, `write_tabular`) and `TabularWriter::hits_batch`, built from the same `output::render` coordinates, letters and statistics as the rows.
+- Entry points: `rmblastn::call_hits`, `call_hits_in`, `call_hits_many` and `call_hits_each`, with one scheduler shared with the text calls.
+- Gates on all 646 captured calls: G1 (`write_tabular` equals the captured output), the 18-column variant, and G2 (`btop()`, `query_segment()`, `len()`) all pass. Run them with `CALLCHECK=hits callcheck <run> 1 8`.
+- Wall: alu `call_hits_many` 1.76–1.85 s against `call_many` 2.03–2.29 s (8 workers).
+- The MaskerAide side (§6) is not started.
+
+The original proposal follows.
 
 Against:
 - blast-rs: `develop` at b260474. The working tree also has uncommitted

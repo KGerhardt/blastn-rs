@@ -848,6 +848,32 @@ fn na_int(v: i32) -> String {
     if v < 0 { "N/A".into() } else { v.to_string() }
 }
 
+/// The `qlen` column (and the coverage columns' length): BLAST uses the
+/// -query_loc argument's length, also where it runs past the query's end
+/// (W2, -warts-and-all); by default the searched length `ql`.
+fn qlen_col(r: &Resolved, rec: &QueryRecord, ql: usize) -> usize {
+    match r.query_loc {
+        Some(l) if r.warts_and_all => (l.to - l.from + 1) as usize,
+        Some(_) => ql,
+        None => rec.residues.len(),
+    }
+}
+
+/// The subject cache of one batch: exactly `oids` (sorted), new ones made
+/// in parallel (consecutive batches often share subjects; the cache never
+/// grows with the run).
+fn fill_subjects(subjects: &mut HashMap<u32, SubjectInfo>, oids: &[u32], th: &crate::seq::pool::Threads, tgt: &Target,
+                 r: &Resolved) {
+    subjects.retain(|o, _| oids.binary_search(o).is_ok());
+    let missing: Vec<u32> = oids.iter().copied().filter(|o| !subjects.contains_key(o)).collect();
+    let infos: Vec<SubjectInfo> = crate::seq::sched::fill(th.pool(), th.helpers(), missing.len(), |i| {
+        SubjectInfo::new(tgt, missing[i] as usize, r.parse_deflines, r.warts_and_all)
+    });
+    for (o, si) in missing.into_iter().zip(infos) {
+        subjects.insert(o, si);
+    }
+}
+
 /// `BLAST_RS_OUTPUT_CHECK=1`: every row is also built the reference way
 /// ([`Row`], letters for every HSP) and its shape, letters and identity
 /// count asserted equal to what the writer used.
@@ -1005,11 +1031,7 @@ impl<'a> TabularWriter<'a> {
         // qlen and the coverage per subject: BLAST uses the -query_loc
         // argument's length, also where it runs past the query's end (W2,
         // -warts-and-all); by default the searched length, as qcovhsp
-        let lf_cov = match r.query_loc {
-            Some(l) if r.warts_and_all => (l.to - l.from + 1) as usize,
-            Some(_) => ql,
-            None => rec.residues.len(),
-        };
+        let lf_cov = qlen_col(r, rec, ql);
         for l in &qh.lists {
             segs.push(Seg::Job(jobs.len()));
             jobs.push((rec, l, lf, ql, lf_cov));
@@ -1024,16 +1046,9 @@ impl<'a> TabularWriter<'a> {
     let par = th.pool();
     // the cache holds the subjects of this batch only (consecutive batches
     // often share them; it never grows with the run)
-    subjects.retain(|o, _| oids.binary_search(o).is_ok());
     names.retain(|o, _| oids.binary_search(o).is_ok());
-    let missing: Vec<u32> = oids.iter().copied().filter(|o| !subjects.contains_key(o)).collect();
     let helpers = th.helpers();
-    let infos: Vec<SubjectInfo> = crate::seq::sched::fill(par, helpers, missing.len(), |i| {
-        SubjectInfo::new(tgt, missing[i] as usize, r.parse_deflines, r.warts_and_all)
-    });
-    for (o, si) in missing.into_iter().zip(infos) {
-        subjects.insert(o, si);
-    }
+    fill_subjects(subjects, &oids, th, tgt, r);
     for &o in &oids {
         if !names.contains_key(&o) {
             let tx = TaxCols::new(&subjects[&o], taxdb.as_ref(), cols);
@@ -1084,13 +1099,7 @@ impl<'a> TabularWriter<'a> {
             // (see letter_ident); equal to the traceback's count unless
             // the subject is hard-masked
             let nident = if letter_ident && render { rd.identities() } else { h.num_ident };
-            let minus = h.context % 2 == 1;
-            let (qs, qe) = if minus {
-                (lf as i32 + ql as i32 - h.q_end + 1, lf as i32 + ql as i32 - h.q_off)
-            } else {
-                (lf as i32 + h.q_off + 1, lf as i32 + h.q_end)
-            };
-            let (ss, se) = if minus { (h.s_end + so, h.s_off + 1 + so) } else { (h.s_off + 1 + so, h.s_end + so) };
+            let (minus, qs, qe, ss, se) = crate::output::render::coords(h, lf, ql, so);
             // the RMBlast statistics once per row (several columns read them)
             let cell = std::cell::OnceCell::new();
             let stats = || *cell.get_or_init(|| crate::output::rmblast_stats(&rd.qa, &rd.sa));
@@ -1205,6 +1214,69 @@ impl<'a> TabularWriter<'a> {
         }
     }
     Ok(())
+    }
+}
+
+impl TabularWriter<'_> {
+    /// [`Self::batch`]'s rows as typed hits into `b` (rmblastn's columns;
+    /// the same coordinates, letters and statistics the rows print).
+    pub(crate) fn hits_batch(&mut self, b: &mut crate::repeatmasker::hits::HitsBuilder, tgt: &Target,
+                             recs: &[QueryRecord], range: std::ops::Range<usize>, hits: &[QueryHits])
+                             -> Result<(), String> {
+        use crate::repeatmasker::hits;
+        if self.qids.is_none() {
+            self.qids = Some(QueryIds::all(recs, self.r.parse_deflines)?);
+        }
+        if self.th.is_none() {
+            self.th = Some(crate::seq::pool::Threads::process(self.r.threads)?);
+        }
+        let r = self.r;
+        let (qids, th) = (self.qids.as_ref().unwrap(), self.th.as_ref().unwrap());
+        let by_record: HashMap<usize, &QueryHits> = hits.iter().map(|h| (h.record, h)).collect();
+        // per hit list: (query index, its letters when alignments are
+        // kept, record, list, searched range start and length)
+        type Job<'j> = (u32, Option<std::sync::Arc<[u8]>>, &'j QueryRecord, &'j crate::hits::HitList, usize, usize);
+        let mut jobs: Vec<Job> = Vec::new();
+        for rec in &recs[range] {
+            let Some(rg) = rec.range.clone() else { continue };
+            self.processed += 1;
+            let (lf, ql) = (rg.start, rg.len());
+            let qi = b.query(&qids[rec.n - 1].seqid, qlen_col(r, rec, ql), &rec.residues);
+            let letters = b.keep_aln.then(|| b.out.queries[qi as usize].residues.clone());
+            if let Some(qh) = by_record.get(&(rec.n - 1)) {
+                for l in &qh.lists {
+                    jobs.push((qi, letters.clone(), rec, l, lf, ql));
+                }
+            }
+        }
+        let mut oids: Vec<u32> = jobs.iter().map(|j| j.3.oid).collect();
+        oids.sort_unstable();
+        oids.dedup();
+        fill_subjects(&mut self.subjects, &oids, th, tgt, r);
+        let lists: Vec<Vec<hits::RmHit>> = crate::seq::sched::fill(th.pool(), th.helpers(), jobs.len(), |i| {
+            let (_, letters, rec, l, lf, ql) = &jobs[i];
+            let so = tgt.offset(l.oid as usize);
+            let (mut runs, mut win, mut rd) = (Vec::new(), Vec::new(), Rendered::default());
+            tgt.amb_runs(l.oid as usize, &mut runs);
+            l.hsps
+                .iter()
+                .map(|h| {
+                    tgt.window_into(l.oid as usize, h.s_off as usize, h.s_end as usize, &runs, &mut win);
+                    rd.render(h, &rec.residues, *lf, *ql, &win, h.s_off);
+                    hits::hit(h.score, crate::output::render::coords(h, *lf, *ql, so), &rd, letters.as_ref())
+                })
+                .collect()
+        });
+        for (j, hs) in jobs.iter().zip(lists) {
+            let si = &self.subjects[&j.3.oid];
+            let s = b.subject(j.3.oid, &si.seqid, si.len);
+            for mut h in hs {
+                h.query = j.0;
+                h.subject = s;
+                b.out.hits.push(h);
+            }
+        }
+        Ok(())
     }
 }
 

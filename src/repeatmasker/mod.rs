@@ -2,4 +2,5 @@
 //! (`rmblastn::call`, the API MaskerAide uses; `blast_rs::rmblastn` is its
 //! stable path).
 
+pub mod hits;
 pub mod rmblastn;

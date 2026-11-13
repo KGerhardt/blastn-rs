@@ -11,6 +11,13 @@
 //! Each call gets `-num_threads <threads>` (default 8); the pool has `pool`
 //! workers (default `threads`). Prints per mode the
 //! identical/differ counts and wall time.
+//!
+//! `CALLCHECK=hits`: the typed results instead (docs/plans/maskeraide_hits.md
+//! §5): `call_hits_many` printed by `RmHits::write_tabular` against the
+//! captured output (G1); the same with `qseq sseq` dropped from `-outfmt`
+//! (no alignment kept) against the captured rows less those two fields;
+//! each alignment's `btop()` against the `btop` column `call` prints, and
+//! its `query_segment()` against `qseq` without gaps (G2).
 
 use blast_rs::rayon::prelude::*;
 use blast_rs::rmblastn;
@@ -114,6 +121,9 @@ fn main() {
     let home = std::env::var("HOME").unwrap();
     std::env::set_current_dir(std::env::var("ORACLE").unwrap_or(format!("{home}/rmfast-work/oracle/blastprof"))).unwrap();
     let libs = rmblastn::Libraries::default();
+    if std::env::var("CALLCHECK").as_deref() == Ok("hits") {
+        std::process::exit(if hits(&calls, &libs, workers) { 0 } else { 1 });
+    }
     let one = |c: &Call, pool: Option<&blast_rs::rayon::ThreadPool>| match pool {
         Some(p) => rmblastn::call_in(&c.args, &c.mat, &c.query, &libs, p),
         None => rmblastn::call(&c.args, &c.mat, &c.query, &libs),
@@ -143,4 +153,113 @@ fn main() {
     let outs = rmblastn::call_many(&many, &libs, &pool);
     ok &= report("call_many", &calls, outs, t, &mut c0, cpu0);
     std::process::exit(if ok { 0 } else { 1 });
+}
+
+/// The `-outfmt` value's columns of `args`, and `args` with it replaced by
+/// `f(columns)`.
+fn with_cols(args: &[String], f: impl Fn(&[String]) -> Vec<String>) -> (Vec<String>, Vec<String>) {
+    // `-outfmt <v>` or `-outfmt=<v>`
+    let (k, pre) = match args.iter().position(|a| a == "-outfmt") {
+        Some(k) => (k + 1, ""),
+        None => (args.iter().position(|a| a.starts_with("-outfmt=")).expect("-outfmt"), "-outfmt="),
+    };
+    let toks: Vec<String> = args[k][pre.len()..].split_whitespace().map(String::from).collect();
+    let cols = toks[1..].to_vec();
+    let mut new = args.to_vec();
+    new[k] = format!("{pre}{}", std::iter::once(toks[0].clone()).chain(f(&cols)).collect::<Vec<_>>().join(" "));
+    (cols, new)
+}
+
+fn hits(calls: &[Call], libs: &rmblastn::Libraries, workers: usize) -> bool {
+    let pool = blast_rs::rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
+    let mut ok = true;
+    // G1: the rows from typed hits
+    let t = std::time::Instant::now();
+    let many: Vec<rmblastn::Call> =
+        calls.iter().map(|c| rmblastn::Call { args: &c.args, matrix_dir: &c.mat, query: &c.query }).collect();
+    let res = rmblastn::call_hits_many(&many, libs, &pool);
+    let mut bad = Vec::new();
+    let mut nhits = 0usize;
+    for (c, r) in calls.iter().zip(&res) {
+        let (cols, _) = with_cols(&c.args, |c| c.to_vec());
+        let mut out = Vec::new();
+        let good = r.as_ref().is_ok_and(|h| {
+            nhits += h.hits.len();
+            h.write_tabular(&rmblastn::parse_columns(&cols), &mut out).is_ok() && out == c.want
+        });
+        if !good {
+            bad.push(c.name.clone());
+        }
+    }
+    println!("hits       {} identical {} differ  {:.2} s  ({nhits} hits){}", calls.len() - bad.len(), bad.len(),
+             t.elapsed().as_secs_f64(), bad.first().map_or(String::new(), |b| format!("  e.g. {b}")));
+    ok &= bad.is_empty();
+    // without qseq/sseq: no alignment kept, rows less the two fields
+    let t = std::time::Instant::now();
+    let short: Vec<(Vec<String>, Vec<String>)> =
+        calls.iter().map(|c| with_cols(&c.args, |c| c.iter().filter(|x| !matches!(x.as_str(), "qseq" | "sseq")).cloned().collect())).collect();
+    let many: Vec<rmblastn::Call> = calls
+        .iter()
+        .zip(&short)
+        .map(|(c, s)| rmblastn::Call { args: &s.1, matrix_dir: &c.mat, query: &c.query })
+        .collect();
+    let res18 = rmblastn::call_hits_many(&many, libs, &pool);
+    let mut bad = Vec::new();
+    for ((c, s), r) in calls.iter().zip(&short).zip(&res18) {
+        let (keep, _) = with_cols(&s.1, |c| c.to_vec());
+        let idx: Vec<usize> = s.0.iter().enumerate().filter(|(_, x)| !matches!(x.as_str(), "qseq" | "sseq")).map(|(i, _)| i).collect();
+        let mut want = Vec::new();
+        for line in c.want.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+            let f: Vec<&[u8]> = line.split(|&b| b == b'\t').collect();
+            want.extend_from_slice(&idx.iter().map(|&i| f[i]).collect::<Vec<_>>().join(&b'\t'));
+            want.push(b'\n');
+        }
+        let mut out = Vec::new();
+        let good = r.as_ref().is_ok_and(|h| {
+            h.hits.iter().all(|x| x.aln.is_none())
+                && h.write_tabular(&rmblastn::parse_columns(&keep), &mut out).is_ok()
+                && out == want
+        });
+        if !good {
+            bad.push(c.name.clone());
+        }
+    }
+    println!("hits-18    {} identical {} differ  {:.2} s{}", calls.len() - bad.len(), bad.len(), t.elapsed().as_secs_f64(),
+             bad.first().map_or(String::new(), |b| format!("  e.g. {b}")));
+    ok &= bad.is_empty();
+    // G2: btop and the query segment
+    let t = std::time::Instant::now();
+    let wide: Vec<(Vec<String>, Vec<String>)> =
+        calls.iter().map(|c| with_cols(&c.args, |c| c.iter().cloned().chain(["btop".to_string()]).collect())).collect();
+    let many: Vec<rmblastn::Call> = calls
+        .iter()
+        .zip(&wide)
+        .map(|(c, w)| rmblastn::Call { args: &w.1, matrix_dir: &c.mat, query: &c.query })
+        .collect();
+    let texts = rmblastn::call_many(&many, libs, &pool);
+    let mut bad = Vec::new();
+    for ((c, w), (txt, h)) in calls.iter().zip(&wide).zip(texts.iter().zip(&res)) {
+        let qseq = w.0.iter().position(|x| x == "qseq").unwrap();
+        let good = match (txt, h) {
+            (Ok(txt), Ok(h)) => {
+                let rows: Vec<&[u8]> = txt.split(|&b| b == b'\n').filter(|l| !l.is_empty()).collect();
+                rows.len() == h.hits.len()
+                    && rows.iter().zip(&h.hits).all(|(row, x)| {
+                        let f: Vec<&[u8]> = row.split(|&b| b == b'\t').collect();
+                        let a = x.aln.as_ref().unwrap();
+                        let mut b = Vec::new();
+                        a.btop(&mut b);
+                        let seg: Vec<u8> = f[qseq].iter().copied().filter(|&c| c != b'-').collect();
+                        b == *f.last().unwrap() && a.query_segment() == &seg[..] && a.len() == f[qseq].len()
+                    })
+            }
+            _ => false,
+        };
+        if !good {
+            bad.push(c.name.clone());
+        }
+    }
+    println!("btop/seg   {} identical {} differ  {:.2} s{}", calls.len() - bad.len(), bad.len(), t.elapsed().as_secs_f64(),
+             bad.first().map_or(String::new(), |b| format!("  e.g. {b}")));
+    ok && bad.is_empty()
 }

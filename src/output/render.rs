@@ -65,6 +65,20 @@ fn push_run(out: &mut Vec<u8>, n: i32, op: u8) {
     out.push(op);
 }
 
+/// The printed coordinates of an HSP: (minus strand, qstart, qend, sstart,
+/// send), 1-based; the query on its plus strand (qstart <= qend), the
+/// subject's sstart > send on a minus strand. `lf`, `ql`: the searched
+/// query range's start and length; `so`: the searched subject range's
+/// offset (`-subject_loc`).
+#[inline]
+pub fn coords(h: &TbHsp, lf: usize, ql: usize, so: i32) -> (bool, i32, i32, i32, i32) {
+    let minus = h.context % 2 == 1;
+    let (lf, ql) = (lf as i32, ql as i32);
+    let (qs, qe) = if minus { (lf + ql - h.q_end + 1, lf + ql - h.q_off) } else { (lf + h.q_off + 1, lf + h.q_end) };
+    let (ss, se) = if minus { (h.s_end + so, h.s_off + 1 + so) } else { (h.s_off + 1 + so, h.s_end + so) };
+    (minus, qs, qe, ss, se)
+}
+
 /// One HSP's columns in context order as `Row` held them: (query position
 /// on the plus strand, subject position), `None` at a gap. Walked on demand
 /// (only the coverage columns ask).
@@ -135,6 +149,12 @@ impl<'a> Cols<'a> {
 /// Query residue → printed letter (`BLASTNA[encode(c)]`).
 static QLETTER: std::sync::LazyLock<[u8; 256]> =
     std::sync::LazyLock::new(|| std::array::from_fn(|c| LETTER[crate::query::encode(c as u8) as usize]));
+
+/// A query residue as alignments print it.
+#[inline]
+pub fn query_letter(c: u8) -> u8 {
+    QLETTER[c as usize]
+}
 
 /// Subject blastna code → printed letter on the plus and the minus strand.
 static SLETTER: std::sync::LazyLock<[[u8; 16]; 2]> =
