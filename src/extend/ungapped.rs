@@ -151,19 +151,19 @@ impl WordTable for crate::seed::scan::Lookup {
 }
 
 /// One subject (chunk) as the word finder reads it: always the packed 2-bit
-/// bases; when the caller has them, unpacked bases (profile kernel) and the
-/// padded unpacked buffer with its start (SIMD kernel) for exact extensions.
+/// bases; when the caller decoded the chunk, the decoded buffer and the
+/// index of base 0 in it (readable padding on both sides, `seq::packed::PAD`)
+/// for the byte kernels of exact extensions.
 pub struct SubjectView<'s> {
     pub packed: &'s [u8],
     pub len: usize,
-    pub bases: Option<&'s [u8]>,
-    pub padded: Option<(&'s [u8], usize)>,
+    pub decoded: Option<(&'s [u8], usize)>,
 }
 
 impl<'s> SubjectView<'s> {
     /// Packed bases only.
     pub fn packed(packed: &'s [u8], len: usize) -> Self {
-        SubjectView { packed, len, bases: None, padded: None }
+        SubjectView { packed, len, decoded: None }
     }
 }
 
@@ -531,14 +531,14 @@ impl<'a> WordFinder<'a> {
     /// allows (all give the same result).
     fn extend_exact_any(&self, subj: &SubjectView, q_off: usize, s_off: usize, x: i32) -> (i32, i32, i32, i32) {
         if let Some(v) = &self.kern.simd {
-            return match subj.padded {
+            return match subj.decoded {
                 Some((buf, s0)) => v.extend(buf, s0, subj.len, q_off, s_off, x),
                 // the SIMD kernel reads the packed bases directly
                 None => v.extend_packed(subj.packed, subj.len, q_off, s_off, x),
             };
         }
-        if let (Some(p), Some(b)) = (&self.kern.prof, subj.bases) {
-            return extend_profile(p, b, q_off, s_off, x);
+        if let (Some(p), Some((buf, s0))) = (&self.kern.prof, subj.decoded) {
+            return extend_profile(p, &buf[s0..s0 + subj.len], q_off, s_off, x);
         }
         extend_exact(self.q, subj.packed, subj.len, &self.matrix, q_off, s_off, x)
     }

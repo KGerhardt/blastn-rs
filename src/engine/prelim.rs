@@ -23,14 +23,7 @@ pub(crate) const PAD: usize = crate::seq::packed::PAD;
 pub(crate) fn unpack_padded(packed: &[u8], len: usize) -> Vec<u8> {
     let mut v = Vec::with_capacity(len + 2 * PAD);
     v.resize(PAD, 0);
-    // a byte holds 4 bases, first in the high bits: one table lookup per
-    // byte instead of a shift and mask per base (same bytes)
-    static T: std::sync::OnceLock<[[u8; 4]; 256]> = std::sync::OnceLock::new();
-    let t = T.get_or_init(|| std::array::from_fn(|b| [(b >> 6) as u8 & 3, (b >> 4) as u8 & 3, (b >> 2) as u8 & 3, b as u8 & 3]));
-    for &b in &packed[..len / 4] {
-        v.extend_from_slice(&t[b as usize]);
-    }
-    v.extend((len / 4 * 4..len).map(|i| crate::seq::packed::base_at(packed, i)));
+    crate::seq::packed::unpack_into(packed, 0, len, &mut v);
     v.resize(len + 2 * PAD, 0);
     v
 }
@@ -192,8 +185,7 @@ pub(crate) fn run_unit(ctx: &Ctx, wf: &mut WordFinder, scratch: &mut Scratch, oi
                     }
                     let hit = {
                         let view = match &unpacked {
-                            Some(b) => SubjectView { packed: s, len: clen, bases: Some(&b[PAD..PAD + clen]),
-                                                     padded: Some((&b[..], PAD)) },
+                            Some(b) => SubjectView { packed: s, len: clen, decoded: Some((&b[..], PAD)) },
                             None => SubjectView::packed(s, clen),
                         };
                         wf.hit(&view, qo, so, range)
