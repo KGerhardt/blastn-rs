@@ -4,6 +4,7 @@
 //! (`alnfmt`: SAM, PAF, CIGAR).
 
 pub mod alnfmt;
+pub mod render;
 pub mod rmblast;
 pub mod tabular;
 pub mod text;

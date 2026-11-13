@@ -23,6 +23,7 @@ use crate::db::defline::{SeqId, worst_rank};
 use crate::db::seqid::{acc, clean_title, find_gi, first_token, reader_title, seqid_list, split_defline, titles};
 use crate::output::{tabular_bit_score, tabular_evalue};
 use crate::traceback::{OP_DEL, OP_INS, OP_SUB, TbHsp};
+use crate::output::render::{Cols, Rendered, cigar_m, shape};
 
 // ---------------------------------------------------------------------------
 // columns
@@ -356,13 +357,18 @@ use crate::seq::alphabet::{BLASTNA as LETTER, iupac_complement as complement};
 /// strand (a minus-strand HSP reversed and complemented), and per column
 /// the query and subject positions (full-sequence coordinates; `None` at a
 /// gap) in the Seq-align's column order (the HSP's own orientation).
+///
+/// The reference the writer's [`crate::output::render`] functions are
+/// checked against (unit tests, `BLAST_RS_OUTPUT_CHECK`); the writer
+/// itself no longer builds it.
 pub struct Row {
     pub qa: Vec<u8>,
     pub sa: Vec<u8>,
     pub minus: bool,
     /// per column in context order: (query position on the plus strand,
     /// subject position)
-    cols: Vec<(Option<u32>, Option<u32>)>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) cols: Vec<(Option<u32>, Option<u32>)>,
 }
 
 impl Row {
@@ -507,13 +513,15 @@ impl Row {
     }
 
     /// The Seq-align's query range (plus strand, inclusive).
-    fn q_range(&self) -> (u32, u32) {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn q_range(&self) -> (u32, u32) {
         let v = self.cols.iter().filter_map(|c| c.0);
         let (a, b) = v.fold((u32::MAX, 0), |(a, b), x| (a.min(x), b.max(x)));
         (a, b)
     }
 
-    fn s_range(&self) -> (u32, u32) {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn s_range(&self) -> (u32, u32) {
         let v = self.cols.iter().filter_map(|c| c.1);
         v.fold((u32::MAX, 0), |(a, b), x| (a.min(x), b.max(x)))
     }
@@ -521,14 +529,16 @@ impl Row {
     /// `CAlnMap::GetSeqPosFromAlnPos(0, GetAlnPosFromSeqPos(1, spos))`: the
     /// query position in the column holding subject position `spos`, or −1
     /// at a query gap.
-    fn query_at_subject(&self, spos: u32) -> i64 {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn query_at_subject(&self, spos: u32) -> i64 {
         match self.cols.iter().find(|c| c.1 == Some(spos)) {
             Some((Some(q), _)) => *q as i64,
             _ => -1,
         }
     }
 
-    fn col_of_subject(&self, spos: u32) -> usize {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn col_of_subject(&self, spos: u32) -> usize {
         self.cols.iter().position(|c| c.1 == Some(spos)).unwrap_or(0)
     }
 }
@@ -646,7 +656,7 @@ mod rangecoll {
 /// query-gap column maps to query position −1 (`0xFFFFFFFF`), which breaks
 /// the range collection's sort order. Default: each piece maps to the query
 /// residues aligned inside its columns, in a proper interval set (W1).
-fn qcovus(rows: &[&Row], lf: usize, warts: bool) -> i32 {
+fn qcovus(rows: &[Cols], lf: usize, warts: bool) -> i32 {
     use rangecoll::*;
     let Some(first) = rows.first() else { return -1 };
     let fix = |a: u32, to_open: u32| -> R {
@@ -654,11 +664,11 @@ fn qcovus(rows: &[&Row], lf: usize, warts: bool) -> i32 {
         let to = to_open.wrapping_sub(1);
         if a > to { (to, a.wrapping_add(1)) } else { (a, to_open) }
     };
-    let qr = |r: &Row| {
+    let qr = |r: &Cols| {
         let (a, b) = r.q_range();
         (a, b + 1)
     };
-    let sr = |r: &Row| {
+    let sr = |r: &Cols| {
         let (a, b) = r.s_range();
         (a, b + 1)
     };
@@ -692,7 +702,7 @@ fn qcovus(rows: &[&Row], lf: usize, warts: bool) -> i32 {
             } else {
                 let (ca, cb) = (r.col_of_subject(a), r.col_of_subject(b));
                 let (lo, hi) = (ca.min(cb), ca.max(cb));
-                let qs: Vec<u32> = r.cols[lo..=hi].iter().filter_map(|c| c.0).collect();
+                let qs: Vec<u32> = r.query_in(lo, hi).collect();
                 if let (Some(&x), Some(&y)) = (qs.iter().min(), qs.iter().max()) {
                     query.push((x, y + 1));
                 }
@@ -838,6 +848,14 @@ fn na_int(v: i32) -> String {
     if v < 0 { "N/A".into() } else { v.to_string() }
 }
 
+/// `BLAST_RS_OUTPUT_CHECK=1`: every row is also built the reference way
+/// ([`Row`], letters for every HSP) and its shape, letters and identity
+/// count asserted equal to what the writer used.
+fn output_check() -> bool {
+    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var_os("BLAST_RS_OUTPUT_CHECK").is_some())
+}
+
 /// The tabular writer (`-outfmt 6`, `7`, `10`, `20`), fed one query batch
 /// at a time as the engine finishes it.
 pub struct TabularWriter<'a> {
@@ -847,6 +865,11 @@ pub struct TabularWriter<'a> {
     delim: String,
     csv: bool,
     need_seq: bool,
+    /// a column prints or compares the aligned letters (else rows are made
+    /// from the edit script alone)
+    need_letters: bool,
+    /// a column reads the identity count
+    ident_cols: bool,
     db_arg: String,
     subjects: HashMap<u32, SubjectInfo>,
     names: HashMap<u32, TaxCols>,
@@ -872,6 +895,11 @@ impl<'a> TabularWriter<'a> {
             "\t".into()
         };
         let need_seq = cols.iter().any(|c| matches!(c, Col::Qseq | Col::Sseq | Col::Positive | Col::Ppos | Col::Btop));
+        let need_letters = cols.iter().any(|c| {
+            matches!(c, Col::Qseq | Col::Sseq | Col::Btop | Col::CigarEqx | Col::Kdiv | Col::CpgKdiv | Col::Transi
+                        | Col::Transv | Col::CpgSites | Col::PercSub | Col::PercQueryGap | Col::PercDbGap)
+        });
+        let ident_cols = cols.iter().any(|c| matches!(c, Col::Pident | Col::Nident | Col::Positive | Col::Mismatch | Col::Ppos));
         let taxdb = cols
             .iter()
             .any(|c| matches!(c, Col::Ssciname | Col::Scomname | Col::Sblastname | Col::Sskingdom | Col::Sscinames
@@ -885,6 +913,8 @@ impl<'a> TabularWriter<'a> {
             csv: delim == ",",
             delim,
             need_seq,
+            need_letters,
+            ident_cols,
             db_arg: db_arg.to_string(),
             subjects: HashMap::new(),
             names: HashMap::new(),
@@ -928,10 +958,18 @@ impl<'a> TabularWriter<'a> {
         if self.th.is_none() {
             self.th = Some(crate::seq::pool::Threads::process(self.r.threads)?);
         }
-        let TabularWriter { r, cols, comments, delim, csv, need_seq, db_arg, subjects, names, taxdb, qids, processed, th } =
-            self;
+        let TabularWriter { r, cols, comments, delim, csv, need_seq, need_letters, ident_cols, db_arg, subjects, names, taxdb,
+                            qids, processed, th } = self;
         let th = th.as_ref().unwrap();
         let (r, comments, csv, need_seq, delim) = (*r, *comments, *csv, *need_seq, delim.as_str());
+        // the identity count BLAST prints: the letters' (a sequence column
+        // is shown, or by default), else the traceback's (-warts-and-all).
+        // They differ only under -db_hard_mask (masked bases are
+        // mismatches to the traceback), so the letters are rendered for
+        // the count only then
+        let letter_ident = need_seq || !r.warts_and_all;
+        let render = *need_letters || (*ident_cols && letter_ident && tgt.hard_masked());
+        let check = output_check();
         let qids = qids.as_ref().unwrap();
         let by_record: HashMap<usize, &QueryHits> = hits.iter().map(|h| (h.record, h)).collect();
         // the batch as segments: each query's header text, then its lists
@@ -1010,35 +1048,43 @@ impl<'a> TabularWriter<'a> {
         let si = &subjects[&l.oid];
         let tx = &names[&l.oid];
         let so = tgt.offset(l.oid as usize);
-        // each HSP's own subject range, decoded (never the whole subject)
-        let rows: Vec<Row> = l
-            .hsps
-            .iter()
-            .map(|h| {
-                let w = tgt.blastna_window(l.oid as usize, h.s_off as usize, h.s_end as usize);
-                Row::new(h, &rec.residues, lf, ql, &w, h.s_off, so)
-            })
-            .collect();
+        let views: Vec<Cols> = l.hsps.iter().map(|h| Cols::new(h, lf, ql, so)).collect();
         let covs = if cols.contains(&Col::Qcovs) {
-            let rs: Vec<(u32, u32)> = rows.iter().map(|x| x.q_range()).collect();
+            let rs: Vec<(u32, u32)> = views.iter().map(|x| x.q_range()).collect();
             qcovs(&rs, lf_cov)
         } else {
             -1
         };
-        let covus = if cols.contains(&Col::Qcovus) {
-            qcovus(&rows.iter().collect::<Vec<_>>(), lf_cov, r.warts_and_all)
-        } else {
-            -1
-        };
-        for (h, row) in l.hsps.iter().zip(&rows) {
-            let length = row.length();
-            let gaps = row.gaps();
-            // identities from the real letters, whatever else is shown;
-            // BLAST takes the traceback's count unless a sequence column
-            // is requested, which differs under -db_hard_mask (masked
-            // bases count as mismatches there): -warts-and-all
-            let nident = if need_seq || !r.warts_and_all { row.identities() } else { h.num_ident };
-            let minus = row.minus;
+        let covus = if cols.contains(&Col::Qcovus) { qcovus(&views, lf_cov, r.warts_and_all) } else { -1 };
+        // the subject's ambiguity runs once per list; each HSP's own
+        // subject range decoded into a reused buffer when its letters are
+        // needed (never the whole subject)
+        let (mut runs, mut win, mut rd) = (Vec::new(), Vec::new(), Rendered::default());
+        if render || check {
+            tgt.amb_runs(l.oid as usize, &mut runs);
+        }
+        for h in &l.hsps {
+            let (length, gaps, gapopen) = shape(h);
+            if render || check {
+                tgt.window_into(l.oid as usize, h.s_off as usize, h.s_end as usize, &runs, &mut win);
+            }
+            if render {
+                rd.render(h, &rec.residues, lf, ql, &win, h.s_off);
+            }
+            if check {
+                let row = Row::new(h, &rec.residues, lf, ql, &win, h.s_off, so);
+                assert_eq!((length, gaps, gapopen), (row.length(), row.gaps(), row.gapopen()), "OUTPUT_CHECK shape");
+                if render {
+                    assert!(rd.qa == row.qa && rd.sa == row.sa, "OUTPUT_CHECK letters");
+                } else if letter_ident && *ident_cols {
+                    assert_eq!(h.num_ident, row.identities(), "OUTPUT_CHECK identities");
+                }
+            }
+            // identities from the real letters where BLAST prints those
+            // (see letter_ident); equal to the traceback's count unless
+            // the subject is hard-masked
+            let nident = if letter_ident && render { rd.identities() } else { h.num_ident };
+            let minus = h.context % 2 == 1;
             let (qs, qe) = if minus {
                 (lf as i32 + ql as i32 - h.q_end + 1, lf as i32 + ql as i32 - h.q_off)
             } else {
@@ -1047,10 +1093,33 @@ impl<'a> TabularWriter<'a> {
             let (ss, se) = if minus { (h.s_end + so, h.s_off + 1 + so) } else { (h.s_off + 1 + so, h.s_end + so) };
             // the RMBlast statistics once per row (several columns read them)
             let cell = std::cell::OnceCell::new();
-            let stats = || *cell.get_or_init(|| crate::output::rmblast_stats(&row.qa, &row.sa));
+            let stats = || *cell.get_or_init(|| crate::output::rmblast_stats(&rd.qa, &rd.sa));
             for (k, c) in cols.iter().enumerate() {
                 if k > 0 {
                     out.extend_from_slice(delim.as_bytes());
+                }
+                match c {
+                    Col::Qseq => {
+                        out.extend_from_slice(&rd.qa);
+                        continue;
+                    }
+                    Col::Sseq => {
+                        out.extend_from_slice(&rd.sa);
+                        continue;
+                    }
+                    Col::Btop => {
+                        rd.btop(out);
+                        continue;
+                    }
+                    Col::Cigar => {
+                        cigar_m(h, out);
+                        continue;
+                    }
+                    Col::CigarEqx => {
+                        rd.cigar_eqx(out);
+                        continue;
+                    }
+                    _ => {}
                 }
                 let v: String = match c {
                     Col::Qseqid => qi.seqid.clone(),
@@ -1070,8 +1139,6 @@ impl<'a> TabularWriter<'a> {
                     Col::Qend => qe.to_string(),
                     Col::Sstart => ss.to_string(),
                     Col::Send => se.to_string(),
-                    Col::Qseq => String::from_utf8_lossy(&row.qa).into_owned(),
-                    Col::Sseq => String::from_utf8_lossy(&row.sa).into_owned(),
                     Col::Evalue => tabular_evalue(h.evalue),
                     Col::Bitscore => tabular_bit_score(h.bit_score),
                     Col::Score => h.score.to_string(),
@@ -1081,7 +1148,7 @@ impl<'a> TabularWriter<'a> {
                     }
                     Col::Nident | Col::Positive => nident.to_string(),
                     Col::Mismatch => (length - nident - gaps).to_string(),
-                    Col::Gapopen => row.gapopen().to_string(),
+                    Col::Gapopen => gapopen.to_string(),
                     Col::Gaps => gaps.to_string(),
                     Col::Ppos => {
                         if length > 0 { format!("{:.2}", nident as f64 / length as f64 * 100.0) } else { "0".into() }
@@ -1089,9 +1156,7 @@ impl<'a> TabularWriter<'a> {
                     Col::Frames => if ss > se { "1/-1".into() } else { "1/1".into() },
                     Col::Qframe => "1".into(),
                     Col::Sframe => if ss > se { "-1".into() } else { "1".into() },
-                    Col::Btop => row.btop(),
-                    Col::Cigar => row.cigar(false),
-                    Col::CigarEqx => row.cigar(true),
+                    Col::Qseq | Col::Sseq | Col::Btop | Col::Cigar | Col::CigarEqx => unreachable!(),
                     Col::Stitle => si.title.clone(),
                     Col::Salltitles => si.alltitles.clone(),
                     Col::Sstrand => if minus { "minus".into() } else { "plus".into() },

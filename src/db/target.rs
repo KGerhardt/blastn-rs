@@ -80,14 +80,9 @@ impl Target {
     /// intervals as 10 (`-db_hard_mask`, as `DbMasks::apply_hard` writes
     /// them). Empty for `-subject` sets (their bytes are read).
     pub fn subject_runs(&self, oid: usize, runs: &mut Vec<(u32, u32, u8)>) {
-        runs.clear();
+        self.amb_runs(oid, runs);
         let Target::Db(db) = self else { return };
-        let (v, i) = db.locate(oid);
-        let n = v.seq_len(i) as u32;
-        for (pos, len, code) in v.ambiguities(i) {
-            let (a, b) = (pos.min(n), pos.saturating_add(len).min(n));
-            crate::seq::packed::paint(runs, a, b, crate::seq::alphabet::NCBI4NA_TO_BLASTNA[code as usize]);
-        }
+        let n = self.len(oid) as u32;
         if let Some(m) = &db.masks
             && m.hard
         {
@@ -101,6 +96,53 @@ impl Target {
                 k += 1;
             }
         }
+    }
+
+    /// A database subject's ambiguity runs as blastna codes, applied in list
+    /// order and clipped to the sequence as [`SeqDb::blastna`] writes them,
+    /// into `runs` (sorted, disjoint). Empty for `-subject` sets.
+    pub fn amb_runs(&self, oid: usize, runs: &mut Vec<(u32, u32, u8)>) {
+        runs.clear();
+        let Target::Db(db) = self else { return };
+        let (v, i) = db.locate(oid);
+        let n = v.seq_len(i) as u32;
+        for (pos, len, code) in v.ambiguities(i) {
+            let (a, b) = (pos.min(n), pos.saturating_add(len).min(n));
+            crate::seq::packed::paint(runs, a, b, crate::seq::alphabet::NCBI4NA_TO_BLASTNA[code as usize]);
+        }
+    }
+
+    /// [`Target::blastna_window`] into `buf`, with the subject's
+    /// [`Target::amb_runs`] given (found by binary search, not decoded per
+    /// window).
+    pub fn window_into(&self, oid: usize, from: usize, to: usize, runs: &[(u32, u32, u8)], buf: &mut Vec<u8>) {
+        buf.clear();
+        // clamped as blastna_window clamps
+        let n = match self {
+            Target::Db(db) => db.seq_len(oid),
+            Target::Subjects(s) => s[oid].blastna.len(),
+        };
+        let (from, to) = (from.min(n), to.min(n).max(from.min(n)));
+        buf.push(15);
+        match self {
+            Target::Db(_) => {
+                crate::seq::packed::unpack_into(self.packed(oid), from, to, buf);
+                let mut r = runs.partition_point(|r| r.1 as usize <= from);
+                while r < runs.len() && (runs[r].0 as usize) < to {
+                    let (a, b) = ((runs[r].0 as usize).max(from), (runs[r].1 as usize).min(to));
+                    buf[a - from + 1..b - from + 1].fill(runs[r].2);
+                    r += 1;
+                }
+            }
+            Target::Subjects(s) => buf.extend_from_slice(&s[oid].blastna[from..to]),
+        }
+        buf.push(15);
+    }
+
+    /// Whether the traceback reads hard-masked subjects (`-db_hard_mask`):
+    /// its identity count then differs from the printed letters'.
+    pub fn hard_masked(&self) -> bool {
+        matches!(self, Target::Db(SeqDb { masks: Some(m), .. }) if m.hard)
     }
 
     /// The subject as the traceback reads it ([`Target::blastna_search`]),
