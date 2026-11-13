@@ -742,6 +742,23 @@ impl ExactDiags {
     }
 }
 
+/// The exact ungapped-extension kernels over one setup's query: SIMD when
+/// the CPU has it, else the profile. A pure function of (query, matrix,
+/// per-context X-drop), read-only; built once per setup and shared by every
+/// worker's [`WordFinder`].
+pub struct QueryKernels {
+    simd: Option<crate::extend::xdrop_simd::SimdQuery>,
+    prof: Option<Profile>,
+}
+
+impl QueryKernels {
+    pub fn new(q: &Query, matrix: &[[i32; 16]; 16], x_dropoff: &[i32]) -> Self {
+        let simd = crate::extend::xdrop_simd::SimdQuery::new(&q.buf, q.blast_len(), matrix, x_dropoff);
+        let prof = simd.is_none().then(|| Profile::new(q, matrix));
+        QueryKernels { simd, prof }
+    }
+}
+
 /// `BlastNaWordFinder`'s diagonal stage for one query setup, subject chunk
 /// after subject chunk (the state carries over as in BLAST).
 pub struct WordFinder<'a> {
@@ -753,10 +770,8 @@ pub struct WordFinder<'a> {
     cut: NaCutoffs,
     diags: Diags2,
     offset: i32,
-    /// exact-extension kernels over the query (built when extensions are
-    /// exact): SIMD when the CPU has it, else the profile
-    simd: Option<crate::extend::xdrop_simd::SimdQuery>,
-    prof: Option<Profile>,
+    /// the setup's exact-extension kernels, shared by every worker
+    kern: &'a QueryKernels,
     /// the diagonal-hash log of a speculative unit (M9 T3)
     oplog: Option<Vec<HashOp>>,
 }
@@ -765,8 +780,10 @@ impl<'a> WordFinder<'a> {
     /// `qlen`-based container choice (`kQueryLenForHashTable`: the last
     /// context's end > 8000 → hash) and sizing (array: the power of two ≥
     /// `query->length + window`).
-    pub fn new(q: &'a Query, lookup: &'a (dyn WordTable + Sync), wp: NaWordParams, matrix: [[i32; 16]; 16],
-               reward: i32, penalty: i32, cut: NaCutoffs) -> Self {
+    /// `kern`: [`QueryKernels::new`] of the same query, matrix and X-drops.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(q: &'a Query, lookup: &'a (dyn WordTable + Sync), kern: &'a QueryKernels, wp: NaWordParams,
+               matrix: [[i32; 16]; 16], reward: i32, penalty: i32, cut: NaCutoffs) -> Self {
         let last = q.contexts.last().map_or(0, |c| c.start + c.len);
         let diags = if last > QUERY_LEN_FOR_HASH {
             Diags2::Hash(DiagHash2::new())
@@ -782,10 +799,8 @@ impl<'a> WordFinder<'a> {
                 len,
             }
         };
-        let simd = crate::extend::xdrop_simd::SimdQuery::new(&q.buf, q.blast_len(), &matrix, &cut.x_dropoff);
-        let prof = simd.is_none().then(|| Profile::new(q, &matrix));
         WordFinder { oplog: None, q, lookup, wp, matrix, table: nucl_score_table(reward, penalty), cut, diags, offset: wp.window,
-                     simd, prof }
+                     kern }
     }
 
     /// Measurement (M9 design, `BLAST_RS_HASHSTAT`): whether the word
@@ -974,10 +989,10 @@ impl<'a> WordFinder<'a> {
     /// `s_NuclUngappedExtendExact` on the fastest kernel the subject view
     /// allows (all give the same result).
     fn extend_exact_any(&self, subj: &SubjectView, q_off: usize, s_off: usize, x: i32) -> (i32, i32, i32, i32) {
-        if let (Some(v), Some((buf, s0))) = (&self.simd, subj.padded) {
+        if let (Some(v), Some((buf, s0))) = (&self.kern.simd, subj.padded) {
             return v.extend(buf, s0, subj.len, q_off, s_off, x);
         }
-        if let (Some(p), Some(b)) = (&self.prof, subj.bases) {
+        if let (Some(p), Some(b)) = (&self.kern.prof, subj.bases) {
             return extend_profile(p, b, q_off, s_off, x);
         }
         extend_exact(self.q, subj.packed, subj.len, &self.matrix, q_off, s_off, x)

@@ -37,8 +37,38 @@ pub(crate) struct Run {
     pub(crate) chunk: i64,
     pub(crate) overlap: i64,
     /// the worker pool (`-threads` > 1); None: one thread
-    pub(crate) pool: Option<rayon::ThreadPool>,
+    pub(crate) pool: Option<std::sync::Arc<rayon::ThreadPool>>,
     pub(crate) threads: usize,
+    /// the gapped and traceback DP buffers (query-independent), reused by
+    /// every setup, unit and traceback group of the run
+    scratch: std::sync::Mutex<Vec<super::prelim::Scratch>>,
+}
+
+/// A [`Run`]'s scratch buffers, returned to it on drop.
+pub(crate) struct ScratchGuard<'r> {
+    run: &'r Run,
+    s: Option<super::prelim::Scratch>,
+}
+
+impl std::ops::Deref for ScratchGuard<'_> {
+    type Target = super::prelim::Scratch;
+    fn deref(&self) -> &Self::Target {
+        self.s.as_ref().unwrap()
+    }
+}
+
+impl std::ops::DerefMut for ScratchGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.s.as_mut().unwrap()
+    }
+}
+
+impl Drop for ScratchGuard<'_> {
+    fn drop(&mut self) {
+        if let (Some(s), Ok(mut v)) = (self.s.take(), self.run.scratch.lock()) {
+            v.push(s);
+        }
+    }
 }
 
 impl Run {
@@ -73,12 +103,14 @@ impl Run {
         let chunk = crate::query::batch::chunk_size(mega)?;
         let overlap = query_layer::overlap_size()?;
         let threads = r.threads.max(1);
-        let pool = if threads > 1 {
-            Some(rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(|e| e.to_string())?)
-        } else {
-            None
-        };
-        Ok(Run { lo, space, user_matrix, matrix, mega, db_total, chunk, overlap, pool, threads })
+        let pool = crate::seq::pool::get(threads)?;
+        Ok(Run { lo, space, user_matrix, matrix, mega, db_total, chunk, overlap, pool, threads, scratch: Default::default() })
+    }
+
+    /// Scratch buffers from the run's stack (or new ones).
+    pub(crate) fn scratch(&self) -> ScratchGuard<'_> {
+        let s = self.scratch.lock().ok().and_then(|mut v| v.pop()).unwrap_or_default();
+        ScratchGuard { run: self, s: Some(s) }
     }
 
     /// `f` over `items` in order, on the pool when there is one.

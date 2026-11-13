@@ -160,15 +160,15 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
         };
         match &run.pool {
             Some(pool) => sched::ordered(pool, groups.len(), 4 * t, |k| {
-                trace(&groups[k], &mut crate::extend::gapped::lanes::Engine::default())
+                trace(&groups[k], &mut run.scratch().lanes)
             }, |k, traced| {
                 apply(&groups[k], traced);
                 Ok(())
             })?,
             None => {
-                let mut eng = crate::extend::gapped::lanes::Engine::default();
+                let mut sc = run.scratch();
                 for g in &groups {
-                    let traced = trace(g, &mut eng);
+                    let traced = trace(g, &mut sc.lanes);
                     apply(g, traced);
                 }
             }

@@ -406,8 +406,9 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
         cutoff: bp.context.cutoff.clone(),
         reduced: bp.context.reduced_cutoff.clone(),
     };
+    let kern = QueryKernels::new(q, &matrix, &cut.x_dropoff);
     let new_wf = || {
-        let mut w = WordFinder::new(q, &lookup, wp, matrix, o.reward, o.penalty, cut.clone());
+        let mut w = WordFinder::new(q, &lookup, &kern, wp, matrix, o.reward, o.penalty, cut.clone());
         if r.perf_mode {
             w.exact_diagonals();
         }
@@ -440,7 +441,7 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
         // round, so no DP runs that BLAST's containment test would skip)
         lanes: o.gapped_calculation && gs.gp.greedy.is_none() && !opts.prelim_only,
     };
-    let mut scratch = Scratch::default();
+    let mut scratch = run.scratch();
     let t_units = std::time::Instant::now();
     let units = units(tgt, oids, run.threads);
     let chaos = chaos_seed().filter(|_| !wf.hash_mode());
@@ -489,7 +490,7 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
                 std::sync::Arc::new((0..512).map(|_| std::sync::atomic::AtomicU32::new(0)).collect());
             let head = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let mut l = vec![0u32; 512];
-            let states: std::sync::Mutex<Vec<(WordFinder, Scratch)>> = std::sync::Mutex::new(Vec::new());
+            let states: std::sync::Mutex<Vec<(WordFinder, ScratchGuard)>> = std::sync::Mutex::new(Vec::new());
             let mut real = new_wf();
             let mut chk = check.then(&new_wf);
             sched::ordered(pool, units.len(), 4 * run.threads, |k| {
@@ -497,7 +498,7 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
                                                               min_head: min_head[k] };
                 let assumed: Vec<u32> = (0..512).map(|b| cm.bound(b)).collect();
                 let popped = states.lock().unwrap().pop();
-                let (mut w, mut sc) = popped.unwrap_or_else(|| (new_wf(), Scratch::default()));
+                let (mut w, mut sc) = popped.unwrap_or_else(|| (new_wf(), run.scratch()));
                 w.begin_counted_unit(offs[k], &assumed, Some(cm));
                 let r = run_unit(&ctx, &mut w, &mut None, &mut sc, &oids[units[k].clone()]);
                 let co = w.take_counted();
@@ -544,19 +545,19 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
             // replayed against the real table and the unit committed if every
             // decision matches, else recomputed from the real state
             let offs = unit_offsets();
-            let states: std::sync::Mutex<Vec<(WordFinder, Scratch)>> = std::sync::Mutex::new(Vec::new());
+            let states: std::sync::Mutex<Vec<(WordFinder, ScratchGuard)>> = std::sync::Mutex::new(Vec::new());
             // unit 0 starts from the real (empty) table: it runs for real, no
             // log, and its word finder becomes the real one
             let mut first: Option<WordFinder> = None;
             sched::ordered(pool, units.len(), 4 * run.threads, |k| {
                 if k == 0 {
                     let mut w = new_wf();
-                    let mut sc = Scratch::default();
+                    let mut sc = run.scratch();
                     let r = run_unit(&ctx, &mut w, &mut None, &mut sc, &oids[units[0].clone()]);
                     return (r, Vec::new(), Some(w));
                 }
                 let popped = states.lock().unwrap().pop();
-                let (mut w, mut sc) = popped.unwrap_or_else(|| (new_wf(), Scratch::default()));
+                let (mut w, mut sc) = popped.unwrap_or_else(|| (new_wf(), run.scratch()));
                 w.begin_spec_unit(offs[k]);
                 let r = run_unit(&ctx, &mut w, &mut None, &mut sc, &oids[units[k].clone()]);
                 let log = w.take_oplog();
@@ -589,7 +590,7 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
             // them at a time; committed in order
             // worker state (a word finder and the DP buffers), reused: a unit
             // takes one from the stack (or builds one) and resets it
-            let states: std::sync::Mutex<Vec<(WordFinder, Scratch)>> = std::sync::Mutex::new(Vec::new());
+            let states: std::sync::Mutex<Vec<(WordFinder, ScratchGuard)>> = std::sync::Mutex::new(Vec::new());
             sched::ordered(pool, units.len(), 4 * run.threads, |k| {
                 let popped = states.lock().unwrap().pop();
                 let (mut w, mut sc) = match popped {
@@ -597,7 +598,7 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
                         w.reset_unit();
                         (w, sc)
                     }
-                    None => (new_wf(), Scratch::default()),
+                    None => (new_wf(), run.scratch()),
                 };
                 let r = run_unit(&ctx, &mut w, &mut None, &mut sc, &oids[units[k].clone()]);
                 states.lock().unwrap().push((w, sc));

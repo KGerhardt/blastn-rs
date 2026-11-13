@@ -853,9 +853,9 @@ pub struct TabularWriter<'a> {
     taxdb: Option<crate::db::seqdb::TaxDb>,
     qids: Option<Vec<QueryIds>>,
     processed: usize,
-    /// formatting threads (`-threads` > 1); they run while the search waits
-    /// for its output, so they never compete with the search's pool
-    pool: Option<rayon::ThreadPool>,
+    /// formatting threads (`-threads` > 1): the process pool the search
+    /// uses (`seq::pool`); formatting runs while the search waits for it
+    pool: Option<std::sync::Arc<rayon::ThreadPool>>,
 }
 
 impl<'a> TabularWriter<'a> {
@@ -878,7 +878,7 @@ impl<'a> TabularWriter<'a> {
             .then(crate::db::seqdb::TaxDb::open)
             .flatten();
         TabularWriter {
-            pool: (r.threads > 1).then(|| rayon::ThreadPoolBuilder::new().num_threads(r.threads).build().ok()).flatten(),
+            pool: crate::seq::pool::get(r.threads).ok().flatten(),
             r,
             comments: r.outfmt.kind == 7,
             csv: delim == ",",

@@ -54,7 +54,7 @@ use crate::seed::{CompressedQuery, LutType};
 use crate::db::seqdb::SeqDb;
 use crate::db::subjects;
 use crate::traceback::{self, TbHsp, TbParams, TbTry};
-use crate::extend::ungapped::{NaCutoffs, NaWordParams, SubjectView, WordFinder};
+use crate::extend::ungapped::{NaCutoffs, NaWordParams, QueryKernels, SubjectView, WordFinder};
 
 pub use crate::db::target::Target;
 

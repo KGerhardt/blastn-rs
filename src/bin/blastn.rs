@@ -54,10 +54,10 @@ fn main() {
     if let Some(path) = &res.mask_out {
         // masking work (e.g. ULTRA's windows) runs on -num_threads threads;
         // the masks never depend on the count
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(res.threads).build();
-        let r = match pool {
-            Ok(pool) => pool.install(|| write_masks(&res, path)),
-            Err(e) => Err(e.to_string()),
+        let r = match blast_rs::seq::pool::get(res.threads) {
+            Ok(Some(pool)) => pool.install(|| write_masks(&res, path)),
+            Ok(None) => write_masks(&res, path),
+            Err(e) => Err(e),
         };
         if let Err(e) = r {
             eprintln!("BLAST query/options error: {e}");
