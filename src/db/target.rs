@@ -194,3 +194,85 @@ impl Target {
         }
     }
 }
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+    use crate::seq::packed::{SubjArena, sb_windows};
+
+    /// Random window sets over every subject of the corpus databases at
+    /// hand (ambiguous, hard-masked, 16S, zf when present): each decoded
+    /// window equals the whole-subject decode, and so does every byte read
+    /// through `Subj::view`. Databases that are missing are skipped.
+    #[test]
+    fn decode_windows_matches_whole_subject() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let c = format!("{home}/rmfast-work/blastn-corpus");
+        let dbs: [(String, Option<&str>); 4] = [
+            (format!("{c}/db_amb/amb"), None),
+            (format!("{c}/db_amb/amb_dust"), Some("11")),
+            (format!("{c}/db16S/16S_ribosomal_RNA"), None),
+            (format!("{c}/db_big/zf"), None),
+        ];
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n.max(1)
+        };
+        let mut ar = SubjArena::default();
+        let mut tested = 0;
+        for (path, hard) in &dbs {
+            let Ok(mut db) = SeqDb::open(path) else { continue };
+            if let Some(a) = hard {
+                let arg = crate::db::mask::DbMaskArg { algo: a.to_string(), hard: true };
+                db.masks = crate::db::mask::DbMasks::open(&db, &arg).unwrap();
+                assert!(db.masks.is_some(), "{path}: no mask {a}");
+            }
+            let tgt = Target::Db(db);
+            let oids = tgt.oids().into_owned();
+            // zf: a few chromosomes only (whole decodes are 50+ MB each)
+            let pick: Vec<usize> = if oids.len() > 1000 || path.ends_with("zf") {
+                (0..if path.ends_with("zf") { 3 } else { 300 }).map(|_| oids[rnd(oids.len() as u64) as usize]).collect()
+            } else {
+                oids
+            };
+            for oid in pick {
+                let n = tgt.len(oid);
+                let whole = tgt.blastna_search(oid);
+                for _ in 0..4 {
+                    let mut r: Vec<(usize, usize)> = (0..1 + rnd(6))
+                        .map(|_| {
+                            let a = rnd(n as u64 + 1) as usize;
+                            let m = 1 + rnd(20_000);
+                            (a, a + rnd(m) as usize)
+                        })
+                        .collect();
+                    if rnd(4) == 0 {
+                        r.push((0, n));
+                    }
+                    let mut w = Vec::new();
+                    sb_windows(&mut r, n, rnd(2000) as usize, &mut w);
+                    ar.clear();
+                    ar.ranges = w.clone();
+                    tgt.decode_windows(oid, &mut ar);
+                    let s = ar.subj(0);
+                    assert_eq!(s.s_len as usize, n);
+                    assert_eq!(s.n_wins(), w.len());
+                    for (k, &(lo, hi)) in w.iter().enumerate() {
+                        let v = s.win(k);
+                        assert_eq!(v.lo as usize, lo);
+                        assert_eq!(v.buf, &whole[lo..hi], "{path} oid {oid} window {lo}..{hi}");
+                        for _ in 0..8 {
+                            let p = (lo + rnd((hi - lo) as u64) as usize) as i32;
+                            assert_eq!(s.view(p).sb(p), whole[p as usize]);
+                        }
+                    }
+                    tested += 1;
+                }
+            }
+        }
+        eprintln!("decode_windows_matches_whole_subject: {tested} window sets");
+    }
+}
