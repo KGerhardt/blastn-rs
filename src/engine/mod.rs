@@ -24,7 +24,6 @@
 //! An [`Observer`] sees each stage's output for the digest gates.
 
 
-pub mod hashstat;
 pub mod observer;
 mod prelim;
 

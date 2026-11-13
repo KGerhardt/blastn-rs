@@ -21,7 +21,7 @@ reorganisation; keep it that way):
 | `traceback/` | `align_ex` (the DP with traceback, start points, trimming), `list` (one list's traceback, replay, waves) |
 | `hits/` | `list` (HSP and list types, orderings, the hit-list heap), `filters`, `writers` (prelim writers, traceback pipes), `hspfilter` (culling, best-hit), `merge` (purge, chunk and split-query merges), `reevaluate` (ungapped re-evaluation) |
 | `output/` | `tabular` (every column, outfmt 6/7/10/20), `text` (BLAST's number formatting), `rmblast` (RMBlast's statistics columns), `alnfmt/` (SAM, PAF, CIGAR) |
-| `engine/` | `run_on` (the batch loop), `setup` (`Run`, lookup building), `prelim` (`run_setup`: scan, ungapped, gapped waves per setup), `tback` (`traceback_batch`), `target` (opening the target), `observer` (digest hooks), `hashstat` (M9 measurement), `timing` |
+| `engine/` | `run_on` (the batch loop), `setup` (`Run`, lookup building), `prelim` (`run_setup`: scan, ungapped, gapped waves per setup), `tback` (`traceback_batch`), `target` (opening the target), `observer` (digest hooks), `timing` |
 | `cli/` | `args` (CArgs), `frontend` (task defaults, checks, verdicts, exit codes), `options` (the resolved options) |
 | `repeatmasker/` | `rmblastn` (`call`, `Libraries`, `version`: the API MaskerAide uses) |
 | `devtools/` | `digest` (the oracles' digest files; feature `devtools`) |

@@ -118,8 +118,8 @@ pub(crate) fn units(tgt: &Target, oids: &[usize], threads: usize) -> Vec<std::op
 /// then per subject the chunk merge, prelim e-values and reap. Pure: every
 /// order-dependent effect (observer, digest numbering, the writer) is
 /// returned as data for [`commit`].
-pub(crate) fn run_unit<'w>(ctx: &Ctx, wf: &mut WordFinder<'w>, hs: &mut Option<hashstat::Stat<'w>>,
-                           scratch: &mut Scratch, oids: &[usize]) -> Result<Vec<SubjOut>, String> {
+pub(crate) fn run_unit(ctx: &Ctx, wf: &mut WordFinder, scratch: &mut Scratch, oids: &[usize])
+                       -> Result<Vec<SubjOut>, String> {
     let (r, tgt, setup, bp) = (ctx.r, ctx.tgt, ctx.setup, ctx.bp);
     let o = &r.core;
     let q = &setup.query;
@@ -132,9 +132,6 @@ pub(crate) fn run_unit<'w>(ctx: &Ctx, wf: &mut WordFinder<'w>, hs: &mut Option<h
         let (cks, masked) = tgt.subject_chunks(oid);
         let mut works = Vec::with_capacity(cks.len());
         for (c, overlap) in cks {
-            if let Some(h) = hs.as_mut() {
-                h.chunk_start(wf, c.length.max(0) as u64);
-            }
             let s = &packed[c.offset as usize / 4..];
             let ranges = masked.then_some(&c.ranges[..]);
             // a hard-masked stretch can be empty (or, with overlapping
@@ -158,11 +155,7 @@ pub(crate) fn run_unit<'w>(ctx: &Ctx, wf: &mut WordFinder<'w>, hs: &mut Option<h
                     } else {
                         SubjectView::packed(s, clen)
                     };
-                    let real = wf.hit(&view, qo, so, range);
-                    if let Some(h) = hs.as_mut() {
-                        h.seed(&view, qo, so, range, real);
-                    }
-                    if let Some(e) = real {
+                    if let Some(e) = wf.hit(&view, qo, so, range) {
                         if want {
                             let mut x = eh;
                             for v in [e.q_off, e.s_off, e.saved as i32, e.q_start, e.s_start, e.length] {
@@ -180,9 +173,6 @@ pub(crate) fn run_unit<'w>(ctx: &Ctx, wf: &mut WordFinder<'w>, hs: &mut Option<h
                 });
             }
             wf.subject_done_len(c.length);
-            if let Some(h) = hs.as_mut() {
-                h.chunk_end(wf, c.length);
-            }
             if o.gapped_calculation && !inits.is_empty() && unpacked.is_none() {
                 unpacked = Some(unpack_padded(s, clen));
             }
@@ -357,33 +347,15 @@ pub(crate) fn commit(ctx: &Ctx, obs: &mut impl Observer, writer: &mut Writer, dg
     }
 }
 
-/// Speculative hash units: (run, recomputed after a failed replay).
-pub static SPEC_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-
 /// The schedule (`BLAST_RS_SCHED`): `chaos` (optionally `chaos:<seed>`)
-/// runs a pseudo-random subset of a setup's units speculatively, in a
-/// pseudo-random order, before the caller walks them in order validating
-/// (hash) or taking them, running the rest for real: a one-core check of
-/// every path of [`crate::seq::sched::caller_first`], hash validation failures
-/// included.
+/// runs a pseudo-random subset of an array/exact setup's units as helpers
+/// would, in a pseudo-random order, before the caller walks them in order
+/// taking them and running the rest (merged at random): a one-core check of
+/// every path of `seq::sched::caller_first`.
 fn chaos_seed() -> Option<u64> {
     let v = std::env::var("BLAST_RS_SCHED").ok()?;
     let rest = v.strip_prefix("chaos")?;
     Some(rest.strip_prefix(':').and_then(|x| x.parse().ok()).unwrap_or(0x5eed))
-}
-
-/// Items through [`crate::seq::sched::caller_first`], or with a chaos seed
-/// through [`crate::seq::sched::chaos`] (one core, speculative results in a
-/// shuffled order, real runs merged at random).
-#[allow(clippy::too_many_arguments)]
-fn drive_items<X: Send>(chaos: Option<u64>, pool: Option<&rayon::ThreadPool>, helpers: usize, n: usize, window: usize,
-                        claim: crate::seq::sched::Claim, spec: impl Fn(usize) -> X + Sync,
-                        step: impl FnMut(std::ops::Range<usize>, Option<X>) -> Result<(), String>)
-                        -> Result<crate::seq::sched::CfStats, String> {
-    match chaos {
-        Some(seed) => crate::seq::sched::chaos(seed, n, spec, step),
-        None => crate::seq::sched::caller_first(pool, helpers, n, window, claim, spec, step),
-    }
 }
 
 /// One setup's preliminary search over every subject, unit by unit: each
@@ -459,200 +431,47 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
     };
     let mut scratch = run.scratch();
     let t_units = std::time::Instant::now();
-    let units = units(tgt, oids, run.threads);
-    let chaos = chaos_seed();
+    // the diagonal hash carries state from subject to subject, so a hash
+    // setup's units run in order on this thread (no speculation: real
+    // workloads are parallel across queries and calls); array and exact
+    // tables carry nothing across units (docs/plan.md M9 T0)
     let hash = wf.hash_mode();
+    let units = units(tgt, oids, if hash { 1 } else { run.threads });
+    let chaos = chaos_seed().filter(|_| !hash);
     // a setup of one unit runs on the calling thread (nothing to split)
-    let pool = run.th.pool().filter(|_| units.len() > 1);
-    // offsets each unit starts at (hash units run away from their
-    // predecessors, at their true offsets)
-    let unit_offsets_wraps = || {
-        let mut offs = Vec::with_capacity(units.len());
-        let mut wraps = Vec::with_capacity(units.len());
-        let mut off = wf.offset();
-        for u in &units {
-            offs.push(off);
-            let mut wrapped = false;
-            for &oid in &oids[u.clone()] {
-                for (c, _) in tgt.subject_chunks(oid).0 {
-                    // Blast_ExtendWordExit clears the table when it resets
-                    wrapped |= off >= i32::MAX / 4;
-                    off = WordFinder::next_offset(off, c.length, wp.window);
-                }
-            }
-            wraps.push(wrapped);
-        }
-        (offs, wraps)
-    };
-    let unit_offsets = || unit_offsets_wraps().0;
-    let helpers = run.th.helpers();
-    let window = 4 * run.threads;
-    let check = std::env::var_os("BLAST_RS_HASHCHECK").is_some();
-    // worker state (a word finder and the DP buffers) for speculative
-    // runs, reused: a run takes one from the stack (or builds one)
-    let states: std::sync::Mutex<Vec<(WordFinder, ScratchGuard)>> = std::sync::Mutex::new(Vec::new());
-    let take_state = || states.lock().unwrap().pop().unwrap_or_else(|| (new_wf(), run.scratch()));
-    let give_state = |st| states.lock().unwrap().push(st);
+    let pool = run.th.pool().filter(|_| units.len() > 1 && !hash);
     let stats = if chaos.is_none() && pool.is_none() {
-        // one thread: the serial loop; with BLAST_RS_HASHSTAT a shadow word
-        // finder runs each unit speculatively (measurement, M9 design)
-        let mut hs = hashstat::Stat::new(&mut wf, new_wf);
         for u in &units {
-            let outs = run_unit(&ctx, &mut wf, &mut hs, &mut scratch, &oids[u.clone()])?;
+            let outs = run_unit(&ctx, &mut wf, &mut scratch, &oids[u.clone()])?;
             commit(&ctx, obs, &mut writer, dg, saved_total, outs);
         }
         crate::seq::sched::CfStats { real: units.len() as u64, ..Default::default() }
-    } else if wf.one_hit_hash() {
-        // one-hit diagonal hash (docs/parallel_proposals/replay_cost.md
-        // Theorem C): a unit run against the real per-bucket cell counts is
-        // exact; helpers assume the last committed counts (a lower bound);
-        // in order, a unit is valid if every bucket it pushed into had its
-        // assumed count right, else it reruns with the real counts. The
-        // caller keeps 512 counts, no table, no log.
-        let (offs, wraps) = unit_offsets_wraps();
-        // the first unit whose counts can't be assumed from before it: after
-        // a unit whose offset wrapped (Blast_ExtendWordExit clears the table)
-        let mut min_head = vec![0usize; units.len()];
-        for k in 1..units.len() {
-            min_head[k] = if wraps[k - 1] { k } else { min_head[k - 1] };
-        }
-        let committed: std::sync::Arc<Vec<std::sync::atomic::AtomicU32>> =
-            std::sync::Arc::new((0..512).map(|_| std::sync::atomic::AtomicU32::new(0)).collect());
-        let head = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut l = vec![0u32; 512];
-        // the caller's real runs: on the real table (`wf`, BLAST's serial
-        // path, with l read off its chains) while every unit so far ran for
-        // real; after it takes a helper's unit the table is no longer the
-        // serial one, and its real runs are counted runs on `cwf`
-        let mut table_real = true;
-        let mut cwf: Option<WordFinder> = None;
-        let mut chk = check.then(&new_wf);
-        drive_items(chaos, pool, helpers, units.len(), window, crate::seq::sched::Claim::Near, |k| {
-            let cm = crate::extend::ungapped::Committed { counts: committed.clone(), head: head.clone(),
-                                                          min_head: min_head[k] };
-            let assumed: Vec<u32> = (0..512).map(|b| cm.bound(b)).collect();
-            let (mut w, mut sc) = take_state();
-            w.begin_counted_unit(offs[k], &assumed, Some(cm));
-            let r = run_unit(&ctx, &mut w, &mut None, &mut sc, &oids[units[k].clone()]);
-            let co = w.take_counted();
-            give_state((w, sc));
-            (r, co)
-        }, |ks, x| {
-            let k = ks.start;
-            // the oids of units ks (one unit, or a merged run of them)
-            let span = &oids[units[k].start..units[ks.end - 1].end];
-            let valid = match x {
-                Some((r, co)) => {
-                    let outs = r?;
-                    SPEC_COUNTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    match co.validate(&l) {
-                        Some(p) => {
-                            for b in 0..512 {
-                                l[b] += p[b];
-                            }
-                            Some(outs)
-                        }
-                        None => {
-                            SPEC_COUNTS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            None
-                        }
-                    }
-                }
-                None => None,
-            };
-            let outs = match valid {
-                Some(outs) => {
-                    table_real = false;
-                    outs
-                }
-                None if table_real => {
-                    debug_assert_eq!(wf.offset(), offs[k]);
-                    let outs = run_unit(&ctx, &mut wf, &mut None, &mut scratch, span)?;
-                    l = wf.chain_lengths();
-                    outs
-                }
-                None => {
-                    let w = cwf.get_or_insert_with(&new_wf);
-                    w.begin_counted_unit(offs[k], &l, None);
-                    let outs = run_unit(&ctx, w, &mut None, &mut scratch, span)?;
-                    l = w.take_counted().exact_counts(&l);
-                    outs
-                }
-            };
-            for b in 0..512 {
-                committed[b].store(l[b], std::sync::atomic::Ordering::Release);
-            }
-            head.store(ks.end, std::sync::atomic::Ordering::Release);
-            if let Some(c) = chk.as_mut() {
-                // BLAST_RS_HASHCHECK: the unit on a real table, in order
-                c.set_offset(offs[k]);
-                let mut sc = Scratch::default();
-                let want = run_unit(&ctx, c, &mut None, &mut sc, span)?;
-                assert_eq!(format!("{want:?}"), format!("{outs:?}"), "BLAST_RS_HASHCHECK: unit {k} output");
-                assert_eq!(c.chain_lengths(), l, "BLAST_RS_HASHCHECK: unit {k} bucket counts");
-            }
-            commit(&ctx, obs, &mut writer, dg, saved_total, outs);
-            Ok(())
-        })?
-    } else if hash {
-        // the two-hit diagonal hash (docs/plan.md M9 T3): helpers run units
-        // speculatively (stale old cells assumed, every hash operation
-        // logged) at their true starting offsets; in order, the caller
-        // replays each log against the real table and takes the unit if
-        // every decision matches, else runs it for real. The caller's own
-        // units (unit 0 always) run on the real table: no log, no replay.
-        let offs = unit_offsets();
-        drive_items(chaos, pool, helpers, units.len(), window, crate::seq::sched::Claim::Near, |k| {
-            let (mut w, mut sc) = take_state();
-            w.begin_spec_unit(offs[k]);
-            let r = run_unit(&ctx, &mut w, &mut None, &mut sc, &oids[units[k].clone()]);
-            let log = w.take_oplog();
-            give_state((w, sc));
-            (r, log)
-        }, |ks, x| {
-            let k = ks.start;
-            let span = &oids[units[k].start..units[ks.end - 1].end];
-            let mut valid = None;
-            if let Some((r, log)) = x {
-                let outs = r?;
-                SPEC_COUNTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                wf.set_offset(offs[k]);
-                if wf.replay(&log) {
-                    valid = Some(outs);
-                } else {
-                    SPEC_COUNTS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
-            let outs = match valid {
-                Some(outs) => outs,
-                None => {
-                    wf.set_offset(offs[k]);
-                    run_unit(&ctx, &mut wf, &mut None, &mut scratch, span)?
-                }
-            };
-            commit(&ctx, obs, &mut writer, dg, saved_total, outs);
-            Ok(())
-        })?
     } else {
-        // array/exact (no state crosses a unit, docs/plan.md M9 T0): every
-        // unit from a reset word finder, the caller's included
-        drive_items(chaos, pool, helpers, units.len(), window, crate::seq::sched::Claim::Far, |k| {
-            let (mut w, mut sc) = take_state();
+        // units from a reset word finder, the caller's included; helper
+        // state (a word finder and the DP buffers) reused from a stack
+        let states: std::sync::Mutex<Vec<(WordFinder, ScratchGuard)>> = std::sync::Mutex::new(Vec::new());
+        let spec = |k: usize| {
+            let (mut w, mut sc) = states.lock().unwrap().pop().unwrap_or_else(|| (new_wf(), run.scratch()));
             w.reset_unit();
-            let r = run_unit(&ctx, &mut w, &mut None, &mut sc, &oids[units[k].clone()]);
-            give_state((w, sc));
+            let r = run_unit(&ctx, &mut w, &mut sc, &oids[units[k].clone()]);
+            states.lock().unwrap().push((w, sc));
             r
-        }, |ks, x| {
+        };
+        let step = |ks: std::ops::Range<usize>, x: Option<Result<Vec<SubjOut>, String>>| {
             let outs = match x {
                 Some(r) => r?,
                 None => {
                     wf.reset_unit();
-                    run_unit(&ctx, &mut wf, &mut None, &mut scratch, &oids[units[ks.start].start..units[ks.end - 1].end])?
+                    run_unit(&ctx, &mut wf, &mut scratch, &oids[units[ks.start].start..units[ks.end - 1].end])?
                 }
             };
             commit(&ctx, obs, &mut writer, dg, saved_total, outs);
             Ok(())
-        })?
+        };
+        match chaos {
+            Some(seed) => crate::seq::sched::chaos(seed, units.len(), spec, step)?,
+            None => crate::seq::sched::caller_first(pool, run.th.helpers(), units.len(), 4 * run.threads, spec, step)?,
+        }
     };
     crate::seq::sched::record(&stats);
     timing::add(4, t_units);

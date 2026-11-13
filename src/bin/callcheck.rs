@@ -89,7 +89,7 @@ fn cpu() -> f64 {
 }
 
 fn report(mode: &str, calls: &[Call], outs: Vec<Result<Vec<u8>, String>>, t: std::time::Instant,
-          c0: &mut [u64; 8], cpu0: f64) -> bool {
+          c0: &mut [u64; 6], cpu0: f64) -> bool {
     let c = blast_rs::engine::timing::sched_counts();
     let d: Vec<u64> = c.iter().zip(c0.iter()).map(|(a, b)| a - b).collect();
     *c0 = c;
@@ -99,8 +99,8 @@ fn report(mode: &str, calls: &[Call], outs: Vec<Result<Vec<u8>, String>>, t: std
             differ.push(c.name.clone());
         }
     }
-    println!("{mode:10} {} identical {} differ  {:.2} s  cpu {:.2} s  items real {} (+{} merged) spec {} (caller {}) waits {} jobs {} hash recomputed {}/{}{}",
-             calls.len() - differ.len(), differ.len(), t.elapsed().as_secs_f64(), cpu() - cpu0, d[0], d[7], d[1], d[2], d[3], d[4], d[6], d[5],
+    println!("{mode:10} {} identical {} differ  {:.2} s  cpu {:.2} s  items caller {} (+{} merged) helpers {} (caller {}) waits {} jobs {}{}",
+             calls.len() - differ.len(), differ.len(), t.elapsed().as_secs_f64(), cpu() - cpu0, d[0], d[5], d[1], d[2], d[3], d[4],
              if differ.is_empty() { String::new() } else { format!("  e.g. {}", differ[0]) });
     differ.is_empty()
 }

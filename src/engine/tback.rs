@@ -161,7 +161,7 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
         // caller-first (no validation: a group's traceback is a pure
         // function of the group); applied in BLAST's order
         let mut sc = run.scratch();
-        let st = crate::seq::sched::caller_first(run.th.pool(), run.th.helpers(), groups.len(), 4 * t, crate::seq::sched::Claim::Far,
+        let st = crate::seq::sched::caller_first(run.th.pool(), run.th.helpers(), groups.len(), 4 * t,
                                      |k| trace(&groups[k], &mut run.scratch().lanes), |ks, traced| {
             match traced {
                 Some(t) => apply(&groups[ks.start], t),

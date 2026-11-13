@@ -15,14 +15,11 @@ pub(crate) fn add(i: usize, t0: Instant) -> Instant {
     now
 }
 
-/// The scheduler's counts so far: items run for real, speculative items
-/// taken (of those run by a waiting caller), waits, helper jobs spawned,
-/// then hash units validated and recomputed, then items merged into a
-/// preceding real run (measurement tools).
-pub fn sched_counts() -> [u64; 8] {
-    let cf = crate::seq::sched::recorded();
-    let sc = &super::prelim::SPEC_COUNTS;
-    [cf[0], cf[1], cf[2], cf[3], cf[4], sc[0].load(Relaxed), sc[1].load(Relaxed), cf[5]]
+/// The scheduler's counts so far: items the caller ran, items helpers ran
+/// (of those run by a waiting caller), waits, helper jobs spawned, items
+/// merged into a preceding caller run (measurement tools).
+pub fn sched_counts() -> [u64; 6] {
+    crate::seq::sched::recorded()
 }
 
 /// Zero the phase times (measurement tools timing one part of a process).
@@ -42,9 +39,7 @@ pub fn report() {
         let ns = NS[i].load(Relaxed) as f64;
         eprintln!("timing {name:13} {:8.3} s {:5.1}%", ns / 1e9, 100.0 * ns / total);
     }
-    let sc = &super::prelim::SPEC_COUNTS;
-    eprintln!("timing speculative hash units {} recomputed {}", sc[0].load(Relaxed), sc[1].load(Relaxed));
     let cf = crate::seq::sched::recorded();
-    eprintln!("timing scheduled items real {} (+{} merged) speculative {} (caller {}) waits {} helper jobs {}", cf[0], cf[5],
+    eprintln!("timing scheduled items caller {} (+{} merged) helpers {} (caller {}) waits {} helper jobs {}", cf[0], cf[5],
               cf[1], cf[2], cf[3], cf[4]);
 }

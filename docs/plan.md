@@ -894,6 +894,57 @@ identity gate. Gate tiers: per change ~5 min (lib, HASHCHECK check_cli at 8
 threads, e2e 1 in 4 at 2 threads x 4 jobs, the touched area); full set +
 tests/bench/threads.py quick to close a step.
 
+**Progress (2026-11-12).** Steps 1–4 done (c28d33c, 8994688, e1d6dec).
+- **Step 5 done** (3813174, e51bb9d, a65fbec): parallel lookup build;
+  each record's masks computed once (records in parallel) and shared by
+  the full and chunk setups, chunk setups in parallel (paeru 6 Mb setup
+  0.30 → 0.21 s at 1 thread, 0.13 s at 8); `seq::pool`, one pool per
+  process per thread count (engine, TabularWriter, -mask-out; 17 → 9 OS
+  threads at -num_threads 8); `QueryKernels` once per setup; DP scratch
+  run-wide. Masking stays one thread per record (user: real targets are
+  many-query; DUST is sdust); a piece-parallel DUST is parked unapplied
+  in ~/rmfast-work/patches/. Arc frames deferred to step 8 (scoped
+  helpers need none). Bench E_rel@8: zf .93, 16S .92, gator-heavy .74,
+  g200k 1.13, chr21 1.12 (noisy), alu .20, rs-perf .50.
+- **Step 6 done** (652b0c1, 79a93af, 41c572e, 5064538): `seq::sched::
+  caller_first` (scoped rayon spawns, safe Rust): the caller runs items in
+  order and takes helpers' results, threads − 1 helpers ahead (highest
+  free item first); run merging when no helper started (busy pool); chaos
+  merges at random. `sched::fill` for formatting
+  and setups. `-num_threads N` now means N working threads (the old
+  commit-only thread was an N+1th). `rmblastn::call_in` (caller's pool),
+  `rmblastn::call_many` (new calls first, longest first, helping only at
+  the tail), `blast_rs::rayon`. `callcheck` (devtools): captured runs
+  through call / call_in idle / call_in busy / call_many, identical in all
+  modes; a busy pool costs -num_threads 8 calls what -num_threads 1 calls
+  cost (alu 1.88 vs 1.83 s; was 2.20). Not done: the progress-based
+  take-over (§2.3; waiting suffices without in-unit cancellation), the
+  optional cross-process job server.
+- **Hash speculation dropped (user, 2026-11-13).** Real workloads are
+  parallel per query (MaskerAide: one call per thread; blastn: many
+  queries), so a diagonal-hash setup's preliminary stage runs on one
+  thread, in order, with no speculation, logs or validation. Removed: the
+  one-hit counted mode, the two-hit op log and replay, BLAST_RS_HASHCHECK,
+  BLAST_RS_HASHSTAT (engine::hashstat), claim order. Why: speculative
+  logs held in flight cost 236 MB on chr21 at 8 threads (units claimed
+  before any commit logged ~31 MB each; peak 411 MB vs 79 MB at 1
+  thread), for a speedup only single large hash-mode searches see (chr21
+  0.79 s at 8 vs 3.6 s at 1; now 3.6 s, 102 MB). Traceback, formatting,
+  masks and array/exact units still use helpers. Multi-batch default-mode
+  blastn runs its batch chain serially at the preliminary stage (the
+  mixer sizes batch k+1 from batch k's saved extensions): accepted as a
+  small tail; single-thread speed is the lever there.
+- **Memory (2026-11-13, 38d4e0d):** nothing may run on rayon's global
+  pool (ULTRA keeps a 350-900 MB model per thread; the global pool gave
+  one per CPU: 11.8 GB in one process). Parallel steps run on the run's
+  pool or serially; the binaries pin the global pool to one thread.
+
+Step 7 (units from measured work) keeps U1–U3 of unit_sizing.md for
+array/exact setups (chunk units bound the zf case's 1.3 GB at 8 threads:
+whole chromosomes decoded per unit in flight); U4 (hash cap) is moot.
+Step 8 (batch pipelining) applies where batch boundaries are known up
+front (perf mode, $BATCH_SIZE) and to the later stages of each batch.
+
 **Stages (each gated identical with the full set, plus a thread grid
 1/2/3/8/N and a 1-thread chaos schedule):**
 
