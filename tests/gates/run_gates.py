@@ -2,11 +2,14 @@
 """run_gates.py: build once, then run a set of gates one after another (never
 two at once), printing each gate's verdict line and wall time.
 
-    run_gates.py [quick|full] [--only NAME,...] [--no-build]
+    run_gates.py [quick|full|windowcheck] [--only NAME,...] [--no-build]
 
-quick (a few minutes): build, lib tests, frontend, ka, e2e (every 20th case),
-check_cli alu_chr21_1M. full (~30 min): every gate. The verdict of each gate
-is its exit status; the table repeats each gate's last output line.
+quick (a few minutes): build, lib tests, frontend, ka, check_cli
+alu_chr21_1M. full: every component gate and the three RepeatMasker
+replays. windowcheck: the replays with BLAST_RS_WINDOW_CHECK. The e2e gate
+(e2e.py) is not in any set: local changes are checked by localized
+before/after comparisons (docs/plan.md, gate tiers). The verdict of each
+gate is its exit status; the table repeats each gate's last output line.
 Builds: `--features devtools` (gate checkers) into BLAST_RS_TARGET (default
 ~/rmfast-work/build/blast_rs-target) and `--features devtools,tantan,ultra`
 into BLAST_RS_TARGET_FX for the mask gate.
@@ -40,14 +43,13 @@ G = lambda name, *a: (name, PY + [f"{HERE}/{name}.py", *a])
 CONF = ("conformance", ["bash", "-c", f"JOBS=4 {' '.join(NICE)} bash {HERE}/conformance.sh run gates "
                         f"{HOME}/rmfast-work/build/blastrs-warts.sh >/dev/null && bash {HERE}/conformance.sh cmp a gates"])
 SETS = {
-    "quick": [LIB, ("frontend", NICE + ["bash", f"{HERE}/frontend.sh"]), G("ka"), G("e2e", "--jobs", "4", "--sample", "20"),
-              cli("alu_chr21_1M")],
+    "quick": [LIB, ("frontend", NICE + ["bash", f"{HERE}/frontend.sh"]), G("ka"), cli("alu_chr21_1M")],
     # windowed subject decoding checked against whole-subject decoding
-    # (BLAST_RS_WINDOW_CHECK) over the whole e2e corpus, amb/ included
-    "windowcheck": [("e2e windowcheck", ["env", "BLAST_RS_WINDOW_CHECK=1"] + PY + [f"{HERE}/e2e.py", "--jobs", "4"]),
+    # (BLAST_RS_WINDOW_CHECK) on the RepeatMasker replays
+    "windowcheck": [("check_cli alu_chr21_1M windowcheck", ["env", "BLAST_RS_WINDOW_CHECK=1"] + cli("alu_chr21_1M")[1]),
                     ("check_cli gator_slice windowcheck", ["env", "BLAST_RS_WINDOW_CHECK=1"] + cli("gator_slice")[1])],
     "full": [TESTS, G("qlayer"), G("params"), G("ka"), G("db"), G("subject"), G("dust"), G("mask"), G("winmask"),
-             ("frontend", NICE + ["bash", f"{HERE}/frontend.sh"]), CONF, G("seed_scan"), G("e2e", "--jobs", "4"),
+             ("frontend", NICE + ["bash", f"{HERE}/frontend.sh"]), CONF, G("seed_scan"),
              cli("gator_slice"), cli("alu_chr21_1M"), cli("contigs_chr21_400x5k")],
 }
 
