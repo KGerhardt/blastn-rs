@@ -11,9 +11,9 @@ pub(crate) struct ChunkWork {
     pub(crate) clen: usize,
     pub(crate) unpacked: Option<Vec<u8>>,
     pub(crate) inits: Vec<InitHsp>,
-    pub(crate) had_inits: bool,
-    /// the gapped DPs ran in the group's lanes
-    pub(crate) in_lanes: bool,
+    /// the chunk's gapped DP results (tries, HSPs), once its DPs ran (the
+    /// unpacked bases are dropped then)
+    pub(crate) dp: Option<(Vec<gapped::Try>, Vec<Hsp>)>,
 }
 
 /// Readable padding around an unpacked subject chunk (the SIMD ungapped
@@ -113,25 +113,44 @@ pub(crate) fn units(tgt: &Target, oids: &[usize], threads: usize) -> Vec<std::op
     out
 }
 
+/// The unpacked subject bytes a unit holds before it runs the gapped DPs of
+/// the chunks scanned so far: a memory bound per thread, never an output
+/// change. 4 MB measured as fast as 16 and 64 MB on zf (5 Mb chunks) and
+/// 16S (small subjects), and zf at 8 threads holds 0.66 GB instead of 1.3
+/// (2026-11-13). `BLAST_RS_WAVE_BYTES` overrides it (tests: 1 = every chunk).
+fn wave_bytes() -> usize {
+    static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *B.get_or_init(|| std::env::var("BLAST_RS_WAVE_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(4 << 20))
+}
+
 /// One unit: the scan and the ungapped stage per subject chunk (diagonal
-/// state in `wf`, carried in order), the unit's gapped DPs in SIMD waves,
+/// state in `wf`, carried in order), the gapped DPs in SIMD waves over the
+/// chunks scanned (every `wave_bytes` of unpacked bases, and at the end),
 /// then per subject the chunk merge, prelim e-values and reap. Pure: every
 /// order-dependent effect (observer, digest numbering, the writer) is
 /// returned as data for [`commit`].
 pub(crate) fn run_unit(ctx: &Ctx, wf: &mut WordFinder, scratch: &mut Scratch, oids: &[usize])
                        -> Result<Vec<SubjOut>, String> {
-    let (r, tgt, setup, bp) = (ctx.r, ctx.tgt, ctx.setup, ctx.bp);
+    let (r, tgt, setup) = (ctx.r, ctx.tgt, ctx.setup);
     let o = &r.core;
     let q = &setup.query;
-    let (lookup, cq, wp, gs, opts, matrix) = (ctx.lookup, ctx.cq, ctx.wp, ctx.gs, ctx.opts, ctx.matrix);
+    let (lookup, cq, wp) = (ctx.lookup, ctx.cq, ctx.wp);
     let want = ctx.events;
-    // phase A: scan and ungapped, subject chunk after subject chunk
+    // phase A: scan and ungapped, subject chunk after subject chunk; the
+    // gapped DPs of the chunks scanned so far (run_dps) whenever their
+    // unpacked bases pass the budget, and at the end
+    let budget = wave_bytes();
+    let mut held = 0usize;
     let mut group: Vec<(usize, Vec<(ChunkWork, ChunkOut)>)> = Vec::with_capacity(oids.len());
     for &oid in oids {
         let packed = tgt.packed(oid);
         let (cks, masked) = tgt.subject_chunks(oid);
-        let mut works = Vec::with_capacity(cks.len());
+        group.push((oid, Vec::with_capacity(cks.len())));
         for (c, overlap) in cks {
+            if held >= budget {
+                run_dps(ctx, scratch, &mut group);
+                held = 0;
+            }
             let s = &packed[c.offset as usize / 4..];
             let ranges = masked.then_some(&c.ranges[..]);
             // a hard-masked stretch can be empty (or, with overlapping
@@ -173,39 +192,76 @@ pub(crate) fn run_unit(ctx: &Ctx, wf: &mut WordFinder, scratch: &mut Scratch, oi
                 });
             }
             wf.subject_done_len(c.length);
-            if o.gapped_calculation && !inits.is_empty() && unpacked.is_none() {
+            if !o.gapped_calculation || inits.is_empty() {
+                // only the gapped DPs read the bases later
+                unpacked = None;
+            } else if unpacked.is_none() {
                 unpacked = Some(unpack_padded(s, clen));
             }
-            let had_inits = !inits.is_empty();
-            works.push((ChunkWork { offset: c.offset, overlap, clen, unpacked, inits, had_inits,
-                                    in_lanes: false },
-                        ChunkOut { nseeds, seed_hash: sh, exts: ne, ext_hash: eh, saved, gapped: None }));
+            held += unpacked.as_ref().map_or(0, Vec::len);
+            group.last_mut().unwrap().1.push((ChunkWork { offset: c.offset, overlap, clen, unpacked, inits, dp: None },
+                                              ChunkOut { nseeds, seed_hash: sh, exts: ne, ext_hash: eh, saved,
+                                                         gapped: None }));
         }
-        group.push((oid, works));
     }
-    // phase B: the unit's DPs in waves, in subject/chunk order
-    let mut lane_results = if ctx.lanes {
+    run_dps(ctx, scratch, &mut group);
+    Ok(finish_group(ctx, group))
+}
+
+/// The gapped DPs of every chunk in `group` that holds unpacked bases and
+/// initial HSPs and has not run them: in SIMD waves over those chunks in
+/// subject/chunk order (or per chunk without lanes). Their bases are
+/// dropped. Which chunks share a wave changes only the kernel path and
+/// lane fill, never a result (docs/parallel_proposals/unit_sizing.md §1.2),
+/// so a unit may run them at any chunk boundary.
+fn run_dps(ctx: &Ctx, scratch: &mut Scratch, group: &mut [(usize, Vec<(ChunkWork, ChunkOut)>)]) {
+    let (q, gs) = (&ctx.setup.query, ctx.gs);
+    if !ctx.r.core.gapped_calculation {
+        return;
+    }
+    let ready = |w: &ChunkWork| w.dp.is_none() && w.unpacked.is_some() && !w.inits.is_empty();
+    if ctx.lanes {
         let mut subjects: Vec<(&[u8], Vec<InitHsp>)> = Vec::new();
         for (_, works) in group.iter_mut() {
-            for (w, _) in works.iter_mut().filter(|(w, _)| w.had_inits) {
+            for (w, _) in works.iter_mut().filter(|(w, _)| ready(w)) {
                 let b = w.unpacked.as_ref().unwrap();
                 subjects.push((&b[PAD..PAD + w.clen], std::mem::take(&mut w.inits)));
             }
         }
+        if subjects.is_empty() {
+            return;
+        }
         let res = gapped::run_subjects_waves(&mut scratch.lanes, &mut scratch.ws, &gs.gp, q, &mut subjects);
-        // the sorted initial HSPs go back to their chunks
-        let back: Vec<Vec<InitHsp>> = subjects.into_iter().map(|(_, v)| v).collect();
-        let mut back = back.into_iter();
+        // the sorted initial HSPs and the results go back to their chunks
+        let inits: Vec<Vec<InitHsp>> = subjects.into_iter().map(|(_, v)| v).collect();
+        let mut back = inits.into_iter().zip(res);
         for (_, works) in group.iter_mut() {
-            for (w, _) in works.iter_mut().filter(|(w, _)| w.had_inits && w.inits.is_empty()) {
-                w.inits = back.next().unwrap();
-                w.in_lanes = true;
+            for (w, _) in works.iter_mut().filter(|(w, _)| w.dp.is_none() && w.unpacked.is_some() && w.inits.is_empty()) {
+                let (inits, r) = back.next().unwrap();
+                w.inits = inits;
+                w.dp = Some(r);
+                w.unpacked = None;
             }
         }
-        res.into_iter()
     } else {
-        Vec::new().into_iter()
-    };
+        for (_, works) in group.iter_mut() {
+            for (w, _) in works.iter_mut().filter(|(w, _)| ready(w)) {
+                let b = w.unpacked.take().unwrap();
+                w.inits.sort_by(gapped::compare_init);
+                w.dp = Some(gapped::run_subject::<false>(&mut scratch.ws, &gs.gp, q, &b[PAD..PAD + w.clen], &mut w.inits));
+            }
+        }
+    }
+}
+
+/// Per subject of a unit (every chunk's DPs done): the chunk merge, prelim
+/// e-values and reap.
+fn finish_group(ctx: &Ctx, group: Vec<(usize, Vec<(ChunkWork, ChunkOut)>)>) -> Vec<SubjOut> {
+    let (r, tgt, setup, bp) = (ctx.r, ctx.tgt, ctx.setup, ctx.bp);
+    let o = &r.core;
+    let q = &setup.query;
+    let (opts, matrix) = (ctx.opts, ctx.matrix);
+    let want = ctx.events;
     let mut out = Vec::with_capacity(group.len());
     for (oid, works) in group {
         // the merged prelim list over the subject's chunks
@@ -217,13 +273,7 @@ pub(crate) fn run_unit(ctx: &Ctx, wf: &mut WordFinder, scratch: &mut Scratch, oi
             // shifted to subject coordinates and merged
             let mut chunk_hsps: Vec<Hsp> = Vec::new();
             if o.gapped_calculation && !w.inits.is_empty() {
-                let (tries, mut hsps) = if w.in_lanes {
-                    lane_results.next().unwrap()
-                } else {
-                    let b = w.unpacked.as_ref().unwrap();
-                    w.inits.sort_by(gapped::compare_init);
-                    gapped::run_subject::<false>(&mut scratch.ws, &gs.gp, q, &b[PAD..PAD + w.clen], &mut w.inits)
-                };
+                let (tries, mut hsps) = w.dp.take().expect("run_dps ran every chunk's DPs");
                 if want {
                     co.gapped = Some((w.inits.clone(), tries, hsps.clone()));
                 }
@@ -312,7 +362,7 @@ pub(crate) fn run_unit(ctx: &Ctx, wf: &mut WordFinder, scratch: &mut Scratch, oi
         }
         out.push(so);
     }
-    Ok(out)
+    out
 }
 
 /// A unit's results applied in BLAST's order: per chunk the digest batch
