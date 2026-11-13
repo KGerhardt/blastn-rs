@@ -97,6 +97,53 @@ pub fn call_in(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Librarie
     call_with(args, matrix_dir, query, libs, Some(pool))
 }
 
+/// One call of [`call_many`]: what [`call`] takes.
+#[derive(Clone, Copy)]
+pub struct Call<'a> {
+    pub args: &'a [String],
+    pub matrix_dir: &'a Path,
+    pub query: &'a [u8],
+}
+
+/// Many calls on one pool, results in the order given. Each worker of
+/// `pool` takes the next call not yet started and runs it with
+/// [`call_in`]; only when no call is left to start do idle workers help
+/// inside the calls still running (each up to its `-num_threads`). So new
+/// calls come first (one thread per call, no speculation) and the tail of
+/// a few long calls is spread over the idle workers. Calls start longest
+/// first by an input-size estimate (query length times the library's
+/// `.nsq` size), which keeps that tail short. Output is the same as
+/// running the calls one by one.
+pub fn call_many(calls: &[Call], libs: &Libraries, pool: &rayon::ThreadPool) -> Vec<Result<Vec<u8>, String>> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let size = |c: &Call| {
+        let db = opt(c.args, "-db").map_or(0, |d| {
+            let mut nsq = std::ffi::OsString::from(d.trim());
+            nsq.push(".nsq");
+            std::fs::metadata(nsq).map_or(0, |m| m.len())
+        });
+        c.query.len() as u128 * db.max(1) as u128
+    };
+    let mut order: Vec<usize> = (0..calls.len()).collect();
+    order.sort_by_cached_key(|&i| std::cmp::Reverse(size(&calls[i])));
+    let next = AtomicUsize::new(0);
+    let out: Vec<Mutex<Option<Result<Vec<u8>, String>>>> = calls.iter().map(|_| Mutex::new(None)).collect();
+    let work = || loop {
+        let Some(&i) = order.get(next.fetch_add(1, Relaxed)) else { break };
+        let c = &calls[i];
+        let r = call_in(c.args, c.matrix_dir, c.query, libs, pool);
+        *out[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+    };
+    pool.in_place_scope(|s| {
+        for _ in 0..pool.current_num_threads().min(calls.len()) {
+            s.spawn(|_| work());
+        }
+    });
+    out.into_iter()
+        .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()).unwrap_or_else(|| Err("call not run".into())))
+        .collect()
+}
+
 fn call_with(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries, pool: Option<&rayon::ThreadPool>)
              -> Result<Vec<u8>, String> {
     use crate::{engine, cli::frontend, query::layer as query_layer, output::tabular, seq::pool::Threads};

@@ -1,12 +1,13 @@
 //! callcheck <run> [threads [pool]]: every captured rmblastn call of a RepeatMasker
 //! run (as tests/oracle/check_cli.sh finds them) through the library API,
-//! compared byte for byte with rmblastn's captured output, three ways:
+//! compared byte for byte with rmblastn's captured output, four ways:
 //! - `call`, one call at a time (the process pool, `-num_threads` threads);
 //! - `call_in` one at a time from outside an idle pool of `threads`
 //!   workers (helpers run);
 //! - `call_in` with every call submitted at once from the pool's own workers
 //!   (a busy pool: helper jobs mostly never run; each call must still be
-//!   right and cost about its one-thread time).
+//!   right and cost about its one-thread time);
+//! - `call_many` (new calls first, helping only at the tail).
 //! Each call gets `-num_threads <threads>` (default 8); the pool has `pool`
 //! workers (default `threads`). Prints per mode the
 //! identical/differ counts and wall time.
@@ -136,5 +137,10 @@ fn main() {
     ok &= report("busy pool", &calls, outs, t, &mut c0, cpu0);
     // BLAST_RS_TIMING: the busy-pool mode's phase times, summed over calls
     blast_rs::engine::timing::report();
+    let (t, cpu0) = (std::time::Instant::now(), cpu());
+    let many: Vec<rmblastn::Call> =
+        calls.iter().map(|c| rmblastn::Call { args: &c.args, matrix_dir: &c.mat, query: &c.query }).collect();
+    let outs = rmblastn::call_many(&many, &libs, &pool);
+    ok &= report("call_many", &calls, outs, t, &mut c0, cpu0);
     std::process::exit(if ok { 0 } else { 1 });
 }
