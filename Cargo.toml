@@ -23,6 +23,10 @@ name = "callcheck"
 required-features = ["devtools"]
 
 [[bin]]
+name = "callmany"
+required-features = ["devtools"]
+
+[[bin]]
 name = "dbcheck"
 required-features = ["devtools"]
 

@@ -107,15 +107,20 @@ def workloads(bin_dir):
         one("16S-dc", "f", "array; discontiguous", bn("-task", "dc-megablast", "-query", d["16S_2.fa"], "-db", s16)),
         one("zf-bn", "qf", "array; genome subjects: indivisible units, whole-subject decode, RSS",
             bn("-task", "blastn", "-query", d["g3k.fa"], "-db", zf)),
-        one("chr21-bn-edta", "qf", "hash; speculation + replay, prelim 95%",
+        one("chr21-bn-edta", "f", "hash, 1.2 Mb query (2 split chunks); prelim one thread per chunk",
             bn("-task", "blastn", "-query", f"{C}/q/chr21_1p2M.fa", "-db", edta)),
-        one("g200k-mb-zf", "qf", "hash megablast; traceback+output 60%, RSS 1.7 GB",
+        one("paeru-bn-edta", "qf", "hash, 6 Mb query: 6 split chunks (independent setups)",
+            bn("-task", "blastn", "-query", f"{C}/q/paeru_6M.fa", "-db", edta)),
+        one("g200k-mb-zf", "qf", "hash megablast, one setup: prelim one thread; traceback+output parallel",
             bn("-task", "megablast", "-query", f"{C}/q/gator_200k.fa", "-db", zf)),
-        dict(name="gator-heavy", kind="single", tiers="qf", why="hash rmblastn; the heaviest captured call",
+        dict(name="gator-heavy", kind="single", tiers="f", why="hash rmblastn; the heaviest captured call (one thread by design)",
              jobs=rm_calls(rm, "gator_slice", keep=lambda k, j: j.name == HEAVY)),
         one("rs-perf", "qf", "perf mode; 26 setups (per-setup serial work)",
             bn("-query", f"{C}/q/reads_short.fa", "-db", s16, "-perf-mode")),
-        calls("alu-calls", "qf", "216 small hash calls (9 libraries)", rm_calls(rm, "alu_chr21_1M")),
+        one("alu-many", "qf", "216 RM calls through rmblastn::call_many (pool of T, each -num_threads T)",
+            [f"{bin_dir}/callmany", "alu_chr21_1M"]),
+        one("contigs-many", "f", "324 RM calls through rmblastn::call_many", [f"{bin_dir}/callmany", "contigs_chr21_400x5k"]),
+        calls("alu-calls", "f", "216 small hash calls (9 libraries), one process each", rm_calls(rm, "alu_chr21_1M")),
         calls("contigs-calls", "f", "324 small hash calls, 5 kb contigs", rm_calls(rm, "contigs_chr21_400x5k")),
         calls("gator-calls", "f", "every 8th gator_slice call + the heaviest",
               rm_calls(rm, "gator_slice", keep=lambda k, j: k % 8 == 0 or j.name == HEAVY)),
@@ -324,7 +329,7 @@ def run(args):
     bin_dir = args.bin
     if args.build:
         tgt = os.path.dirname(bin_dir.rstrip("/"))
-        subprocess.run(["nice", "-n", "10", "cargo", "build", "--release", "-j", "4", "--target-dir", tgt],
+        subprocess.run(["nice", "-n", "10", "cargo", "build", "--release", "-j", "4", "--features", "devtools", "--target-dir", tgt],
                        cwd=REPO, check=True)
     wls = select(args, bin_dir)
     check_paths(wls, bin_dir)
