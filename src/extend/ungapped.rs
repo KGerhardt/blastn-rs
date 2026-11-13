@@ -474,6 +474,8 @@ pub struct WordFinder<'a> {
     offset: i32,
     /// the setup's exact-extension kernels, shared by every worker
     kern: &'a QueryKernels,
+    /// exact ungapped extensions run so far
+    exact_calls: u64,
 }
 
 impl<'a> WordFinder<'a> {
@@ -500,11 +502,22 @@ impl<'a> WordFinder<'a> {
             }
         };
         WordFinder { q, lookup, wp, matrix, table: nucl_score_table(reward, penalty), cut, diags, offset: wp.window,
-                     kern }
+                     kern, exact_calls: 0 }
     }
 
-    /// Whether the word finder keeps BLAST's diagonal hash (state carries
-    /// across subjects: the setup's units run in order on one thread).
+    /// Whether exact extensions need the subject decoded to bytes (no SIMD
+    /// kernel here: the profile kernel reads bytes).
+    /// Exact ungapped extensions run so far (in-run measurement: how much
+    /// of a subject chunk the extensions have walked).
+    pub fn exact_calls(&self) -> u64 {
+        self.exact_calls
+    }
+
+    pub fn needs_bytes(&self) -> bool {
+        self.wp.exact_extension && self.kern.simd.is_none() && self.kern.prof.is_some()
+    }
+
+    /// Whether the word finder keeps BLAST's diagonal hash.
     pub fn hash_mode(&self) -> bool {
         matches!(self.diags, Diags2::Hash(_))
     }
@@ -517,8 +530,12 @@ impl<'a> WordFinder<'a> {
     /// `s_NuclUngappedExtendExact` on the fastest kernel the subject view
     /// allows (all give the same result).
     fn extend_exact_any(&self, subj: &SubjectView, q_off: usize, s_off: usize, x: i32) -> (i32, i32, i32, i32) {
-        if let (Some(v), Some((buf, s0))) = (&self.kern.simd, subj.padded) {
-            return v.extend(buf, s0, subj.len, q_off, s_off, x);
+        if let Some(v) = &self.kern.simd {
+            return match subj.padded {
+                Some((buf, s0)) => v.extend(buf, s0, subj.len, q_off, s_off, x),
+                // the SIMD kernel reads the packed bases directly
+                None => v.extend_packed(subj.packed, subj.len, q_off, s_off, x),
+            };
         }
         if let (Some(p), Some(b)) = (&self.kern.prof, subj.bases) {
             return extend_profile(p, b, q_off, s_off, x);
@@ -746,11 +763,17 @@ impl<'a> WordFinder<'a> {
             let ctx = context_at(self.q, q_off as usize);
             let x = self.cut.x_dropoff[ctx];
             let (q_start, s_start, length, score) = if wp.exact_extension {
+                self.exact_calls += 1;
                 self.extend_exact_any(subj, q_off as usize, s_off as usize, x)
             } else {
                 let r = extend_approx_score(self.q, packed, s_len, &self.table, q_off as usize, s_end as usize,
                                             s_off as usize, x);
-                if r.3 >= self.cut.reduced[ctx] { self.extend_exact_any(subj, q_off as usize, s_off as usize, x) } else { r }
+                if r.3 >= self.cut.reduced[ctx] {
+                    self.exact_calls += 1;
+                    self.extend_exact_any(subj, q_off as usize, s_off as usize, x)
+                } else {
+                    r
+                }
             };
             if off_found || score >= self.cut.cutoff[ctx] {
                 s_end_pos = length + s_start + self.offset;

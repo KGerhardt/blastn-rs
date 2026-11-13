@@ -163,13 +163,33 @@ impl SimdQuery {
         unsafe {
             match self.kernel {
                 #[cfg(target_arch = "x86_64")]
-                Kernel::Avx2 => x86::extend_avx2(self, bases, s0, s_len, q_off, s_off, x),
+                Kernel::Avx2 => x86::extend_avx2::<false>(self, bases, s0, s_len, q_off, s_off, x),
                 #[cfg(target_arch = "x86_64")]
-                Kernel::Sse41 => x86::extend_sse41(self, bases, s0, s_len, q_off, s_off, x),
+                Kernel::Sse41 => x86::extend_sse41::<false>(self, bases, s0, s_len, q_off, s_off, x),
                 #[cfg(target_arch = "aarch64")]
-                Kernel::Neon => neon::extend_neon(self, bases, s0, s_len, q_off, s_off, x),
+                Kernel::Neon => neon::extend_neon::<false>(self, bases, s0, s_len, q_off, s_off, x),
                 #[allow(unreachable_patterns)]
                 k => unreachable!("{k:?} on this architecture"),
+            }
+        }
+    }
+}
+
+impl SimdQuery {
+    /// [`SimdQuery::extend`] reading the subject's 2-bit packed bases
+    /// (`packed[0]` holds bases 0..4; readable to its end, nothing padded).
+    #[inline]
+    pub fn extend_packed(&self, packed: &[u8], s_len: usize, q_off: usize, s_off: usize, x: i32) -> (i32, i32, i32, i32) {
+        unsafe {
+            match self.kernel {
+                #[cfg(target_arch = "x86_64")]
+                Kernel::Avx2 => x86::extend_avx2::<true>(self, packed, 0, s_len, q_off, s_off, x),
+                #[cfg(target_arch = "x86_64")]
+                Kernel::Sse41 => x86::extend_sse41::<true>(self, packed, 0, s_len, q_off, s_off, x),
+                #[cfg(target_arch = "aarch64")]
+                Kernel::Neon => neon::extend_neon::<true>(self, packed, 0, s_len, q_off, s_off, x),
+                #[allow(unreachable_patterns)]
+                k => unreachable!("{k:?}: no SIMD kernel"),
             }
         }
     }
@@ -182,6 +202,10 @@ pub trait B16: Copy {
     unsafe fn load_bytes(p: *const u8) -> Self::Bytes;
     /// bytes in reverse order
     unsafe fn rev_bytes(b: Self::Bytes) -> Self::Bytes;
+    /// 16 bases from a 32-bit window of packed bases (base 0 in bits
+    /// 31:30), one per byte; `expand_rev`: the same in reverse order
+    unsafe fn expand(x: u32) -> Self::Bytes;
+    unsafe fn expand_rev(x: u32) -> Self::Bytes;
     /// bit j set when byte j of a and b are equal
     unsafe fn eq_bytes(a: Self::Bytes, b: Self::Bytes) -> u32;
     /// The i8 scores of 16 steps from their query codes and subject bases
@@ -248,14 +272,45 @@ unsafe fn score<B: B16>(t: &[B::Bytes; 4], tp: Option<B::Bytes>, qc: B::Bytes, s
     }
 }
 
+/// Bases pos..pos+16 of packed bytes `p` (`nb` readable) as a u32, base
+/// `pos` in bits 31:30; bytes outside 0..nb read as 0.
+#[inline(always)]
+unsafe fn window32(p: *const u8, nb: usize, pos: isize) -> u32 {
+    let b = pos >> 2;
+    let w = if b >= 0 && b as usize + 8 <= nb {
+        unsafe { u64::from_be(std::ptr::read_unaligned(p.offset(b) as *const u64)) }
+    } else {
+        let mut w = 0u64;
+        for k in 0..8isize {
+            let i = b + k;
+            let v = if i >= 0 && (i as usize) < nb { unsafe { *p.offset(i) } } else { 0 };
+            w = w << 8 | v as u64;
+        }
+        w
+    };
+    ((w << (2 * (pos & 3))) >> 32) as u32
+}
+
+/// The subject's 16 bases from `pos` (bytes: `sp[pos..]`; packed: expanded).
+#[inline(always)]
+unsafe fn s_fwd<B: B16, const PK: bool>(sp: *const u8, nb: usize, pos: isize) -> B::Bytes {
+    unsafe { if PK { B::expand(window32(sp, nb, pos)) } else { B::load_bytes(sp.offset(pos)) } }
+}
+
+/// The subject's 16 bases before `end`, reversed.
+#[inline(always)]
+unsafe fn s_rev<B: B16, const PK: bool>(sp: *const u8, nb: usize, end: isize) -> B::Bytes {
+    unsafe { if PK { B::expand_rev(window32(sp, nb, end - 16)) } else { B::rev_bytes(B::load_bytes(sp.offset(end - 16))) } }
+}
+
 /// Length of the exact-match run forward from `q[0]` / `s[0]`, at most `n`:
 /// steps where the query code equals the subject base (codes above 3, i.e.
 /// ambiguity codes and sentinels, never equal a 2-bit base).
 #[inline(always)]
-unsafe fn run_fwd<B: B16>(q: *const u8, s: *const u8, n: usize) -> usize {
+unsafe fn run_fwd<B: B16, const PK: bool>(q: *const u8, sp: *const u8, nb: usize, s: isize, n: usize) -> usize {
     let mut r = 0;
     while r < n {
-        let ne = unsafe { !B::eq_bytes(B::load_bytes(q.add(r)), B::load_bytes(s.add(r))) } & 0xFFFF;
+        let ne = unsafe { !B::eq_bytes(B::load_bytes(q.add(r)), s_fwd::<B, PK>(sp, nb, s + r as isize)) } & 0xFFFF;
         if ne != 0 {
             return (r + ne.trailing_zeros() as usize).min(n);
         }
@@ -266,11 +321,11 @@ unsafe fn run_fwd<B: B16>(q: *const u8, s: *const u8, n: usize) -> usize {
 
 /// Length of the exact-match run backward from `q[-1]` / `s[-1]`, at most `n`.
 #[inline(always)]
-unsafe fn run_back<B: B16>(q: *const u8, s: *const u8, n: usize) -> usize {
+unsafe fn run_back<B: B16, const PK: bool>(q: *const u8, sp: *const u8, nb: usize, s: isize, n: usize) -> usize {
     let mut r = 0;
     while r < n {
         // bit 15 is the position just before the ones already checked
-        let ne = unsafe { !B::eq_bytes(B::load_bytes(q.sub(r + 16)), B::load_bytes(s.sub(r + 16))) } & 0xFFFF;
+        let ne = unsafe { !B::eq_bytes(B::load_bytes(q.sub(r + 16)), s_fwd::<B, PK>(sp, nb, s - r as isize - 16)) } & 0xFFFF;
         if ne != 0 {
             return (r + (ne << 16).leading_zeros() as usize).min(n);
         }
@@ -372,14 +427,16 @@ unsafe fn finish<B: B16>(p: B, b: B, b_prev: B, stop_mask: B, bc_rel: i32, n: us
 
 /// Both passes of one extension, over blocks of 16 steps.
 #[inline(always)]
-unsafe fn extend_blocks<B: B16>(sq: &SimdQuery, bases: &[u8], s0: usize, s_len: usize, q_off: usize, s_off: usize,
-                                x: i32) -> (i32, i32, i32, i32) {
+unsafe fn extend_blocks<B: B16, const PK: bool>(sq: &SimdQuery, bases: &[u8], s0: usize, s_len: usize, q_off: usize,
+                                s_off: usize, x: i32) -> (i32, i32, i32, i32) {
     unsafe {
         let xs = -x;
         let t = sq.tables.map(|t| B::load_bytes(t.as_ptr() as *const u8));
         let tp = sq.pair.as_ref().map(|p| B::load_bytes(p.as_ptr() as *const u8));
         let qp = sq.codes.as_ptr().add(QPAD + 1); // q_off k at qp[k]
+        // bytes: s0 is the first base's index; packed: s0 is 0
         let sp = bases.as_ptr().add(s0);
+        let nb = bases.len() - s0;
 
         kstat(6);
         // Exact-match run around the seed: where the query base (A/C/G/T)
@@ -390,7 +447,8 @@ unsafe fn extend_blocks<B: B16>(sq: &SimdQuery, bases: &[u8], s0: usize, s_len: 
         let nl = s_off.min(q_off);
         let nr = (sq.qlen - q_off).min(s_len - s_off);
         let (run_left, run_right) = match &sq.self_sum {
-            Some(_) => (run_back::<B>(qp.add(q_off), sp.add(s_off), nl), run_fwd::<B>(qp.add(q_off), sp.add(s_off), nr)),
+            Some(_) => (run_back::<B, PK>(qp.add(q_off), sp, nb, s_off as isize, nl),
+                        run_fwd::<B, PK>(qp.add(q_off), sp, nb, s_off as isize, nr)),
             None => (0, 0),
         };
         let run_score = |a: usize, b: usize| sq.self_sum.as_ref().map_or(0, |v| v[b] - v[a]);
@@ -403,7 +461,7 @@ unsafe fn extend_blocks<B: B16>(sq: &SimdQuery, bases: &[u8], s0: usize, s_len: 
         while k0 < nl {
             let n = (nl - k0).min(16);
             let qc = B::rev_bytes(B::load_bytes(qp.offset(q_off as isize - k0 as isize - 16)));
-            let sc = B::rev_bytes(B::load_bytes(sp.offset(s_off as isize - k0 as isize - 16)));
+            let sc = s_rev::<B, PK>(sp, nb, s_off as isize - k0 as isize);
             let v = score::<B>(&t, tp, qc, sc, n);
             // Fast path: when nothing in the block can improve (sum + max
             // prefix <= 0), the best and the threshold stay fixed, so the
@@ -446,7 +504,7 @@ unsafe fn extend_blocks<B: B16>(sq: &SimdQuery, bases: &[u8], s0: usize, s_len: 
         let mut k0 = run_right;
         while k0 < nr {
             let n = (nr - k0).min(16);
-            let v = score::<B>(&t, tp, B::load_bytes(qp.add(q_off + k0)), B::load_bytes(sp.add(s_off + k0)), n);
+            let v = score::<B>(&t, tp, B::load_bytes(qp.add(q_off + k0)), s_fwd::<B, PK>(sp, nb, (s_off + k0) as isize), n);
             // fast path as in the left pass; with no improvement in the
             // block the threshold is fixed: X before the pass's first
             // improvement, else max(X, -(left + best))
@@ -521,6 +579,26 @@ mod x86 {
     }
 
     #[inline(always)]
+    unsafe fn expand128(x: u32, rev: bool) -> __m128i {
+        unsafe {
+            let v = _mm_cvtsi32_si128(x as i32);
+            let (bcm, a, b) = if rev {
+                (_mm_setr_epi8(0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3),
+                 _mm_setr_epi8(0,0,0x03,0x0c,0,0,0x03,0x0c,0,0,0x03,0x0c,0,0,0x03,0x0c),
+                 _mm_setr_epi8(0x03,0x0c,0,0,0x03,0x0c,0,0,0x03,0x0c,0,0,0x03,0x0c,0,0))
+            } else {
+                (_mm_setr_epi8(3,3,3,3,2,2,2,2,1,1,1,1,0,0,0,0),
+                 _mm_setr_epi8(0x0c,0x03,0,0,0x0c,0x03,0,0,0x0c,0x03,0,0,0x0c,0x03,0,0),
+                 _mm_setr_epi8(0,0,0x0c,0x03,0,0,0x0c,0x03,0,0,0x0c,0x03,0,0,0x0c,0x03))
+            };
+            let bc = _mm_shuffle_epi8(v, bcm);
+            let hi = _mm_and_si128(_mm_srli_epi16(bc, 4), _mm_set1_epi8(0x0f));
+            let idx = _mm_or_si128(_mm_and_si128(hi, a), _mm_and_si128(bc, b));
+            _mm_shuffle_epi8(_mm_setr_epi8(0,1,2,3,1,0,0,0,2,0,0,0,3,0,0,0), idx)
+        }
+    }
+
+    #[inline(always)]
     unsafe fn has_wall128(r: __m128i) -> bool {
         unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(r, _mm_set1_epi8(-128))) != 0 }
     }
@@ -538,6 +616,8 @@ mod x86 {
         type Bytes = __m128i;
         #[inline(always)] unsafe fn load_bytes(p: *const u8) -> __m128i { unsafe { _mm_loadu_si128(p as *const __m128i) } }
         #[inline(always)] unsafe fn rev_bytes(b: __m128i) -> __m128i { unsafe { rev128(b) } }
+        #[inline(always)] unsafe fn expand(x: u32) -> __m128i { unsafe { expand128(x, false) } }
+        #[inline(always)] unsafe fn expand_rev(x: u32) -> __m128i { unsafe { expand128(x, true) } }
         #[inline(always)] unsafe fn eq_bytes(a: __m128i, b: __m128i) -> u32 { unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(a, b)) as u32 } }
         #[inline(always)] unsafe fn lookup(t: &[__m128i; 4], qc: __m128i, sc: __m128i) -> __m128i { unsafe { lookup128(t, qc, sc) } }
         #[inline(always)] unsafe fn all_acgt(qc: __m128i) -> bool { unsafe { _mm_testz_si128(qc, _mm_set1_epi8(0xFCu8 as i8)) != 0 } }
@@ -624,6 +704,8 @@ mod x86 {
         type Bytes = __m128i;
         #[inline(always)] unsafe fn load_bytes(p: *const u8) -> __m128i { unsafe { _mm_loadu_si128(p as *const __m128i) } }
         #[inline(always)] unsafe fn rev_bytes(b: __m128i) -> __m128i { unsafe { rev128(b) } }
+        #[inline(always)] unsafe fn expand(x: u32) -> __m128i { unsafe { expand128(x, false) } }
+        #[inline(always)] unsafe fn expand_rev(x: u32) -> __m128i { unsafe { expand128(x, true) } }
         #[inline(always)] unsafe fn eq_bytes(a: __m128i, b: __m128i) -> u32 { unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(a, b)) as u32 } }
         #[inline(always)] unsafe fn lookup(t: &[__m128i; 4], qc: __m128i, sc: __m128i) -> __m128i { unsafe { lookup128(t, qc, sc) } }
         #[inline(always)] unsafe fn all_acgt(qc: __m128i) -> bool { unsafe { _mm_testz_si128(qc, _mm_set1_epi8(0xFCu8 as i8)) != 0 } }
@@ -705,15 +787,15 @@ mod x86 {
     }
 
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn extend_avx2(sq: &SimdQuery, bases: &[u8], s0: usize, s_len: usize, q_off: usize, s_off: usize,
-                                     x: i32) -> (i32, i32, i32, i32) {
-        unsafe { extend_blocks::<Avx2>(sq, bases, s0, s_len, q_off, s_off, x) }
+    pub(super) unsafe fn extend_avx2<const PK: bool>(sq: &SimdQuery, bases: &[u8], s0: usize, s_len: usize, q_off: usize,
+                                     s_off: usize, x: i32) -> (i32, i32, i32, i32) {
+        unsafe { extend_blocks::<Avx2, PK>(sq, bases, s0, s_len, q_off, s_off, x) }
     }
 
     #[target_feature(enable = "sse4.1,ssse3")]
-    pub(super) unsafe fn extend_sse41(sq: &SimdQuery, bases: &[u8], s0: usize, s_len: usize, q_off: usize, s_off: usize,
-                                      x: i32) -> (i32, i32, i32, i32) {
-        unsafe { extend_blocks::<Sse41>(sq, bases, s0, s_len, q_off, s_off, x) }
+    pub(super) unsafe fn extend_sse41<const PK: bool>(sq: &SimdQuery, bases: &[u8], s0: usize, s_len: usize, q_off: usize,
+                                      s_off: usize, x: i32) -> (i32, i32, i32, i32) {
+        unsafe { extend_blocks::<Sse41, PK>(sq, bases, s0, s_len, q_off, s_off, x) }
     }
 }
 
@@ -741,6 +823,14 @@ mod neon {
     impl B16 for Neon {
         type Bytes = uint8x16_t;
         #[inline(always)] unsafe fn load_bytes(p: *const u8) -> uint8x16_t { unsafe { vld1q_u8(p) } }
+        #[inline(always)] unsafe fn expand(x: u32) -> uint8x16_t {
+            let a: [u8; 16] = std::array::from_fn(|k| ((x >> (30 - 2 * k)) & 3) as u8);
+            unsafe { vld1q_u8(a.as_ptr()) }
+        }
+        #[inline(always)] unsafe fn expand_rev(x: u32) -> uint8x16_t {
+            let a: [u8; 16] = std::array::from_fn(|k| ((x >> (2 * k)) & 3) as u8);
+            unsafe { vld1q_u8(a.as_ptr()) }
+        }
         #[inline(always)] unsafe fn rev_bytes(b: uint8x16_t) -> uint8x16_t {
             unsafe { vqtbl1q_u8(b, vld1q_u8([15u8, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0].as_ptr())) }
         }
@@ -847,8 +937,8 @@ mod neon {
     }
 
     #[target_feature(enable = "neon")]
-    pub(super) unsafe fn extend_neon(sq: &SimdQuery, bases: &[u8], s0: usize, s_len: usize, q_off: usize, s_off: usize,
-                                     x: i32) -> (i32, i32, i32, i32) {
-        unsafe { extend_blocks::<Neon>(sq, bases, s0, s_len, q_off, s_off, x) }
+    pub(super) unsafe fn extend_neon<const PK: bool>(sq: &SimdQuery, bases: &[u8], s0: usize, s_len: usize,
+                                                     q_off: usize, s_off: usize, x: i32) -> (i32, i32, i32, i32) {
+        unsafe { extend_blocks::<Neon, PK>(sq, bases, s0, s_len, q_off, s_off, x) }
     }
 }

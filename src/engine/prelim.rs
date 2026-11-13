@@ -25,7 +25,14 @@ pub(crate) const PAD: usize = crate::seq::packed::PAD;
 pub(crate) fn unpack_padded(packed: &[u8], len: usize) -> Vec<u8> {
     let mut v = Vec::with_capacity(len + 2 * PAD);
     v.resize(PAD, 0);
-    v.extend((0..len).map(|i| crate::seq::packed::base_at(packed, i)));
+    // a byte holds 4 bases, first in the high bits: one table lookup per
+    // byte instead of a shift and mask per base (same bytes)
+    static T: std::sync::OnceLock<[[u8; 4]; 256]> = std::sync::OnceLock::new();
+    let t = T.get_or_init(|| std::array::from_fn(|b| [(b >> 6) as u8 & 3, (b >> 4) as u8 & 3, (b >> 2) as u8 & 3, b as u8 & 3]));
+    for &b in &packed[..len / 4] {
+        v.extend_from_slice(&t[b as usize]);
+    }
+    v.extend((len / 4 * 4..len).map(|i| crate::seq::packed::base_at(packed, i)));
     v.resize(len + 2 * PAD, 0);
     v
 }
@@ -38,7 +45,6 @@ pub(crate) struct Ctx<'a> {
     pub(crate) bp: &'a BatchParams,
     pub(crate) lookup: &'a Lookup,
     pub(crate) cq: &'a CompressedQuery<'a>,
-    pub(crate) wp: NaWordParams,
     pub(crate) gs: &'a GapSetup,
     pub(crate) matrix: [[i32; 16]; 16],
     pub(crate) opts: RunOptions,
@@ -137,7 +143,7 @@ pub(crate) fn run_unit(ctx: &Ctx, wf: &mut WordFinder, scratch: &mut Scratch, oi
     let (r, tgt, setup) = (ctx.r, ctx.tgt, ctx.setup);
     let o = &r.core;
     let q = &setup.query;
-    let (lookup, cq, wp) = (ctx.lookup, ctx.cq, ctx.wp);
+    let (lookup, cq) = (ctx.lookup, ctx.cq);
     let want = ctx.events;
     // phase A: scan and ungapped, subject chunk after subject chunk; the
     // gapped DPs of the chunks scanned so far (run_dps) whenever their
@@ -170,19 +176,36 @@ pub(crate) fn run_unit(ctx: &Ctx, wf: &mut WordFinder, scratch: &mut Scratch, oi
             // made on its first seed when the word finder extends exactly
             // (the SIMD kernel reads it), and reused by the gapped stage
             let mut unpacked: Option<Vec<u8>> = None;
+            // exact extensions read the packed bases (the SIMD kernel) until
+            // they have walked as many bases as the chunk holds, measured
+            // as the kernel's minimum walk per extension (a 16-base block
+            // each way); then the chunk is decoded once and read as bytes.
+            // Long, sparsely hit chunks (genomes) stay packed; short, densely
+            // hit ones (repeat libraries) are decoded. Without a SIMD
+            // kernel the chunk is decoded on its first seed.
+            let bytes = wf.needs_bytes();
+            let (c0, walk) = (wf.exact_calls(), (clen as u64).div_ceil(32));
             if clen > 0 {
                 lookup.scan(q, cq, s, clen, ranges, |qo, so, range| {
                     if want {
                         nseeds += 1;
                         sh = mix(mix(mix(sh, oid as u32), qo), so);
                     }
-                    let view = if wp.exact_extension {
-                        let b = unpacked.get_or_insert_with(|| unpack_padded(s, clen));
-                        SubjectView { packed: s, len: clen, bases: Some(&b[PAD..PAD + clen]), padded: Some((&b[..], PAD)) }
-                    } else {
-                        SubjectView::packed(s, clen)
+                    if bytes && unpacked.is_none() {
+                        unpacked = Some(unpack_padded(s, clen));
+                    }
+                    let hit = {
+                        let view = match &unpacked {
+                            Some(b) => SubjectView { packed: s, len: clen, bases: Some(&b[PAD..PAD + clen]),
+                                                     padded: Some((&b[..], PAD)) },
+                            None => SubjectView::packed(s, clen),
+                        };
+                        wf.hit(&view, qo, so, range)
                     };
-                    if let Some(e) = wf.hit(&view, qo, so, range) {
+                    if unpacked.is_none() && wf.exact_calls() - c0 >= walk {
+                        unpacked = Some(unpack_padded(s, clen));
+                    }
+                    if let Some(e) = hit {
                         if want {
                             let mut x = eh;
                             for v in [e.q_off, e.s_off, e.saved as i32, e.q_start, e.s_start, e.length] {
@@ -510,7 +533,7 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
     };
     let cq = CompressedQuery::new(q);
     let ctx = Ctx {
-        r, tgt, setup, bp, lookup: &lookup, cq: &cq, wp, gs: &gs, matrix, opts, events: digests(obs),
+        r, tgt, setup, bp, lookup: &lookup, cq: &cq, gs: &gs, matrix, opts, events: digests(obs),
         // the gapped DPs in SIMD waves (one pending extension per chunk per
         // round, so no DP runs that BLAST's containment test would skip)
         lanes: o.gapped_calculation && gs.gp.greedy.is_none() && !opts.prelim_only,

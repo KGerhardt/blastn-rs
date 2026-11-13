@@ -102,6 +102,8 @@ fn simd_matches_reference_on_random_inputs() {
             for simd in &simds {
                 let b = simd.extend(&padded, s0, s_len, q_off, s_off, x);
                 assert_eq!(a, b, "{:?}: round {round}: q_off {q_off} s_off {s_off} x {x} max_x {max_x}", simd.kernel());
+                let c = simd.extend_packed(&packed, s_len, q_off, s_off, x);
+                assert_eq!(a, c, "{:?} packed: round {round}: q_off {q_off} s_off {s_off} x {x}", simd.kernel());
                 checked += 1;
             }
         }
