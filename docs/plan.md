@@ -890,9 +890,14 @@ optional cross-process job server); step 8 adds the earlier batch boundary
 pruning (needs a proof that nothing reads heap order; off under culling,
 best-hit, split merges), memory bounds (recycled 2T buffer pool, capped
 per-worker scratch, byte-bounded channels), and a threads x unit-size
-identity gate. Gate tiers: per change ~5 min (lib, HASHCHECK check_cli at 8
-threads, e2e 1 in 4 at 2 threads x 4 jobs, the touched area); full set +
-tests/bench/threads.py quick to close a step.
+identity gate. Gate tiers (revised 2026-11-13, user: "nobody should ever be
+running e2e ... Before/after tests can always localize to the specific
+modification"): per change, localized before/after checks only: lib tests
+plus randomized tests of the changed code against its reference, and the
+old vs new binary on inputs that exercise the change (outputs compared;
+check modes such as BLAST_RS_WINDOW_CHECK where they apply); the
+RepeatMasker replays (check_cli) when the change reaches rmblastn. No e2e
+runs for local changes.
 
 **Progress (2026-11-12).** Steps 1–4 done (c28d33c, 8994688, e1d6dec).
 - **Step 5 done** (3813174, e51bb9d, a65fbec): parallel lookup build;
