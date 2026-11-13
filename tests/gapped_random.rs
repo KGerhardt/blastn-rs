@@ -56,6 +56,11 @@ fn asm_dp_matches_reference() {
         // ambiguity codes and indels) plus an unrelated one
         let s_len = rng.range(12, 3000) as usize;
         let sb: Vec<u8> = (0..s_len).map(|_| rng.below(4) as u8).collect();
+        // the same bases 2-bit packed, exactly (len + 3) / 4 bytes
+        let mut packed = vec![0u8; s_len.div_ceil(4)];
+        for (k, &c) in sb.iter().enumerate() {
+            packed[k / 4] |= c << (6 - 2 * (k % 4));
+        }
         let mut seqs = Vec::new();
         for _ in 0..rng.range(1, 3) {
             let (a, b) = (rng.below(s_len as u64) as usize, rng.below(s_len as u64) as usize);
@@ -92,6 +97,9 @@ fn asm_dp_matches_reference() {
             let a = gapped::dyn_prog::<false>(&mut ws_a, &gp, &q, cs, cl, &sb, q_off, s_off, ungapped);
             assert_eq!(a, r, "context {c} len {cl}, q_off {q_off}, s_off {s_off}, s_len {s_len}, \
                               gaps {gap_open}/{gap_extend}, xdrop {xdrop}, ungapped {ungapped}");
+            let p = gapped::dyn_prog_s::<false>(&mut ws_a, &gp, &q, cs, cl, gapped::Sb::Packed(&packed, s_len), q_off,
+                                                s_off, ungapped);
+            assert_eq!(p, r, "packed subject: context {c}, q_off {q_off}, s_off {s_off}, s_len {s_len}");
             runs += 1;
         }
     }
@@ -110,7 +118,7 @@ fn simd_engine_matches_reference() {
     let mut eng = Engine::default();
     let (mut total, mut evicted) = (0usize, 0u64);
     for round in 0..300 {
-        let (gp, _q, _sb, tasks) = gen_round(&mut rng, round);
+        let (gp, _q, _sb, tasks, _packed, ptasks) = gen_round(&mut rng, round);
         let want: Vec<_> = tasks.iter().map(|t| unsafe { t.run_ref(&mut ws, &gp) }).collect();
         let mut backends: Vec<(&str, Box<dyn Fn(&mut Engine, &mut gapped::Workspace, &mut [(i32, i32, i32)])>)> = Vec::new();
         backends.push(("dispatch", Box::new(|e, w, o| gapped_simd::run(e, w, &gp, &tasks, o))));
@@ -130,6 +138,15 @@ fn simd_engine_matches_reference() {
             if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw") {
                 backends.push(("avx512 i16", Box::new(|e, w, o| unsafe { gapped_simd::x86::run_avx512_16(e, w, &gp, &tasks, o) })));
             }
+        }
+        // the same DPs on the packed subject: the dispatched lanes and the
+        // literal DP agree with the bytes' results
+        {
+            let mut got = vec![(0, 0, 0); ptasks.len()];
+            gapped_simd::run(&mut eng, &mut ws, &gp, &ptasks, &mut got);
+            let lit: Vec<_> = ptasks.iter().map(|t| unsafe { t.run_ref(&mut ws, &gp) }).collect();
+            assert_eq!(got, want, "packed subject, lanes: round {round}");
+            assert_eq!(lit, want, "packed subject, literal DP: round {round}");
         }
         for (name, f) in &backends {
             let mut got = vec![(0, 0, 0); tasks.len()];
@@ -152,6 +169,6 @@ fn simd_engine_matches_reference() {
 }
 
 mod lane_gen {
-    use blast_rs::{extend::gapped::{DpTask, GappedParams}, scoring::matrix::SENTINEL_SCORE, query::Query};
+    use blast_rs::{extend::gapped::{DpTask, GappedParams, PackedSrc}, scoring::matrix::SENTINEL_SCORE, query::Query};
     include!("gapped_random/gen.rs");
 }

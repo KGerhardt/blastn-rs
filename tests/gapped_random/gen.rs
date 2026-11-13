@@ -37,7 +37,8 @@ pub fn matrix(rng: &mut Rng) -> [[i32; 16]; 16] {
 
 /// One round of random lane tasks: parameters, query, subject, tasks (the
 /// tasks point into the returned query and subject).
-pub fn gen_round(rng: &mut Rng, round: usize) -> (GappedParams, Box<Query>, Box<Vec<u8>>, Vec<DpTask>) {
+pub fn gen_round(rng: &mut Rng, round: usize)
+                 -> (GappedParams, Box<Query>, Box<Vec<u8>>, Vec<DpTask>, Box<Vec<u8>>, Vec<DpTask<PackedSrc>>) {
     let m = matrix(rng);
     let gap_open = rng.range(0, 30) as i32;
     let gap_extend = rng.range(1, 8) as i32;
@@ -67,16 +68,26 @@ pub fn gen_round(rng: &mut Rng, round: usize) -> (GappedParams, Box<Query>, Box<
     }
     seqs.push((0..rng.range(12, 500)).map(|_| rng.below(4) as u8).collect());
     let q = Box::new(Query::from_seqs(&seqs));
+    // the subject 2-bit packed too: the same tasks read from it
+    let mut packed: Box<Vec<u8>> = Box::new(vec![0u8; s_len.div_ceil(4)]);
+    for (k, &c) in sb.iter().enumerate() {
+        packed[k / 4] |= c << (6 - 2 * (k % 4));
+    }
     let mut tasks = Vec::new();
+    let mut ptasks = Vec::new();
     for _ in 0..rng.range(1, 60) {
         let c = rng.below(q.contexts.len() as u64) as usize;
         let (cs, cl) = (q.contexts[c].start, q.contexts[c].len as i32);
         let hi_q = cl as i64 - 9 + 3;
         let hi_s = s_len as i64 - 9 + 3;
         let (q_off, s_off) = (rng.range(0, hi_q) as i32, rng.range(0, hi_s) as i32);
-        let (l, r, _, _) = DpTask::pair(&gp, &q, cs, cl, &sb, q_off, s_off, rng.range(1, 400) as i32);
+        let ug = rng.range(1, 400) as i32;
+        let (l, r, _, _) = DpTask::pair(&gp, &q, cs, cl, &sb, q_off, s_off, ug);
         tasks.push(l);
         tasks.extend(r);
+        let (l, r, _, _) = DpTask::pair_packed(&gp, &q, cs, cl, &packed, s_len, q_off, s_off, ug);
+        ptasks.push(l);
+        ptasks.extend(r);
     }
-    (gp, q, sb, tasks)
+    (gp, q, sb, tasks, packed, ptasks)
 }

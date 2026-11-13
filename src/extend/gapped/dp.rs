@@ -171,26 +171,119 @@ pub(crate) fn align<const STATS: bool>(ws: &mut Workspace, dp: &[[i32; 16]; 16],
     (best_score, b_off, a_off)
 }
 
-/// Where a DP reads a sequence (the gapped stage's query, B; traceback's
-/// query, A, and subject, B): bytes, or a packed query decoded on the fly
-/// (`Query::code` layout).
-#[derive(Clone, Copy, Debug)]
-pub enum QSrc {
-    /// `b(i) = *p.offset(i * step)`
-    Bytes { p: *const u8, step: isize },
-}
-
-impl QSrc {
-    /// The query code `b(i)`.
+/// A sequence source a DP reads letter by letter: `at(i)` for its indexes.
+/// Each kernel is compiled for one source type (no per-letter dispatch).
+pub trait SrcAt: Copy + std::fmt::Debug {
+    /// Letter `i`.
     ///
     /// # Safety
-    /// The source must be valid as built by `DpTask::pair`.
+    /// The source must be valid for `i`, as built by `DpTask::pair*`.
+    unsafe fn at(&self, i: isize) -> u8;
+
+    /// `f(i, at(i))` for `i` in `from..to`, in order.
+    ///
+    /// # Safety
+    /// As [`SrcAt::at`] for every `i` in the range.
     #[inline(always)]
-    pub unsafe fn at(&self, i: isize) -> u8 {
-        unsafe {
-            match *self {
-                QSrc::Bytes { p, step } => *p.offset(i * step),
+    unsafe fn each(&self, from: i32, to: i32, mut f: impl FnMut(i32, u8)) {
+        for i in from..to {
+            f(i, unsafe { self.at(i as isize) });
+        }
+    }
+}
+
+/// A sequence read from bytes (the gapped stage's query, B; traceback's
+/// query, A, and subject, B): `b(i) = *p.offset(i * step)`.
+#[derive(Clone, Copy, Debug)]
+pub struct QSrc {
+    pub p: *const u8,
+    pub step: isize,
+}
+
+impl SrcAt for QSrc {
+    #[inline(always)]
+    unsafe fn at(&self, i: isize) -> u8 {
+        unsafe { *self.p.offset(i * self.step) }
+    }
+}
+
+/// A database subject read without decoding: `b(i)` = base
+/// `pos + i * step` of the 2-bit packed bytes at `p`.
+#[derive(Clone, Copy, Debug)]
+pub struct PackedSrc {
+    pub p: *const u8,
+    pub pos: isize,
+    pub step: isize,
+}
+
+impl SrcAt for PackedSrc {
+    #[inline(always)]
+    unsafe fn at(&self, i: isize) -> u8 {
+        let k = self.pos + i * self.step;
+        unsafe { (*self.p.offset(k >> 2) >> (6 - 2 * (k & 3))) & 3 }
+    }
+
+    /// Consecutive letters: each packed byte loaded once for its bases,
+    /// one loop per walk direction.
+    #[inline(always)]
+    unsafe fn each(&self, from: i32, to: i32, mut f: impl FnMut(i32, u8)) {
+        let mut i = from;
+        let mut k = self.pos + from as isize * self.step;
+        if self.step > 0 {
+            while i < to {
+                let byte = unsafe { *self.p.offset(k >> 2) } as u32;
+                let start = (k & 3) as i32;
+                let n = (4 - start).min(to - i);
+                for j in 0..n {
+                    f(i + j, ((byte >> (6 - 2 * (start + j))) & 3) as u8);
+                }
+                i += n;
+                k += n as isize;
             }
+        } else {
+            while i < to {
+                let byte = unsafe { *self.p.offset(k >> 2) } as u32;
+                let start = (k & 3) as i32;
+                let n = (start + 1).min(to - i);
+                for j in 0..n {
+                    f(i + j, ((byte >> (6 - 2 * (start - j))) & 3) as u8);
+                }
+                i += n;
+                k -= n as isize;
+            }
+        }
+    }
+}
+
+/// A subject as the gapped stage reads it: one base per byte, or the 2-bit
+/// packed bytes as the database stores them (`len` bases from the first
+/// byte's high bits).
+#[derive(Clone, Copy, Debug)]
+pub enum Sb<'a> {
+    Bytes(&'a [u8]),
+    Packed(&'a [u8], usize),
+}
+
+impl<'a> Sb<'a> {
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        match *self {
+            Sb::Bytes(b) => b.len(),
+            Sb::Packed(_, n) => n,
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Base `i` (`i < len`).
+    #[inline(always)]
+    pub fn at(&self, i: usize) -> u8 {
+        match *self {
+            Sb::Bytes(b) => b[i],
+            Sb::Packed(p, _) => (p[i >> 2] >> (6 - 2 * (i & 3))) & 3,
         }
     }
 }
@@ -198,20 +291,45 @@ impl QSrc {
 /// The query source of a DP starting at buffer index `start` and stepping
 /// by `step` (+1 right, -1 left).
 pub(crate) fn qsrc(q: &Query, start: usize, step: isize) -> QSrc {
-    QSrc::Bytes { p: q.buf.as_ptr().wrapping_add(start), step }
+    QSrc { p: q.buf.as_ptr().wrapping_add(start), step }
 }
 
 /// One X-drop DP (one half of a gapped extension) as data: B (query) is
 /// read as `b(i) = q.at(i)` for i in 0..=n, A (subject) as
 /// `a(j) = s.at(j)` for j in 1..=m; `x` is the X-drop before
-/// the gap_open + gap_extend floor.
+/// the gap_open + gap_extend floor. `S` is the subject's source type.
 #[derive(Clone, Copy, Debug)]
-pub struct DpTask {
+pub struct DpTask<S: SrcAt = QSrc> {
     pub n: i32,
     pub m: i32,
     pub x: i32,
     pub q: QSrc,
-    pub s: QSrc,
+    pub s: S,
+}
+
+/// `dyn_prog`'s two DPs from start point (q_off, s_off): the left and right
+/// tasks (the right one `None` when it is skipped) and the start (ql, sl);
+/// `src(pos, step)` is the subject source reading base `pos + j * step`.
+#[allow(clippy::too_many_arguments)]
+fn pair_with<S: SrcAt>(gp: &GappedParams, q: &Query, ctx_start: usize, q_len: i32, s_len: i32, q_off: i32, s_off: i32,
+                       ungapped_score: i32, src: impl Fn(isize, isize) -> S) -> (DpTask<S>, Option<DpTask<S>>, i32, i32) {
+    let x = gp.x_dropoff.min(ungapped_score);
+    let adj = 4 - s_off % 4;
+    let (mut ql, mut sl) = (q_off + adj, s_off + adj);
+    if ql > q_len || sl > s_len {
+        ql -= 4;
+        sl -= 4;
+    }
+    let base = ctx_start + 1;
+    assert!((base + q_len as usize + 1 <= q.buf.len()) && (0..=s_len).contains(&sl) && (0..=q_len).contains(&ql));
+    let lb = base + ql as usize;
+    // SAFETY (of the sources' later use): by the assert, b(i) stays in
+    // the query for i in 0..=n and a(j) in the subject for j in 1..=m
+    let left = DpTask { n: ql, m: sl, x, q: qsrc(q, lb - 1, -1), s: src(sl as isize, -1) };
+    let right = (ql < q_len && sl < s_len).then(|| DpTask {
+        n: q_len - ql, m: s_len - sl, x, q: qsrc(q, lb, 1), s: src(sl as isize - 1, 1),
+    });
+    (left, right, ql, sl)
 }
 
 impl DpTask {
@@ -219,30 +337,26 @@ impl DpTask {
     /// is skipped), and the start point (ql, sl) they share.
     pub fn pair(gp: &GappedParams, q: &Query, ctx_start: usize, q_len: i32, sb: &[u8], q_off: i32, s_off: i32,
                 ungapped_score: i32) -> (DpTask, Option<DpTask>, i32, i32) {
-        let x = gp.x_dropoff.min(ungapped_score);
-        let s_len = sb.len() as i32;
-        let adj = 4 - s_off % 4;
-        let (mut ql, mut sl) = (q_off + adj, s_off + adj);
-        if ql > q_len || sl > s_len {
-            ql -= 4;
-            sl -= 4;
-        }
-        let base = ctx_start + 1;
-        assert!((base + q_len as usize + 1 <= q.buf.len())
-                && (0..=s_len).contains(&sl) && (0..=q_len).contains(&ql));
-        let lb = base + ql as usize;
-        let sp = sb.as_ptr();
-        // SAFETY (of the sources' later use): by the assert, b(i) stays in
-        // the query for i in 0..=n and a(j) in sb for j in 1..=m
-        let left = DpTask { n: ql, m: sl, x, q: qsrc(q, lb - 1, -1),
-                            s: QSrc::Bytes { p: sp.wrapping_add(sl as usize), step: -1 } };
-        let right = (ql < q_len && sl < s_len).then(|| DpTask {
-            n: q_len - ql, m: s_len - sl, x, q: qsrc(q, lb, 1),
-            s: QSrc::Bytes { p: sp.wrapping_add(sl as usize).wrapping_sub(1), step: 1 },
-        });
-        (left, right, ql, sl)
+        let p = sb.as_ptr();
+        pair_with(gp, q, ctx_start, q_len, sb.len() as i32, q_off, s_off, ungapped_score,
+                  |pos, step| QSrc { p: p.wrapping_offset(pos), step })
     }
+}
 
+impl DpTask<PackedSrc> {
+    /// [`DpTask::pair`] on `s_len` 2-bit packed subject bases.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pair_packed(gp: &GappedParams, q: &Query, ctx_start: usize, q_len: i32, packed: &[u8], s_len: usize,
+                       q_off: i32, s_off: i32, ungapped_score: i32)
+                       -> (DpTask<PackedSrc>, Option<DpTask<PackedSrc>>, i32, i32) {
+        debug_assert!(packed.len() * 4 >= s_len);
+        let p = packed.as_ptr();
+        pair_with(gp, q, ctx_start, q_len, s_len as i32, q_off, s_off, ungapped_score,
+                  |pos, step| PackedSrc { p, pos, step })
+    }
+}
+
+impl<S: SrcAt> DpTask<S> {
     /// The task on the literal `align`: (best score, b letters, a letters).
     ///
     /// # Safety
@@ -260,6 +374,14 @@ impl DpTask {
 /// context/subject coordinates. Returns (score, q_start, q_stop, s_start, s_stop).
 pub fn dyn_prog_ref<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, q: &Query, ctx_start: usize, q_len: i32,
                 sb: &[u8], q_off: i32, s_off: i32, ungapped_score: i32) -> (i32, i32, i32, i32, i32) {
+    dyn_prog_ref_s::<STATS>(ws, gp, q, ctx_start, q_len, Sb::Bytes(sb), q_off, s_off, ungapped_score)
+}
+
+/// [`dyn_prog_ref`] on either subject form.
+#[allow(clippy::too_many_arguments)]
+pub fn dyn_prog_ref_s<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, q: &Query, ctx_start: usize,
+                                         q_len: i32, sb: Sb, q_off: i32, s_off: i32, ungapped_score: i32)
+                                         -> (i32, i32, i32, i32, i32) {
     let x = gp.x_dropoff.min(ungapped_score);
     let s_len = sb.len() as i32;
     let adj = 4 - s_off % 4;
@@ -274,13 +396,13 @@ pub fn dyn_prog_ref<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, q:
     let coder = q.coder((base + ql) as usize);
     let (left, qb, sbl) = align::<STATS>(ws, &gp.dp, ql, sl,
                                 |i| coder.get((base + ql - 1 - i) as usize),
-                                |j| sb[(sl - j) as usize],
+                                |j| sb.at((sl - j) as usize),
                                 gp.gap_open, gp.gap_extend, x);
     let (q_start, s_start) = (ql - qb, sl - sbl);
     let (right, q_stop, s_stop) = if ql < q_len && sl < s_len {
         let (r, qf, sf) = align::<STATS>(ws, &gp.dp, q_len - ql, s_len - sl,
                                 |i| coder.get((base + ql + i) as usize),
-                                |j| sb[(sl + j - 1) as usize],
+                                |j| sb.at((sl + j - 1) as usize),
                                 gp.gap_open, gp.gap_extend, x);
         (r, ql + qf, sl + sf)
     } else {
@@ -478,8 +600,15 @@ pub(crate) unsafe fn align_asm<const STATS: bool, const REV: bool>(ws: &mut Work
 /// function).
 pub fn dyn_prog<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, q: &Query, ctx_start: usize, q_len: i32,
                                    sb: &[u8], q_off: i32, s_off: i32, ungapped_score: i32) -> (i32, i32, i32, i32, i32) {
+    dyn_prog_s::<STATS>(ws, gp, q, ctx_start, q_len, Sb::Bytes(sb), q_off, s_off, ungapped_score)
+}
+
+/// [`dyn_prog`] on either subject form (one subject read per DP row).
+#[allow(clippy::too_many_arguments)]
+pub fn dyn_prog_s<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, q: &Query, ctx_start: usize, q_len: i32,
+                                     sb: Sb, q_off: i32, s_off: i32, ungapped_score: i32) -> (i32, i32, i32, i32, i32) {
     #[cfg(not(target_arch = "x86_64"))]
-    return dyn_prog_ref::<STATS>(ws, gp, q, ctx_start, q_len, sb, q_off, s_off, ungapped_score);
+    return dyn_prog_ref_s::<STATS>(ws, gp, q, ctx_start, q_len, sb, q_off, s_off, ungapped_score);
     #[cfg(target_arch = "x86_64")]
     {
         let x = gp.x_dropoff.min(ungapped_score);
@@ -498,14 +627,14 @@ pub fn dyn_prog<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, q: &Qu
         let lb = base + ql as usize;
         // SAFETY: by the assert, both b0 ± i stay within q.buf
         let (left, qb, sbl) = unsafe {
-            align_asm::<STATS, true>(ws, &gp.dp, ql, sl, q.buf.as_ptr().add(lb - 1), |j| sb[(sl - j) as usize],
+            align_asm::<STATS, true>(ws, &gp.dp, ql, sl, q.buf.as_ptr().add(lb - 1), |j| sb.at((sl - j) as usize),
                                      gp.gap_open, gp.gap_extend, x)
         };
         let (q_start, s_start) = (ql - qb, sl - sbl);
         let (right, q_stop, s_stop) = if ql < q_len && sl < s_len {
             let (r, qf, sf) = unsafe {
                 align_asm::<STATS, false>(ws, &gp.dp, q_len - ql, s_len - sl, q.buf.as_ptr().add(lb),
-                                          |j| sb[(sl + j - 1) as usize], gp.gap_open, gp.gap_extend, x)
+                                          |j| sb.at((sl + j - 1) as usize), gp.gap_open, gp.gap_extend, x)
             };
             (r, ql + qf, sl + sf)
         } else {

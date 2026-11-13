@@ -25,7 +25,7 @@ pub use crate::hits::reevaluate::*;
 
 // ---- one HSP list (Blast_TracebackFromHSPList, blastn) ----
 
-use crate::extend::gapped::{qsrc, DpTask, GappedParams, Hsp, QSrc, Tree};
+use crate::extend::gapped::{qsrc, DpTask, GappedParams, Hsp, QSrc, SrcAt, Tree};
 pub use crate::scoring::complexity::complexity_lambda;
 pub use crate::scoring::ka::Karlin;
 use crate::extend::gapped::lanes::Engine;

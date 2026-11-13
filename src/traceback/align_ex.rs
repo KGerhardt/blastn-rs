@@ -219,11 +219,11 @@ pub(crate) fn tb_tasks(q: &Query, cs: usize, q_len: i32, sb: &[u8], shift: i32, 
     let at = |k: i32| sb.as_ptr().wrapping_add((shift + k + 1) as usize);
     let base = cs as i32 + 1;
     // left: a(i) = q(q_start + 1 - i), b(j) = s(s_start - j)
-    let left = DpTask { n: s_start + 1, m: q_start + 1, x: x_dropoff, q: QSrc::Bytes { p: at(s_start), step: -1 },
+    let left = DpTask { n: s_start + 1, m: q_start + 1, x: x_dropoff, q: QSrc { p: at(s_start), step: -1 },
                         s: qsrc(q, (base + q_start + 1) as usize, -1) };
     // right: a(i) = q(q_start + i), b(j) = s(s_start + j + 1)
     let right = (q_start < q_len && s_start < s_len).then(|| DpTask {
-        n: s_len - s_start - 1, m: q_len - q_start - 1, x: x_dropoff, q: QSrc::Bytes { p: at(s_start + 1), step: 1 },
+        n: s_len - s_start - 1, m: q_len - q_start - 1, x: x_dropoff, q: QSrc { p: at(s_start + 1), step: 1 },
         s: qsrc(q, (base + q_start) as usize, 1),
     });
     (left, right)

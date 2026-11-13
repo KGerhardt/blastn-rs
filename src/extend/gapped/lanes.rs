@@ -51,7 +51,7 @@
 //! no active lane can still read are released. A row on an ambiguity code
 //! (the planes cover A/C/G/T rows only) evicts its DP to the scalar code.
 
-use crate::extend::gapped::{DpTask, GappedParams, Workspace};
+use crate::extend::gapped::{DpTask, GappedParams, QSrc, SrcAt, Workspace};
 use crate::extend::edit::{OP_DEL, OP_INS, OP_SUB, Prelim, SCRIPT_EXTEND_GAP_A, SCRIPT_EXTEND_GAP_B};
 
 const MININT: i32 = i32::MIN / 2;
@@ -240,16 +240,16 @@ fn maxpos(gp: &GappedParams) -> i32 {
 macro_rules! backends {
     ($($feat:literal: $run:ident, $tb:ident = $r:ty, $k:ty;)*) => {$(
         #[target_feature(enable = $feat)]
-        pub unsafe fn $run(eng: &mut Engine, ws: &mut Workspace, gp: &GappedParams, tasks: &[DpTask],
-                           out: &mut [(i32, i32, i32)]) {
-            unsafe { run_lanes::<$r, $k, false>(eng, gp, tasks, out, &mut [], &mut |tk, _| tk.run_ref(ws, gp)) }
+        pub unsafe fn $run<S: SrcAt>(eng: &mut Engine, ws: &mut Workspace, gp: &GappedParams, tasks: &[DpTask<S>],
+                                     out: &mut [(i32, i32, i32)]) {
+            unsafe { run_lanes::<$r, $k, false, S>(eng, gp, tasks, out, &mut [], &mut |tk, _| tk.run_ref(ws, gp)) }
         }
 
         #[target_feature(enable = $feat)]
         pub unsafe fn $tb(eng: &mut Engine, gp: &GappedParams, tasks: &[DpTask], out: &mut [(i32, i32, i32)],
                           edits: &mut [Prelim],
                           fallback: &mut impl FnMut(&DpTask, Option<&mut Prelim>) -> (i32, i32, i32)) {
-            unsafe { run_lanes::<$r, $k, true>(eng, gp, tasks, out, edits, fallback) }
+            unsafe { run_lanes::<$r, $k, true, QSrc>(eng, gp, tasks, out, edits, fallback) }
         }
     )*};
 }
@@ -257,7 +257,8 @@ macro_rules! backends {
 /// Run `tasks`, writing `(best score, b letters, a letters)` for each into
 /// `out`, with the widest SIMD this CPU has (i16 lanes when the parameters
 /// allow), or the scalar DP where there is none.
-pub fn run(eng: &mut Engine, ws: &mut Workspace, gp: &GappedParams, tasks: &[DpTask], out: &mut [(i32, i32, i32)]) {
+pub fn run<S: SrcAt>(eng: &mut Engine, ws: &mut Workspace, gp: &GappedParams, tasks: &[DpTask<S>],
+                     out: &mut [(i32, i32, i32)]) {
     assert_eq!(tasks.len(), out.len());
     let narrow = fits_i16(gp);
     // SAFETY: each backend runs only when its features are present; the
@@ -391,9 +392,9 @@ fn each_bit(mut bits: u32, mut f: impl FnMut(usize)) {
 /// The engine: per-cell loop on `K` lanes, row ends on `R` (i32) lanes, as
 /// many of each.
 #[inline(always)]
-unsafe fn run_lanes<R: RowLanes, K: Lanes, const TB: bool>(
-    eng: &mut Engine, gp: &GappedParams, tasks: &[DpTask], out: &mut [(i32, i32, i32)], edits: &mut [Prelim],
-    fallback: &mut impl FnMut(&DpTask, Option<&mut Prelim>) -> (i32, i32, i32)) {
+unsafe fn run_lanes<R: RowLanes, K: Lanes, const TB: bool, S: SrcAt>(
+    eng: &mut Engine, gp: &GappedParams, tasks: &[DpTask<S>], out: &mut [(i32, i32, i32)], edits: &mut [Prelim],
+    fallback: &mut impl FnMut(&DpTask<S>, Option<&mut Prelim>) -> (i32, i32, i32)) {
     // SAFETY: cell and stream indexes are ring positions (masked to the
     // buffer sizes); task pointers are valid by DpTask's contract
     unsafe {
@@ -455,7 +456,7 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes, const TB: bool>(
 
     let cell = |i: i32, l: usize| ri(i) * n_l + l;
     // query columns [from, to) of lane li into the score stream
-    let fill = |tk: &DpTask, k: i32, li: usize, from: i32, to: i32| {
+    let fill = |tk: &DpTask<S>, k: i32, li: usize, from: i32, to: i32| {
         for b in from..to {
             let code = tk.q.at(b as isize) as usize;
             let p = rp(b + k) * 4 * n_l + li;
@@ -467,10 +468,10 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes, const TB: bool>(
     };
     // subject rows [from, to) of lane li into the base stream; row `a` is
     // computed at sweep `ta`
-    let fill_rows = |tk: &DpTask, li: usize, a: i32, ta: i32, from: i32, to: i32| {
-        for r in from..to {
-            *sr.add(((ta + r - a) as usize & (SR - 1)) * n_l + li) = e(tk.s.at(r as isize) as i32);
-        }
+    let fill_rows = |tk: &DpTask<S>, li: usize, a: i32, ta: i32, from: i32, to: i32| {
+        tk.s.each(from, to, |r, c| {
+            *sr.add(((ta + r - a) as usize & (SR - 1)) * n_l + li) = e(c as i32);
+        });
     };
 
     loop {

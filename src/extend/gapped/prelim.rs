@@ -132,16 +132,23 @@ pub(crate) fn replay(gp: &GappedParams, q: &Query, s_len: usize, inits: &[InitHs
 /// and the HSP list.
 pub fn run_subject<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, q: &Query, sb: &[u8],
                                       inits: &mut [InitHsp]) -> (Vec<Try>, Vec<Hsp>) {
+    run_subject_s::<STATS>(ws, gp, q, Sb::Bytes(sb), inits)
+}
+
+/// [`run_subject`] on either subject form (greedy extension reads bytes).
+pub fn run_subject_s<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, q: &Query, sbs: Sb,
+                                        inits: &mut [InitHsp]) -> (Vec<Try>, Vec<Hsp>) {
     inits.sort_by(compare_init);
     if let Some(sc) = gp.greedy {
+        let Sb::Bytes(sb) = sbs else { panic!("greedy extension reads a decoded subject") };
         return replay(gp, q, sb.len(), inits, |_, st| {
             let ctx = &q.buf[st.cs as usize + 1..(st.cs + st.clen) as usize + 1];
             let h = crate::extend::gapped::greedy::greedy_gapped_alignment(ctx, sb, &sc, gp.x_dropoff, st.q_off, st.s_off);
             ((h.score, h.q_start, h.q_stop, h.s_start, h.s_stop), (h.q_seed, h.s_seed))
         });
     }
-    replay(gp, q, sb.len(), inits, |_, st| {
-        (dyn_prog::<STATS>(ws, gp, q, st.cs as usize, st.clen, sb, st.q_off, st.s_off, st.tmp.score),
+    replay(gp, q, sbs.len(), inits, |_, st| {
+        (dyn_prog_s::<STATS>(ws, gp, q, st.cs as usize, st.clen, sbs, st.q_off, st.s_off, st.tmp.score),
          (st.q_off, st.s_off))
     })
 }
@@ -174,7 +181,7 @@ pub fn report_wave_counts() {
 /// each subject's bases with its initial HSPs (sorted here); results are
 /// in the same order.
 pub fn run_subjects_waves(eng: &mut crate::extend::gapped::lanes::Engine, ws: &mut Workspace, gp: &GappedParams, q: &Query,
-                          subjects: &mut [(&[u8], Vec<InitHsp>)]) -> Vec<(Vec<Try>, Vec<Hsp>)> {
+                          subjects: &mut [(Sb, Vec<InitHsp>)]) -> Vec<(Vec<Try>, Vec<Hsp>)> {
     use std::sync::atomic::Ordering::Relaxed;
     debug_assert!(gp.greedy.is_none());
     let lanes = crate::extend::gapped::lanes::lane_count(gp);
@@ -192,7 +199,7 @@ pub fn run_subjects_waves(eng: &mut crate::extend::gapped::lanes::Engine, ws: &m
             pending.push((k, i, st));
         }
     }
-    let mut tasks: Vec<DpTask> = Vec::new();
+    let mut tasks: Vec<DpTask<PackedSrc>> = Vec::new();
     let mut slots: Vec<(usize, usize, i32, i32)> = Vec::new();
     let mut res: Vec<(i32, i32, i32)> = Vec::new();
     let mut exts: Vec<(i32, i32, i32, i32, i32)> = Vec::new();
@@ -203,8 +210,10 @@ pub fn run_subjects_waves(eng: &mut crate::extend::gapped::lanes::Engine, ws: &m
         slots.clear();
         exts.clear();
         for (k, _, st) in &pending {
-            let sb = subjects[*k].0;
-            let (l, r, ql, sl) = DpTask::pair(gp, q, st.cs as usize, st.clen, sb, st.q_off, st.s_off, st.tmp.score);
+            // the lanes read the packed subject (the only form the waves get)
+            let Sb::Packed(p, n) = subjects[*k].0 else { panic!("the wave scheduler takes packed subjects") };
+            let (l, r, ql, sl) = DpTask::pair_packed(gp, q, st.cs as usize, st.clen, p, n, st.q_off, st.s_off,
+                                                     st.tmp.score);
             let li = tasks.len();
             tasks.push(l);
             let ri = r.map_or(usize::MAX, |r| {
@@ -232,7 +241,7 @@ pub fn run_subjects_waves(eng: &mut crate::extend::gapped::lanes::Engine, ws: &m
         } else {
             scalar_exts += pending.len() as u64;
             for (k, _, st) in &pending {
-                exts.push(dyn_prog::<false>(ws, gp, q, st.cs as usize, st.clen, subjects[*k].0, st.q_off, st.s_off,
+                exts.push(dyn_prog_s::<false>(ws, gp, q, st.cs as usize, st.clen, subjects[*k].0, st.q_off, st.s_off,
                                             st.tmp.score));
             }
         }

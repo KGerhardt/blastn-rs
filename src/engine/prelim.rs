@@ -200,8 +200,9 @@ pub(crate) fn run_unit(ctx: &Ctx, wf: &mut WordFinder, scratch: &mut Scratch, oi
                 });
             }
             wf.subject_done_len(c.length);
-            if !o.gapped_calculation || inits.is_empty() {
-                // only the gapped DPs read the bases later
+            // the gapped DPs read the packed bases; only greedy extension
+            // (megablast) still reads decoded ones
+            if !o.gapped_calculation || inits.is_empty() || ctx.gs.gp.greedy.is_none() {
                 unpacked = None;
             } else if unpacked.is_none() {
                 unpacked = Some(unpack_padded(s, clen));
@@ -228,13 +229,17 @@ fn run_dps(ctx: &Ctx, scratch: &mut Scratch, group: &mut [(usize, Vec<(ChunkWork
     if !ctx.r.core.gapped_calculation {
         return;
     }
-    let ready = |w: &ChunkWork| w.dp.is_none() && w.unpacked.is_some() && !w.inits.is_empty();
+    let ready = |w: &ChunkWork| w.dp.is_none() && !w.inits.is_empty();
+    let tgt = ctx.tgt;
+    let subject = chunk_bases;
     if ctx.lanes {
-        let mut subjects: Vec<(&[u8], Vec<InitHsp>)> = Vec::new();
-        for (_, works) in group.iter_mut() {
-            for (w, _) in works.iter_mut().filter(|(w, _)| ready(w)) {
-                let b = w.unpacked.as_ref().unwrap();
-                subjects.push((&b[PAD..PAD + w.clen], std::mem::take(&mut w.inits)));
+        let mut subjects: Vec<(gapped::Sb, Vec<InitHsp>)> = Vec::new();
+        let mut taken: Vec<(usize, usize)> = Vec::new();
+        for (gi, (oid, works)) in group.iter_mut().enumerate() {
+            for (wi, (w, _)) in works.iter_mut().enumerate().filter(|(_, (w, _))| ready(w)) {
+                let inits = std::mem::take(&mut w.inits);
+                subjects.push((subject(tgt, *oid, w), inits));
+                taken.push((gi, wi));
             }
         }
         if subjects.is_empty() {
@@ -243,23 +248,31 @@ fn run_dps(ctx: &Ctx, scratch: &mut Scratch, group: &mut [(usize, Vec<(ChunkWork
         let res = gapped::run_subjects_waves(&mut scratch.lanes, &mut scratch.ws, &gs.gp, q, &mut subjects);
         // the sorted initial HSPs and the results go back to their chunks
         let inits: Vec<Vec<InitHsp>> = subjects.into_iter().map(|(_, v)| v).collect();
-        let mut back = inits.into_iter().zip(res);
-        for (_, works) in group.iter_mut() {
-            for (w, _) in works.iter_mut().filter(|(w, _)| w.dp.is_none() && w.unpacked.is_some() && w.inits.is_empty()) {
-                let (inits, r) = back.next().unwrap();
+        for (((gi, wi), inits), r) in taken.into_iter().zip(inits).zip(res) {
+            let w = &mut group[gi].1[wi].0;
+            w.inits = inits;
+            w.dp = Some(r);
+            w.unpacked = None;
+        }
+    } else {
+        for (oid, works) in group.iter_mut() {
+            for (w, _) in works.iter_mut().filter(|(w, _)| ready(w)) {
+                let mut inits = std::mem::take(&mut w.inits);
+                inits.sort_by(gapped::compare_init);
+                w.dp = Some(gapped::run_subject_s::<false>(&mut scratch.ws, &gs.gp, q, subject(tgt, *oid, w), &mut inits));
                 w.inits = inits;
-                w.dp = Some(r);
                 w.unpacked = None;
             }
         }
-    } else {
-        for (_, works) in group.iter_mut() {
-            for (w, _) in works.iter_mut().filter(|(w, _)| ready(w)) {
-                let b = w.unpacked.take().unwrap();
-                w.inits.sort_by(gapped::compare_init);
-                w.dp = Some(gapped::run_subject::<false>(&mut scratch.ws, &gs.gp, q, &b[PAD..PAD + w.clen], &mut w.inits));
-            }
-        }
+    }
+}
+
+/// A chunk's bases for the gapped DPs: decoded (greedy extension) or the
+/// database's packed bytes (chunks start on a 4-base boundary).
+fn chunk_bases<'a>(tgt: &'a Target, oid: usize, w: &'a ChunkWork) -> gapped::Sb<'a> {
+    match &w.unpacked {
+        Some(b) => gapped::Sb::Bytes(&b[PAD..PAD + w.clen]),
+        None => gapped::Sb::Packed(&tgt.packed(oid)[w.offset as usize / 4..], w.clen),
     }
 }
 
