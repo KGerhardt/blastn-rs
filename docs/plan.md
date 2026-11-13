@@ -939,11 +939,23 @@ tests/bench/threads.py quick to close a step.
   one per CPU: 11.8 GB in one process). Parallel steps run on the run's
   pool or serially; the binaries pin the global pool to one thread.
 
-Step 7 (units from measured work) keeps U1–U3 of unit_sizing.md for
-array/exact setups (chunk units bound the zf case's 1.3 GB at 8 threads:
-whole chromosomes decoded per unit in flight); U4 (hash cap) is moot.
-Step 8 (batch pipelining) applies where batch boundaries are known up
-front (perf mode, $BATCH_SIZE) and to the later stages of each batch.
+- **Step 7 done, reduced (0a56e69):** the per-thread memory bound on
+  unpacked chunks (4 MB, BLAST_RS_WAVE_BYTES; zf at 8 threads 1.3 →
+  0.66 GB). Unit sizing from measurements, chunk units and tail balancing
+  (guided or facultative claim sizes) dropped (user, 2026-11-13: the tail
+  matters only on test sets with few queries and vanishes at scale;
+  merging stays caller-local, on busy pools). A facultative attempt
+  regressed 16S (0.41 → 0.7 s at 8) and was reverted.
+- **Step 8 done, reduced (a98458f):** split-query chunk setups in
+  parallel (paeru 6 Mb blastn 6.87 → 2.07 s at 8) and batches with
+  boundaries known up front (-perf-mode, $BATCH_SIZE) in parallel
+  (reads_short -perf-mode 0.27 → 0.06 s), output streamed in order;
+  join-based parallelism off inside parallel items (seq::pool::join_ok).
+  Overlapping a default-mode batch's traceback with the next batch's
+  preliminary stage: not done (the serial multi-batch tail, accepted).
+- **Bench (9db1c36):** workloads for the call and query axes (alu-many,
+  contigs-many through rmblastn::call_many; paeru split chunks); E_rel at
+  8 before step 8: alu-many 1.00, zf .87, 16S .87, rs-perf .45, paeru .26.
 
 **Stages (each gated identical with the full set, plus a thread grid
 1/2/3/8/N and a 1-thread chaos schedule):**
