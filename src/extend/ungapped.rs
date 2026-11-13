@@ -314,18 +314,192 @@ struct DiagHash2 {
     spec_old: Vec<Vec<HashCell2>>,
     count_reads: bool,
     reads: std::cell::Cell<u64>,
+    /// counted mode (one-hit units, docs/parallel_proposals/replay_cost.md
+    /// Theorem C): the table as `counts[b]` stale old cells per bucket
+    /// (interchangeable: an old cell decides like a miss), then this unit's
+    /// own cells; exact when the counts are the real ones
+    counted: Option<Box<Counted>>,
+}
+
+/// A counted-mode table: per bucket the old cells assumed (`s`), those taken
+/// over so far (in chain order) and the cells pushed at the head (in push
+/// order; the walk reads them newest first).
+struct Counted {
+    s: Vec<u32>,
+    old: Vec<Vec<HashCell2>>,
+    pushed: Vec<Vec<HashCell2>>,
+    /// the table was cleared (offset wrap) during the unit
+    cleared: bool,
+    /// the committed counts, re-read when a bucket runs out of assumed old
+    /// cells (they only grow, so they stay a lower bound of the real ones)
+    committed: Option<Committed>,
+    /// per bucket, once it ran out: its state then (old, pushed) and every
+    /// later operation on it, so the commit can replay just that bucket
+    /// with the real count
+    snap: Vec<Option<(Vec<HashCell2>, Vec<HashCell2>)>>,
+    tail: Vec<Vec<TailOp>>,
+}
+
+/// The committed counts a speculative unit may re-read, valid only once at
+/// least `min_head` units have committed (before that an offset wrap that
+/// clears the table lies between them and this unit: zero is the bound).
+#[derive(Clone)]
+pub struct Committed {
+    pub counts: std::sync::Arc<Vec<std::sync::atomic::AtomicU32>>,
+    pub head: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub min_head: usize,
+}
+
+impl Committed {
+    /// The current lower bound for bucket `b`.
+    pub fn bound(&self, b: usize) -> u32 {
+        use std::sync::atomic::Ordering::Acquire;
+        if self.head.load(Acquire) >= self.min_head { self.counts[b].load(Acquire) } else { 0 }
+    }
+}
+
+/// An operation on a bucket after it ran out of assumed old cells.
+#[derive(Clone, Copy)]
+enum TailOp {
+    /// the diagonal's lookup and its skip decision (one-hit: the only one)
+    Get { diag: i32, s_off_pos: i32, skip: bool },
+    Ins { cell: HashCell2, s_off: i32, window: i32 },
+}
+
+/// A counted unit's table result (`WordFinder::take_counted`).
+pub struct CountedOut {
+    s: Vec<u32>,
+    pushed: Vec<u32>,
+    snap: Vec<Option<(Vec<HashCell2>, Vec<HashCell2>)>>,
+    tail: Vec<Vec<TailOp>>,
+    cleared: bool,
+}
+
+/// One bucket's insert in counted mode with capacity `cap` old cells.
+fn counted_insert(old: &mut Vec<HashCell2>, pushed: &mut Vec<HashCell2>, cap: u32, cell: HashCell2, s_off: i32,
+                  window: i32) {
+    for c in pushed.iter_mut().rev().chain(old.iter_mut()) {
+        if c.diag == cell.diag || s_off - c.level > window {
+            *c = cell;
+            return;
+        }
+    }
+    if (old.len() as u32) < cap {
+        old.push(cell);
+    } else {
+        pushed.push(cell);
+    }
+}
+
+fn counted_get(old: &[HashCell2], pushed: &[HashCell2], diag: i32) -> Option<(i32, i32, bool)> {
+    pushed.iter().rev().chain(old.iter()).find(|c| c.diag == diag).map(|c| (c.level, c.hit_len, c.hit_saved))
+}
+
+impl CountedOut {
+    /// For a unit run with the real counts: the counts after it (the cells
+    /// pushed added to `real`, or, if an offset wrap cleared the table,
+    /// those pushed since).
+    pub fn exact_counts(&self, real: &[u32]) -> Vec<u32> {
+        if self.cleared { self.pushed.clone() } else { (0..512).map(|b| real[b] + self.pushed[b]).collect() }
+    }
+
+    /// Validate against the real counts `real` (in order): per bucket, the
+    /// cells it pushes past them, or None when a decision would differ
+    /// (rerun the unit). A bucket that never ran out is valid (it used no
+    /// more old cells than assumed, at most the real count); one that ran
+    /// out with the real count assumed is valid as is; otherwise its tail is
+    /// replayed from the snapshot with the real count.
+    pub fn validate(&self, real: &[u32]) -> Option<Vec<u32>> {
+        // assumed counts above the real ones (possible across an offset
+        // wrap, which clears the table) are not a lower bound: rerun
+        if self.cleared || (0..512).any(|b| self.s[b] > real[b]) {
+            return None;
+        }
+        let mut out = self.pushed.clone();
+        for b in 0..512 {
+            let Some((old, pushed)) = &self.snap[b] else { continue };
+            if self.s[b] == real[b] {
+                continue;
+            }
+            let (mut old, mut pushed) = (old.clone(), pushed.clone());
+            for op in &self.tail[b] {
+                match *op {
+                    TailOp::Get { diag, s_off_pos, skip } => {
+                        let (lh, _, _) = counted_get(&old, &pushed, diag).unwrap_or((0, 0, false));
+                        if (s_off_pos < lh) != skip {
+                            return None;
+                        }
+                    }
+                    TailOp::Ins { cell, s_off, window } => {
+                        counted_insert(&mut old, &mut pushed, real[b], cell, s_off, window);
+                    }
+                }
+            }
+            out[b] = pushed.len() as u32;
+        }
+        Some(out)
+    }
+}
+
+impl Counted {
+    #[inline]
+    fn get(&self, b: usize, diag: i32) -> Option<(i32, i32, bool)> {
+        counted_get(&self.old[b], &self.pushed[b], diag)
+    }
+
+    fn insert(&mut self, b: usize, cell: HashCell2, s_off: i32, window: i32) {
+        if self.snap[b].is_some() {
+            self.tail[b].push(TailOp::Ins { cell, s_off, window });
+            counted_insert(&mut self.old[b], &mut self.pushed[b], self.s[b], cell, s_off, window);
+            return;
+        }
+        let taken = self.pushed[b].iter().rev().chain(self.old[b].iter())
+            .any(|c| c.diag == cell.diag || s_off - c.level > window);
+        if !taken && self.old[b].len() as u32 >= self.s[b] {
+            // out of assumed old cells: a later commit may have raised the
+            // lower bound; else from here this bucket is logged
+            if let Some(c) = &self.committed {
+                let now = c.bound(b);
+                if now > self.s[b] {
+                    self.s[b] = now;
+                }
+            }
+            if self.old[b].len() as u32 >= self.s[b] {
+                self.snap[b] = Some((self.old[b].clone(), self.pushed[b].clone()));
+                self.tail[b].push(TailOp::Ins { cell, s_off, window });
+            }
+        }
+        counted_insert(&mut self.old[b], &mut self.pushed[b], self.s[b], cell, s_off, window);
+    }
+
+    /// Log a lookup's skip decision when its bucket is being logged.
+    #[inline]
+    fn log_get(&mut self, diag: i32, s_off_pos: i32, skip: bool) {
+        let b = DiagHash2::bucket(diag);
+        if self.snap[b].is_some() {
+            self.tail[b].push(TailOp::Get { diag, s_off_pos, skip });
+        }
+    }
 }
 
 impl DiagHash2 {
     fn new() -> Self {
         DiagHash2 { backbone: vec![0; 512], cells: vec![HashCell2::default()], spec: false, spec_old: Vec::new(),
-                    count_reads: false, reads: std::cell::Cell::new(0) }
+                    count_reads: false, reads: std::cell::Cell::new(0), counted: None }
     }
     fn clear(&mut self) {
         self.backbone.fill(0);
         self.cells.truncate(1);
         for v in self.spec_old.iter_mut() {
             v.clear();
+        }
+        if let Some(c) = self.counted.as_mut() {
+            c.s.fill(0);
+            c.old.iter_mut().for_each(Vec::clear);
+            c.pushed.iter_mut().for_each(Vec::clear);
+            c.snap.iter_mut().for_each(|x| *x = None);
+            c.tail.iter_mut().for_each(Vec::clear);
+            c.cleared = true;
         }
     }
     /// Start a speculative unit (measurement).
@@ -366,6 +540,9 @@ impl DiagHash2 {
     }
     #[inline]
     fn get_inner(&self, diag: i32) -> Option<(i32, i32, bool)> {
+        if let Some(c) = &self.counted {
+            return c.get(Self::bucket(diag), diag);
+        }
         if self.spec {
             return self.spec_old[Self::bucket(diag)]
                 .iter()
@@ -385,6 +562,10 @@ impl DiagHash2 {
     /// `s_BlastDiagHashInsert`
     fn insert(&mut self, diag: i32, level: i32, len: i32, hit_saved: bool, s_off: i32, window: i32) {
         let b = Self::bucket(diag);
+        if let Some(c) = self.counted.as_mut() {
+            c.insert(b, HashCell2 { diag, level: bits31(level), hit_len: len, hit_saved, next: 0 }, s_off, window);
+            return;
+        }
         if self.spec {
             for c in self.spec_old[b].iter_mut() {
                 if c.diag == diag || s_off - c.level > window {
@@ -626,6 +807,54 @@ impl<'a> WordFinder<'a> {
 
     pub fn set_offset(&mut self, offset: i32) {
         self.offset = offset;
+    }
+
+    /// One-hit diagonal hash (window 0): units validate by per-bucket counts.
+    pub fn one_hit_hash(&self) -> bool {
+        matches!(self.diags, Diags2::Hash(_)) && self.wp.window == 0
+    }
+
+    /// Start a counted unit (one-hit hash, M9 step 4) at `offset`, assuming
+    /// `counts[b]` old cells in bucket b (exact when they are the real
+    /// counts).
+    /// `committed`: the committed counts to re-read when a bucket runs out
+    /// (speculative units); None for a unit run with the real counts.
+    pub fn begin_counted_unit(&mut self, offset: i32, counts: &[u32],
+                              committed: Option<Committed>) {
+        self.offset = offset;
+        if let Diags2::Hash(h) = &mut self.diags {
+            match h.counted.as_mut() {
+                Some(c) => {
+                    c.s.copy_from_slice(counts);
+                    c.old.iter_mut().for_each(Vec::clear);
+                    c.pushed.iter_mut().for_each(Vec::clear);
+                    c.snap.iter_mut().for_each(|x| *x = None);
+                    c.tail.iter_mut().for_each(Vec::clear);
+                    c.cleared = false;
+                    c.committed = committed;
+                }
+                None => {
+                    h.counted = Some(Box::new(Counted { s: counts.to_vec(), old: vec![Vec::new(); 512],
+                                                        pushed: vec![Vec::new(); 512], cleared: false, committed,
+                                                        snap: vec![None; 512], tail: vec![Vec::new(); 512] }));
+                }
+            }
+        }
+    }
+
+    /// A counted unit's table result (the logs move out).
+    pub fn take_counted(&mut self) -> CountedOut {
+        match &mut self.diags {
+            Diags2::Hash(DiagHash2 { counted: Some(c), .. }) => CountedOut {
+                s: c.s.clone(),
+                pushed: c.pushed.iter().map(|v| v.len() as u32).collect(),
+                snap: std::mem::replace(&mut c.snap, vec![None; 512]),
+                tail: std::mem::replace(&mut c.tail, vec![Vec::new(); 512]),
+                cleared: c.cleared,
+            },
+            _ => CountedOut { s: vec![0; 512], pushed: vec![0; 512], snap: vec![None; 512], tail: vec![Vec::new(); 512],
+                              cleared: false },
+        }
     }
 
     /// Start a speculative unit (M9 T3) at `offset`: the diagonal hash as
@@ -914,6 +1143,9 @@ impl<'a> WordFinder<'a> {
                 (lh, hs, diag)
             }
         };
+        if let Diags2::Hash(DiagHash2 { counted: Some(c), .. }) = &mut self.diags {
+            c.log_get(key, s_off_pos, s_off_pos < last_hit);
+        }
         if let (Some(log), Diags2::Hash(_)) = (self.oplog.as_mut(), &self.diags) {
             let skip = s_off_pos < last_hit;
             let enter = !skip && two_hits && (hit_saved || s_end_pos > last_hit + window);
