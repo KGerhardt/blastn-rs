@@ -150,6 +150,19 @@ pub struct Call<'a> {
 /// `.nsq` size), which keeps that tail short. Output is the same as
 /// running the calls one by one.
 pub fn call_many(calls: &[Call], libs: &Libraries, pool: &rayon::ThreadPool) -> Vec<Result<Vec<u8>, String>> {
+    let out: Vec<Mutex<Option<Result<Vec<u8>, String>>>> = calls.iter().map(|_| Mutex::new(None)).collect();
+    call_each(calls, libs, pool, |i, r| *out[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(r));
+    out.into_iter()
+        .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()).unwrap_or_else(|| Err("call not run".into())))
+        .collect()
+}
+
+/// [`call_many`] streaming: `done(i, result)` gets call `i`'s output as soon
+/// as that call finishes, on the worker that ran it, in completion order
+/// (not call order), so a caller can write or consume each output and
+/// nothing accumulates. Scheduling as in [`call_many`].
+pub fn call_each(calls: &[Call], libs: &Libraries, pool: &rayon::ThreadPool,
+                 done: impl Fn(usize, Result<Vec<u8>, String>) + Sync) {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     let size = |c: &Call| {
         let db = opt(c.args, "-db").map_or(0, |d| {
@@ -162,21 +175,20 @@ pub fn call_many(calls: &[Call], libs: &Libraries, pool: &rayon::ThreadPool) -> 
     let mut order: Vec<usize> = (0..calls.len()).collect();
     order.sort_by_cached_key(|&i| std::cmp::Reverse(size(&calls[i])));
     let next = AtomicUsize::new(0);
-    let out: Vec<Mutex<Option<Result<Vec<u8>, String>>>> = calls.iter().map(|_| Mutex::new(None)).collect();
     let work = || loop {
         let Some(&i) = order.get(next.fetch_add(1, Relaxed)) else { break };
         let c = &calls[i];
-        let r = call_in(c.args, c.matrix_dir, c.query, libs, pool);
-        *out[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+        let r = call_in(c.args, c.matrix_dir, c.query, libs, pool).map(|mut v| {
+            v.shrink_to_fit();
+            v
+        });
+        done(i, r);
     };
     pool.in_place_scope(|s| {
         for _ in 0..pool.current_num_threads().min(calls.len()) {
             s.spawn(|_| work());
         }
     });
-    out.into_iter()
-        .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()).unwrap_or_else(|| Err("call not run".into())))
-        .collect()
 }
 
 fn call_with(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries, pool: Option<&rayon::ThreadPool>)

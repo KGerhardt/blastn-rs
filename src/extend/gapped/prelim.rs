@@ -99,8 +99,10 @@ impl Replay {
         let ((score, qs, qe, ss, se), (q_off, s_off)) = (ext, start);
         let context = st.context;
         let saved = score >= gp.cutoff[context];
-        self.tries.push(Try { index: index as i32, context: context as i32, q_off, s_off, score,
-                              q_start: qs, q_stop: qe, s_start: ss, s_stop: se, saved });
+        if gp.tries {
+            self.tries.push(Try { index: index as i32, context: context as i32, q_off, s_off, score,
+                                  q_start: qs, q_stop: qe, s_start: ss, s_stop: se, saved });
+        }
         if saved {
             self.hsps.push(Hsp { context: context as i32, score, q_off: qs, q_end: qe, s_off: ss, s_end: se,
                                  q_gapped_start: q_off, s_gapped_start: s_off });

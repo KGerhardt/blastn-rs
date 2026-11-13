@@ -519,7 +519,9 @@ impl TbReplay {
             let h0 = self.hsps[index].take().unwrap();
             let cs = q.contexts[h0.context as usize].start as i32;
             if self.tree.contains(&self.mirror, &h0.coords(), cs, p.min_diag_separation) {
-                self.tries.push(TbTry { index: index as i32, done: None });
+                if p.tries {
+                    self.tries.push(TbTry { index: index as i32, done: None });
+                }
                 continue;
             }
             if let Some(pl) = self.plans[index].take() {
@@ -546,8 +548,10 @@ impl TbReplay {
             score = complexity_adjust(raw, &a, &qc, *lambda, freqs);
             kept = score >= p.cutoff[h.context as usize];
         }
-        self.tries.push(TbTry { index: index as i32, done: Some(TbTryDone { kept, q_start, s_start, shift, raw, score,
-                                                                            a: a.clone() }) });
+        if p.tries {
+            self.tries.push(TbTry { index: index as i32, done: Some(TbTryDone { kept, q_start, s_start, shift, raw,
+                                                                                score, a: a.clone() }) });
+        }
         if !kept {
             return;
         }

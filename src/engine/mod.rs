@@ -110,6 +110,14 @@ pub fn run_on(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOptio
 /// ([`crate::seq::pool::Threads::in_pool`]) or the process's.
 pub fn run_on_in(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOptions, th: crate::seq::pool::Threads,
                  obs: &mut impl Observer, sink: &mut BatchSink) -> Result<Vec<QueryRecord>, String> {
+    let out = run_on_inner(r, recs, tgt, opts, th, obs, sink);
+    // ULTRA's models (large) are kept only for the run
+    crate::query::mask::ultra::release();
+    out
+}
+
+fn run_on_inner(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOptions, th: crate::seq::pool::Threads,
+                obs: &mut impl Observer, sink: &mut BatchSink) -> Result<Vec<QueryRecord>, String> {
     let o = &r.core;
     if r.parse_deflines {
         // refuse ids -parse_deflines can't read before searching

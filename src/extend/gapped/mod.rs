@@ -34,6 +34,9 @@ pub struct GappedParams {
     /// greedy extension (megablast's prelim `eGreedyScoreOnly`) with this
     /// scoring instead of DP
     pub greedy: Option<crate::extend::gapped::greedy::GreedyScoring>,
+    /// record every extension tried (`Try`): only the digest gates read
+    /// them, and they outweigh the kept HSPs
+    pub tries: bool,
 }
 
 impl GappedParams {
@@ -41,7 +44,8 @@ impl GappedParams {
     pub fn new(m: &[[i32; 16]; 16], gap_open: i32, gap_extend: i32, xdrop_gap: i32,
                min_raw_gapped_score: i32, contexts: usize) -> Self {
         GappedParams { dp: *m, gap_open, gap_extend, x_dropoff: xdrop_gap,
-                       cutoff: vec![min_raw_gapped_score; contexts], min_diag_separation: 50, greedy: None }
+                       cutoff: vec![min_raw_gapped_score; contexts], min_diag_separation: 50, greedy: None,
+                       tries: true }
     }
 }
 

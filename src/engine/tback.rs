@@ -51,6 +51,7 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
             gap_extend: o.gap_extend,
         }),
         percent_identity: o.percent_identity,
+        tries: digests(obs),
     };
     let mut fin: Vec<HitHeap<TbHsp>> = (0..nq).map(|_| HitHeap::new(o.hitlist_size.max(1) as usize)).collect();
     if !o.gapped_calculation {

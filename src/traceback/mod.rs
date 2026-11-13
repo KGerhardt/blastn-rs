@@ -58,6 +58,9 @@ pub struct TbParams {
     /// greedy traceback (megablast's `eGreedyTbck`) with this scoring
     /// instead of `ALIGN_EX`
     pub greedy: Option<crate::extend::gapped::greedy::GreedyScoring>,
+    /// record every traceback tried (`TbTry`, with its alignment): only the
+    /// digest gates read them
+    pub tries: bool,
     /// `-perc_identity` (`s_HSPTest`; 0 never rejects)
     pub percent_identity: f64,
 }

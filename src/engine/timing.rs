@@ -34,9 +34,11 @@ pub fn report() {
     if std::env::var_os("BLAST_RS_TIMING").is_none() {
         return;
     }
-    let total = NS[7].load(Relaxed).max(1) as f64;
+    // the library API (run_on) records no total: the phases' sum stands in
+    let sum: u64 = NS[..7].iter().map(|x| x.load(Relaxed)).sum();
+    let total = (if NS[7].load(Relaxed) == 0 { sum } else { NS[7].load(Relaxed) }).max(1) as f64;
     for (i, name) in PHASES.iter().enumerate() {
-        let ns = NS[i].load(Relaxed) as f64;
+        let ns = if i == 7 { total } else { NS[i].load(Relaxed) as f64 };
         eprintln!("timing {name:13} {:8.3} s {:5.1}%", ns / 1e9, 100.0 * ns / total);
     }
     let cf = crate::seq::sched::recorded();

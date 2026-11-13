@@ -113,9 +113,10 @@ pub(crate) fn units(tgt: &Target, oids: &[usize], threads: usize) -> Vec<std::op
     out
 }
 
-/// The unpacked subject bytes a unit holds before it runs the gapped DPs of
-/// the chunks scanned so far: a memory bound per thread, never an output
-/// change. 4 MB measured as fast as 16 and 64 MB on zf (5 Mb chunks) and
+/// The bytes a unit holds (unpacked subject chunks and initial HSPs) before
+/// it runs the gapped DPs of the chunks scanned so far and finishes the
+/// subjects scanned to their end: a memory bound per thread, never an
+/// output change. 4 MB measured as fast as 16 and 64 MB on zf (5 Mb chunks) and
 /// 16S (small subjects), and zf at 8 threads holds 0.66 GB instead of 1.3
 /// (2026-11-13). `BLAST_RS_WAVE_BYTES` overrides it (tests: 1 = every chunk).
 fn wave_bytes() -> usize {
@@ -141,14 +142,19 @@ pub(crate) fn run_unit(ctx: &Ctx, wf: &mut WordFinder, scratch: &mut Scratch, oi
     // unpacked bases pass the budget, and at the end
     let budget = wave_bytes();
     let mut held = 0usize;
-    let mut group: Vec<(usize, Vec<(ChunkWork, ChunkOut)>)> = Vec::with_capacity(oids.len());
+    let mut out: Vec<SubjOut> = Vec::with_capacity(oids.len());
+    let mut group: Vec<(usize, Vec<(ChunkWork, ChunkOut)>)> = Vec::new();
     for &oid in oids {
         let packed = tgt.packed(oid);
         let (cks, masked) = tgt.subject_chunks(oid);
         group.push((oid, Vec::with_capacity(cks.len())));
         for (c, overlap) in cks {
             if held >= budget {
+                // the DPs so far, then every subject scanned to its end
+                // (all but the current one) finished and released
                 run_dps(ctx, scratch, &mut group);
+                let done: Vec<_> = group.drain(..group.len() - 1).collect();
+                out.extend(finish_group(ctx, done));
                 held = 0;
             }
             let s = &packed[c.offset as usize / 4..];
@@ -198,14 +204,15 @@ pub(crate) fn run_unit(ctx: &Ctx, wf: &mut WordFinder, scratch: &mut Scratch, oi
             } else if unpacked.is_none() {
                 unpacked = Some(unpack_padded(s, clen));
             }
-            held += unpacked.as_ref().map_or(0, Vec::len);
+            held += unpacked.as_ref().map_or(0, Vec::len) + inits.len() * std::mem::size_of::<InitHsp>();
             group.last_mut().unwrap().1.push((ChunkWork { offset: c.offset, overlap, clen, unpacked, inits, dp: None },
                                               ChunkOut { nseeds, seed_hash: sh, exts: ne, ext_hash: eh, saved,
                                                          gapped: None }));
         }
     }
     run_dps(ctx, scratch, &mut group);
-    Ok(finish_group(ctx, group))
+    out.extend(finish_group(ctx, group));
+    Ok(out)
 }
 
 /// The gapped DPs of every chunk in `group` that holds unpacked bases and
@@ -469,6 +476,7 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
                 gap_open: o.gap_open,
                 gap_extend: o.gap_extend,
             }),
+            tries: digests(obs),
         },
         cut: (*cuts.iter().min().unwrap(), *cuts.iter().max().unwrap(), cuts.iter().fold(0u64, |h, &c| mix(h, c as u32))),
     };

@@ -2,7 +2,8 @@
 //! vendor/ULTRA) through FFI, only with `--features ultra`
 //! (docs/spec/mask_ultra_windowmasker.md §1). ULTRA's windows are analysed in
 //! parallel on the run's rayon pool when called from one of its workers
-//! (one single-threaded ULTRA handle per worker thread) and joined in window order as the single-threaded run
+//! (each window on a single-threaded ULTRA model taken from a shared idle
+//! list, freed at the end of a run) and joined in window order as the single-threaded run
 //! does, so the result equals `ultra -t 1 --disable_streaming_out` with the same settings and never
 //! depends on the thread count (ULTRA's own `-t` > 1 output does).
 
@@ -50,7 +51,6 @@ pub const AVAILABLE: bool = cfg!(feature = "ultra");
 #[cfg(feature = "ultra")]
 mod imp {
     use super::*;
-    use std::cell::RefCell;
     use std::os::raw::c_void;
 
     #[repr(C)]
@@ -87,39 +87,52 @@ mod imp {
         ) -> *mut c_void;
         fn blastrs_ultra_join(h: *mut c_void, lists: *mut *mut c_void, n: usize, out: *mut *mut Repeat) -> i64;
         fn blastrs_ultra_free_repeats(r: *mut Repeat);
+        fn blastrs_ultra_free(h: *mut c_void);
     }
 
-    thread_local! {
-        // ULTRA's handle is large (the DP matrix); one per thread and
-        // parameter set, kept for the thread's lifetime
-        static HANDLES: RefCell<Vec<(UltraParams, usize)>> = const { RefCell::new(Vec::new()) };
+    /// Idle ULTRA models (each large: its DP matrix), by parameter set. A
+    /// window takes one (or makes one) and returns it, so there are never
+    /// more than the threads that ran ULTRA at once; [`release`] frees them
+    /// (the engine calls it at the end of a run).
+    static IDLE: std::sync::Mutex<Vec<(UltraParams, usize)>> = std::sync::Mutex::new(Vec::new());
+
+    /// A model for `p`, idle or new.
+    fn take(p: &UltraParams) -> Result<*mut c_void, String> {
+        {
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(i) = idle.iter().position(|(q, _)| q == p) {
+                return Ok(idle.swap_remove(i).1 as *mut c_void);
+            }
+        }
+        let cp = Params {
+            max_period: p.max_period,
+            max_insert: p.max_indel,
+            max_delete: p.max_indel,
+            min_score: p.min_score,
+            min_units: p.min_units,
+            window_size: p.window,
+            overlap: -1,
+            at: 0.5,
+            match_probability: 0.7,
+        };
+        let h = unsafe { blastrs_ultra_new(&cp) };
+        if h.is_null() {
+            return Err("ULTRA could not allocate its model".to_string());
+        }
+        Ok(h)
     }
 
-    /// This thread's handle for `p`.
-    fn handle(p: &UltraParams) -> Result<*mut c_void, String> {
-        HANDLES.with(|hs| {
-            let mut hs = hs.borrow_mut();
-            if let Some(&(_, h)) = hs.iter().find(|(q, _)| q == p) {
-                return Ok(h as *mut c_void);
-            }
-            let cp = Params {
-                max_period: p.max_period,
-                max_insert: p.max_indel,
-                max_delete: p.max_indel,
-                min_score: p.min_score,
-                min_units: p.min_units,
-                window_size: p.window,
-                overlap: -1,
-                at: 0.5,
-                match_probability: 0.7,
-            };
-            let h = unsafe { blastrs_ultra_new(&cp) };
-            if h.is_null() {
-                return Err("ULTRA could not allocate its model".to_string());
-            }
-            hs.push((*p, h as usize));
-            Ok(h)
-        })
+    /// Return a model taken with [`take`].
+    fn give(p: &UltraParams, h: *mut c_void) {
+        IDLE.lock().unwrap_or_else(|e| e.into_inner()).push((*p, h as usize));
+    }
+
+    /// Free every idle model.
+    pub fn release() {
+        let all = std::mem::take(&mut *IDLE.lock().unwrap_or_else(|e| e.into_inner()));
+        for (_, h) in all {
+            unsafe { blastrs_ultra_free(h as *mut c_void) };
+        }
     }
 
     /// ULTRA's windows over a sequence of `n` symbols, as its FASTA reader
@@ -156,28 +169,56 @@ mod imp {
                 _ => b'N',
             })
             .collect();
-        let master = handle(p)?;
+        // a model for the geometry, returned while windows run in parallel
+        // (each takes its own), taken again to join: never more models than
+        // threads running ULTRA
+        let par = crate::seq::pool::join_ok();
+        let mut master = take(p)?;
         let (mut w, mut ov) = (0i64, 0i64);
         unsafe { blastrs_ultra_geometry(master, &mut w, &mut ov) };
+        if par {
+            give(p, master);
+        }
         let wins = windows(ascii.len() as u64, w as u64, ov as u64);
-        let window = |(i, &(start, len, ol)): (usize, &(u64, u64, u64))| {
-            let h = handle(p)?;
+        let run = |h: *mut c_void, i: usize, &(start, len, ol): &(u64, u64, u64)| {
             let l = unsafe { blastrs_ultra_window(h, ascii.as_ptr(), start, len, ol, i as u64) };
             if l.is_null() { Err("ULTRA failed".to_string()) } else { Ok(l as usize) }
         };
+        let master_u = master as usize;
         // windows in parallel only inside the run's pool: one handle per
         // worker, so memory is bounded by the run's threads. Outside a pool
         // (one thread) rayon would fall back to its global pool, one thread
         // and one handle per CPU.
-        let lists: Vec<usize> = if crate::seq::pool::join_ok() {
-            wins.par_iter().enumerate().map(window).collect::<Result<_, String>>()?
+        // in parallel each window takes a model; serially they all run on
+        // the master's
+        let lists: Result<Vec<usize>, String> = if par {
+            wins.par_iter()
+                .enumerate()
+                .map(|(i, w)| {
+                    let h = take(p)?;
+                    let r = run(h, i, w);
+                    give(p, h);
+                    r
+                })
+                .collect()
         } else {
-            wins.iter().enumerate().map(window).collect::<Result<_, String>>()?
+            wins.iter().enumerate().map(|(i, w)| run(master_u as *mut c_void, i, w)).collect()
+        };
+        if par {
+            master = take(p)?;
+        }
+        let lists = match lists {
+            Ok(l) => l,
+            Err(e) => {
+                give(p, master);
+                return Err(e);
+            }
         };
         let mut lists: Vec<*mut c_void> = lists.into_iter().map(|x| x as *mut c_void).collect();
         let mut out: *mut Repeat = std::ptr::null_mut();
         let n = unsafe { blastrs_ultra_join(master, lists.as_mut_ptr(), lists.len(), &mut out) };
         if n < 0 {
+            give(p, master);
             return Err("ULTRA failed".into());
         }
         let v = (0..n as usize)
@@ -187,12 +228,17 @@ mod imp {
             })
             .collect();
         unsafe { blastrs_ultra_free_repeats(out) };
+        give(p, master);
         Ok(v)
     }
 }
 
 #[cfg(feature = "ultra")]
-pub use imp::mask;
+pub use imp::{mask, release};
+
+/// Free the idle ULTRA models (none without the `ultra` feature).
+#[cfg(not(feature = "ultra"))]
+pub fn release() {}
 
 #[cfg(not(feature = "ultra"))]
 pub fn mask(_p: &UltraParams, _seq: &[u8]) -> Result<Vec<Range<u32>>, String> {

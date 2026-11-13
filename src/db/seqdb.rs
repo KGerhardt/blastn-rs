@@ -530,6 +530,9 @@ pub struct SeqDb {
     filter: Option<FilterState>,
     /// `-db_soft_mask` / `-db_hard_mask` (`crate::db::mask`)
     pub masks: Option<crate::db::mask::DbMasks>,
+    /// the searched OIDs in order, built once (after the filters) and
+    /// shared by every search of this database
+    oids: std::sync::OnceLock<Vec<usize>>,
 }
 
 /// Which definition lines an id list keeps.
@@ -566,6 +569,12 @@ pub struct Totals {
 
 
 impl SeqDb {
+    /// The OIDs a search visits, in order (built on first use, after the
+    /// filters are applied).
+    pub fn searched_oids(&self) -> &[usize] {
+        self.oids.get_or_init(|| (0..self.num_oids()).filter(|&o| self.included(o)).collect())
+    }
+
     /// Open a `-db` string with the search path BLAST would use. Alias
     /// files with sequence lists are refused (see [`SeqDb::open_filtered`]).
     pub fn open(db: &str) -> io::Result<Self> {
@@ -617,7 +626,8 @@ impl SeqDb {
         for v in &volumes {
             oid_start.push(oid_start.last().unwrap() + v.num_oids as usize);
         }
-        let mut db = SeqDb { name, volumes, oid_start, oid_ranges: None, top, filter: None, masks: None };
+        let mut db = SeqDb { name, volumes, oid_start, oid_ranges: None, top, filter: None, masks: None,
+                             oids: std::sync::OnceLock::new() };
         if has_key(&db.top, &["FIRST_OID", "LAST_OID"]) {
             let ranges = db.node_ranges(&db.top);
             db.oid_ranges = Some(ranges);
@@ -679,6 +689,7 @@ impl SeqDb {
     /// statistics), and drops `gi|` entries from v5 seqidlists; by default
     /// the exact lengths, and gi entries match gis.
     pub fn apply_filters(&mut self, user: &[&dyn DeflineFilter], warts: bool) -> Result<(), String> {
+        self.oids = std::sync::OnceLock::new();
         let mut alias: Vec<(Vec<(usize, usize)>, IdFilter)> = Vec::new();
         for (ranges, kind, path) in self.alias_lists() {
             let f = IdFilter::read(&path.to_string_lossy(), kind, false, warts)?;

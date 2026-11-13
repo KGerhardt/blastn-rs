@@ -13,10 +13,12 @@ pub enum Target {
 }
 
 impl Target {
-    pub fn oids(&self) -> Vec<usize> {
+    /// The OIDs searched, in order (a database's list is built once and
+    /// shared by every search of it).
+    pub fn oids(&self) -> std::borrow::Cow<'_, [usize]> {
         match self {
-            Target::Db(db) => (0..db.num_oids()).filter(|&o| db.included(o)).collect(),
-            Target::Subjects(s) => (0..s.len()).collect(),
+            Target::Db(db) => std::borrow::Cow::Borrowed(db.searched_oids()),
+            Target::Subjects(s) => std::borrow::Cow::Owned((0..s.len()).collect()),
         }
     }
 

@@ -854,8 +854,9 @@ pub struct TabularWriter<'a> {
     qids: Option<Vec<QueryIds>>,
     processed: usize,
     /// formatting threads (`-threads` > 1): the calling thread and helpers
-    /// from the pool the search uses (`seq::pool`)
-    th: crate::seq::pool::Threads<'a>,
+    /// from the pool the search uses; the process's pool for `-threads`,
+    /// made on the first batch unless `with_threads` gave others
+    th: Option<crate::seq::pool::Threads<'a>>,
 }
 
 impl<'a> TabularWriter<'a> {
@@ -878,7 +879,7 @@ impl<'a> TabularWriter<'a> {
             .then(crate::db::seqdb::TaxDb::open)
             .flatten();
         TabularWriter {
-            th: crate::seq::pool::Threads::process(r.threads).unwrap_or_else(|_| crate::seq::pool::Threads::process(1).unwrap()),
+            th: None,
             r,
             comments: r.outfmt.kind == 7,
             csv: delim == ",",
@@ -898,7 +899,7 @@ impl<'a> TabularWriter<'a> {
     /// Format on these threads (a library caller's pool) instead of the
     /// process's.
     pub fn with_threads(mut self, th: crate::seq::pool::Threads<'a>) -> Self {
-        self.th = th;
+        self.th = Some(th);
         self
     }
 
@@ -924,8 +925,12 @@ impl<'a> TabularWriter<'a> {
         if self.qids.is_none() {
             self.qids = Some(QueryIds::all(recs, self.r.parse_deflines)?);
         }
+        if self.th.is_none() {
+            self.th = Some(crate::seq::pool::Threads::process(self.r.threads)?);
+        }
         let TabularWriter { r, cols, comments, delim, csv, need_seq, db_arg, subjects, names, taxdb, qids, processed, th } =
             self;
+        let th = th.as_ref().unwrap();
         let (r, comments, csv, need_seq, delim) = (*r, *comments, *csv, *need_seq, delim.as_str());
         let qids = qids.as_ref().unwrap();
         let by_record: HashMap<usize, &QueryHits> = hits.iter().map(|h| (h.record, h)).collect();
@@ -979,6 +984,10 @@ impl<'a> TabularWriter<'a> {
     oids.sort_unstable();
     oids.dedup();
     let par = th.pool();
+    // the cache holds the subjects of this batch only (consecutive batches
+    // often share them; it never grows with the run)
+    subjects.retain(|o, _| oids.binary_search(o).is_ok());
+    names.retain(|o, _| oids.binary_search(o).is_ok());
     let missing: Vec<u32> = oids.iter().copied().filter(|o| !subjects.contains_key(o)).collect();
     let helpers = th.helpers();
     let infos: Vec<SubjectInfo> = crate::seq::sched::fill(par, helpers, missing.len(), |i| {
@@ -1036,7 +1045,9 @@ impl<'a> TabularWriter<'a> {
                 (lf as i32 + h.q_off + 1, lf as i32 + h.q_end)
             };
             let (ss, se) = if minus { (h.s_end + so, h.s_off + 1 + so) } else { (h.s_off + 1 + so, h.s_end + so) };
-            let stats = || crate::output::rmblast_stats(&row.qa, &row.sa);
+            // the RMBlast statistics once per row (several columns read them)
+            let cell = std::cell::OnceCell::new();
+            let stats = || *cell.get_or_init(|| crate::output::rmblast_stats(&row.qa, &row.sa));
             for (k, c) in cols.iter().enumerate() {
                 if k > 0 {
                     out.extend_from_slice(delim.as_bytes());
