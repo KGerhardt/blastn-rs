@@ -12,7 +12,7 @@ reorganisation; keep it that way):
 
 | Layer | What it holds |
 |---|---|
-| `seq/` | `alphabet` (blastna, NCBI4na, complements, `encode`), `cmath` (C and NCBI number semantics: `c_int`, `gcd`, `nint`, NStr parsing), `fasta` (the one FASTA reader), `packed` (2-bit bases, padding), `crandom` (BLAST's RNG), `pool` (the process's worker pools, one per thread count) |
+| `seq/` | `alphabet` (blastna, NCBI4na, complements, `encode`), `cmath` (C and NCBI number semantics: `c_int`, `gcd`, `nint`, NStr parsing), `fasta` (the one FASTA reader), `packed` (2-bit bases, padding), `crandom` (BLAST's RNG), `pool` (the process's worker pools, one per thread count), `sched` (caller-first scheduling: items committed in order by the calling thread, helpers ahead of it) |
 | `db/` | `seqdb` (BLAST databases: volumes, aliases, OID order, chunks), `subjects` (`-subject` sets), `defline`, `seqid` (ids and titles as BLAST prints them), `filter` (id and taxonomy lists), `mask` (database masks), `target` (database or subject set, as the engine reads it), `makeblastdb` |
 | `query/` | `layout` (the blastna query BLAST searches; `Query`, `context_at`), `layer` (records, masks, contexts, splitting long queries, lookup segments), `batch` (the batch-size chain), `mask/` (DUST, sdust, longdust, tantan, ULTRA, WindowMasker), `Strand`, `Range` |
 | `scoring/` | `matrix`, `ka` (Karlin–Altschul), `nucl_ka` / `rmblast_ka` (BLAST's tables), `params` (cutoffs, X-drops, effective lengths, e-values, bit scores), `complexity` (RMBlast's matrix lambda) |
@@ -21,7 +21,7 @@ reorganisation; keep it that way):
 | `traceback/` | `align_ex` (the DP with traceback, start points, trimming), `list` (one list's traceback, replay, waves) |
 | `hits/` | `list` (HSP and list types, orderings, the hit-list heap), `filters`, `writers` (prelim writers, traceback pipes), `hspfilter` (culling, best-hit), `merge` (purge, chunk and split-query merges), `reevaluate` (ungapped re-evaluation) |
 | `output/` | `tabular` (every column, outfmt 6/7/10/20), `text` (BLAST's number formatting), `rmblast` (RMBlast's statistics columns), `alnfmt/` (SAM, PAF, CIGAR) |
-| `engine/` | `run_on` (the batch loop), `setup` (`Run`, lookup building), `prelim` (`run_setup`: scan, ungapped, gapped waves per setup), `tback` (`traceback_batch`), `target` (opening the target), `observer` (digest hooks), `hashstat` (M9 measurement) |
+| `engine/` | `run_on` (the batch loop), `setup` (`Run`, lookup building), `prelim` (`run_setup`: scan, ungapped, gapped waves per setup), `tback` (`traceback_batch`), `target` (opening the target), `observer` (digest hooks), `hashstat` (M9 measurement), `timing` |
 | `cli/` | `args` (CArgs), `frontend` (task defaults, checks, verdicts, exit codes), `options` (the resolved options) |
 | `repeatmasker/` | `rmblastn` (`call`, `Libraries`, `version`: the API MaskerAide uses) |
 | `devtools/` | `digest` (the oracles' digest files; feature `devtools`) |

@@ -364,7 +364,7 @@ pub static SPEC_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::
 /// runs a pseudo-random subset of a setup's units speculatively, in a
 /// pseudo-random order, before the caller walks them in order validating
 /// (hash) or taking them, running the rest for real: a one-core check of
-/// every path of [`sched::caller_first`], hash validation failures
+/// every path of [`crate::seq::sched::caller_first`], hash validation failures
 /// included.
 fn chaos_seed() -> Option<u64> {
     let v = std::env::var("BLAST_RS_SCHED").ok()?;
@@ -372,15 +372,15 @@ fn chaos_seed() -> Option<u64> {
     Some(rest.strip_prefix(':').and_then(|x| x.parse().ok()).unwrap_or(0x5eed))
 }
 
-/// Items through [`sched::caller_first`], or with a chaos seed through
-/// [`sched::chaos`] (one core, speculative results in a shuffled order).
+/// Items through [`crate::seq::sched::caller_first`], or with a chaos seed through
+/// [`crate::seq::sched::chaos`] (one core, speculative results in a shuffled order).
 #[allow(clippy::too_many_arguments)]
 fn drive_items<X: Send>(chaos: Option<u64>, pool: Option<&rayon::ThreadPool>, helpers: usize, n: usize, window: usize,
-                        claim: sched::Claim, spec: impl Fn(usize) -> X + Sync, step: impl FnMut(usize, Option<X>) -> Result<(), String>)
-                        -> Result<sched::CfStats, String> {
+                        claim: crate::seq::sched::Claim, spec: impl Fn(usize) -> X + Sync, step: impl FnMut(usize, Option<X>) -> Result<(), String>)
+                        -> Result<crate::seq::sched::CfStats, String> {
     match chaos {
-        Some(seed) => sched::chaos(seed, n, spec, step),
-        None => sched::caller_first(pool, helpers, n, window, claim, spec, step),
+        Some(seed) => crate::seq::sched::chaos(seed, n, spec, step),
+        None => crate::seq::sched::caller_first(pool, helpers, n, window, claim, spec, step),
     }
 }
 
@@ -500,7 +500,7 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
             let outs = run_unit(&ctx, &mut wf, &mut hs, &mut scratch, &oids[u.clone()])?;
             commit(&ctx, obs, &mut writer, dg, saved_total, outs);
         }
-        sched::CfStats { real: units.len() as u64, ..Default::default() }
+        crate::seq::sched::CfStats { real: units.len() as u64, ..Default::default() }
     } else if wf.one_hit_hash() {
         // one-hit diagonal hash (docs/parallel_proposals/replay_cost.md
         // Theorem C): a unit run against the real per-bucket cell counts is
@@ -520,7 +520,7 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
         let head = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut l = vec![0u32; 512];
         let mut chk = check.then(&new_wf);
-        drive_items(chaos, pool, helpers, units.len(), window, sched::Claim::Near, |k| {
+        drive_items(chaos, pool, helpers, units.len(), window, crate::seq::sched::Claim::Near, |k| {
             let cm = crate::extend::ungapped::Committed { counts: committed.clone(), head: head.clone(),
                                                           min_head: min_head[k] };
             let assumed: Vec<u32> = (0..512).map(|b| cm.bound(b)).collect();
@@ -582,7 +582,7 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
         // every decision matches, else runs it for real. The caller's own
         // units (unit 0 always) run on the real table: no log, no replay.
         let offs = unit_offsets();
-        drive_items(chaos, pool, helpers, units.len(), window, sched::Claim::Near, |k| {
+        drive_items(chaos, pool, helpers, units.len(), window, crate::seq::sched::Claim::Near, |k| {
             let (mut w, mut sc) = take_state();
             w.begin_spec_unit(offs[k]);
             let r = run_unit(&ctx, &mut w, &mut None, &mut sc, &oids[units[k].clone()]);
@@ -614,7 +614,7 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
     } else {
         // array/exact (no state crosses a unit, docs/plan.md M9 T0): every
         // unit from a reset word finder, the caller's included
-        drive_items(chaos, pool, helpers, units.len(), window, sched::Claim::Far, |k| {
+        drive_items(chaos, pool, helpers, units.len(), window, crate::seq::sched::Claim::Far, |k| {
             let (mut w, mut sc) = take_state();
             w.reset_unit();
             let r = run_unit(&ctx, &mut w, &mut None, &mut sc, &oids[units[k].clone()]);
@@ -632,7 +632,7 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
             Ok(())
         })?
     };
-    sched::record(&stats);
+    crate::seq::sched::record(&stats);
     timing::add(4, t_units);
     if opts.prelim_only {
         return Ok(None);

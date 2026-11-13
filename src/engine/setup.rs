@@ -113,13 +113,9 @@ impl Run {
         ScratchGuard { run: self, s: Some(s) }
     }
 
-    /// `f` over `items` in order, on the pool when there is one.
-    pub(crate) fn map<T: Sync, R: Send>(&self, items: &[T], f: impl Fn(&T) -> R + Sync + Send) -> Vec<R> {
-        use rayon::prelude::*;
-        match &self.pool {
-            Some(p) if items.len() > 1 => p.install(|| items.par_iter().map(f).collect()),
-            _ => items.iter().map(f).collect(),
-        }
+    /// `f` over `items` in order, the calling thread and the pool's helpers.
+    pub(crate) fn map<T: Sync, R: Send>(&self, items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+        crate::seq::sched::fill(self.pool.as_deref(), self.threads - 1, items.len(), |i| f(&items[i]))
     }
 
     /// The scoring parameters (they borrow the matrix).

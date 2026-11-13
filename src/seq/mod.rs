@@ -7,3 +7,4 @@ pub mod crandom;
 pub mod fasta;
 pub mod packed;
 pub mod pool;
+pub(crate) mod sched;

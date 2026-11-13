@@ -971,14 +971,12 @@ impl<'a> TabularWriter<'a> {
     let mut oids: Vec<u32> = jobs.iter().map(|j| j.1.oid).collect();
     oids.sort_unstable();
     oids.dedup();
-    let par = pool.as_ref();
+    let par = pool.as_deref();
     let missing: Vec<u32> = oids.iter().copied().filter(|o| !subjects.contains_key(o)).collect();
-    let infos: Vec<SubjectInfo> = if let Some(pool) = par {
-        use rayon::prelude::*;
-        pool.install(|| missing.par_iter().map(|&o| SubjectInfo::new(tgt, o as usize, r.parse_deflines, r.warts_and_all)).collect())
-    } else {
-        missing.iter().map(|&o| SubjectInfo::new(tgt, o as usize, r.parse_deflines, r.warts_and_all)).collect()
-    };
+    let helpers = r.threads.saturating_sub(1);
+    let infos: Vec<SubjectInfo> = crate::seq::sched::fill(par, helpers, missing.len(), |i| {
+        SubjectInfo::new(tgt, missing[i] as usize, r.parse_deflines, r.warts_and_all)
+    });
     for (o, si) in missing.into_iter().zip(infos) {
         subjects.insert(o, si);
     }
@@ -1116,12 +1114,7 @@ impl<'a> TabularWriter<'a> {
         }
         std::mem::take(out)
     };
-    let formatted: Vec<Vec<u8>> = if let Some(pool) = par {
-        use rayon::prelude::*;
-        pool.install(|| jobs.par_iter().map(fmt).collect())
-    } else {
-        jobs.iter().map(fmt).collect()
-    };
+    let formatted: Vec<Vec<u8>> = crate::seq::sched::fill(par, helpers, jobs.len(), |i| fmt(&jobs[i]));
     for seg in segs {
         match seg {
             Seg::Text(t) => final_out.extend_from_slice(&t),

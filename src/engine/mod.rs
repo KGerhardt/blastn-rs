@@ -27,7 +27,7 @@
 pub mod hashstat;
 pub mod observer;
 mod prelim;
-mod sched;
+
 pub mod timing;
 mod setup;
 mod target;

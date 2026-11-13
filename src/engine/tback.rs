@@ -158,21 +158,16 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
                 }
             }
         };
-        match &run.pool {
-            Some(pool) => sched::ordered(pool, groups.len(), 4 * t, |k| {
-                trace(&groups[k], &mut run.scratch().lanes)
-            }, |k, traced| {
-                apply(&groups[k], traced);
-                Ok(())
-            })?,
-            None => {
-                let mut sc = run.scratch();
-                for g in &groups {
-                    let traced = trace(g, &mut sc.lanes);
-                    apply(g, traced);
-                }
-            }
-        }
+        // caller-first (no validation: a group's traceback is a pure
+        // function of the group); applied in BLAST's order
+        let mut sc = run.scratch();
+        let st = crate::seq::sched::caller_first(run.pool.as_deref(), t.saturating_sub(1), groups.len(), 4 * t, crate::seq::sched::Claim::Far,
+                                     |k| trace(&groups[k], &mut run.scratch().lanes), |k, traced| {
+            let traced = traced.unwrap_or_else(|| trace(&groups[k], &mut sc.lanes));
+            apply(&groups[k], traced);
+            Ok(())
+        })?;
+        crate::seq::sched::record(&st);
     }
     // the traceback pipes, s_FilterBlastResults, then the final sort,
     // prune, and each list by e-value
