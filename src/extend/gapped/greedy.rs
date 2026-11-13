@@ -25,11 +25,60 @@ pub struct Seed {
     pub match_length: i32,
 }
 
+/// One side's subject: bytes (traceback's uncompressed subject, or a
+/// decoded chunk), or the database's 2-bit packed bases (prelim), read
+/// without decoding. Index `k` is base `k` of the side's slice. Static
+/// dispatch: the byte form compiles to plain loads.
+trait SSrc: Copy {
+    fn len(&self) -> usize;
+    fn at(&self, k: usize) -> u8;
+    /// Bases `k..k + 8` as eight bytes, base `k` in the low byte.
+    fn word(&self, k: usize) -> u64;
+}
+
+impl SSrc for &[u8] {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        <[u8]>::len(self)
+    }
+    #[inline(always)]
+    fn at(&self, k: usize) -> u8 {
+        self[k]
+    }
+    #[inline(always)]
+    fn word(&self, k: usize) -> u64 {
+        u64::from_le_bytes(self[k..k + 8].try_into().unwrap())
+    }
+}
+
+/// Packed bases `off..off + len` of `p`.
+#[derive(Clone, Copy)]
+struct PackedSide<'a> {
+    p: &'a [u8],
+    off: usize,
+    len: usize,
+}
+
+impl SSrc for PackedSide<'_> {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.len
+    }
+    #[inline(always)]
+    fn at(&self, k: usize) -> u8 {
+        crate::seq::packed::base_at(self.p, self.off + k)
+    }
+    #[inline(always)]
+    fn word(&self, k: usize) -> u64 {
+        crate::seq::packed::bytes8(self.p, self.off + k)
+    }
+}
+
 /// One side's sequences: forward (base i of `q`, j of `s`) or reverse
 /// (counted back from the ends).
-struct Side<'a> {
+struct Side<'a, S: SSrc> {
     q: &'a [u8],
-    s: &'a [u8],
+    s: S,
     rev: bool,
     /// the traceback's uncompressed subject (blastna with true codes):
     /// a query ambiguity code never matches (`seq1 < 4` in the rem == 4
@@ -37,7 +86,7 @@ struct Side<'a> {
     uncompressed: bool,
 }
 
-impl Side<'_> {
+impl<S: SSrc> Side<'_, S> {
     #[inline]
     fn len1(&self) -> i32 {
         self.q.len() as i32
@@ -64,7 +113,7 @@ impl Side<'_> {
         let word = |v: &[u8], at: usize| u64::from_le_bytes(v[at..at + 8].try_into().unwrap());
         if self.rev {
             while a + 8 <= l1 && b + 8 <= l2 {
-                let (qw, sw) = (word(self.q, l1 - a - 8), word(self.s, l2 - b - 8));
+                let (qw, sw) = (word(self.q, l1 - a - 8), self.s.word(l2 - b - 8));
                 let x = (qw ^ sw) | (qw & bad);
                 if x != 0 {
                     return (a + (x.leading_zeros() / 8) as usize) as i32 - i;
@@ -74,7 +123,7 @@ impl Side<'_> {
             }
         } else {
             while a + 8 <= l1 && b + 8 <= l2 {
-                let (qw, sw) = (word(self.q, a), word(self.s, b));
+                let (qw, sw) = (word(self.q, a), self.s.word(b));
                 let x = (qw ^ sw) | (qw & bad);
                 if x != 0 {
                     return (a + (x.trailing_zeros() / 8) as usize) as i32 - i;
@@ -94,7 +143,7 @@ impl Side<'_> {
         if self.rev {
             while a < l1 && b < l2 && {
                 let c = self.q[(l1 - 1 - a) as usize];
-                (!u || c < 4) && c == self.s[(l2 - 1 - b) as usize]
+                (!u || c < 4) && c == self.s.at((l2 - 1 - b) as usize)
             } {
                 a += 1;
                 b += 1;
@@ -102,7 +151,7 @@ impl Side<'_> {
         } else {
             while a < l1 && b < l2 && {
                 let c = self.q[a as usize];
-                (!u || c < 4) && c == self.s[b as usize]
+                (!u || c < 4) && c == self.s.at(b as usize)
             } {
                 a += 1;
                 b += 1;
@@ -219,7 +268,7 @@ impl<T: Copy> Rows<T> for AllRows<T> {
 
 /// `BLAST_GreedyAlign` (non-affine; costs already doubled for odd rewards),
 /// with its traceback when `tb`.
-fn greedy_align(side: &Side, xdrop: i32, match_cost: i32, mismatch_cost: i32, max_dist: i32, tb: bool)
+fn greedy_align<S: SSrc>(side: &Side<S>, xdrop: i32, match_cost: i32, mismatch_cost: i32, max_dist: i32, tb: bool)
                 -> Option<SideOut> {
     let origin = max_dist + 2;
     if tb {
@@ -232,7 +281,7 @@ fn greedy_align(side: &Side, xdrop: i32, match_cost: i32, mismatch_cost: i32, ma
 }
 
 #[allow(clippy::too_many_arguments)]
-fn greedy_align_rows(side: &Side, xdrop: i32, match_cost: i32, mismatch_cost: i32, max_dist: i32,
+fn greedy_align_rows<S: SSrc>(side: &Side<S>, xdrop: i32, match_cost: i32, mismatch_cost: i32, max_dist: i32,
                      rows: &mut impl Rows<i32>, tb: bool, origin: i32) -> Option<SideOut> {
     let (len1, len2) = (side.len1(), side.len2());
     let xdrop_offset = (xdrop + match_cost / 2) / (match_cost + mismatch_cost) + 1;
@@ -364,6 +413,7 @@ fn greedy_align_rows(side: &Side, xdrop: i32, match_cost: i32, mismatch_cost: i3
     Some(out)
 }
 
+use crate::extend::gapped::Sb;
 use crate::seq::cmath::gcd;
 
 /// `BLAST_Gdb3`
@@ -389,7 +439,7 @@ struct Off3 {
 /// `BLAST_AffineGreedyAlign` (delegates to [`greedy_align`] for 0/0 gaps),
 /// with its traceback when `tb`. `mismatch` is positive.
 #[allow(clippy::too_many_arguments)]
-fn affine_greedy_align(side: &Side, mut xdrop: i32, mut match_score: i32, mut mismatch: i32, mut gap_open: i32,
+fn affine_greedy_align<S: SSrc>(side: &Side<S>, mut xdrop: i32, mut match_score: i32, mut mismatch: i32, mut gap_open: i32,
                        mut gap_extend: i32, max_dist: i32, tb: bool) -> Option<SideOut> {
     if match_score % 2 == 1 {
         match_score *= 2;
@@ -430,7 +480,7 @@ struct AffineCosts {
     match_score: i32,
 }
 
-fn affine_rows(side: &Side, c: &AffineCosts, max_dist: i32, rows: &mut impl Rows<Off3>, tb: bool) -> Option<SideOut> {
+fn affine_rows<S: SSrc>(side: &Side<S>, c: &AffineCosts, max_dist: i32, rows: &mut impl Rows<Off3>, tb: bool) -> Option<SideOut> {
     let (len1, len2) = (side.len1(), side.len2());
     let AffineCosts { half, op, go, ge, g, max_penalty, xdrop, match_score } = *c;
     let goe = go + ge;
@@ -658,7 +708,7 @@ pub struct GreedyHit {
 
 /// One side with BLAST's retry: on non-convergence, double `max_dist` and
 /// run again (§2.1; the result does not depend on it).
-fn side_retry(side: &Side, x: i32, sc: &GreedyScoring, max_dist: &mut i32, tb: bool) -> SideOut {
+fn side_retry<S: SSrc>(side: &Side<S>, x: i32, sc: &GreedyScoring, max_dist: &mut i32, tb: bool) -> SideOut {
     loop {
         if let Some(o) = affine_greedy_align(side, x, sc.reward, -sc.penalty, sc.gap_open, sc.gap_extend, *max_dist, tb) {
             return o;
@@ -670,12 +720,24 @@ fn side_retry(side: &Side, x: i32, sc: &GreedyScoring, max_dist: &mut i32, tb: b
 /// `BLAST_GreedyGappedAlignment` (prelim: compressed subject, no traceback)
 /// from (q_off, s_off): `query` is the context, `subject` the chunk's bases;
 /// `x` the raw gapped X-drop (not min'd with the ungapped score).
-pub fn greedy_gapped_alignment(query: &[u8], subject: &[u8], sc: &GreedyScoring, x: i32, q_off: i32,
-                               s_off: i32) -> GreedyHit {
+pub fn greedy_gapped_alignment(query: &[u8], subject: Sb, sc: &GreedyScoring, x: i32, q_off: i32, s_off: i32)
+                               -> GreedyHit {
+    let at = s_off as usize;
+    match subject {
+        Sb::Bytes(b) => prelim_sides(query, &b[..at], &b[at..], sc, x, q_off, s_off),
+        Sb::Packed(p, len) => prelim_sides(query, PackedSide { p, off: 0, len: at },
+                                           PackedSide { p, off: at, len: len - at }, sc, x, q_off, s_off),
+    }
+}
+
+/// [`greedy_gapped_alignment`] on the subject's two sides `..s_off` and
+/// `s_off..`.
+fn prelim_sides<S: SSrc>(query: &[u8], sl: S, sr: S, sc: &GreedyScoring, x: i32, q_off: i32, s_off: i32)
+                         -> GreedyHit {
     let mut max_dist = MAX_DIST0;
-    let right = Side { q: &query[q_off as usize..], s: &subject[s_off as usize..], rev: false, uncompressed: false };
+    let right = Side { q: &query[q_off as usize..], s: sr, rev: false, uncompressed: false };
     let r = side_retry(&right, x, sc, &mut max_dist, false);
-    let left = Side { q: &query[..q_off as usize], s: &subject[..s_off as usize], rev: true, uncompressed: false };
+    let left = Side { q: &query[..q_off as usize], s: sl, rev: true, uncompressed: false };
     let l = side_retry(&left, x, sc, &mut max_dist, false);
     let mut score = r.value + l.value;
     let (q_ext_r, s_ext_r, q_ext_l, s_ext_l) = (r.len1, r.len2, l.len1, l.len2);
@@ -1018,10 +1080,33 @@ mod tests {
             }
             for rev in [false, true] {
                 for uncompressed in [false, true] {
-                    let side = Side { q: &q2, s: &s, rev, uncompressed };
+                    let side = Side { q: &q2, s: &s[..], rev, uncompressed };
                     for i in 0..=n1 as i32 {
                         for j in 0..=n2 as i32 {
                             assert_eq!(side.run(i, j), side.run_bytes(i, j), "rev {rev} unc {uncompressed} i {i} j {j}");
+                        }
+                    }
+                }
+            }
+            // the packed subject (prelim: bases 0..=3) at every phase, with
+            // and without bytes after it, equals its bytes
+            let s4: Vec<u8> = s.iter().map(|&c| c & 3).collect();
+            for phase in 0..4usize {
+                let mut all: Vec<u8> = (0..phase).map(|_| (next() % 4) as u8).collect();
+                all.extend_from_slice(&s4);
+                let tail = (next() % 9) as usize;
+                all.extend((0..tail).map(|_| (next() % 4) as u8));
+                let mut p = vec![0u8; all.len().div_ceil(4)];
+                for (k, &c) in all.iter().enumerate() {
+                    p[k / 4] |= c << (6 - 2 * (k % 4));
+                }
+                let packed = PackedSide { p: &p, off: phase, len: n2 };
+                for rev in [false, true] {
+                    let bytes = Side { q: &q2, s: &s4[..], rev, uncompressed: false };
+                    let side = Side { q: &q2, s: packed, rev, uncompressed: false };
+                    for i in 0..=n1 as i32 {
+                        for j in 0..=n2 as i32 {
+                            assert_eq!(side.run(i, j), bytes.run_bytes(i, j), "packed rev {rev} phase {phase} i {i} j {j}");
                         }
                     }
                 }

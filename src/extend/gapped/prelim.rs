@@ -135,15 +135,30 @@ pub fn run_subject<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, q: 
     run_subject_s::<STATS>(ws, gp, q, Sb::Bytes(sb), inits)
 }
 
-/// [`run_subject`] on either subject form (greedy extension reads bytes).
+/// [`run_subject`] on either subject form.
 pub fn run_subject_s<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, q: &Query, sbs: Sb,
                                         inits: &mut [InitHsp]) -> (Vec<Try>, Vec<Hsp>) {
     inits.sort_by(compare_init);
     if let Some(sc) = gp.greedy {
-        let Sb::Bytes(sb) = sbs else { panic!("greedy extension reads a decoded subject") };
-        return replay(gp, q, sb.len(), inits, |_, st| {
+        // greedy reads the packed bases until its alignments have spanned
+        // as many subject bases as the chunk holds; then the chunk is
+        // decoded once and read as bytes (as the ungapped stage decides).
+        // Long, sparsely hit chunks (genomes) stay packed; short, densely
+        // hit ones are decoded. Either form gives the same alignment.
+        let n = sbs.len();
+        let (mut walked, mut dec): (usize, Option<Vec<u8>>) = (0, None);
+        return replay(gp, q, n, inits, |_, st| {
             let ctx = &q.buf[st.cs as usize + 1..(st.cs + st.clen) as usize + 1];
+            let sb = dec.as_deref().map_or(sbs, Sb::Bytes);
             let h = crate::extend::gapped::greedy::greedy_gapped_alignment(ctx, sb, &sc, gp.x_dropoff, st.q_off, st.s_off);
+            walked += (h.s_stop - h.s_start) as usize;
+            if dec.is_none() && walked >= n {
+                if let Sb::Packed(p, _) = sbs {
+                    let mut v = Vec::with_capacity(n);
+                    crate::seq::packed::unpack_into(p, 0, n, &mut v);
+                    dec = Some(v);
+                }
+            }
             ((h.score, h.q_start, h.q_stop, h.s_start, h.s_stop), (h.q_seed, h.s_seed))
         });
     }

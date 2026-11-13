@@ -23,6 +23,21 @@ static LUT: [[u8; 4]; 256] = {
     t
 };
 
+/// Bases `pos..pos + 8` of a packed sequence as eight bytes, base `pos` in
+/// the low byte: `u64::from_le_bytes` over the same bases unpacked.
+/// Needs `pos + 8 <= 4 * p.len()`.
+#[inline(always)]
+pub fn bytes8(p: &[u8], pos: usize) -> u64 {
+    let b = pos >> 2;
+    // 16 bases from byte b; the 8 wanted start at base pos & 3 of them
+    let w = match p.get(b..b + 4) {
+        Some(x) => u32::from_be_bytes(x.try_into().unwrap()),
+        None => (0..4).fold(0u32, |w, k| w << 8 | *p.get(b + k).unwrap_or(&0) as u32),
+    };
+    let v = (w << (2 * (pos & 3))) >> 16;
+    u32::from_le_bytes(LUT[(v >> 8) as usize]) as u64 | (u32::from_le_bytes(LUT[(v & 0xff) as usize]) as u64) << 32
+}
+
 /// Appends bases `from..to` of a packed sequence to `out` (blastna 0..=3;
 /// whole bytes through a 256-entry table).
 pub fn unpack_into(p: &[u8], from: usize, to: usize, out: &mut Vec<u8>) {

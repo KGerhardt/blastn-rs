@@ -259,6 +259,18 @@ Already packed. Unchanged.
 
 ### 3.6 Greedy (`greedy.rs`) — estimated, not prototyped
 
+> **Done differently (2026-11-13).** Prelim greedy (g200k-mb-zf) spends
+> ~0.03% of instructions in greedy and 3.5% decoding chunks for it, so the
+> 32-base packed-query compare below was not built. Instead `Side` is
+> generic over its subject source (`&[u8]` or `PackedSide`): the packed form
+> builds the same 8-byte words from the packed bases (`seq::packed::bytes8`)
+> and keeps the SWAR compare against query bytes. Dense greedy (16S-mb, 70%
+> of instructions in greedy) reads packed only until its alignments have
+> spanned the chunk length, then decodes the chunk once (`run_subject_s`,
+> the same in-run rule as the ungapped stage). Paired wall vs b6eae44:
+> g200k-mb-zf −3.8% (T=1) / −3.4% (T=4), 16S-mb −1.7%, g3k-mb-zf ±0.
+> `ChunkWork.unpacked` is gone; the wave budget now counts initial HSPs.
+
 - **Where the bytes are read.** `Side.s: &[u8]` is read in `Side::run`
   (SWAR, 8 bases per step, `x = qw ^ sw`) and in `run_bytes` (ends).
   `greedy_traceback` (`uncompressed: true`, blastna) is traceback's and stays
