@@ -27,4 +27,6 @@ pub fn report() {
     }
     let sc = &super::prelim::SPEC_COUNTS;
     eprintln!("timing speculative hash units {} recomputed {}", sc[0].load(Relaxed), sc[1].load(Relaxed));
+    let cf = super::sched::recorded();
+    eprintln!("timing units real {} speculative {} (caller {}) waits {} helper jobs {}", cf[0], cf[1], cf[2], cf[3], cf[4]);
 }
