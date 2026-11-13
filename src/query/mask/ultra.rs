@@ -1,8 +1,8 @@
 //! ULTRA (github.com/TravisWheelerLab/ULTRA 99418b9, 1.2.2, BSD-3,
 //! vendor/ULTRA) through FFI, only with `--features ultra`
 //! (docs/spec/mask_ultra_windowmasker.md §1). ULTRA's windows are analysed in
-//! parallel on the current rayon pool (one single-threaded ULTRA handle per
-//! worker thread) and joined in window order as the single-threaded run
+//! parallel on the run's rayon pool when called from one of its workers
+//! (one single-threaded ULTRA handle per worker thread) and joined in window order as the single-threaded run
 //! does, so the result equals `ultra -t 1 --disable_streaming_out` with the same settings and never
 //! depends on the thread count (ULTRA's own `-t` > 1 output does).
 
@@ -139,9 +139,9 @@ mod imp {
     }
 
     /// ULTRA's repeats of `seq`, equal to `ultra -t 1 --disable_streaming_out`
-    /// on that record alone: the windows are
-    /// analysed in parallel (rayon, one handle per worker thread), then
-    /// joined on this thread in window order.
+    /// on that record alone: the windows are analysed (in parallel when
+    /// called on a worker of the run's pool, one handle per worker; else on
+    /// this thread), then joined on this thread in window order.
     pub fn mask(p: &UltraParams, seq: &[u8]) -> Result<Vec<Range<u32>>, String> {
         use rayon::prelude::*;
         if seq.is_empty() {
@@ -160,15 +160,20 @@ mod imp {
         let (mut w, mut ov) = (0i64, 0i64);
         unsafe { blastrs_ultra_geometry(master, &mut w, &mut ov) };
         let wins = windows(ascii.len() as u64, w as u64, ov as u64);
-        let lists: Vec<usize> = wins
-            .par_iter()
-            .enumerate()
-            .map(|(i, &(start, len, ol))| {
-                let h = handle(p)?;
-                let l = unsafe { blastrs_ultra_window(h, ascii.as_ptr(), start, len, ol, i as u64) };
-                if l.is_null() { Err("ULTRA failed".to_string()) } else { Ok(l as usize) }
-            })
-            .collect::<Result<_, String>>()?;
+        let window = |(i, &(start, len, ol)): (usize, &(u64, u64, u64))| {
+            let h = handle(p)?;
+            let l = unsafe { blastrs_ultra_window(h, ascii.as_ptr(), start, len, ol, i as u64) };
+            if l.is_null() { Err("ULTRA failed".to_string()) } else { Ok(l as usize) }
+        };
+        // windows in parallel only inside the run's pool: one handle per
+        // worker, so memory is bounded by the run's threads. Outside a pool
+        // (one thread) rayon would fall back to its global pool, one thread
+        // and one handle per CPU.
+        let lists: Vec<usize> = if rayon::current_thread_index().is_some() {
+            wins.par_iter().enumerate().map(window).collect::<Result<_, String>>()?
+        } else {
+            wins.iter().enumerate().map(window).collect::<Result<_, String>>()?
+        };
         let mut lists: Vec<*mut c_void> = lists.into_iter().map(|x| x as *mut c_void).collect();
         let mut out: *mut Repeat = std::ptr::null_mut();
         let n = unsafe { blastrs_ultra_join(master, lists.as_mut_ptr(), lists.len(), &mut out) };

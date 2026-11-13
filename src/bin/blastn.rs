@@ -22,9 +22,14 @@ fn write_masks(r: &Resolved, path: &str) -> Result<(), String> {
     let lo = query_layer::LayerOptions::from_resolved(r);
     let f = std::fs::File::create(path).map_err(|e| format!("{path}: {e}"))?;
     let mut out = std::io::BufWriter::new(f);
-    // records in parallel (and, inside ULTRA, windows); written in input order
-    let masks: Vec<Vec<(u32, u32)>> =
-        recs.par_iter().map(|rec| query_layer::query_masks(rec, &lo)).collect::<Result<_, String>>()?;
+    // records in parallel on the run's pool (and, inside ULTRA, windows);
+    // serial at one thread (never rayon's global pool); input order
+    let one = |rec| query_layer::query_masks(rec, &lo);
+    let masks: Vec<Vec<(u32, u32)>> = if rayon::current_thread_index().is_some() {
+        recs.par_iter().map(one).collect::<Result<_, String>>()?
+    } else {
+        recs.iter().map(one).collect::<Result<_, String>>()?
+    };
     for (rec, m) in recs.iter().zip(masks) {
         let (Some(range), id) = (&rec.range, rec.id()) else { continue };
         for (a, b) in m {
@@ -47,6 +52,7 @@ fn main() {
         println!("blastn: 2.17.0+\n Package: blast 2.17.0 (blast_rs {})", env!("CARGO_PKG_VERSION"));
         return;
     }
+    blast_rs::seq::pool::pin_global();
     let res = cli::resolve_or_exit(Program::Blastn, &argv);
     for w in &res.warnings {
         eprintln!("Warning: [blastn] {w}");

@@ -20,6 +20,7 @@ fn fail(msg: impl std::fmt::Display) -> ! {
 }
 
 fn main() {
+    blast_rs::seq::pool::pin_global();
     let args: Vec<String> = env::args().skip(1).collect();
     if args.iter().any(|a| a == "-version") {
         println!("{}", rmblastn::version());

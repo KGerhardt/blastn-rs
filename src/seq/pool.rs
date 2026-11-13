@@ -22,6 +22,14 @@ pub fn get(threads: usize) -> Result<Option<Arc<rayon::ThreadPool>>, String> {
     Ok(Some(p))
 }
 
+/// Pin rayon's global pool to one thread (the binaries call this first).
+/// blast-rs never runs work there: every parallel step uses the run's pool
+/// or runs serially. Should a step slip outside that rule, it then costs
+/// one thread instead of one thread (and its per-thread buffers) per CPU.
+pub fn pin_global() {
+    let _ = rayon::ThreadPoolBuilder::new().num_threads(1).build_global();
+}
+
 /// The threads a run may use: the pool helper jobs go to (the process's
 /// or a caller's) and how many may help at once besides the calling
 /// thread. One thread: no pool, no helpers.
