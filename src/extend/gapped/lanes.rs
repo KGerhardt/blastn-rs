@@ -199,7 +199,6 @@ struct Lane {
     /// cell (a, b) is at i = b - a + c; its column's scores at p = b + k
     c: i32,
     k: i32,
-    tk: DpTask,
 }
 
 /// Buffers, kept between calls.
@@ -436,9 +435,7 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes, const TB: bool>(
     let (b, g, st, sb) = K::E::bufs(eng);
     let (mb, mg, st, sr) = (b.as_mut_ptr(), g.as_mut_ptr(), st.as_mut_ptr(), sb.as_mut_ptr());
     let dp = &gp.dp;
-    let idle = Lane { task: 0, active: false, c: 0, k: 0,
-                      tk: DpTask { n: 0, m: 0, x: 0, q: crate::extend::gapped::QSrc::Bytes { p: std::ptr::null(), step: 0 },
-                                   s: crate::extend::gapped::QSrc::Bytes { p: std::ptr::null(), step: 0 } } };
+    let idle = Lane { task: 0, active: false, c: 0, k: 0 };
     let mut lanes = vec![idle; n_l];
     // Per-lane arrays (vectors in the sweep and row end): the row's band
     // [lo, hi) in i ((MAX, MIN) when idle), X-drop, best, row a, off = a - c
@@ -527,7 +524,7 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes, const TB: bool>(
                         (1, 1 - c, tk.n - (1 - c), tk.m - 1, 0, 0, -1);
                     sum += ((lo + hi) >> 1) as i64;
                     cnt += 1;
-                    lanes[li] = Lane { task: ti, active: true, c, k, tk };
+                    lanes[li] = Lane { task: ti, active: true, c, k };
                     act_bits |= 1 << li;
                 }
             }
@@ -767,7 +764,7 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes, const TB: bool>(
             let l = &mut lanes[li];
             out[l.task] = if ev_bits >> li & 1 != 0 {
                 if COUNTING { evictions += 1; }
-                fallback(&l.tk, edits.get_mut(l.task))
+                fallback(&tasks[l.task], edits.get_mut(l.task))
             } else {
                 if TB {
                     walk(&tr, tr_dropped, &tr_rows[li], n_l, aoff_a[li], boff_a[li], &mut edits[l.task]);
@@ -811,14 +808,16 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes, const TB: bool>(
         let need_s = R::and(cont, a_v.gt(R::load(srow_a.as_ptr())));
         each_bit(R::bits(need_q), |li| {
             let l = &lanes[li];
-            let to = (hi_a[li] + off_a[li] + AHEAD).min(l.tk.n + 1);
-            fill(&l.tk, l.k, li, filled_a[li], to);
+            let tk = &tasks[l.task];
+            let to = (hi_a[li] + off_a[li] + AHEAD).min(tk.n + 1);
+            fill(tk, l.k, li, filled_a[li], to);
             filled_a[li] = to;
         });
         each_bit(R::bits(need_s), |li| {
             let l = &lanes[li];
-            let to = (a_a[li] + AHEAD).min(l.tk.m);
-            fill_rows(&l.tk, li, a_a[li], t + 1, srow_a[li] + 1, to + 1);
+            let tk = &tasks[l.task];
+            let to = (a_a[li] + AHEAD).min(tk.m);
+            fill_rows(tk, li, a_a[li], t + 1, srow_a[li] + 1, to + 1);
             srow_a[li] = to;
         });
         t += 1;

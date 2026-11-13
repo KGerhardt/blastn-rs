@@ -72,12 +72,19 @@ pub(crate) fn align_ex(m: &[[i32; 16]; 16], m_len: i32, n_len: i32, a: impl Fn(i
         let row_m = &m[a(a_index) as usize];
         let mut row: Vec<u8> = Vec::with_capacity((b_size - first_b) as usize + 8);
         let orig_first = first_b;
+        // cells come in order, so a write is almost always the next slot
         let put = |row: &mut Vec<u8>, bi: i32, v: u8| {
             let k = (bi - orig_first) as usize;
-            if row.len() <= k {
-                row.resize(k + 1, 0);
+            if row.len() == k {
+                row.push(v);
+            } else {
+                if row.len() < k {
+                    row.resize(k, 0);
+                    row.push(v);
+                    return;
+                }
+                row[k] = v;
             }
-            row[k] = v;
         };
         let mut score = MININT;
         let mut score_gap_row = MININT;
