@@ -878,6 +878,22 @@ rmblastn::call_in, (7) units from measured work, (8) batch pipelining.
 Real-scale runs (Anvil) later. Subject-major output order: dropped (it
 cannot stream: hit lists prune per query across subjects).
 
+**Scouting (2026-11-12, docs/parallel_proposals/scout_*.md: MMseqs2/DIAMOND,
+minimap2/BWA-MEM/bowtie2, HMMER/LAST, HS-BLASTN/Magic-BLAST/mpiBLAST):** none
+of these tools keeps output identical to a serial BLAST-like run at every
+thread count; they confirm the design. Adjustments (user: work through
+each): step 5 adds a parallel lookup build (a sort of unique keys: any sort
+gives the same table) and parallel query masking/encoding before the batch
+loop; step 6 adds idle-workers-take-new-calls-first, `call_many` (and an
+optional cross-process job server); step 8 adds the earlier batch boundary
+(sum the chain's counter as units finish); later: per-unit top-K prelim
+pruning (needs a proof that nothing reads heap order; off under culling,
+best-hit, split merges), memory bounds (recycled 2T buffer pool, capped
+per-worker scratch, byte-bounded channels), and a threads x unit-size
+identity gate. Gate tiers: per change ~5 min (lib, HASHCHECK check_cli at 8
+threads, e2e 1 in 4 at 2 threads x 4 jobs, the touched area); full set +
+tests/bench/threads.py quick to close a step.
+
 **Stages (each gated identical with the full set, plus a thread grid
 1/2/3/8/N and a 1-thread chaos schedule):**
 
