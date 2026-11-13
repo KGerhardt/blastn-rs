@@ -20,18 +20,50 @@ pub fn version() -> String {
     format!("rmblastn: 2.17.1+\n Package: blast 2.17.0 (blast_rs {})", env!("CARGO_PKG_VERSION"))
 }
 
-/// Opened libraries by `-db` path, shared by every call (and thread) that
-/// names the same one. A database rebuilt at the same path (its `.nsq`
-/// size or modification time changed) is opened again.
+/// Opened libraries, shared by every call (and thread) that opens the same
+/// target: the same `-db` path with the same database filters (`-gilist`,
+/// `-seqidlist`, taxonomy lists, `-db_soft_mask`/`-db_hard_mask`, and
+/// `-warts-and-all`, which changes how filters apply). A database or list
+/// file rebuilt at the same path (size or modification time changed) is
+/// opened again, and the entries for its old version are dropped.
 #[derive(Default)]
 pub struct Libraries {
-    targets: Mutex<HashMap<(String, Option<(u64, std::time::SystemTime)>), Arc<Target>>>,
+    targets: Mutex<HashMap<TargetKey, Arc<Target>>>,
 }
 
-fn stamp(prefix: &Path) -> Option<(u64, std::time::SystemTime)> {
+/// What `Target::open` builds a database target from.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct TargetKey {
+    db: String,
+    stamp: Option<Stamp>,
+    /// the filter options as resolved, and the stamps of the files they name
+    filters: String,
+}
+
+type Stamp = (u64, std::time::SystemTime);
+
+fn file_stamp(path: &Path) -> Option<Stamp> {
+    std::fs::metadata(path).ok().and_then(|m| Some((m.len(), m.modified().ok()?)))
+}
+
+fn stamp(prefix: &Path) -> Option<Stamp> {
     let mut nsq = prefix.as_os_str().to_owned();
     nsq.push(".nsq");
-    std::fs::metadata(&nsq).ok().and_then(|m| Some((m.len(), m.modified().ok()?)))
+    file_stamp(Path::new(&nsq))
+}
+
+impl TargetKey {
+    fn new(r: &Resolved, db: &str) -> Self {
+        let mut files: Vec<Option<Stamp>> = Vec::new();
+        if let Some(l) = &r.id_list {
+            files.push(file_stamp(Path::new(&l.path)));
+        }
+        if let Some(crate::cli::frontend::TaxArg { ids: crate::cli::frontend::TaxIds::File(p), .. }) = &r.tax {
+            files.push(file_stamp(Path::new(p)));
+        }
+        let filters = format!("{:?}", (&r.id_list, &r.tax, &r.db_mask, r.warts_and_all, files));
+        TargetKey { db: db.to_string(), stamp: stamp(Path::new(db)), filters }
+    }
 }
 
 impl Libraries {
@@ -41,12 +73,15 @@ impl Libraries {
             crate::cli::frontend::Target::Db(n) => n.clone(),
             _ => return Err("-db is required".into()),
         };
-        let key = (name.clone(), stamp(Path::new(&name)));
+        let key = TargetKey::new(r, &name);
         if let Some(t) = self.targets.lock().unwrap().get(&key) {
             return Ok(t.clone());
         }
         let t = Arc::new(Target::open(r)?);
-        Ok(self.targets.lock().unwrap().entry(key).or_insert(t).clone())
+        let mut m = self.targets.lock().unwrap();
+        // a rebuilt database: its old version's entries go
+        m.retain(|k, _| k.db != key.db || k.stamp == key.stamp);
+        Ok(m.entry(key).or_insert(t).clone())
     }
 }
 
