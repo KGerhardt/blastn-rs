@@ -28,6 +28,8 @@ struct Shared<X> {
     closed: std::sync::atomic::AtomicBool,
     /// helper jobs spawned and not yet exited
     live: std::sync::atomic::AtomicUsize,
+    /// some helper job has started: the pool has had an idle worker
+    started: std::sync::atomic::AtomicBool,
     park: (std::sync::Mutex<()>, std::sync::Condvar),
 }
 
@@ -91,18 +93,26 @@ pub(crate) struct CfStats {
     pub(crate) waits: u64,
     /// helper jobs spawned
     pub(crate) jobs: u64,
+    /// items the caller ran merged into a preceding real run
+    pub(crate) merged: u64,
 }
 
 /// Run items `0..n`, the calling thread first (docs/parallel_proposals/
 /// scheduling.md §2): the caller walks the items in order and calls
-/// `step(k, None)` to run item k for real (on the true serial state) and
-/// commit it, or `step(k, Some(x))` with a speculative result to validate
-/// (rerunning it for real if it fails) and commit. Up to `helpers` helper
+/// `step(k..m, None)` to run items k..m for real as one piece (on the true
+/// serial state) and commit them, or `step(k..k+1, Some(x))` with item k's
+/// speculative result to validate (rerunning it for real if it fails) and
+/// commit. Item boundaries never change output: a merged range is what the
+/// items run in order would give. Up to `helpers` helper
 /// jobs on `pool` run items ahead of the caller, within `window` of it,
 /// in `claim` order, with `spec(k)`; a job that no idle worker picks up never
 /// runs, and with no helpers this is the serial loop. Item 0 is always the
 /// caller's. When the caller reaches an item a helper is still running, it
 /// runs another free item speculatively while it waits (no idle caller).
+/// Run merging (§2.4): once item 0 is done, if no helper job has started
+/// (no idle worker: a busy pool), the caller claims the free items after
+/// the one it is on, up to the window, and runs them as one piece; small
+/// items cut for threads that never came then cost what one item costs.
 /// The first error from `step` stops the stream; helpers then stop
 /// claiming. A helper that panics leaves its item to the caller.
 ///
@@ -116,15 +126,17 @@ pub(crate) fn caller_first<X, F, C>(pool: Option<&rayon::ThreadPool>, helpers: u
 where
     X: Send,
     F: Fn(usize) -> X + Sync,
-    C: FnMut(usize, Option<X>) -> Result<(), String>,
+    C: FnMut(std::ops::Range<usize>, Option<X>) -> Result<(), String>,
 {
     use std::sync::atomic::Ordering::*;
     let mut stats = CfStats::default();
     let pool = pool.filter(|_| helpers > 0 && n > 1);
     let Some(pool) = pool else {
-        for k in 0..n {
+        // one thread: one piece
+        if n > 0 {
             stats.real += 1;
-            step(k, None)?;
+            stats.merged += n as u64 - 1;
+            step(0..n, None)?;
         }
         return Ok(stats);
     };
@@ -134,11 +146,13 @@ where
         window: window.max(1),
         closed: false.into(),
         live: 0.into(),
+        started: false.into(),
         park: Default::default(),
     };
     sh.slots[0].state.store(REAL, Relaxed);
     let (sh, spec) = (&sh, &spec);
     let helper = move || {
+        sh.started.store(true, Release);
         while let Some(k) = sh.claim(claim == Claim::Far) {
             sh.run_spec(k, spec);
         }
@@ -159,7 +173,8 @@ where
         };
         spawn_up_to(&mut stats);
         let r = (|| {
-            for k in 0..n {
+            let mut k = 0;
+            while k < n {
                 sh.head.store(k, Release);
                 let x = loop {
                     let slot = &sh.slots[k];
@@ -187,8 +202,21 @@ where
                         }
                     }
                 };
-                if x.is_some() { stats.spec += 1 } else { stats.real += 1 }
-                step(k, x)?;
+                let mut m = k + 1;
+                if x.is_some() {
+                    stats.spec += 1;
+                } else {
+                    stats.real += 1;
+                    if k > 0 && !sh.started.load(Acquire) {
+                        let end = n.min(k + 1 + sh.window);
+                        while m < end && sh.slots[m].state.compare_exchange(FREE, REAL, AcqRel, Relaxed).is_ok() {
+                            m += 1;
+                        }
+                        stats.merged += (m - k - 1) as u64;
+                    }
+                }
+                step(k..m, x)?;
+                k = m;
                 spawn_up_to(&mut stats);
             }
             Ok(())
@@ -211,8 +239,11 @@ pub(crate) fn fill<T: Send>(pool: Option<&rayon::ThreadPool>, helpers: usize, n:
     let range = |b: usize| b * n / blocks..(b + 1) * n / blocks;
     let mut out = Vec::with_capacity(n);
     let block = |b: usize| range(b).map(&f).collect::<Vec<T>>();
-    let r = caller_first(pool, helpers, blocks, 2 * (helpers + 1), Claim::Far, block, |b, x| {
-        out.extend(x.unwrap_or_else(|| block(b)));
+    let r = caller_first(pool, helpers, blocks, 2 * (helpers + 1), Claim::Far, block, |bs, x| {
+        match x {
+            Some(v) => out.extend(v),
+            None => out.extend((range(bs.start).start..range(bs.end - 1).end).map(&f)),
+        }
         Ok(())
     });
     debug_assert!(r.is_ok());
@@ -221,11 +252,12 @@ pub(crate) fn fill<T: Send>(pool: Option<&rayon::ThreadPool>, helpers: usize, n:
 
 /// The one-core chaos schedule (`BLAST_RS_SCHED=chaos`): a pseudo-random
 /// half of items 1.. run speculatively in a pseudo-random order first, then
-/// every item is stepped in order as [`caller_first`] would.
+/// every item is stepped in order as [`caller_first`] would, the others in
+/// merged runs of pseudo-random length.
 pub(crate) fn chaos<X, F, C>(seed: u64, n: usize, spec: F, mut step: C) -> Result<CfStats, String>
 where
     F: Fn(usize) -> X,
-    C: FnMut(usize, Option<X>) -> Result<(), String>,
+    C: FnMut(std::ops::Range<usize>, Option<X>) -> Result<(), String>,
 {
     let mut x = seed | 1;
     let mut rnd = move || {
@@ -243,25 +275,42 @@ where
         done[k] = Some(spec(k));
     }
     let mut stats = CfStats::default();
-    for (k, d) in done.into_iter().enumerate() {
-        if d.is_some() { stats.spec += 1 } else { stats.real += 1 }
-        step(k, d)?;
+    let mut k = 0;
+    while k < n {
+        if let Some(d) = done[k].take() {
+            stats.spec += 1;
+            step(k..k + 1, Some(d))?;
+            k += 1;
+            continue;
+        }
+        // a merged real run: up to the next speculative item, at most a
+        // pseudo-random length
+        let cap = 1 + (rnd() % 4) as usize;
+        let mut m = k + 1;
+        while m < n && m - k < cap && done[m].is_none() {
+            m += 1;
+        }
+        stats.real += 1;
+        stats.merged += (m - k - 1) as u64;
+        step(k..m, None)?;
+        k = m;
     }
     Ok(stats)
 }
 
-static CF: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+static CF: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// Add a stream's counts to the run's (`BLAST_RS_TIMING`).
 pub(crate) fn record(s: &CfStats) {
     use std::sync::atomic::Ordering::Relaxed;
-    for (c, v) in CF.iter().zip([s.real, s.spec, s.caller_spec, s.waits, s.jobs]) {
+    for (c, v) in CF.iter().zip([s.real, s.spec, s.caller_spec, s.waits, s.jobs, s.merged]) {
         c.fetch_add(v, Relaxed);
     }
 }
 
-/// The run's caller-first counts: real, spec, caller_spec, waits, jobs.
-pub(crate) fn recorded() -> [u64; 5] {
+/// The run's caller-first counts: real, spec, caller_spec, waits, jobs,
+/// merged.
+pub(crate) fn recorded() -> [u64; 6] {
     std::array::from_fn(|i| CF[i].load(std::sync::atomic::Ordering::Relaxed))
 }
 
@@ -280,16 +329,17 @@ mod tests {
                         panic!("a helper panic leaves the item to the caller");
                     }
                     k * 7
-                }, |k, x| {
+                }, |ks, x| {
                     if let Some(v) = x {
-                        assert_eq!(v, k * 7);
+                        assert_eq!(ks.len(), 1);
+                        assert_eq!(v, ks.start * 7);
                     }
-                    seen.push(k);
+                    seen.extend(ks);
                     Ok(())
                 })
                 .unwrap();
                 assert_eq!(seen, (0..300).collect::<Vec<_>>());
-                assert_eq!(st.real + st.spec, 300);
+                assert_eq!(st.real + st.merged + st.spec, 300);
                 if helpers == 0 {
                     assert_eq!(st.spec, 0);
                 }
@@ -311,11 +361,12 @@ mod tests {
     fn caller_first_stops_at_the_first_error() {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
         let mut seen = Vec::new();
-        let r = super::caller_first(Some(&pool), 2, 100, 8, super::Claim::Near, |k| k, |k, _| {
-            seen.push(k);
-            if k == 40 { Err("stop".into()) } else { Ok(()) }
+        let r = super::caller_first(Some(&pool), 2, 100, 8, super::Claim::Near, |k| k, |ks, _| {
+            let stop = ks.contains(&40);
+            seen.extend(ks);
+            if stop { Err("stop".into()) } else { Ok(()) }
         });
         assert_eq!(r.unwrap_err(), "stop");
-        assert_eq!(seen, (0..=40).collect::<Vec<_>>());
+        assert!(seen.len() >= 41 && seen == (0..seen.len()).collect::<Vec<_>>());
     }
 }

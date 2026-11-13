@@ -853,9 +853,9 @@ pub struct TabularWriter<'a> {
     taxdb: Option<crate::db::seqdb::TaxDb>,
     qids: Option<Vec<QueryIds>>,
     processed: usize,
-    /// formatting threads (`-threads` > 1): the process pool the search
-    /// uses (`seq::pool`); formatting runs while the search waits for it
-    pool: Option<std::sync::Arc<rayon::ThreadPool>>,
+    /// formatting threads (`-threads` > 1): the calling thread and helpers
+    /// from the pool the search uses (`seq::pool`)
+    th: crate::seq::pool::Threads<'a>,
 }
 
 impl<'a> TabularWriter<'a> {
@@ -878,7 +878,7 @@ impl<'a> TabularWriter<'a> {
             .then(crate::db::seqdb::TaxDb::open)
             .flatten();
         TabularWriter {
-            pool: crate::seq::pool::get(r.threads).ok().flatten(),
+            th: crate::seq::pool::Threads::process(r.threads).unwrap_or_else(|_| crate::seq::pool::Threads::process(1).unwrap()),
             r,
             comments: r.outfmt.kind == 7,
             csv: delim == ",",
@@ -895,6 +895,13 @@ impl<'a> TabularWriter<'a> {
     }
 
     /// Before any batch: `-outfmt 20`'s header line.
+    /// Format on these threads (a library caller's pool) instead of the
+    /// process's.
+    pub fn with_threads(mut self, th: crate::seq::pool::Threads<'a>) -> Self {
+        self.th = th;
+        self
+    }
+
     pub fn start(&self, out: &mut Vec<u8>) {
         if self.r.outfmt.kind == 20 {
             let names: Vec<&str> = self.cols.iter().map(|&c| SPECS.iter().find(|s| s.2 == c).unwrap().0).collect();
@@ -917,7 +924,7 @@ impl<'a> TabularWriter<'a> {
         if self.qids.is_none() {
             self.qids = Some(QueryIds::all(recs, self.r.parse_deflines)?);
         }
-        let TabularWriter { r, cols, comments, delim, csv, need_seq, db_arg, subjects, names, taxdb, qids, processed, pool } =
+        let TabularWriter { r, cols, comments, delim, csv, need_seq, db_arg, subjects, names, taxdb, qids, processed, th } =
             self;
         let (r, comments, csv, need_seq, delim) = (*r, *comments, *csv, *need_seq, delim.as_str());
         let qids = qids.as_ref().unwrap();
@@ -971,9 +978,9 @@ impl<'a> TabularWriter<'a> {
     let mut oids: Vec<u32> = jobs.iter().map(|j| j.1.oid).collect();
     oids.sort_unstable();
     oids.dedup();
-    let par = pool.as_deref();
+    let par = th.pool();
     let missing: Vec<u32> = oids.iter().copied().filter(|o| !subjects.contains_key(o)).collect();
-    let helpers = r.threads.saturating_sub(1);
+    let helpers = th.helpers();
     let infos: Vec<SubjectInfo> = crate::seq::sched::fill(par, helpers, missing.len(), |i| {
         SubjectInfo::new(tgt, missing[i] as usize, r.parse_deflines, r.warts_and_all)
     });

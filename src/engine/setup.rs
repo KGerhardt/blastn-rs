@@ -27,7 +27,7 @@ pub(crate) fn build_lookup(q: &crate::query::Query, o: &crate::cli::options::Cor
 /// What every setup of a run shares: the query layer's options, the
 /// target's totals and search space, the scoring matrix (a `-matrix` file's
 /// or reward/penalty's), and the batch and chunk sizes.
-pub(crate) struct Run {
+pub(crate) struct Run<'p> {
     pub(crate) lo: LayerOptions,
     pub(crate) space: params::SearchSpace,
     pub(crate) user_matrix: Option<(String, NuclMatrix)>,
@@ -36,8 +36,10 @@ pub(crate) struct Run {
     pub(crate) db_total: i64,
     pub(crate) chunk: i64,
     pub(crate) overlap: i64,
-    /// the worker pool (`-threads` > 1); None: one thread
-    pub(crate) pool: Option<std::sync::Arc<rayon::ThreadPool>>,
+    /// the calling thread and its helpers (`-threads`, and the process's
+    /// pool or a library caller's)
+    pub(crate) th: crate::seq::pool::Threads<'p>,
+    /// `th.count()`: unit and group sizes
     pub(crate) threads: usize,
     /// the gapped and traceback DP buffers (query-independent), reused by
     /// every setup, unit and traceback group of the run
@@ -46,7 +48,7 @@ pub(crate) struct Run {
 
 /// A [`Run`]'s scratch buffers, returned to it on drop.
 pub(crate) struct ScratchGuard<'r> {
-    run: &'r Run,
+    run: &'r Run<'r>,
     s: Option<super::prelim::Scratch>,
 }
 
@@ -71,8 +73,8 @@ impl Drop for ScratchGuard<'_> {
     }
 }
 
-impl Run {
-    pub(crate) fn new(r: &Resolved, tgt: &Target) -> Result<Self, String> {
+impl<'p> Run<'p> {
+    pub(crate) fn new(r: &Resolved, tgt: &Target, th: crate::seq::pool::Threads<'p>) -> Result<Self, String> {
         let o = &r.core;
         let lo = LayerOptions::from_resolved(r);
         let totals = tgt.totals();
@@ -102,9 +104,8 @@ impl Run {
         };
         let chunk = crate::query::batch::chunk_size(mega)?;
         let overlap = query_layer::overlap_size()?;
-        let threads = r.threads.max(1);
-        let pool = crate::seq::pool::get(threads)?;
-        Ok(Run { lo, space, user_matrix, matrix, mega, db_total, chunk, overlap, pool, threads, scratch: Default::default() })
+        let threads = th.count();
+        Ok(Run { lo, space, user_matrix, matrix, mega, db_total, chunk, overlap, th, threads, scratch: Default::default() })
     }
 
     /// Scratch buffers from the run's stack (or new ones).
@@ -115,7 +116,7 @@ impl Run {
 
     /// `f` over `items` in order, the calling thread and the pool's helpers.
     pub(crate) fn map<T: Sync, R: Send>(&self, items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-        crate::seq::sched::fill(self.pool.as_deref(), self.threads - 1, items.len(), |i| f(&items[i]))
+        crate::seq::sched::fill(self.th.pool(), self.th.helpers(), items.len(), |i| f(&items[i]))
     }
 
     /// The scoring parameters (they borrow the matrix).

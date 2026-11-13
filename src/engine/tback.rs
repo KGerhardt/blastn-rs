@@ -78,7 +78,7 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
         const TB_GROUP_BYTES: usize = 64 << 20;
         const TB_GROUP_LISTS: usize = 4096;
         let t = run.threads;
-        let (max_bytes, max_lists) = if run.pool.is_some() {
+        let (max_bytes, max_lists) = if run.th.pool().is_some() {
             let n = jobs.len();
             ((TB_GROUP_BYTES / (4 * t)).max(1 << 20), (n / (16 * t)).clamp(4, TB_GROUP_LISTS))
         } else {
@@ -161,10 +161,29 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
         // caller-first (no validation: a group's traceback is a pure
         // function of the group); applied in BLAST's order
         let mut sc = run.scratch();
-        let st = crate::seq::sched::caller_first(run.pool.as_deref(), t.saturating_sub(1), groups.len(), 4 * t, crate::seq::sched::Claim::Far,
-                                     |k| trace(&groups[k], &mut run.scratch().lanes), |k, traced| {
-            let traced = traced.unwrap_or_else(|| trace(&groups[k], &mut sc.lanes));
-            apply(&groups[k], traced);
+        let st = crate::seq::sched::caller_first(run.th.pool(), run.th.helpers(), groups.len(), 4 * t, crate::seq::sched::Claim::Far,
+                                     |k| trace(&groups[k], &mut run.scratch().lanes), |ks, traced| {
+            match traced {
+                Some(t) => apply(&groups[ks.start], t),
+                None if ks.len() == 1 => {
+                    let t = trace(&groups[ks.start], &mut sc.lanes);
+                    apply(&groups[ks.start], t);
+                }
+                None => {
+                    // a merged run: one group (full SIMD waves, as at one
+                    // thread), results applied per group in order
+                    let mut m = Group { oids: Vec::new(), lists: Vec::new() };
+                    for g in &groups[ks.clone()] {
+                        let base = m.oids.len();
+                        m.oids.extend(&g.oids);
+                        m.lists.extend(g.lists.iter().map(|(si, oid, qi, l)| (si + base, *oid, *qi, l.clone())));
+                    }
+                    let mut t = trace(&m, &mut sc.lanes).into_iter();
+                    for g in &groups[ks] {
+                        apply(g, t.by_ref().take(g.lists.len()).collect());
+                    }
+                }
+            }
             Ok(())
         })?;
         crate::seq::sched::record(&st);

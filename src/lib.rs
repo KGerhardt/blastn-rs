@@ -23,4 +23,6 @@ pub mod traceback;
 
 // the stable public paths (MaskerAide)
 pub use db::makeblastdb;
+/// The rayon a caller builds its pool with for `rmblastn::call_in`.
+pub use rayon;
 pub use repeatmasker::rmblastn;

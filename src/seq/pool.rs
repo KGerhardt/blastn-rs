@@ -21,3 +21,54 @@ pub fn get(threads: usize) -> Result<Option<Arc<rayon::ThreadPool>>, String> {
     m.insert(threads, p.clone());
     Ok(Some(p))
 }
+
+/// The threads a run may use: the pool helper jobs go to (the process's
+/// or a caller's) and how many may help at once besides the calling
+/// thread. One thread: no pool, no helpers.
+#[derive(Clone)]
+pub struct Threads<'p> {
+    pool: Option<PoolRef<'p>>,
+    helpers: usize,
+}
+
+#[derive(Clone)]
+enum PoolRef<'p> {
+    Process(Arc<rayon::ThreadPool>),
+    Caller(&'p rayon::ThreadPool),
+}
+
+impl Threads<'static> {
+    /// `threads` threads on the process's pool of that size ([`get`]).
+    pub fn process(threads: usize) -> Result<Self, String> {
+        Ok(Threads { pool: get(threads)?.map(PoolRef::Process), helpers: threads.max(1) - 1 })
+    }
+}
+
+impl<'p> Threads<'p> {
+    /// Up to `threads` threads with helpers from the caller's `pool`: at
+    /// most `threads - 1` helpers, and no more than the pool has workers
+    /// besides the calling thread (when that is one of them).
+    pub fn in_pool(pool: &'p rayon::ThreadPool, threads: usize) -> Self {
+        let others = pool.current_num_threads() - usize::from(pool.current_thread_index().is_some());
+        let helpers = (threads.max(1) - 1).min(others);
+        Threads { pool: (helpers > 0).then_some(PoolRef::Caller(pool)), helpers }
+    }
+
+    /// The pool helpers come from (None: one thread).
+    pub fn pool(&self) -> Option<&rayon::ThreadPool> {
+        match self.pool.as_ref()? {
+            PoolRef::Process(p) => Some(p),
+            PoolRef::Caller(p) => Some(p),
+        }
+    }
+
+    /// Helpers besides the calling thread.
+    pub fn helpers(&self) -> usize {
+        if self.pool.is_some() { self.helpers } else { 0 }
+    }
+
+    /// The calling thread plus its helpers.
+    pub fn count(&self) -> usize {
+        self.helpers() + 1
+    }
+}

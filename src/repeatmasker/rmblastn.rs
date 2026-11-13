@@ -78,8 +78,28 @@ pub fn query_path(args: &[String]) -> Option<&str> {
 /// One call: `args` as rmblastn gets them (without the program name), the
 /// matrix directory (`$BLASTMAT`), and the query FASTA text. Returns the
 /// tabular rows, or the error rmblastn would exit on.
+///
+/// With `-num_threads N` (> 1) the search uses up to N threads: the calling
+/// thread and helpers from the process's pool of N workers.
 pub fn call(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries) -> Result<Vec<u8>, String> {
-    use crate::{engine, cli::frontend, query::layer as query_layer, output::tabular};
+    call_with(args, matrix_dir, query, libs, None)
+}
+
+/// [`call`] with helpers from the caller's `pool` instead (re-exported as
+/// `blast_rs::rayon`): up to `-num_threads` threads, the calling thread
+/// included, and never more helpers than the pool has idle workers to
+/// spare. Helper jobs that no idle worker picks up never run: the call
+/// then costs its one-thread time on the calling thread, so many calls
+/// can share one pool (each with `-num_threads` up to the pool size)
+/// without oversubscribing it. Output is the same as [`call`]'s.
+pub fn call_in(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries, pool: &rayon::ThreadPool)
+               -> Result<Vec<u8>, String> {
+    call_with(args, matrix_dir, query, libs, Some(pool))
+}
+
+fn call_with(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries, pool: Option<&rayon::ThreadPool>)
+             -> Result<Vec<u8>, String> {
+    use crate::{engine, cli::frontend, query::layer as query_layer, output::tabular, seq::pool::Threads};
     let mut r = frontend::resolve_program(frontend::Program::Rmblastn, args).map_err(|e| e.msg)?;
     r.matrix_dir = Some(matrix_dir.to_string_lossy().into_owned());
     let tgt = libs.target(&r)?;
@@ -88,10 +108,14 @@ pub fn call(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries) 
         frontend::Target::Db(n) => n.trim().to_string(),
         frontend::Target::Subject { path, .. } => format!("User specified sequence set (Input: {path})"),
     };
-    let mut tw = tabular::TabularWriter::new(&r, &db_arg);
+    let th = match pool {
+        Some(p) => Threads::in_pool(p, r.threads),
+        None => Threads::process(r.threads)?,
+    };
+    let mut tw = tabular::TabularWriter::new(&r, &db_arg).with_threads(th.clone());
     let mut out = Vec::new();
     tw.start(&mut out);
-    engine::run_on(&r, recs, &tgt, engine::RunOptions::default(), &mut (), &mut |t, recs, range, hits| {
+    engine::run_on_in(&r, recs, &tgt, engine::RunOptions::default(), th, &mut (), &mut |t, recs, range, hits| {
         tw.batch(&mut out, t, recs, range, &hits)
     })?;
     tw.finish(&mut out);

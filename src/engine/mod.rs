@@ -104,12 +104,19 @@ pub fn run_with(r: &Resolved, opts: RunOptions, obs: &mut impl Observer, sink: &
 /// libraries are kept across calls).
 pub fn run_on(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOptions, obs: &mut impl Observer,
               sink: &mut BatchSink) -> Result<Vec<QueryRecord>, String> {
+    run_on_in(r, recs, tgt, opts, crate::seq::pool::Threads::process(r.threads)?, obs, sink)
+}
+
+/// [`run_on`] with the threads given: helpers from a caller's pool
+/// ([`crate::seq::pool::Threads::in_pool`]) or the process's.
+pub fn run_on_in(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOptions, th: crate::seq::pool::Threads,
+                 obs: &mut impl Observer, sink: &mut BatchSink) -> Result<Vec<QueryRecord>, String> {
     let o = &r.core;
     if r.parse_deflines {
         // refuse ids -parse_deflines can't read before searching
         crate::output::tabular::QueryIds::all(&recs, true)?;
     }
-    let run = Run::new(r, tgt)?;
+    let run = Run::new(r, tgt, th)?;
     let scoring = run.scoring(o);
     let (lo, space) = (&run.lo, &run.space);
     let mut batcher = Batcher::new(run.mega, run.db_total)?;
