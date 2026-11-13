@@ -73,33 +73,79 @@ impl Target {
         s
     }
 
-    /// The subject as the traceback reads it ([`Target::blastna_search`]),
-    /// decoded only inside `windows` (subject positions, half-open; sorted
-    /// or not): a full-length buffer allocated zeroed and untouched (fresh
-    /// pages cost no memory until written) with the windows filled in, so
-    /// the traceback's indexing is unchanged. Every read the traceback makes
-    /// must fall inside a window (docs/parallel_proposals/decode_ranges.md
-    /// §2.2); `poison` fills the rest with N first (check mode: an escaped
-    /// read then changes scores).
-    pub fn blastna_search_windows(&self, oid: usize, windows: &[(usize, usize)], poison: bool) -> Vec<u8> {
-        let n = self.len(oid);
-        let mut s = vec![0u8; n + 2];
-        if poison {
-            s.fill(14);
+    /// The runs that override a database subject's packed bases in
+    /// [`Target::blastna_search`], into `runs` (sorted, disjoint): its
+    /// ambiguity runs as blastna codes, applied in list order and clipped to
+    /// the sequence as [`SeqDb::blastna`] writes them, then the hard-mask
+    /// intervals as 10 (`-db_hard_mask`, as `DbMasks::apply_hard` writes
+    /// them). Empty for `-subject` sets (their bytes are read).
+    pub fn subject_runs(&self, oid: usize, runs: &mut Vec<(u32, u32, u8)>) {
+        runs.clear();
+        let Target::Db(db) = self else { return };
+        let (v, i) = db.locate(oid);
+        let n = v.seq_len(i) as u32;
+        for (pos, len, code) in v.ambiguities(i) {
+            let (a, b) = (pos.min(n), pos.saturating_add(len).min(n));
+            crate::seq::packed::paint(runs, a, b, crate::seq::alphabet::NCBI4NA_TO_BLASTNA[code as usize]);
         }
-        s[0] = 15;
-        s[n + 1] = 15;
-        for &(a, b) in windows {
-            let (a, b) = (a.min(n), b.min(n));
-            if a < b {
-                let w = self.blastna_window(oid, a, b);
-                s[a + 1..b + 1].copy_from_slice(&w[1..w.len() - 1]);
+        if let Some(m) = &db.masks
+            && m.hard
+        {
+            let ms = m.masks(oid);
+            let mut k = 0;
+            while k < ms.len() && ms[k].1 == 0 {
+                k += 1;
+            }
+            while k < ms.len() && ms[k].0 < n {
+                crate::seq::packed::paint(runs, ms[k].0, ms[k].1.min(n), 10);
+                k += 1;
             }
         }
-        if let Target::Db(SeqDb { masks: Some(m), .. }) = self {
-            m.apply_hard(oid, &mut s);
+    }
+
+    /// The subject as the traceback reads it ([`Target::blastna_search`]),
+    /// decoded only inside the sb windows `ar.ranges` (sorted, disjoint,
+    /// within `0..len + 2`; see [`crate::seq::packed::sb_windows`]) and
+    /// appended to `ar` as its next subject: the packed bytes unpacked
+    /// through a table, the override runs ([`Target::subject_runs`], built
+    /// once here) laid over them. Every read the traceback makes must fall
+    /// inside a window (docs/parallel_proposals/decode_ranges.md §2.2); one
+    /// outside panics (slice bounds) or fails the lanes' range assertion.
+    pub fn decode_windows(&self, oid: usize, ar: &mut crate::seq::packed::SubjArena) {
+        let n = self.len(oid);
+        let wins = std::mem::take(&mut ar.ranges);
+        let mut runs = std::mem::take(&mut ar.runs);
+        self.subject_runs(oid, &mut runs);
+        ar.push(n);
+        for &(lo, hi) in &wins {
+            let (lo, hi) = (lo.min(n + 2), hi.min(n + 2));
+            ar.window(lo);
+            let base = ar.buf.len();
+            if lo == 0 {
+                ar.buf.push(15);
+            }
+            // subject positions a..b
+            let (a, b) = (lo.max(1) - 1, (hi.max(1) - 1).min(n));
+            if a < b {
+                match self {
+                    Target::Db(_) => crate::seq::packed::unpack_into(self.packed(oid), a, b, &mut ar.buf),
+                    Target::Subjects(s) => ar.buf.extend_from_slice(&s[oid].blastna[a..b]),
+                }
+                // the runs overlapping a..b; position k at base + k + 1 - lo
+                let mut r = runs.partition_point(|r| r.1 as usize <= a);
+                while r < runs.len() && (runs[r].0 as usize) < b {
+                    let (ra, rb) = ((runs[r].0 as usize).max(a), (runs[r].1 as usize).min(b));
+                    ar.buf[base + ra + 1 - lo..base + rb + 1 - lo].fill(runs[r].2);
+                    r += 1;
+                }
+            }
+            if hi == n + 2 && lo < hi {
+                ar.buf.push(15);
+            }
+            debug_assert_eq!(ar.buf.len() - base, hi.saturating_sub(lo));
         }
-        s
+        ar.ranges = wins;
+        ar.runs = runs;
     }
 
     /// [`Target::blastna`] for positions `from..to` only (clamped),

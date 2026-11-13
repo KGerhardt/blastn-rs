@@ -94,44 +94,60 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
         // the subjects decoded only where the traceback can read
         // (decode_ranges.md §2.2: every read of an HSP's traceback lies in
         // [s_off - P, s_end + P), P = 2 * context length + MAX_TOTAL_GAPS + 2,
-        // for subjects of at least MAX_SUBJECT_OFFSET; shorter ones whole)
+        // for subjects of at least MAX_SUBJECT_OFFSET; shorter ones whole),
+        // into compact windows in the worker's arena (packed bytes unpacked,
+        // the override runs laid over them)
         let check = std::env::var_os("BLAST_RS_WINDOW_CHECK").is_some();
-        let decode = |g: &Group, si: usize, poison: bool| -> Vec<u8> {
+        let decode = |g: &Group, si: usize, ar: &mut crate::seq::packed::SubjArena| {
             let oid = g.oids[si] as usize;
             let n = tgt.len(oid);
+            let mut w = std::mem::take(&mut ar.ranges);
+            w.clear();
             if n < 90_000 {
-                return tgt.blastna_search(oid);
-            }
-            let mut w: Vec<(usize, usize)> = Vec::new();
-            for (k, _, _, l) in &g.lists {
-                if *k != si {
-                    continue;
+                w.push((0, n + 2));
+            } else {
+                let mut r: Vec<(usize, usize)> = Vec::new();
+                for (k, _, _, l) in &g.lists {
+                    if *k != si {
+                        continue;
+                    }
+                    for h in l {
+                        let p = 2 * q.contexts[h.context as usize].len as i64 + 3000 + 2;
+                        r.push(((h.s_off as i64 - p).max(0) as usize, (h.s_end as i64 + p).min(n as i64) as usize));
+                    }
                 }
-                for h in l {
-                    let p = 2 * q.contexts[h.context as usize].len as i64 + 3000 + 2;
-                    w.push(((h.s_off as i64 - p).max(0) as usize, (h.s_end as i64 + p).min(n as i64) as usize));
-                }
+                crate::seq::packed::sb_windows(&mut r, n, 1024, &mut w);
             }
-            w.sort_unstable();
-            let mut merged: Vec<(usize, usize)> = Vec::new();
-            for (a, b) in w {
-                match merged.last_mut() {
-                    Some(m) if a <= m.1 + 1024 => m.1 = m.1.max(b),
-                    _ => merged.push((a, b)),
-                }
-            }
-            tgt.blastna_search_windows(oid, &merged, poison)
+            ar.ranges = w;
+            tgt.decode_windows(oid, ar);
         };
-        let trace = |g: &Group, eng: &mut crate::extend::gapped::lanes::Engine| {
-            let sbs: Vec<Vec<u8>> = (0..g.oids.len()).map(|si| decode(g, si, check)).collect();
-            let refs: Vec<(&[u8], &[Hsp])> = g.lists.iter().map(|(si, _, _, l)| (&sbs[*si][..], &l[..])).collect();
+        let trace = |g: &Group, sc: &mut crate::engine::prelim::Scratch| {
+            let (ar, eng) = (&mut sc.wins, &mut sc.lanes);
+            ar.clear();
+            for si in 0..g.oids.len() {
+                decode(g, si, ar);
+            }
+            let ar = &*ar;
+            let refs: Vec<(crate::seq::packed::Subj, &[Hsp])> =
+                g.lists.iter().map(|(si, _, _, l)| (ar.subj(*si), &l[..])).collect();
             let r = traceback::traceback_waves(eng, &tp, q, setup.nomask.as_deref(), &refs);
             if check {
                 // the same group traced on whole subjects must agree
                 let whole: Vec<Vec<u8>> = g.oids.iter().map(|&oid| tgt.blastna_search(oid as usize)).collect();
-                let wrefs: Vec<(&[u8], &[Hsp])> = g.lists.iter().map(|(si, _, _, l)| (&whole[*si][..], &l[..])).collect();
+                let wrefs: Vec<(crate::seq::packed::Subj, &[Hsp])> = g.lists.iter()
+                    .map(|(si, _, _, l)| (crate::seq::packed::Subj::whole(&whole[*si]), &l[..]))
+                    .collect();
                 let r2 = traceback::traceback_waves(eng, &tp, q, setup.nomask.as_deref(), &wrefs);
                 assert!(r.iter().zip(&r2).all(|(a, b)| a.0 == b.0), "BLAST_RS_WINDOW_CHECK: windowed traceback differs");
+                // and every window byte equals the whole subject's
+                for (si, w) in whole.iter().enumerate() {
+                    let s = ar.subj(si);
+                    for k in 0..s.n_wins() {
+                        let v = s.win(k);
+                        assert!(v.buf == &w[v.lo as usize..v.lo as usize + v.buf.len()],
+                                "BLAST_RS_WINDOW_CHECK: decoded window differs");
+                    }
+                }
             }
             r
         };
@@ -163,11 +179,11 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
         // function of the group); applied in BLAST's order
         let mut sc = run.scratch();
         let st = crate::seq::sched::caller_first(run.th.pool(), run.th.helpers(), groups.len(), 4 * t,
-                                     |k| trace(&groups[k], &mut run.scratch().lanes), |ks, traced| {
+                                     |k| trace(&groups[k], &mut run.scratch()), |ks, traced| {
             match traced {
                 Some(t) => apply(&groups[ks.start], t),
                 None if ks.len() == 1 => {
-                    let t = trace(&groups[ks.start], &mut sc.lanes);
+                    let t = trace(&groups[ks.start], &mut sc);
                     apply(&groups[ks.start], t);
                 }
                 None => {
@@ -179,7 +195,7 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
                         m.oids.extend(&g.oids);
                         m.lists.extend(g.lists.iter().map(|(si, oid, qi, l)| (si + base, *oid, *qi, l.clone())));
                     }
-                    let mut t = trace(&m, &mut sc.lanes).into_iter();
+                    let mut t = trace(&m, &mut sc).into_iter();
                     for g in &groups[ks] {
                         apply(g, t.by_ref().take(g.lists.len()).collect());
                     }

@@ -53,6 +53,8 @@ pub(crate) struct Ctx<'a> {
 pub(crate) struct Scratch {
     pub(crate) ws: gapped::Workspace,
     pub(crate) lanes: crate::extend::gapped::lanes::Engine,
+    /// the traceback's decoded subject windows, reused across groups
+    pub(crate) wins: crate::seq::packed::SubjArena,
 }
 
 /// One subject chunk's results: the word finder's counts and digests
@@ -331,19 +333,32 @@ fn finish_group(ctx: &Ctx, group: Vec<(usize, Vec<(ChunkWork, ChunkOut)>)>) -> V
                 // ambiguities on the whole subject, e-values again
                 let hsps: Vec<Hsp> = list.iter().map(|p| p.h).collect();
                 // decoded only over the HSPs' extents (all the re-evaluation
-                // reads: decode_ranges.md §2.1)
+                // reads: decode_ranges.md §2.1), into compact windows
                 let check = std::env::var_os("BLAST_RS_WINDOW_CHECK").is_some();
-                let windows: Vec<(usize, usize)> =
-                    hsps.iter().map(|h| (h.s_off.max(0) as usize, h.s_end.max(0) as usize)).collect();
-                let sb = tgt.blastna_search_windows(oid, &windows, check);
-                let reeval = |sb: &[u8]| {
-                    traceback::reevaluate_ungapped_list(&matrix, &bp.context.cutoff, o.percent_identity, q,
-                                                        setup.nomask.as_deref(), sb, &hsps)
-                };
-                let r = reeval(&sb);
-                if check {
-                    assert!(r == reeval(&tgt.blastna_search(oid)), "BLAST_RS_WINDOW_CHECK: windowed re-evaluation differs");
+                thread_local! {
+                    static AR: std::cell::RefCell<crate::seq::packed::SubjArena> = Default::default();
                 }
+                let r = AR.with_borrow_mut(|ar| {
+                    let n = tgt.len(oid);
+                    let mut ext: Vec<(usize, usize)> =
+                        hsps.iter().map(|h| (h.s_off.max(0) as usize, h.s_end.max(0) as usize)).collect();
+                    let mut w = std::mem::take(&mut ar.ranges);
+                    crate::seq::packed::sb_windows(&mut ext, n, 0, &mut w);
+                    ar.ranges = w;
+                    ar.clear();
+                    tgt.decode_windows(oid, ar);
+                    let reeval = |sb: crate::seq::packed::Subj| {
+                        traceback::reevaluate_ungapped_list(&matrix, &bp.context.cutoff, o.percent_identity, q,
+                                                            setup.nomask.as_deref(), sb, &hsps)
+                    };
+                    let r = reeval(ar.subj(0));
+                    if check {
+                        let whole = tgt.blastna_search(oid);
+                        assert!(r == reeval(crate::seq::packed::Subj::whole(&whole)),
+                                "BLAST_RS_WINDOW_CHECK: windowed re-evaluation differs");
+                    }
+                    r
+                });
                 list = r
                     .into_iter()
                     .map(|t| {

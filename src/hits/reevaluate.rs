@@ -43,12 +43,14 @@ pub fn reevaluate_ungapped(m: &[[i32; 16]; 16], q: &impl Fn(i32) -> u8, s: &impl
 /// (hard-masked) query against the blastna subject with its context's
 /// ungapped `cutoff`; identities on the unmasked query (`nomask`, else the
 /// query itself); `s_HSPTest`; then the survivors stably sorted by score.
-/// `sb` is the blastna subject with a sentinel at each end.
+/// `sb` is the blastna subject (sentinels at each end), windowed.
 pub fn reevaluate_ungapped_list(m: &[[i32; 16]; 16], cutoff: &[i32], percent_identity: f64, q: &Query,
-                                nomask: Option<&[u8]>, sb: &[u8], list: &[Hsp]) -> Vec<TbHsp> {
-    let sub = |k: i32| sb[(k + 1) as usize];
+                                nomask: Option<&[u8]>, sb: crate::seq::packed::Subj, list: &[Hsp]) -> Vec<TbHsp> {
     let mut out: Vec<TbHsp> = Vec::with_capacity(list.len());
     for h in list {
+        // every read of h lies in its extent, inside one window
+        let v = sb.view(h.s_off + 1);
+        let sub = |k: i32| v.sb(k + 1);
         let cs = q.contexts[h.context as usize].start as i32;
         let coder = q.coder((cs + 1 + h.q_off) as usize);
         let qc = |k: i32| coder.get((cs + 1 + k) as usize);
