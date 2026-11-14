@@ -479,14 +479,10 @@ impl Lookup {
         let (t, lut, step) = (&self.tables[0], self.params.lut, self.params.step);
         // a block's codes, PV words prefetched; returns how many
         let fill = |from: usize, codes: &mut [u32; BLOCK]| -> usize {
-            let mut n = 0;
-            let mut pos = from;
-            while n < BLOCK && pos <= r_end {
-                let c = word_at(packed, pos, lut);
+            let n = ((r_end - from) / step + 1).min(BLOCK);
+            codes_at(packed, from, step, lut, &mut codes[..n]);
+            for &c in &codes[..n] {
                 t.pf_pv(c as usize);
-                codes[n] = c;
-                n += 1;
-                pos += step;
             }
             n
         };
@@ -500,13 +496,15 @@ impl Lookup {
         let mut n = fill(pos, &mut codes);
         while n > 0 {
             // PV tests; rank words prefetched
+            // (branch-free: about a third of a genome's probes are
+            // present, an unpredictable branch)
             let mut m = 0;
             for (k, &c) in codes[..n].iter().enumerate() {
-                if t.present(c as usize) {
-                    t.pf_rank(c as usize);
-                    found[m] = (k as u32, c);
-                    m += 1;
-                }
+                found[m] = (k as u32, c);
+                m += t.present(c as usize) as usize;
+            }
+            for f in &found[..m] {
+                t.pf_rank(f.1 as usize);
             }
             // head indexes; heads prefetched
             for f in &mut found[..m] {
@@ -592,6 +590,27 @@ impl Template {
             j = e + 1;
         }
         out
+    }
+}
+
+/// `word_at` for `out.len()` positions `from, from + step, …`: when the
+/// last one's 8-byte read stays inside `packed`, without per-word bounds
+/// checks.
+#[inline(always)]
+fn codes_at(packed: &[u8], from: usize, step: usize, lut: usize, out: &mut [u32]) {
+    let Some(last) = out.len().checked_sub(1).map(|k| from + k * step) else { return };
+    if last / 4 + 8 > packed.len() {
+        for (k, c) in out.iter_mut().enumerate() {
+            *c = word_at(packed, from + k * step, lut);
+        }
+        return;
+    }
+    let p = packed.as_ptr();
+    for (k, c) in out.iter_mut().enumerate() {
+        let pos = from + k * step;
+        // SAFETY: pos / 4 + 8 <= last / 4 + 8 <= packed.len()
+        let x = u64::from_be(unsafe { (p.add(pos / 4) as *const u64).read_unaligned() });
+        *c = ((x << (2 * (pos % 4))) >> (64 - 2 * lut)) as u32;
     }
 }
 
@@ -742,6 +761,21 @@ mod tests {
     /// `word_at` reads `lut` bases from any offset, past-the-end bytes as 0.
     #[test]
     fn words() {
+        // codes_at agrees with word_at, near the end of the buffer too
+        let mut x = 0xdeadbeefcafef00du64;
+        let packed: Vec<u8> = (0..300).map(|_| rng(&mut x) as u8).collect();
+        for lut in [4usize, 7, 8, 11, 12] {
+            for step in [1usize, 2, 4, 5, 17] {
+                for from in [0usize, 3, 500, 1100] {
+                    let n = ((1200 - lut - from) / step + 1).min(64);
+                    let mut out = vec![0u32; n];
+                    codes_at(&packed, from, step, lut, &mut out);
+                    for (k, &c) in out.iter().enumerate() {
+                        assert_eq!(c, word_at(&packed, from + k * step, lut), "lut {lut} step {step} from {from}");
+                    }
+                }
+            }
+        }
         let packed = [0b00_01_10_11u8, 0b11_10_01_00, 0b01_01_01_01];
         assert_eq!(word_at(&packed, 0, 4), 0b00_01_10_11);
         assert_eq!(word_at(&packed, 1, 4), 0b01_10_11_11);
