@@ -390,9 +390,19 @@ fn run_parts(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], recs: Vec<Qu
         }
         return Ok(recs);
     }
+    // BLAST_RS_TIMING: per-part sizes, times, threads, RSS (stderr)
+    let diag = timing::on().then(|| timing::PartDiag::new(parts.len()));
+    if diag.is_some() {
+        eprintln!("timing parts G {} parts {} split {} threads {} window {} db_bases {} min_unit {}",
+                  part_count(db_bases, run.threads), parts.len(), parts.iter().filter(|p| p.1).count(), run.threads,
+                  4 * run.threads, db_bases, prelim::MIN_UNIT_BASES);
+    }
     let one = |k: usize| {
-        let mut dg = (-1, -1);
-        search_batch(&b, parts[k].0.clone(), parts[k].1, &mut (), &mut dg)
+        let go = || search_batch(&b, parts[k].0.clone(), parts[k].1, &mut (), &mut (-1, -1));
+        match &diag {
+            Some(d) => d.part(k, go),
+            None => go(),
+        }
     };
     let step = |ks: std::ops::Range<usize>, x: Option<Result<BatchOut, String>>| {
         let mut x = x;
@@ -411,6 +421,17 @@ fn run_parts(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], recs: Vec<Qu
                                                 step)?,
     };
     crate::seq::sched::record(&st);
+    if let Some(d) = &diag {
+        let sizes: Vec<(usize, usize, usize, usize, bool)> = parts
+            .iter()
+            .map(|(rg, split)| {
+                let bases = rg.clone().map(|i| recs[i].len()).sum();
+                let um = rg.clone().map(|i| query_layer::unmasked_len(&recs[i], &stored[i])).sum();
+                (rg.start, rg.len(), bases, um, *split)
+            })
+            .collect();
+        d.report(&sizes);
+    }
     drop(b);
     Ok(recs)
 }

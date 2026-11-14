@@ -19,7 +19,8 @@ pub(crate) fn add(i: usize, t0: Instant) -> Instant {
 /// (of those run by a waiting caller), waits, helper jobs spawned, items
 /// merged into a preceding caller run (measurement tools).
 pub fn sched_counts() -> [u64; 6] {
-    crate::seq::sched::recorded()
+    let c = crate::seq::sched::recorded();
+    std::array::from_fn(|i| c[i])
 }
 
 /// Zero the phase times (measurement tools timing one part of a process).
@@ -44,4 +45,86 @@ pub fn report() {
     let cf = crate::seq::sched::recorded();
     eprintln!("timing scheduled items caller {} (+{} merged) helpers {} (caller {}) waits {} helper jobs {}", cf[0], cf[5],
               cf[1], cf[2], cf[3], cf[4]);
+    eprintln!("timing commit wait {:8.3} s (caller parked on a helper's head item)", cf[6] as f64 / 1e9);
+    let (hwm, _) = rss_kb();
+    eprintln!("timing peak rss {:8.1} MB (VmHWM)", hwm as f64 / 1024.0);
+}
+
+/// Whether `BLAST_RS_TIMING` is set (read once).
+pub(crate) fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BLAST_RS_TIMING").is_some())
+}
+
+/// The process's (VmHWM, VmRSS) in kB from /proc/self/status (0 where
+/// unreadable).
+pub(crate) fn rss_kb() -> (u64, u64) {
+    let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let get = |k: &str| {
+        s.lines()
+            .find(|l| l.starts_with(k))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    };
+    (get("VmHWM:"), get("VmRSS:"))
+}
+
+/// Per-part diagnostics of the default mode's parts (`BLAST_RS_TIMING`;
+/// stderr only, for retuning the partition rule): each part's size, when
+/// and on which thread it ran, its wall time and the RSS after it, and the
+/// peak number of parts (each its own lookup table) in flight.
+pub(crate) struct PartDiag {
+    t0: Instant,
+    caller: std::thread::ThreadId,
+    in_flight: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
+    /// per part: (start s, wall s, run by a helper, VmRSS kB after)
+    rec: std::sync::Mutex<Vec<Option<(f64, f64, bool, u64)>>>,
+}
+
+impl PartDiag {
+    pub(crate) fn new(n: usize) -> Self {
+        PartDiag {
+            t0: Instant::now(),
+            caller: std::thread::current().id(),
+            in_flight: 0.into(),
+            peak: 0.into(),
+            rec: std::sync::Mutex::new(vec![None; n]),
+        }
+    }
+
+    /// Run part `k` with `f`, recording it.
+    pub(crate) fn part<X>(&self, k: usize, f: impl FnOnce() -> X) -> X {
+        let now = self.in_flight.fetch_add(1, Relaxed) + 1;
+        self.peak.fetch_max(now, Relaxed);
+        let t = Instant::now();
+        let x = f();
+        let secs = t.elapsed().as_secs_f64();
+        self.in_flight.fetch_sub(1, Relaxed);
+        let helper = std::thread::current().id() != self.caller;
+        let (_, rss) = rss_kb();
+        if let Some(r) = self.rec.lock().unwrap_or_else(|e| e.into_inner()).get_mut(k) {
+            *r = Some(((t - self.t0).as_secs_f64(), secs, helper, rss));
+        }
+        x
+    }
+
+    /// The per-part lines and a summary; `sizes[k]` = (first record, records,
+    /// bases, unmasked bases, split).
+    pub(crate) fn report(&self, sizes: &[(usize, usize, usize, usize, bool)]) {
+        let rec = self.rec.lock().unwrap_or_else(|e| e.into_inner());
+        let mut secs: Vec<f64> = Vec::new();
+        for (k, &(first, n, bases, um, split)) in sizes.iter().enumerate() {
+            let Some((start, s, helper, rss)) = rec.get(k).copied().flatten() else { continue };
+            secs.push(s);
+            eprintln!("timing part {k} recs {first}+{n} bases {bases} unmasked {um} split {} start {start:.3} secs {s:.3} by {} rss_mb {:.1}",
+                      u8::from(split), if helper { "helper" } else { "caller" }, rss as f64 / 1024.0);
+        }
+        secs.sort_by(f64::total_cmp);
+        let q = |f: f64| secs.get(((secs.len() as f64 - 1.0) * f).round() as usize).copied().unwrap_or(0.0);
+        eprintln!("timing parts done {} secs sum {:.3} min {:.3} median {:.3} max {:.3} in_flight_peak {} wall {:.3}",
+                  secs.len(), secs.iter().sum::<f64>(), q(0.0), q(0.5), q(1.0), self.peak.load(Relaxed),
+                  self.t0.elapsed().as_secs_f64());
+    }
 }

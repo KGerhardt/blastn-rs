@@ -115,6 +115,8 @@ pub(crate) struct CfStats {
     pub(crate) jobs: u64,
     /// items the caller ran merged into a preceding real run
     pub(crate) merged: u64,
+    /// nanoseconds the caller spent parked on a head item a helper ran
+    pub(crate) wait_ns: u64,
 }
 
 /// Run items `0..n`, the calling thread first (docs/parallel_proposals/
@@ -215,10 +217,12 @@ where
                                 continue;
                             }
                             stats.waits += 1;
+                            let t = std::time::Instant::now();
                             let mut g = sh.park.0.lock().unwrap_or_else(|e| e.into_inner());
                             while slot.state.load(Acquire) == SPEC {
                                 g = sh.park.1.wait(g).unwrap_or_else(|e| e.into_inner());
                             }
+                            stats.wait_ns += t.elapsed().as_nanos() as u64;
                         }
                     }
                 };
@@ -321,19 +325,19 @@ where
     Ok(stats)
 }
 
-static CF: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+static CF: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
 /// Add a stream's counts to the run's (`BLAST_RS_TIMING`).
 pub(crate) fn record(s: &CfStats) {
     use std::sync::atomic::Ordering::Relaxed;
-    for (c, v) in CF.iter().zip([s.real, s.spec, s.caller_spec, s.waits, s.jobs, s.merged]) {
+    for (c, v) in CF.iter().zip([s.real, s.spec, s.caller_spec, s.waits, s.jobs, s.merged, s.wait_ns]) {
         c.fetch_add(v, Relaxed);
     }
 }
 
 /// The run's caller-first counts: real, spec, caller_spec, waits, jobs,
-/// merged.
-pub(crate) fn recorded() -> [u64; 6] {
+/// merged, and the caller's parked time (ns).
+pub(crate) fn recorded() -> [u64; 7] {
     std::array::from_fn(|i| CF[i].load(std::sync::atomic::Ordering::Relaxed))
 }
 
