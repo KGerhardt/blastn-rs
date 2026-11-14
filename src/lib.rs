@@ -16,6 +16,8 @@ pub mod hits;
 pub mod output;
 pub mod query;
 pub mod repeatmasker;
+#[cfg(feature = "store")]
+pub mod results;
 pub mod scoring;
 pub mod seed;
 pub mod seq;

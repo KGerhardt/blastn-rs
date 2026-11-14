@@ -41,7 +41,16 @@ fn write_masks(r: &Resolved, path: &str) -> Result<(), String> {
 }
 
 fn main() {
-    let argv: Vec<String> = env::args().skip(1).collect();
+    let given: Vec<String> = env::args().skip(1).collect();
+    // `-outfmt parquet|arrow|sqlite [columns]` or a database `-out`
+    // extension: a result database instead of text (blast_rs::output::store)
+    #[cfg(feature = "store")]
+    let (argv, store) = blast_rs::output::store::from_argv(&given).unwrap_or_else(|e| {
+        eprintln!("Command line argument error: {e}");
+        exit(1)
+    });
+    #[cfg(not(feature = "store"))]
+    let argv = given.clone();
     if argv.iter().any(|a| a == "-h" || a == "-help") {
         println!("USAGE\n  blastn [options]: BLAST 2.17 blastn options; see `blastn -help` of NCBI BLAST+ 2.17.");
         println!("  blast-rs adds: -task rmblastn with RMBlast's -matrix, -complexity_adjust, -mask_level,");
@@ -74,6 +83,11 @@ fn main() {
     if env::var_os("BLAST_RS_DIGEST").is_some() {
         exit(1);
     }
+    #[cfg(feature = "store")]
+    if let Some(spec) = store {
+        finish(search_store(&res, &spec, &given));
+        return;
+    }
     // -out is opened before the search, as BLAST's argument check does
     let out: Box<dyn Write> = if res.out == "-" {
         Box::new(std::io::stdout())
@@ -86,7 +100,11 @@ fn main() {
             }
         }
     };
-    let r = search(&res, out);
+    finish(search(&res, out));
+}
+
+/// Reports the search's outcome with BLAST's messages and exit codes.
+fn finish(r: Result<(), String>) {
     blast_rs::extend::gapped::report_wave_counts();
     if let Err(e) = r {
         if e.starts_with(blast_rs::db::mask::OPTIONS_ERROR) {
@@ -102,12 +120,30 @@ fn main() {
     }
 }
 
-/// The search and its tabular output (`-outfmt 6` / `7`).
-fn search(res: &Resolved, mut w: Box<dyn Write>) -> Result<(), String> {
-    let db_arg = match &res.target {
+fn db_arg(res: &Resolved) -> String {
+    match &res.target {
         Target::Db(name) => name.trim().to_string(),
         Target::Subject { path, .. } => format!("User specified sequence set (Input: {path})"),
-    };
+    }
+}
+
+/// The search into a result database (Parquet, Arrow IPC or SQLite).
+#[cfg(feature = "store")]
+fn search_store(res: &Resolved, spec: &blast_rs::output::store::StoreSpec, argv: &[String]) -> Result<(), String> {
+    use blast_rs::output::store;
+    let db_arg = db_arg(res);
+    let meta = store::run_metadata("blastn", res, argv, &db_arg, &spec.columns);
+    let mut sw = store::StoreWriter::new(res, spec, meta).unwrap_or_else(|e| {
+        eprintln!("Command line argument error: Argument \"out\". File is not accessible:  `{}' ({e})", spec.path);
+        exit(1);
+    });
+    engine::run_with(res, RunOptions::default(), &mut (), &mut |tgt, recs, range, hits| sw.batch(tgt, recs, range, &hits))?;
+    sw.finish()
+}
+
+/// The search and its tabular output (`-outfmt 6` / `7`).
+fn search(res: &Resolved, mut w: Box<dyn Write>) -> Result<(), String> {
+    let db_arg = db_arg(res);
     let mut tw = tabular::TabularWriter::new(res, &db_arg);
     let mut buf = Vec::new();
     tw.start(&mut buf);

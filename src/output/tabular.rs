@@ -114,6 +114,24 @@ pub fn label(c: Col) -> &'static str {
     SPECS.iter().find(|s| s.2 == c).unwrap().1
 }
 
+/// The column's `-outfmt` specifier.
+pub fn name(c: Col) -> &'static str {
+    SPECS.iter().find(|s| s.2 == c).unwrap().0
+}
+
+/// What a column list needs from each HSP: (a column shows sequence-derived
+/// values, `need_seq`; a column prints or compares the aligned letters,
+/// `need_letters`; a column reads the identity count, `ident_cols`).
+pub(crate) fn col_flags(cols: &[Col]) -> (bool, bool, bool) {
+    let need_seq = cols.iter().any(|c| matches!(c, Col::Qseq | Col::Sseq | Col::Positive | Col::Ppos | Col::Btop));
+    let need_letters = cols.iter().any(|c| {
+        matches!(c, Col::Qseq | Col::Sseq | Col::Btop | Col::CigarEqx | Col::Kdiv | Col::CpgKdiv | Col::Transi
+                    | Col::Transv | Col::CpgSites | Col::PercSub | Col::PercQueryGap | Col::PercDbGap)
+    });
+    let ident_cols = cols.iter().any(|c| matches!(c, Col::Pident | Col::Nident | Col::Positive | Col::Mismatch | Col::Ppos));
+    (need_seq, need_letters, ident_cols)
+}
+
 /// `x_SetFieldsToShow`: `std` adds the defaults, `-name` removes a column,
 /// a column is added once, unknown names are ignored; nothing → `std`.
 /// `tokens`: the spec split on spaces, empty tokens dropped.
@@ -547,7 +565,7 @@ impl Row {
 // coverage
 
 /// `Blast_HSPGetQueryCoverage` as the integer score BLAST stores.
-fn pct_int(covered: f64, len: f64) -> i32 {
+pub(crate) fn pct_int(covered: f64, len: f64) -> i32 {
     let mut p = 100.0 * covered / len;
     if p < 99.0 {
         p += 0.5;
@@ -557,7 +575,7 @@ fn pct_int(covered: f64, len: f64) -> i32 {
 
 /// qcovs: `GetMasterCoverage` over one subject's rows: the plus-strand
 /// query ranges sorted by start, merged where they intersect.
-fn qcovs(ranges: &[(u32, u32)], lf: usize) -> i32 {
+pub(crate) fn qcovs(ranges: &[(u32, u32)], lf: usize) -> i32 {
     let mut v = ranges.to_vec();
     v.sort_by_key(|r| r.0);
     let mut merged: Vec<(u32, u32)> = Vec::new();
@@ -656,7 +674,7 @@ mod rangecoll {
 /// query-gap column maps to query position −1 (`0xFFFFFFFF`), which breaks
 /// the range collection's sort order. Default: each piece maps to the query
 /// residues aligned inside its columns, in a proper interval set (W1).
-fn qcovus(rows: &[Cols], lf: usize, warts: bool) -> i32 {
+pub(crate) fn qcovus(rows: &[Cols], lf: usize, warts: bool) -> i32 {
     use rangecoll::*;
     let Some(first) = rows.first() else { return -1 };
     let fix = |a: u32, to_open: u32| -> R {
@@ -737,17 +755,17 @@ fn qcovus(rows: &[Cols], lf: usize, warts: bool) -> i32 {
 /// `x_SetTaxInfoAll`): names from taxdb; BLAST names and super kingdoms
 /// `-` or `unclassified` count as missing; a failed lookup leaves `N/A`
 /// fillers in the name lists only when `staxids` is shown too.
-struct TaxCols {
+pub(crate) struct TaxCols {
     /// the singular names as BLAST holds them (empty: none)
-    sci: String,
-    com: String,
-    blast: String,
-    king: String,
+    pub(crate) sci: String,
+    pub(crate) com: String,
+    pub(crate) blast: String,
+    pub(crate) king: String,
     /// the plural lists, joined with `;` (`N/A` when empty)
-    scis: String,
-    coms: String,
-    blasts: String,
-    kings: String,
+    pub(crate) scis: String,
+    pub(crate) coms: String,
+    pub(crate) blasts: String,
+    pub(crate) kings: String,
 }
 
 /// `NStr::Quote`: double quotes, `"` and `\` escaped with `\`.
@@ -765,7 +783,7 @@ fn quote(s: &str) -> String {
 }
 
 impl TaxCols {
-    fn new(si: &SubjectInfo, db: Option<&crate::db::seqdb::TaxDb>, cols: &[Col]) -> Self {
+    pub(crate) fn new(si: &SubjectInfo, db: Option<&crate::db::seqdb::TaxDb>, cols: &[Col]) -> Self {
         let na = |s: String| if s.is_empty() { "N/A".to_string() } else { s };
         let valid = |s: &str| s != "-" && s != "unclassified";
         let lookup = |t: i64| db.and_then(|d| d.names(t));
@@ -825,7 +843,7 @@ impl TaxCols {
     }
 
     /// A singular name as printed: `N/A` when empty; quoted in CSV.
-    fn one(s: &str, csv: bool) -> String {
+    pub(crate) fn one(s: &str, csv: bool) -> String {
         if s.is_empty() {
             "N/A".into()
         } else if csv {
@@ -836,7 +854,7 @@ impl TaxCols {
     }
 
     /// A plural list as printed: quoted in CSV (`"N/A"` too).
-    fn list(s: &str, csv: bool) -> String {
+    pub(crate) fn list(s: &str, csv: bool) -> String {
         if csv { quote(s) } else { s.into() }
     }
 }
@@ -851,7 +869,7 @@ fn na_int(v: i32) -> String {
 /// The `qlen` column (and the coverage columns' length): BLAST uses the
 /// -query_loc argument's length, also where it runs past the query's end
 /// (W2, -warts-and-all); by default the searched length `ql`.
-fn qlen_col(r: &Resolved, rec: &QueryRecord, ql: usize) -> usize {
+pub(crate) fn qlen_col(r: &Resolved, rec: &QueryRecord, ql: usize) -> usize {
     match r.query_loc {
         Some(l) if r.warts_and_all => (l.to - l.from + 1) as usize,
         Some(_) => ql,
@@ -862,7 +880,7 @@ fn qlen_col(r: &Resolved, rec: &QueryRecord, ql: usize) -> usize {
 /// The subject cache of one batch: exactly `oids` (sorted), new ones made
 /// in parallel (consecutive batches often share subjects; the cache never
 /// grows with the run).
-fn fill_subjects(subjects: &mut HashMap<u32, SubjectInfo>, oids: &[u32], th: &crate::seq::pool::Threads, tgt: &Target,
+pub(crate) fn fill_subjects(subjects: &mut HashMap<u32, SubjectInfo>, oids: &[u32], th: &crate::seq::pool::Threads, tgt: &Target,
                  r: &Resolved) {
     subjects.retain(|o, _| oids.binary_search(o).is_ok());
     let missing: Vec<u32> = oids.iter().copied().filter(|o| !subjects.contains_key(o)).collect();
@@ -920,12 +938,7 @@ impl<'a> TabularWriter<'a> {
         } else {
             "\t".into()
         };
-        let need_seq = cols.iter().any(|c| matches!(c, Col::Qseq | Col::Sseq | Col::Positive | Col::Ppos | Col::Btop));
-        let need_letters = cols.iter().any(|c| {
-            matches!(c, Col::Qseq | Col::Sseq | Col::Btop | Col::CigarEqx | Col::Kdiv | Col::CpgKdiv | Col::Transi
-                        | Col::Transv | Col::CpgSites | Col::PercSub | Col::PercQueryGap | Col::PercDbGap)
-        });
-        let ident_cols = cols.iter().any(|c| matches!(c, Col::Pident | Col::Nident | Col::Positive | Col::Mismatch | Col::Ppos));
+        let (need_seq, need_letters, ident_cols) = col_flags(&cols);
         let taxdb = cols
             .iter()
             .any(|c| matches!(c, Col::Ssciname | Col::Scomname | Col::Sblastname | Col::Sskingdom | Col::Sscinames

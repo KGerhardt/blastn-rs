@@ -1,0 +1,123 @@
+//! Database result files (docs/plans/output_db.md): a search's hits as a
+//! typed table in Parquet, Arrow IPC (Feather v2) or SQLite, instead of
+//! tabular text. Text stays the default (`-outfmt 6`); a database file is
+//! asked for with `-outfmt "parquet [columns]"` (`arrow`, `feather`,
+//! `sqlite`), or by an `-out` extension (`.parquet`, `.arrow`,
+//! `.feather`, `.sqlite`, `.db`) when `-outfmt` is not given.
+//!
+//! - [`schema`]: the tables and their columns (schema version 1);
+//! - [`writer::StoreWriter`]: fed by the engine like the tabular writer;
+//! - [`sink`]: the three formats, all fed the same Arrow batches;
+//! - [`build`]: Arrow builders by schema.
+//!
+//! Reading, converting and rendering stored files back to text:
+//! [`crate::results`].
+
+pub mod build;
+pub mod schema;
+pub mod sink;
+pub mod writer;
+
+pub use sink::{Format, companion};
+pub use writer::StoreWriter;
+
+use crate::cli::frontend::Resolved;
+use serde_json::{Map, Value, json};
+
+/// A database output request: format, file, the `-outfmt` column list
+/// (empty: `std`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreSpec {
+    pub format: Format,
+    pub path: String,
+    pub columns: Vec<String>,
+}
+
+/// The value of `-name` in `argv` ("-name value" or "-name=value") and
+/// where it is.
+fn find_opt(argv: &[String], name: &str) -> Option<(usize, bool)> {
+    let eq = format!("{name}=");
+    argv.iter().position(|a| a == name || a.starts_with(&eq)).map(|i| (i, argv[i] != name))
+}
+
+/// Takes a database output request out of a command line: `-outfmt
+/// "<format> [columns]"` becomes `-outfmt "6 [columns]"` (the rows are
+/// then exactly those of `-outfmt 6` with these columns); without
+/// `-outfmt`, an `-out` path with a database extension asks for that
+/// format with the default columns (the command line is unchanged, so the
+/// search is the default one). Returns the command line to resolve.
+pub fn from_argv(argv: &[String]) -> Result<(Vec<String>, Option<StoreSpec>), String> {
+    let mut v = argv.to_vec();
+    let out = find_opt(argv, "-out").and_then(|(i, eq)| {
+        if eq { argv[i].split_once('=').map(|x| x.1.to_string()) } else { argv.get(i + 1).cloned() }
+    });
+    match find_opt(argv, "-outfmt") {
+        Some((i, eq)) => {
+            let at = if eq { i } else { i + 1 };
+            let Some(val) = argv.get(at) else { return Ok((v, None)) };
+            let val = if eq { val.split_once('=').unwrap().1 } else { val.as_str() };
+            let mut toks = val.split_whitespace();
+            let Some(fmt) = toks.next().and_then(Format::from_name) else { return Ok((v, None)) };
+            let rest: Vec<String> = toks.map(String::from).collect();
+            let path = out.ok_or_else(|| format!("-outfmt {} needs -out <file>", fmt.name()))?;
+            let six = std::iter::once("6".to_string()).chain(rest.iter().cloned()).collect::<Vec<_>>().join(" ");
+            v[at] = if eq { format!("-outfmt={six}") } else { six };
+            Ok((v, Some(StoreSpec { format: fmt, path, columns: rest })))
+        }
+        None => match out.as_deref().and_then(|p| Format::from_path(std::path::Path::new(p)).map(|f| (p, f))) {
+            Some((p, f)) => Ok((v, Some(StoreSpec { format: f, path: p.to_string(), columns: Vec::new() }))),
+            None => Ok((v, None)),
+        },
+    }
+}
+
+/// The time now, RFC 3339 (UTC, seconds).
+pub fn now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// A run's metadata: program, version, command line, resolved options,
+/// database and query (the writer adds totals, hit counts and the finish
+/// time). No host or user names: the file is meant to be shared.
+pub fn run_metadata(program: &str, r: &Resolved, argv: &[String], db_arg: &str, columns: &[String])
+                    -> Map<String, Value> {
+    // the instrumented BLAST option dump: "O\tkey=value\t..."
+    let mut core = Map::new();
+    for kv in r.core.dump().split('\t').skip(1) {
+        if let Some((k, v)) = kv.split_once('=') {
+            core.insert(k.to_string(), Value::String(v.to_string()));
+        }
+    }
+    let opts = json!({
+        "task": format!("{:?}", r.task).to_lowercase(),
+        "strand": format!("{:?}", r.strand).to_lowercase(),
+        "query_loc": r.query_loc.map(|l| format!("{}-{}", l.from, l.to)),
+        "lcase_masking": r.lcase_masking,
+        "parse_deflines": r.parse_deflines,
+        "id_list": r.id_list.as_ref().map(|l| format!("{l:?}")),
+        "taxonomy_filter": r.tax.as_ref().map(|t| format!("{t:?}")),
+        "db_mask": r.db_mask.as_ref().map(|m| format!("{m:?}")),
+        "masking": format!("{:?}", r.masking),
+        "warts_and_all": r.warts_and_all,
+        "perf_mode": r.perf_mode,
+        "threads": r.threads,
+        "core": core,
+    });
+    let target = match &r.target {
+        crate::cli::frontend::Target::Db(name) => json!({"arg": db_arg, "db": name.trim()}),
+        crate::cli::frontend::Target::Subject { path, .. } => json!({"arg": db_arg, "subject": path}),
+    };
+    let mut m = Map::new();
+    m.insert("source".into(), json!("search"));
+    m.insert("program".into(), json!(program));
+    m.insert("task".into(), json!(format!("{:?}", r.task).to_lowercase()));
+    m.insert("version".into(), json!(env!("CARGO_PKG_VERSION")));
+    m.insert("blast_version".into(), json!("2.17.0"));
+    m.insert("command_line".into(), json!(argv));
+    m.insert("columns".into(), json!(columns));
+    m.insert("options".into(), opts);
+    m.insert("database".into(), target);
+    m.insert("query".into(), json!({"path": r.query}));
+    m.insert("started".into(), json!(now()));
+    m
+}
