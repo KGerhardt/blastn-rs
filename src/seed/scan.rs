@@ -87,6 +87,9 @@ pub struct Lookup {
     /// set when the table and the query outgrow this core's L2 cache, so a
     /// probe's reads would otherwise miss one after another
     blocked: bool,
+    /// the query packed for the word-wise exact extender (tables that can
+    /// use `Extender::Exact`: not SmallNa, `lut < word_size`)
+    pq: Option<seed::PackedQuery>,
 }
 
 /// Probes per block of the pipelined contiguous scan: enough independent
@@ -284,8 +287,11 @@ impl Lookup {
             approx,
             max_q_off,
         };
-        let blocked = wants_blocks(chains.footprint(), q.buf.len());
-        Lookup { plan, params, tables: vec![chains], blocked }
+        let pq = (table != LutType::SmallNa && lut < word_size).then(|| seed::PackedQuery::new(q));
+        // the packed copy: a quarter byte per base plus a never-match bit
+        let qbytes = if pq.is_some() { q.buf.len() * 3 / 8 } else { q.buf.len() };
+        let blocked = wants_blocks(chains.footprint(), qbytes);
+        Lookup { plan, params, tables: vec![chains], blocked, pq }
     }
 
     /// The discontiguous megablast table (`s_FillDiscMBTable`): one or two
@@ -313,7 +319,7 @@ impl Lookup {
             approx,
             max_q_off,
         };
-        Lookup { plan, params, tables, blocked: false }
+        Lookup { plan, params, tables, blocked: false, pq: None }
     }
 
     /// The table's lookup callback (`s_SmallNaLookup`, `s_NaLookup`,
@@ -399,8 +405,12 @@ impl Lookup {
         };
         match extender {
             Extender::Direct => self.scan_with(packed, r0, r_end, s_range, |_| {}, |qo, pos| Some((qo, pos)), emit),
-            Extender::Exact => self.scan_with(packed, r0, r_end, s_range, pf_q,
-                                              |qo, pos| seed::extend_exact(q, packed, s_range, qo, pos, p), emit),
+            Extender::Exact => match &self.pq {
+                Some(pq) => self.scan_with(packed, r0, r_end, s_range, |qo| pq.prefetch(qo, p),
+                                           |qo, pos| pq.extend(q, packed, s_range, qo, pos, p), emit),
+                None => self.scan_with(packed, r0, r_end, s_range, pf_q,
+                                       |qo, pos| seed::extend_exact(q, packed, s_range, qo, pos, p), emit),
+            },
             Extender::SmallOneByte => self.scan_with(packed, r0, r_end, s_range, pf_q,
                 |qo, pos| seed::extend_small_one_byte(q, cq, packed, s_range, qo, pos, p), emit),
             Extender::Small => self.scan_with(packed, r0, r_end, s_range, pf_q,

@@ -119,6 +119,111 @@ pub fn extend_exact(q: &Query, packed: &[u8], s_len: usize, q_off: usize, s_off:
     Some((q_off - left, s_off - left))
 }
 
+/// Bases a word-wise check reads at once: a big-endian `u64` of packed
+/// bases shifted to its start holds at least 29.
+const WORD_BASES: usize = 29;
+
+/// The `n <= WORD_BASES` bases of a 2-bit packed sequence starting at base
+/// `start`, first base in the high bits of the result's top `2 * n` bits
+/// (the bits below are garbage). Bytes past `p` read as 0.
+#[inline(always)]
+fn bases_at(p: &[u8], start: usize) -> u64 {
+    let i = start / 4;
+    let x = match p.get(i..i + 8) {
+        Some(b) => u64::from_be_bytes(b.try_into().unwrap()),
+        None => (0..8).fold(0u64, |x, k| x << 8 | p.get(i + k).copied().unwrap_or(0) as u64),
+    };
+    x << (2 * (start % 4))
+}
+
+/// `extend_exact`'s query side word-wise: the blastna buffer 2-bit packed
+/// (base `k` = `buf[k]`) and a bitmap of the buffer indexes that never
+/// match (sentinels and ambiguity codes, read as 0 in the packed copy).
+/// Each side's check is then one XOR and a zero count instead of a loop
+/// over bases.
+pub struct PackedQuery {
+    packed: Vec<u8>,
+    never: Vec<u64>,
+}
+
+impl PackedQuery {
+    pub fn new(q: &Query) -> Self {
+        let n = q.buf.len();
+        // 8 bytes / one word of slack: every read stays in bounds
+        let mut packed = vec![0u8; n.div_ceil(4) + 8];
+        let mut never = vec![0u64; n.div_ceil(64) + 1];
+        for (i, &c) in q.buf.iter().enumerate() {
+            if c > 3 {
+                never[i / 64] |= 1 << (i % 64);
+            } else {
+                packed[i / 4] |= c << (6 - 2 * (i % 4));
+            }
+        }
+        PackedQuery { packed, never }
+    }
+
+    /// The never-match bits of buffer indexes `start..start + n` (`n <=
+    /// 64`), index `start + k` at bit `k`.
+    #[inline(always)]
+    fn never_bits(&self, start: usize, n: usize) -> u64 {
+        let (w, o) = (start / 64, start % 64);
+        let lo = self.never[w] >> o;
+        let hi = if o == 0 { 0 } else { self.never.get(w + 1).copied().unwrap_or(0) << (64 - o) };
+        (lo | hi) & (u64::MAX >> (64 - n))
+    }
+
+    /// Prefetch what `extend` reads for a hit at `q_off` (the packed bytes
+    /// and never-match words around both sides).
+    #[inline(always)]
+    pub fn prefetch(&self, q_off: usize, p: &SeedParams) {
+        use crate::seed::sparse::prefetch;
+        let ext_to = p.word_size - p.lut;
+        let (l, r) = ((q_off + 1).wrapping_sub(ext_to), q_off + p.lut + 1);
+        prefetch(self.packed.as_ptr().wrapping_add(l / 4));
+        prefetch(self.packed.as_ptr().wrapping_add(r / 4));
+        prefetch(self.never.as_ptr().wrapping_add(l / 64));
+    }
+
+    /// [`extend_exact`], same result: up to `word_size - lut` (at most
+    /// [`WORD_BASES`]) exact matches left of the `lut`-long match at
+    /// (q_off, s_off), then the rest right.
+    #[inline(always)]
+    pub fn extend(&self, q: &Query, packed: &[u8], s_len: usize, q_off: usize, s_off: usize, p: &SeedParams)
+                  -> Option<(usize, usize)> {
+        let ext_to = p.word_size - p.lut;
+        if ext_to == 0 {
+            return Some((q_off, s_off));
+        }
+        // the left window: subject s_off - ext_to.., buffer q_off + 1 -
+        // ext_to..=q_off (q_off k is buf[k + 1]); near either start the
+        // base loop
+        if ext_to > WORD_BASES || s_off < ext_to || q_off + 1 < ext_to {
+            return extend_exact(q, packed, s_len, q_off, s_off, p);
+        }
+        let n = ext_to;
+        let ql = q_off + 1 - n;
+        let x = (bases_at(packed, s_off - n) ^ bases_at(&self.packed, ql)) >> (64 - 2 * n);
+        let mut left = if x == 0 { n } else { x.trailing_zeros() as usize / 2 };
+        let bad = self.never_bits(ql, n);
+        if bad != 0 {
+            // the highest never-match index caps the run from the right
+            left = left.min(n - 1 - (63 - bad.leading_zeros() as usize));
+        }
+        if left < ext_to {
+            let need = ext_to - left;
+            let (s0, q0) = (s_off + p.lut, q_off + p.lut + 1);
+            if s0 + need > s_len {
+                return None;
+            }
+            let x = (bases_at(packed, s0) ^ bases_at(&self.packed, q0)) >> (64 - 2 * need);
+            if x != 0 || self.never_bits(q0, need) != 0 {
+                return None;
+            }
+        }
+        Some((q_off - left, s_off - left))
+    }
+}
+
 /// The query as `BlastCompressBlastnaSequence` sees it: each blastna code
 /// masked to two bits (so N, code 14, reads as G), and 0 outside the buffer.
 pub struct CompressedQuery<'a> {
@@ -211,4 +316,53 @@ pub fn extend_small(q: &Query, cq: &CompressedQuery, packed: &[u8], s_len: usize
         right += 1;
     }
     (left + right >= p.word_size).then(|| (q0 - left, s0 - left))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `PackedQuery::extend` agrees with `extend_exact` at every hit
+    /// position, for word sizes whose extension is word-wise and beyond,
+    /// with ambiguity codes, sentinels and both buffer ends in play.
+    #[test]
+    fn packed_extend_matches_exact() {
+        let mut x = 0x9e3779b97f4a7c15u64;
+        let mut rnd = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for &(ws, lut) in &[(28usize, 12usize), (28, 11), (16, 11), (20, 12), (12, 10), (11, 10), (40, 11), (64, 12)] {
+            // low-entropy sequences so long matches are common
+            let seqs: Vec<Vec<u8>> = (0..3)
+                .map(|_| (0..400).map(|_| if rnd() % 97 == 0 { 14 } else { (rnd() % 2) as u8 }).collect())
+                .collect();
+            let q = Query::from_seqs(&seqs);
+            let pq = PackedQuery::new(&q);
+            // the subject: the query's bases (q_off k at k) with mutations
+            let slen = q.buf.len() - 2;
+            let subj: Vec<u8> = (0..slen).map(|k| if rnd() % 50 == 0 { (rnd() % 4) as u8 } else { q.buf[k + 1] & 3 }).collect();
+            let mut packed = vec![0u8; slen.div_ceil(4)];
+            for (i, &c) in subj.iter().enumerate() {
+                packed[i / 4] |= c << (6 - 2 * (i % 4));
+            }
+            let p = SeedParams { table: LutType::Mb, extender: Extender::Exact, word_size: ws, lut, step: 1 };
+            let qlen = q.buf.len() - 2;
+            let mut found = 0;
+            for _ in 0..20000 {
+                let q_off = rnd() as usize % (qlen - lut);
+                let s_off = if rnd() % 4 == 0 { rnd() as usize % (slen - lut) } else { q_off };
+                let s_len = slen - rnd() as usize % 40;
+                if s_off + lut > s_len {
+                    continue;
+                }
+                let a = extend_exact(&q, &packed, s_len, q_off, s_off, &p);
+                found += a.is_some() as usize;
+                assert_eq!(pq.extend(&q, &packed, s_len, q_off, s_off, &p), a, "ws {ws} lut {lut} q {q_off} s {s_off}");
+            }
+            assert!(found > 1000, "ws {ws}: {found}");
+        }
+    }
 }
