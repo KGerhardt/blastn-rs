@@ -92,63 +92,93 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
             oids: Vec<u32>,
             lists: Vec<(usize, u32, usize, Vec<Hsp>)>,
         }
+        let ctx_len = |h: &Hsp| q.contexts[h.context as usize].len;
         // the subjects decoded only where the traceback can read
-        // (decode_ranges.md §2.2: every read of an HSP's traceback lies in
-        // [s_off - P, s_end + P), P = 2 * context length + MAX_TOTAL_GAPS + 2,
-        // for subjects of at least MAX_SUBJECT_OFFSET; shorter ones whole),
-        // into compact windows in the worker's arena (packed bytes unpacked,
-        // the override runs laid over them)
+        // ([`tb_ranges`]), into compact windows in the worker's arena
+        // (packed bytes unpacked, the override runs laid over them)
         let check = std::env::var_os("BLAST_RS_WINDOW_CHECK").is_some();
-        let decode = |g: &Group, si: usize, ar: &mut crate::seq::packed::SubjArena| {
-            let oid = g.oids[si] as usize;
-            let n = tgt.len(oid);
-            let mut w = std::mem::take(&mut ar.ranges);
-            w.clear();
-            if n < 90_000 {
-                w.push((0, n + 2));
-            } else {
-                let mut r: Vec<(usize, usize)> = Vec::new();
-                for (k, _, _, l) in &g.lists {
-                    if *k != si {
-                        continue;
-                    }
-                    for h in l {
-                        let p = 2 * q.contexts[h.context as usize].len as i64 + 3000 + 2;
-                        r.push(((h.s_off as i64 - p).max(0) as usize, (h.s_end as i64 + p).min(n as i64) as usize));
-                    }
-                }
-                crate::seq::packed::sb_windows(&mut r, n, 1024, &mut w);
-            }
-            ar.ranges = w;
-            tgt.decode_windows(oid, ar);
+        // subjects' windows (sb ranges) from their lists
+        let windows = |oid: u32, hsps: &[&[Hsp]], r: &mut Vec<(usize, usize)>, w: &mut Vec<(usize, usize)>| {
+            tb_ranges(tgt.len(oid as usize), hsps.iter().flat_map(|l| l.iter()).map(|h| (h.s_off, h.s_end, ctx_len(h))), r, w);
         };
-        let trace = |g: &Group, sc: &mut crate::engine::prelim::Scratch| {
+        // a group's decoded bytes when traced alone (a piece of several
+        // groups decodes at most their sum: a shared subject once)
+        let group_bytes = |g: &Group| {
+            let mut per: Vec<Vec<&[Hsp]>> = vec![Vec::new(); g.oids.len()];
+            for (si, _, _, l) in &g.lists {
+                per[*si].push(&l[..]);
+            }
+            let (mut r, mut w) = (Vec::new(), Vec::new());
+            g.oids.iter().zip(&per).map(|(&oid, l)| {
+                windows(oid, l, &mut r, &mut w);
+                w.iter().map(|&(a, b)| b - a).sum::<usize>()
+            }).sum::<usize>()
+        };
+        // groups `gs` (consecutive) traced as one: a subject that ends one
+        // group and starts the next is decoded once (the union of its
+        // lists' windows); the results in list order
+        let trace = |gs: &[Group], sc: &mut crate::engine::prelim::Scratch| {
             let (ar, eng) = (&mut sc.wins, &mut sc.lanes);
             ar.clear();
-            for si in 0..g.oids.len() {
-                decode(g, si, ar);
+            // each group's subjects' arena numbers, then each arena
+            // subject's lists
+            let mut oids: Vec<u32> = Vec::new();
+            let map: Vec<Vec<usize>> = gs.iter().map(|g| {
+                g.oids.iter().map(|&oid| {
+                    if oids.last() != Some(&oid) {
+                        oids.push(oid);
+                    }
+                    oids.len() - 1
+                }).collect()
+            }).collect();
+            let mut per: Vec<Vec<&[Hsp]>> = vec![Vec::new(); oids.len()];
+            for (g, m) in gs.iter().zip(&map) {
+                for (si, _, _, l) in &g.lists {
+                    per[m[*si]].push(&l[..]);
+                }
+            }
+            // every subject's windows first, the arena sized once to
+            // their bytes (no growth copies), then the decode
+            let mut r = Vec::new();
+            let wins: Vec<Vec<(usize, usize)>> = oids.iter().zip(&per).map(|(&oid, l)| {
+                let mut w = Vec::new();
+                windows(oid, l, &mut r, &mut w);
+                w
+            }).collect();
+            ar.buf.reserve(wins.iter().flatten().map(|&(a, b)| b - a).sum());
+            for (&oid, w) in oids.iter().zip(wins) {
+                let keep = std::mem::replace(&mut ar.ranges, w);
+                tgt.decode_windows(oid as usize, ar);
+                ar.ranges = keep;
             }
             let ar = &*ar;
-            let refs: Vec<(crate::seq::packed::Subj, &[Hsp])> =
-                g.lists.iter().map(|(si, _, _, l)| (ar.subj(*si), &l[..])).collect();
+            let refs: Vec<(crate::seq::packed::Subj, &[Hsp])> = gs.iter().zip(&map)
+                .flat_map(|(g, m)| g.lists.iter().map(move |(si, _, _, l)| (m[*si], &l[..])))
+                .map(|(k, l)| (ar.subj(k), l))
+                .collect();
             let r = traceback::traceback_waves(eng, &tp, q, setup.nomask.as_deref(), &refs);
             if check {
-                // the same group traced on whole subjects must agree
-                let whole: Vec<Vec<u8>> = g.oids.iter().map(|&oid| tgt.blastna_search(oid as usize)).collect();
-                let wrefs: Vec<(crate::seq::packed::Subj, &[Hsp])> = g.lists.iter()
-                    .map(|(si, _, _, l)| (crate::seq::packed::Subj::whole(&whole[*si]), &l[..]))
+                // the same groups traced on whole subjects must agree
+                let whole: Vec<Vec<u8>> = oids.iter().map(|&oid| tgt.blastna_search(oid as usize)).collect();
+                let wrefs: Vec<(crate::seq::packed::Subj, &[Hsp])> = gs.iter().zip(&map)
+                    .flat_map(|(g, m)| g.lists.iter().map(move |(si, _, _, l)| (m[*si], &l[..])))
+                    .map(|(k, l)| (crate::seq::packed::Subj::whole(&whole[k]), l))
                     .collect();
                 let r2 = traceback::traceback_waves(eng, &tp, q, setup.nomask.as_deref(), &wrefs);
                 assert!(r.iter().zip(&r2).all(|(a, b)| a.0 == b.0), "BLAST_RS_WINDOW_CHECK: windowed traceback differs");
-                // and every window byte equals the whole subject's
+                // and every window byte equals the whole subject's, within
+                // the bound
+                let mut bytes = 0usize;
                 for (si, w) in whole.iter().enumerate() {
                     let s = ar.subj(si);
                     for k in 0..s.n_wins() {
                         let v = s.win(k);
+                        bytes += v.buf.len();
                         assert!(v.buf == &w[v.lo as usize..v.lo as usize + v.buf.len()],
                                 "BLAST_RS_WINDOW_CHECK: decoded window differs");
                     }
                 }
+                assert!(bytes <= gs.iter().map(group_bytes).sum::<usize>(), "BLAST_RS_WINDOW_CHECK: piece bytes exceed its groups'");
             }
             r
         };
@@ -168,6 +198,10 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
             }
             groups.push(g);
         }
+        // a merged run's pieces: whole groups, each piece's decoded
+        // windows within a thread's share of the memory left (a piece holds
+        // at least one group); read at the first merged run
+        let mut piece_bytes: Option<usize> = None;
         let mut apply = |g: &Group, traced: Vec<(Vec<TbHsp>, Vec<TbTry>)>| {
             for ((_, oid, qi, _), (hsps, tries)) in g.lists.iter().zip(traced) {
                 obs.traced(*oid, *qi as u32, &tries, &hsps);
@@ -180,25 +214,26 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
         // function of the group); applied in BLAST's order
         let mut sc = run.scratch();
         let st = crate::seq::sched::caller_first(run.th.pool(), run.th.helpers(), groups.len(), 4 * t,
-                                     |k| trace(&groups[k], &mut run.scratch()), |ks, traced| {
+                                     |k| trace(&groups[k..k + 1], &mut run.scratch()), |ks, traced| {
             match traced {
                 Some(t) => apply(&groups[ks.start], t),
-                None if ks.len() == 1 => {
-                    let t = trace(&groups[ks.start], &mut sc);
-                    apply(&groups[ks.start], t);
-                }
                 None => {
-                    // a merged run: one group (full SIMD waves, as at one
-                    // thread), results applied per group in order
-                    let mut m = Group { oids: Vec::new(), lists: Vec::new() };
-                    for g in &groups[ks.clone()] {
-                        let base = m.oids.len();
-                        m.oids.extend(&g.oids);
-                        m.lists.extend(g.lists.iter().map(|(si, oid, qi, l)| (si + base, *oid, *qi, l.clone())));
-                    }
-                    let mut t = trace(&m, &mut sc).into_iter();
-                    for g in &groups[ks] {
-                        apply(g, t.by_ref().take(g.lists.len()).collect());
+                    // one group, or a merged run: its groups traced
+                    // together (full SIMD waves, as at one thread) in
+                    // pieces whose decoded windows stay within the cap,
+                    // the results applied per group in order
+                    let gs = &groups[ks];
+                    let ps = if gs.len() > 1 {
+                        let cap = *piece_bytes.get_or_insert_with(|| tb_piece_bytes(t));
+                        pieces(&gs.iter().map(group_bytes).collect::<Vec<_>>(), cap)
+                    } else {
+                        vec![0..1]
+                    };
+                    for p in ps {
+                        let mut t = trace(&gs[p.clone()], &mut sc).into_iter();
+                        for g in &gs[p] {
+                            apply(g, t.by_ref().take(g.lists.len()).collect());
+                        }
                     }
                 }
             }
@@ -229,4 +264,153 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
         }
     }
     Ok(results)
+}
+
+/// Subjects shorter than this are decoded whole (BLAST's
+/// MAX_SUBJECT_OFFSET; decode_ranges.md §2.2).
+const WHOLE_BELOW: usize = 90_000;
+/// MAX_TOTAL_GAPS (blast_gapalign.c), part of the read margin.
+const MAX_TOTAL_GAPS: usize = 3000;
+/// Window merge gap ([`crate::seq::packed::sb_windows`]).
+const WINDOW_GAP: usize = 1024;
+
+/// The read margin of an HSP's traceback on a context of `ctx_len`
+/// (decode_ranges.md §2.2: every read lies in `[s_off - P, s_end + P)`,
+/// `P = 2 * context length + MAX_TOTAL_GAPS + 2`).
+fn margin(ctx_len: usize) -> usize {
+    2 * ctx_len + MAX_TOTAL_GAPS + 2
+}
+
+/// The sb windows the traceback of `hsps` (`(s_off, s_end, context
+/// length)`) reads on a subject of length `n`, into `out` (`r`: scratch):
+/// subjects below [`WHOLE_BELOW`] whole, others the HSPs' ranges widened
+/// by [`margin`], merged.
+pub(crate) fn tb_ranges(n: usize, hsps: impl Iterator<Item = (i32, i32, usize)>, r: &mut Vec<(usize, usize)>,
+                        out: &mut Vec<(usize, usize)>) {
+    out.clear();
+    if n < WHOLE_BELOW {
+        out.push((0, n + 2));
+        return;
+    }
+    r.clear();
+    for (a, b, c) in hsps {
+        let p = margin(c) as i64;
+        r.push(((a as i64 - p).max(0) as usize, (b as i64 + p).min(n as i64) as usize));
+    }
+    crate::seq::packed::sb_windows(r, n, WINDOW_GAP, out);
+}
+
+/// The memory rule: bytes of resident memory per working thread.
+/// `BLAST_RS_MEM_PER_THREAD` overrides it.
+const MEM_PER_THREAD: usize = 2 << 30;
+
+/// The decoded-window bytes one traced piece may take with `threads`
+/// working threads: a thread's share of what the memory rule
+/// ([`MEM_PER_THREAD`] per thread) leaves above the resident set now
+/// (VmRSS; where it is unreadable, the whole rule). `BLAST_RS_TB_BYTES`
+/// overrides it (tests: 1 = every group alone).
+fn tb_piece_bytes(threads: usize) -> usize {
+    let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<usize>().ok());
+    static B: std::sync::OnceLock<(Option<usize>, Option<usize>)> = std::sync::OnceLock::new();
+    let (fixed, per) = *B.get_or_init(|| (env("BLAST_RS_TB_BYTES"), env("BLAST_RS_MEM_PER_THREAD")));
+    if let Some(b) = fixed {
+        return b;
+    }
+    let t = threads.max(1);
+    let rss = crate::engine::timing::rss_kb().1 as usize * 1024;
+    (per.unwrap_or(MEM_PER_THREAD).saturating_mul(t)).saturating_sub(rss) / t
+}
+
+/// Consecutive items with bounds `b` cut into pieces whose bounds sum to at
+/// most `cap`, in order (an item above the cap alone).
+pub(crate) fn pieces(b: &[usize], cap: usize) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let (mut start, mut sum) = (0, 0usize);
+    for (k, &x) in b.iter().enumerate() {
+        if k > start && sum.saturating_add(x) > cap {
+            out.push(start..k);
+            (start, sum) = (k, 0);
+        }
+        sum = sum.saturating_add(x);
+    }
+    if start < b.len() {
+        out.push(start..b.len());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rng(seed: u64) -> impl FnMut(u64) -> u64 {
+        let mut x = seed;
+        move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n.max(1)
+        }
+    }
+
+    #[test]
+    fn windows_cover_every_read_and_merge_per_subject() {
+        // the windows of a piece's subject (all its lists together) cover
+        // each HSP's reads, and take no more bytes than its lists' windows
+        // decoded separately (the old per-group decode)
+        let mut rnd = rng(0x9e37_79b9_7f4a_7c15);
+        let (mut r, mut w, mut wl) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..2000 {
+            let n = rnd(3_000_000) as usize;
+            let lists: Vec<Vec<(i32, i32, usize)>> = (0..1 + rnd(4)).map(|_| {
+                (0..rnd(30)).map(|_| {
+                    let a = rnd(n as u64 + 1) as i32;
+                    let b = (a + rnd(30_000) as i32).min(n as i32);
+                    (a, b, 1 + rnd(30_000) as usize)
+                }).collect()
+            }).collect();
+            tb_ranges(n, lists.iter().flatten().copied(), &mut r, &mut w);
+            let merged: usize = w.iter().map(|&(a, b)| b - a).sum();
+            let mut sep = 0;
+            for l in &lists {
+                tb_ranges(n, l.iter().copied(), &mut r, &mut wl);
+                sep += wl.iter().map(|&(a, b)| b - a).sum::<usize>();
+            }
+            assert!(merged <= sep || lists.iter().all(|l| l.is_empty()), "n {n} merged {merged} separate {sep}");
+            // sorted, disjoint, within the sb range
+            assert!(w.windows(2).all(|p| p[0].1 < p[1].0) && w.iter().all(|&(a, b)| a <= b && b <= n + 2));
+            // every read: sb [s_off - P, s_end + P + 2) clamped (whole below
+            // WHOLE_BELOW)
+            for &(a, b, c) in lists.iter().flatten() {
+                let (lo, hi) = if n < WHOLE_BELOW {
+                    (0, n + 2)
+                } else {
+                    let p = margin(c) as i64;
+                    ((a as i64 - p).max(0) as usize, ((b as i64 + p).min(n as i64) as usize + 2).min(n + 2))
+                };
+                assert!(lo >= hi || w.iter().any(|&(x, y)| x <= lo && hi <= y), "n {n} read {lo}..{hi} not in {w:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn pieces_cut_in_order_within_the_cap() {
+        let mut rnd = rng(12345);
+        for _ in 0..2000 {
+            let b: Vec<usize> = (0..rnd(40)).map(|_| rnd(200) as usize).collect();
+            let cap = rnd(400) as usize;
+            let p = pieces(&b, cap);
+            // every item once, in order
+            let flat: Vec<usize> = p.iter().flat_map(|r| r.clone()).collect();
+            assert_eq!(flat, (0..b.len()).collect::<Vec<_>>());
+            for (i, r) in p.iter().enumerate() {
+                let s: usize = b[r.clone()].iter().sum();
+                assert!(!r.is_empty() && (r.len() == 1 || s <= cap));
+                // greedy: the next item would not have fit
+                if let Some(nx) = p.get(i + 1) {
+                    assert!(s + b[nx.start] > cap);
+                }
+            }
+        }
+    }
 }
