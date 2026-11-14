@@ -1,0 +1,13 @@
+wid	case	query	outfmt	kind	est_h	mincpu	note	extra_args
+d01	s11	q/tiny/dfam20.fa	6 std btop	full	0.01	1	TE consensi vs a plant genome (blastn), tiny slice of s11	-
+d01i	s11	q/tiny/dfam20.fa	6 std btop	id	0.01	1	identity slice of d01 (same tiny query)	-
+d02	s10	q/tiny/alyr50.fa	6 std	full	0.01	1	dc-megablast cross-species, tiny slice of s10	-
+d02i	s10	q/tiny/alyr50.fa	6 std	id	0.01	1	identity slice of d02 (same tiny query)	-
+d03	s12	q/tiny/probes300.fa	6 std	full	0.01	1	blastn-short probes, slice of s12	-
+d03i	s12	q/tiny/probes300.fa	6 std	id	0.01	1	identity slice of d03 (same tiny query)	-
+d04	s09	q/tiny/r16s30.fa	6 std	full	0.01	1	16S records vs 16S (blastn), slice of s09	-
+d04i	s09	q/tiny/r16s30.fa	6 std	id	0.01	1	identity slice of d04 (same tiny query)	-
+d05	s01	q/tiny/eil5k.fa	6 std	full	0.01	1	reads vs a tiny genome (megablast); bq: parquet output	-max_target_seqs 5 -max_hsps 5
+d05i	s01	q/tiny/eil5k.fa	6 std	id	0.01	1	identity slice of d05 (same tiny query)	-max_target_seqs 5 -max_hsps 5
+d06	s13	q/tiny/slices3.fa	6 std	full	0.01	1	rmblastn, RepeatMasker parameters, 3 x 60 kb vs Dfam	-
+d06i	s13	q/tiny/slices3.fa	6 std	id	0.01	1	identity slice of d06 (same tiny query)	-

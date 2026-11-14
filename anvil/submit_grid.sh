@@ -1,0 +1,114 @@
+#!/bin/bash
+# Submit the grid for every workload in workloads.tsv: the identity slices
+# stock T=1 first, then the full-size references (stock and blast-rs at the
+# smallest T), then the rest by core count.
+#
+#   bash submit_grid.sh [--dry] [--local] [--only w01,w03] [--ways st,sp,bt,bp,bw,bwp,bq]
+#
+#   --dry    print the jobs (cores, time limit, core-hour bound) and submit nothing
+#   --local  run every job here, one after another, under bash (the dry run)
+#
+# Full-size workloads (kind "full"; user, 2026-11-14: no full-size T=1 runs):
+#   st  stock threads           T in T_LIST (default 16 32 64)
+#   sp  stock disk partitions   P in P_LIST (default 16 32 64)
+#   bt  blast-rs threads        T in T_LIST (default mode)
+#   bp  blast-rs disk parts     P in P_LIST (default mode)
+#   bw  blast-rs threads        T in W_LIST (default 16 32 64; -warts-and-all)
+#   bwp blast-rs disk parts     P in P_LIST (-warts-and-all; must equal sp at the same P)
+#   bq  blast-rs threads, -outfmt parquet, T = BQ_T (default 64), workloads with
+#       "bq" in their note only
+#   References: stock and blast-rs (same mode) at the smallest T (T0 = 16).
+# Identity slices (kind "id"): st T=1 and bw T in ID_W_LIST (default 1 16);
+#   reference stock T=1: the byte-identity gate.
+#
+# Cores: N (threads or partitions), at least the workload's mincpu (memory:
+# 2 GB per core; e.g. stock T=1 on the probes uses 4.5 GB).
+# Time limits: from the workload's estimated stock T=1 hours (est_h, from the
+# local calibration; README "Workload sizes"): 2 x est / (N x E) with E = 0.4
+# for threads and 0.6 for partitions, 2 x est for bw at N >= 16 (the warts-mode
+# batch chain may stay serial) and for T=1; at least 1 h, at most 48 h.
+
+set -euo pipefail
+BT_HOME=${BT_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
+DRY=0; LOCAL=0; ONLY=""; WAYS="st,sp,bt,bp,bw,bwp,bq"
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --dry) DRY=1; shift ;;
+    --local) LOCAL=1; export BT_LOCAL=1; shift ;;
+    --only) ONLY=$2; shift 2 ;;
+    --ways) WAYS=$2; shift 2 ;;
+    *) echo "unknown option $1" >&2; exit 2 ;;
+  esac
+done
+source "$BT_HOME/bt_env.sh"
+T_LIST=${T_LIST:-16 32 64}; P_LIST=${P_LIST:-16 32 64}; W_LIST=${W_LIST:-16 32 64}; BQ_T=${BQ_T:-64}
+ID_W_LIST=${ID_W_LIST:-1 16}
+REF_T=$(tr ' ' '\n' <<< "$T_LIST" | sort -n | head -1)
+REF_W=$(tr ' ' '\n' <<< "$W_LIST" | sort -n | head -1)
+WL=${BT_WORKLOADS:-$BT_HOME/workloads.tsv}
+bt_need "$WL" "$BT_DATA/cases.tsv" "$BT_HOME/run_task.sbatch" || exit 1
+if (( ! DRY )); then
+  P_LIST="$P_LIST" bash "$BT_HOME/prepare.sh"
+  if (( ! LOCAL )); then
+    bt_need "$BT_BRS_BIN/blastn" "$BT_BRS_BIN/rmblastn" "$BT_BRS_BIN/blastres" "$BT_STOCK_BIN/blastn" || exit 1
+  fi
+fi
+
+has() { [[ ",$1," == *",$2,"* ]]; }
+# jobs: "priority wid way n cpus limit_h ref_t"
+JOBS=()
+while IFS=$'\t' read -r wid case qovr outfmt kind est mincpu note; do
+  [[ -z $wid || $wid == \#* || $wid == wid ]] && continue
+  [[ -n $ONLY ]] && ! has "$ONLY" "$wid" && continue
+  awk -F'\t' -v c="$case" '$1==c{f=1} END{exit !f}' "$BT_DATA/cases.tsv" || { echo "skip $wid: case $case not built" >&2; continue; }
+  for way in st bt bw sp bp bwp bq; do
+    has "$WAYS" "$way" || continue
+    if [[ $kind == id ]]; then
+      case $way in st) ns=1 ;; bw) ns=$ID_W_LIST ;; *) continue ;; esac
+      ref=1
+    else
+      case $way in
+        st|bt) ns=$T_LIST ;;
+        bw) ns=$W_LIST ;;
+        sp|bp|bwp) ns=$P_LIST ;;
+        bq) [[ $note == *bq* ]] || continue; ns=$BQ_T ;;
+      esac
+      ref=$REF_T; [[ $way == bw ]] && ref=$REF_W
+    fi
+    for n in $ns; do
+      # submission order: identity stock T=1, full-size references, the rest by cores
+      if [[ $kind == id && $way == st ]]; then pr=0
+      elif [[ $kind != id && ( $way == st || $way == bt || $way == bw ) && $n == "$ref" ]]; then pr=1
+      else pr=$((10 + n)); fi
+      lim=$(awk -v e="$est" -v n="$n" -v w="$way" 'BEGIN {
+        if (n == 1 || (w == "bw" && n >= 16)) l = 2 * e
+        else if (w == "sp" || w == "bp" || w == "bwp") l = 2 * e / (n * 0.6)
+        else l = 2 * e / (n * 0.4)
+        if (l < 1) l = 1; if (l > 48) l = 48; printf "%.1f", l }')
+      # cores: N, or more where one thread's RSS needs more than 2 GB (mincpu)
+      cpus=$n; [[ $mincpu =~ ^[0-9]+$ ]] && (( mincpu > cpus )) && cpus=$mincpu
+      JOBS+=("$pr $wid $way $n $cpus $lim $ref")
+    done
+  done
+done < "$WL"
+
+mapfile -t SORTED < <(printf '%s\n' "${JOBS[@]}" | sort -k1,1n -k2,2 -s)
+tot_up=0
+printf '%-6s %-4s %5s %6s %8s %s\n' wid way n cores limit_h "core-h bound"
+for j in "${SORTED[@]}"; do
+  read -r _ wid way n cpus lim ref <<< "$j"
+  ch=$(awk -v c="$cpus" -v l="$lim" 'BEGIN{printf "%.0f", c*l}')
+  tot_up=$((tot_up + ch))
+  printf '%-6s %-4s %5s %6s %8s %s\n' "$wid" "$way" "$n" "$cpus" "$lim" "$ch"
+  (( DRY )) && continue
+  if (( LOCAL )); then
+    BT_REF_T=$ref BT_HOME=$BT_HOME bash "$BT_HOME/run_task.sbatch" "$wid" "$way" "$n" > "$BT_LOGS/bt_${wid}_${way}${n}.local.log" 2>&1 \
+      || echo "  run failed: see $BT_LOGS/bt_${wid}_${way}${n}.local.log"
+    tail -1 "$BT_LOGS/bt_${wid}_${way}${n}.local.log" | cut -c1-160
+  else
+    h=${lim%.*}; m=$(awk -v l="$lim" 'BEGIN{printf "%d", (l - int(l)) * 60}')
+    sbatch --job-name="bt_${wid}_${way}${n}" --cpus-per-task="$cpus" --time="$(printf '%d:%02d:00' "$h" "$m")" \
+      --export=ALL,BT_HOME="$BT_HOME",BT_REF_T="$ref" "$BT_HOME/run_task.sbatch" "$wid" "$way" "$n"
+  fi
+done
+echo "${#SORTED[@]} jobs; core-hours charged at most $tot_up (every job to its limit; expected use: README "Expected cost")"
