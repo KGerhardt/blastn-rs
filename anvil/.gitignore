@@ -2,3 +2,6 @@ upload/
 __pycache__/
 *.pyc
 cache/
+*.tar.gz
+MANIFEST.txt
+logs/

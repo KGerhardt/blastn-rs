@@ -5,24 +5,18 @@ Everything this test writes on Anvil is under one root,
 is only read (the EDTA `.mod` gator genome and library, the stock RepeatMasker
 run `runs/rm_edta_lib`, the RepeatMasker env `env_rm` with RMBlast 2.17.1).
 
-No SSH from the workstation; the transfer is by hand. `bash anvil/pack_upload.sh`
-(locally, from this repo) builds `anvil/upload/`, one tree:
+No SSH from the workstation; the transfer is by hand. Locally,
+`bash anvil/pack_upload.sh` adds the build inputs to `anvil/` itself
+(git-ignored): `blast_rs_src.tar.gz` (blast-rs at the pinned, pushed commit +
+vendored crates), `ncbi-blast-2.17.0+-x64-linux.tar.gz`, `cache/16S_ribosomal_RNA.tar.gz`
+(the pinned 2026-11-05 build), `maskeraide_src_A.tar.gz` (old engine) and
+`maskeraide_src_B.tar.gz` (current blast-rs), `logs/`, and `MANIFEST.txt`
+(sha256 of every file).
 
-| path | what |
-|---|---|
-| `blast_rs_src.tar.gz` | blast-rs at the pinned commit + vendored crates (offline build; its source is used only when `blast-rs/` is not a clone) |
-| `ncbi-blast-2.17.0+-x64-linux.tar.gz` | stock BLAST 2.17.0 (296 MB) |
-| `cache/16S_ribosomal_RNA.tar.gz` | the pinned 2026-11-05 16S build (73 MB) |
-| `anvil/` | these scripts; `anvil/maskeraide/` the MaskerAide setup/run scripts (MA_BUILD-aware) and wrappers |
-| `maskeraide_src_A.tar.gz`, `maskeraide_src_B.tar.gz` | MaskerAide old engine (master 998c733) and current (feat/blastrs-hits) |
-| `logs/` | sbatch output |
-| `MANIFEST.txt` | sha256 of every file, root-relative |
+> Copy the **contents** of `anvil/` into `/anvil/scratch/x-gerhardt/blastrs`.
 
-> Copy the **contents** of `anvil/upload/` into `/anvil/scratch/x-gerhardt/blastrs`.
-
-An existing `cache/` and `datasets/` there (from a pre-download with
-`build_datasets.sh --download-only`) are reused as they are; the 16S tarball
-in the upload is the same pinned file.
+An existing `cache/` and `datasets/` there (from `01_download_data.sh`) are
+reused as they are.
 
 ## Then, on Anvil
 

@@ -1,24 +1,19 @@
 #!/bin/bash
-# Build the upload for the blast-rs Anvil tests (run LOCALLY): one tree,
-# upload/, whose CONTENTS go into /anvil/scratch/x-gerhardt/blastrs (the root
-# of everything this test writes on Anvil). MANIFEST.txt has root-relative paths.
+# Add the build inputs for the Anvil tests to THIS directory (run LOCALLY), so
+# that uploading the contents of anvil/ into /anvil/scratch/x-gerhardt/blastrs
+# is the whole upload:
 #
-#   blast_rs_src.tar.gz                 blast-rs at BLAST_RS_REF + vendor-crates/ (offline build)
+#   blast_rs_src.tar.gz                 blast-rs at BLAST_RS_REF (pushed) + vendored crates (offline build)
 #   ncbi-blast-2.17.0+-x64-linux.tar.gz stock BLAST (md5 bdec1667...)
 #   cache/16S_ribosomal_RNA.tar.gz      the pinned 2026-11-05 build (md5 13447ce4...)
-#   anvil/                              these scripts (this directory of the repo)
 #   maskeraide_src_A.tar.gz             MaskerAide MA_A_REF (old engine)
 #   maskeraide_src_B.tar.gz             MaskerAide MA_B_REF (current blast-rs)
-#     anvil/maskeraide/                 setup_maskeraide.sh, run_maskeraide.sbatch and
-#                                       env_sandbox.sh (with MA_BUILD: writes under the
-#                                       blastrs root, reads tetrimmer_work), run_ma_*.sbatch
 #   logs/                               for the sbatch --output files
+#   MANIFEST.txt                        sha256 of every file here, root-relative
 #
 #   bash pack_upload.sh            (env: BLAST_RS_REF, MA_A_REF, MA_B_REF)
 #
-# Only committed code travels (git archive), so Anvil builds commits that exist.
-# An existing cache/ or datasets/ on Anvil is left alone (the 16S tarball here is
-# the same pinned file; copying it over an identical one changes nothing).
+# The tarballs, cache/, logs/ and MANIFEST.txt are git-ignored.
 
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -29,12 +24,12 @@ MA_A_REF=${MA_A_REF:-998c733}
 MA_B_REF=${MA_B_REF:-feat/blastrs-hits}
 STOCK_TGZ=${STOCK_TGZ:-$HOME/rmfast-work/tools/ncbi-blast-2.17.0/ncbi-blast-2.17.0+-x64-linux.tar.gz}
 TGZ16S=${TGZ16S:-$HOME/rmfast-work/blastn-corpus/dl/16S_ribosomal_RNA.tar.gz}
-UP=$HERE/upload
 STAGE=$(mktemp -d "$HOME/rmfast-work/pack.XXXX")      # ext4 staging (cargo vendor is many small files)
 trap 'rm -rf "$STAGE"' EXIT
-B=$UP; T=$UP
-rm -rf "$UP"; mkdir -p "$B/cache" "$B/maskeraide" "$B/logs"
+B=$HERE; T=$HERE
+mkdir -p "$B/cache" "$B/logs"
 touch "$B/logs/.keep"
+rm -f "$B"/blast_rs_src.tar.gz "$B"/maskeraide_src_?.tar.gz "$B/MANIFEST.txt"
 
 echo "[$(date)] blast-rs $BLAST_RS_REF"
 git -C "$BLAST_RS" rev-parse --verify -q "$BLAST_RS_REF^{commit}" > /dev/null
@@ -51,13 +46,6 @@ echo "[$(date)] stock BLAST, pinned 16S"
 cp "$STOCK_TGZ" "$B/"
 cp "$TGZ16S" "$B/cache/"
 
-echo "[$(date)] scripts"
-for f in README.md UPLOAD.md bt_env.sh bt.py setup_blastrs.sh fetch_stock.sh prepare.sh run_task.sbatch submit_grid.sh \
-         compare.sh dbcheck.sbatch maskers.sh masker_eval.py workloads.tsv dryrun_local.sh workloads_local.tsv \
-         calibration.tsv pack_upload.sh; do
-  cp "$HERE/$f" "$B/"
-done
-
 for build in A B; do
   ref=MA_${build}_REF; ref=${!ref}
   echo "[$(date)] MaskerAide $build = $ref"
@@ -69,8 +57,7 @@ for build in A B; do
   echo "  $(cut -c1-90 "$STAGE/ma/MASKERAIDE_COMMIT")"
   echo "  blast-rs $(cut -c1-60 "$STAGE/ma/blast-rs/BLAST_RS_COMMIT" 2> /dev/null || echo '?')"
 done
-cp "$HERE"/maskeraide/* "$B/maskeraide/"
 
-( cd "$B" && find . -type f ! -name MANIFEST.txt ! -name .keep | sed 's|^\./||' | LC_ALL=C sort | xargs -d '\n' sha256sum > MANIFEST.txt )
+( cd "$B" && find . -type f ! -name MANIFEST.txt ! -name .keep ! -path './upload/*' ! -path '*/__pycache__/*' | sed 's|^\./||' | LC_ALL=C sort | xargs -d '\n' sha256sum > MANIFEST.txt )
 du -sh "$B"
-echo "upload: copy the CONTENTS of upload/ into /anvil/scratch/x-gerhardt/blastrs (UPLOAD.md)"
+echo "upload: copy the CONTENTS of this directory (anvil/) into /anvil/scratch/x-gerhardt/blastrs (UPLOAD.md)"
