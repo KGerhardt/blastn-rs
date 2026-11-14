@@ -13,8 +13,8 @@ echo "log: $log"
   (cd datasets && sha256sum --quiet -c "$BT_HOME/dataset_scripts/expected_small.sha256") && echo "small tier identical to the workstation"
   bash "$BT_HOME/submit_grid.sh" --dry
   bash "$BT_HOME/submit_grid.sh"
-  bash "$BT_HOME/maskers.sh" submit
   for w in run_ma_A_pa64 run_ma_B_warts_pa64 run_ma_B_pa64; do
     echo "$w: job $(sbatch --parsable "$BT_HOME/maskeraide/$w.sbatch")"
   done
+  bash "$BT_HOME/maskers.sh" submit || echo "maskers: submission FAILED (see above); everything else is submitted"
 } 2>&1 | tee "$log"

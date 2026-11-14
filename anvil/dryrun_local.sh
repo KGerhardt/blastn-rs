@@ -47,7 +47,7 @@ with open(src) as f, open(out, 'w') as o:
 print(name[1:], got)
 EOF
     n=$(head -1 "$I/gator_slice.fa" | cut -c2- | cut -d' ' -f1)
-    awk -v n="$n" 'NR<=3 || ($5==n && $7<=20000000)' "$GATOR/GATOR_GENOME.fa.mod.out" > "$I/gator_slice.fa.out"
+    awk -v n="$n" 'NR<=3 || ($5==n && $7<=20000000)' "${RM_OUT_LOCAL:-/mnt/c/Users/kenji/Desktop/kenji_side_hustles/new_tetrimmer/anvil/repeatmasker/GATOR_GENOME.fa.mod.out}" > "$I/gator_slice.fa.out"
     cp "$HOME/rmfast-work/bt_cal/q/edta_s20.fa" "$I/edta_s20.fa"
   fi
   rm -rf "$BT_WORK/maskers"

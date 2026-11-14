@@ -35,9 +35,11 @@ for ok in "$BT_DATA"/db/*/.ok; do
   for f in "$dir"/$n.*; do
     b=$(basename "$f"); files=$((files + 1))
     case $b in
+      *.dbstats) files=$((files - 1)); continue ;;  # written by the dataset builder, not makeblastdb
       *.nin|*.njs) # build time inside: compare with digits of dates masked
-        if cmp -s <(LC_ALL=C sed -E 's/[A-Z][a-z]{2} [0-9]{1,2}, [0-9]{4}  ?[0-9]{1,2}:[0-9]{2} [AP]M/DATE/g; s/"last-updated": "[^"]*"/DATE/' "$f") \
-                  <(LC_ALL=C sed -E 's/[A-Z][a-z]{2} [0-9]{1,2}, [0-9]{4}  ?[0-9]{1,2}:[0-9]{2} [AP]M/DATE/g; s/"last-updated": "[^"]*"/DATE/' "$D/$n/$b"); then
+        # the build time and its NUL padding (its length follows the hour's digits)
+        if cmp -s <(LC_ALL=C perl -0777 -pe 's/[A-Z][a-z]{2} \d{1,2}, \d{4}  ?\d{1,2}:\d{2} [AP]M\0*/DATE/g; s/"last-updated": "[^"]*"/DATE/g' "$f") \
+                  <(LC_ALL=C perl -0777 -pe 's/[A-Z][a-z]{2} \d{1,2}, \d{4}  ?\d{1,2}:\d{2} [AP]M\0*/DATE/g; s/"last-updated": "[^"]*"/DATE/g' "$D/$n/$b"); then
           same=$((same + 1)); else diff+=("$b(date-masked)"); fi ;;
       *) if cmp -s "$f" "$D/$n/$b"; then same=$((same + 1)); else diff+=("$b"); fi ;;
     esac

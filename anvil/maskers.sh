@@ -49,6 +49,12 @@ do_m1() {
   bt_need "$BT_GENOME" "$BT_BRS_BIN/blastn" "$BT_STOCK_BIN/dustmasker" "$BT_STOCK_BIN/makeblastdb" || exit 1
   echo "[$(date)] genome $BT_GENOME, $T threads"
   [[ -s $M/genome.lengths ]] || python3 "$BT_HOME/masker_eval.py" lengths "$BT_GENOME" "$M/genome.lengths"
+  # the truth set must name the genome's sequences (a .out from another assembly would score nothing)
+  nmatch=$(awk 'NR==FNR{g[$1]=1; next} FNR>3 && ($5 in g){n++} END{print n+0}' "$M/genome.lengths" "$BT_RM_OUT")
+  if [[ $nmatch == 0 ]]; then
+    echo "ERROR: no row of $BT_RM_OUT names a sequence of $BT_GENOME (different assembly or renamed); M1/M2 would score nothing" >&2; exit 1
+  fi
+  echo "truth set: $nmatch rows of $BT_RM_OUT on the genome's sequences"
   # the .mod genome's database for M2 (stock makeblastdb, timed)
   if [[ ! -f $M/db/.ok ]]; then
     tv "$M/db/makeblastdb.time" "$BT_STOCK_BIN/makeblastdb" -dbtype nucl -in "$BT_GENOME" -out "$M/db/gator_mod" > "$M/db/makeblastdb.log"
@@ -60,7 +66,7 @@ do_m1() {
     echo "[$(date)] m1 $a"
     rc=0
     BLAST_RS_DIGEST=/dev/null tv "$M/m1/$a.time" $BT_NICE "$BT_BRS_BIN/blastn" -query "$BT_GENOME" -subject "$M/tiny.fa" \
-      -mask-algo "$algo" -mask-out "$M/m1/$a.bed.tmp" -num_threads "$T" "${extra[@]}" 2> "$M/m1/$a.err" || rc=$?
+      -mask-algo "$algo" -mask-out "$M/m1/$a.bed.tmp" "${extra[@]}" 2> "$M/m1/$a.err" || rc=$?
     # exit 1 = the digest switch's stop after the masks (expected); anything printed is an error
     if [[ $rc != 1 || -s $M/m1/$a.err ]]; then echo "  m1 $a FAILED (exit $rc):"; cat "$M/m1/$a.err"; continue; fi
     mv "$M/m1/$a.bed.tmp" "$M/m1/$a.bed"
