@@ -90,6 +90,160 @@ pub struct Lookup {
     /// the query packed for the word-wise exact extender (tables that can
     /// use `Extender::Exact`: not SmallNa, `lut < word_size`)
     pq: Option<seed::PackedQuery>,
+    /// discontiguous kernel: (template index into TEMPLATES, two
+    /// templates); unused for contiguous tables
+    disc_kernel: (usize, bool),
+    /// which discontiguous kernel variant scans (measured in the run)
+    disc_choice: DiscChoice,
+}
+
+/// In-run choice among the discontiguous kernel variants (bit 0: pext
+/// keys, only with BMI2; bit 1: block pipeline). Every variant gives the
+/// same hits in the same order, so the choice (and the timing noise in
+/// it) never changes a result. Scans run in slices of at most
+/// [`Self::SLICE`] positions:
+/// - first every candidate is timed, slice by slice on the least measured
+///   one, until each has [`Self::MIN`] positions; candidates more than
+///   [`Self::MARGIN`] slower per position than the best are dropped;
+/// - then the fastest survivor (the leader) scans, and one slice in
+///   [`Self::EVERY`] goes to another survivor and the next one to the
+///   leader, both timed, so the choice follows the input as the scan
+///   moves on (sums halve past [`Self::WINDOW`] positions).
+/// `BLAST_RS_DISC_KERNEL=0..3` forces a variant;
+/// `BLAST_RS_DISC_KERNEL_REPORT=1` prints the choices.
+struct DiscChoice {
+    /// the leader, read without the lock
+    leader: std::sync::atomic::AtomicU8,
+    /// set once the first round is done
+    settled: std::sync::atomic::AtomicBool,
+    /// more than one survivor (the leader is challenged)
+    contested: std::sync::atomic::AtomicBool,
+    state: std::sync::Mutex<ChoiceState>,
+}
+
+#[derive(Default)]
+struct ChoiceState {
+    /// (ns, positions) per variant
+    acc: [(u64, u64); 4],
+    alive: Vec<u8>,
+    turn: usize,
+}
+
+/// How a slice runs: on which variant, and whether it is timed.
+enum Slice {
+    Timed(u8),
+    Plain(u8),
+}
+
+thread_local! {
+    static SLICES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+impl DiscChoice {
+    const SLICE: usize = 1 << 14;
+    const MIN: u64 = 1 << 20;
+    const MARGIN: f64 = 1.25;
+    const EVERY: u32 = 16;
+    const WINDOW: u64 = 1 << 26;
+
+    fn candidates() -> &'static [u8] {
+        if disc::has_bmi2() { &[0, 1, 2, 3] } else { &[0, 2] }
+    }
+
+    fn forced() -> Option<u8> {
+        static F: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+        *F.get_or_init(|| {
+            let k: u8 = std::env::var("BLAST_RS_DISC_KERNEL").ok()?.parse().ok()?;
+            (k < 4 && (k & 1 == 0 || disc::has_bmi2())).then_some(k)
+        })
+    }
+
+    fn report() -> bool {
+        static R: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *R.get_or_init(|| std::env::var_os("BLAST_RS_DISC_KERNEL_REPORT").is_some())
+    }
+
+    fn new() -> Self {
+        use std::sync::atomic::{AtomicBool, AtomicU8};
+        let forced = Self::forced();
+        let alive = match forced {
+            Some(k) => vec![k],
+            None => Self::candidates().to_vec(),
+        };
+        DiscChoice {
+            leader: AtomicU8::new(alive[0]),
+            settled: AtomicBool::new(forced.is_some()),
+            contested: AtomicBool::new(forced.is_none()),
+            state: std::sync::Mutex::new(ChoiceState { alive, ..Default::default() }),
+        }
+    }
+
+    /// The variant and timing of the next slice.
+    fn next(&self) -> Slice {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.contested.load(Relaxed) {
+            return Slice::Plain(self.leader.load(Relaxed));
+        }
+        if !self.settled.load(Relaxed) {
+            let st = self.state.lock().unwrap();
+            return Slice::Timed(*st.alive.iter().min_by_key(|&&k| st.acc[k as usize].1).unwrap());
+        }
+        let c = SLICES.with(|n| {
+            let c = n.get();
+            n.set(c.wrapping_add(1));
+            c
+        });
+        match c % Self::EVERY {
+            0 => {
+                let mut st = self.state.lock().unwrap();
+                let leader = self.leader.load(Relaxed);
+                let others: Vec<u8> = st.alive.iter().copied().filter(|&k| k != leader).collect();
+                if others.is_empty() {
+                    return Slice::Plain(leader);
+                }
+                st.turn = st.turn.wrapping_add(1);
+                Slice::Timed(others[st.turn % others.len()])
+            }
+            1 => Slice::Timed(self.leader.load(Relaxed)),
+            _ => Slice::Plain(self.leader.load(Relaxed)),
+        }
+    }
+
+    /// Add a timed slice; settle the first round, prune, pick the leader.
+    fn record(&self, k: u8, ns: u64, positions: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut st = self.state.lock().unwrap();
+        let a = &mut st.acc[k as usize];
+        a.0 += ns;
+        a.1 += positions;
+        if a.1 > Self::WINDOW {
+            a.0 /= 2;
+            a.1 /= 2;
+        }
+        let settled = self.settled.load(Relaxed);
+        if !settled && st.alive.iter().any(|&c| st.acc[c as usize].1 < Self::MIN) {
+            return;
+        }
+        let rate = |c: u8| st.acc[c as usize].0 as f64 / st.acc[c as usize].1.max(1) as f64;
+        let best = st.alive.iter().copied().min_by(|&x, &y| rate(x).total_cmp(&rate(y))).unwrap();
+        if !settled {
+            let keep: Vec<u8> = st.alive.iter().copied().filter(|&c| rate(c) <= Self::MARGIN * rate(best)).collect();
+            if Self::report() {
+                let r: Vec<String> = st.alive.iter().map(|&c| format!("{c}: {:.3}", rate(c))).collect();
+                eprintln!("disc kernels ns/pos {}; leader {best}, kept {keep:?}", r.join(", "));
+            }
+            self.contested.store(keep.len() > 1, Relaxed);
+            st.alive = keep;
+            self.leader.store(best, Relaxed);
+            self.settled.store(true, Relaxed);
+        } else if best != self.leader.load(Relaxed) {
+            if Self::report() {
+                let r: Vec<String> = st.alive.iter().map(|&c| format!("{c}: {:.3}", rate(c))).collect();
+                eprintln!("disc kernels ns/pos {}; leader now {best}", r.join(", "));
+            }
+            self.leader.store(best, Relaxed);
+        }
+    }
 }
 
 /// Probes per block of the pipelined contiguous scan: enough independent
@@ -311,7 +465,7 @@ impl Lookup {
         // the packed copy: a quarter byte per base plus a never-match bit
         let qbytes = if pq.is_some() { q.buf.len() * 3 / 8 } else { q.buf.len() };
         let blocked = wants_blocks(chains.footprint(), qbytes);
-        Lookup { plan, params, tables: vec![chains], blocked, pq }
+        Lookup { plan, params, tables: vec![chains], blocked, pq, disc_kernel: (0, false), disc_choice: DiscChoice::new() }
     }
 
     /// The discontiguous megablast table (`s_FillDiscMBTable`): one or two
@@ -341,7 +495,13 @@ impl Lookup {
             approx,
             max_q_off,
         };
-        Lookup { plan, params, tables, blocked: false, pq: None }
+        let ti = TEMPLATES.iter().position(|t| t.0 == plan.templates[0].name).expect("a known template");
+        let two = plan.templates.len() == 2;
+        if two {
+            // the two-template kernels pair coding `k` with optimal `k + 6`
+            assert!(ti < 6 && TEMPLATES[ti + 6].0 == plan.templates[1].name);
+        }
+        Lookup { plan, params, tables, disc_kernel: (ti, two), disc_choice: DiscChoice::new(), blocked: false, pq: None }
     }
 
     /// The table's lookup callback (`s_SmallNaLookup`, `s_NaLookup`,
@@ -541,10 +701,49 @@ impl Lookup {
         }
     }
 
+    /// The discontiguous scan (`s_MB_DiscWordScanSubject_*`): every
+    /// position, template 0's key then template 1's, on a kernel
+    /// specialised per template (compile-time masks), one packed byte per
+    /// four positions. Four variants give the same hits in the same order:
+    /// keys from (mask, shift) runs or BMI2 `pext` (microcoded on some
+    /// CPUs), probes branching per position or pipelined per 64-position
+    /// block (better when many positions hit and the chains miss the
+    /// cache). The table picks one by in-run measurement ([`DiscChoice`]).
     fn scan_discontiguous(&self, packed: &[u8], r0: usize, r_end: usize, s_range: usize,
                           emit: &mut impl FnMut(u32, u32, u32)) {
-        // a rolling window of the last `w` bases, newest in the low bits,
-        // as BLAST's accumulator holds them
+        let mut p = r0;
+        while p <= r_end {
+            let e = (p + DiscChoice::SLICE - 1).min(r_end);
+            match self.disc_choice.next() {
+                Slice::Plain(k) => self.disc_run(k, packed, p, e, s_range, emit),
+                Slice::Timed(k) => {
+                    let t = std::time::Instant::now();
+                    self.disc_run(k, packed, p, e, s_range, emit);
+                    self.disc_choice.record(k, t.elapsed().as_nanos() as u64, (e + 1 - p) as u64);
+                }
+            }
+            p = e + 1;
+        }
+    }
+
+    /// Scan with kernel variant `kern` (bit 0: pext keys, bit 1: block
+    /// pipeline).
+    fn disc_run(&self, kern: u8, packed: &[u8], r0: usize, r_end: usize, s_range: usize,
+                emit: &mut impl FnMut(u32, u32, u32)) {
+        let (a, two) = self.disc_kernel;
+        macro_rules! go { ($($k:literal)* ; $($c:literal)*) => { match (a, two) {
+            $(($k, false) => disc::scan::<$k, $k, false>(self, kern, packed, r0, r_end, s_range, emit),)*
+            // two templates: coding `k` with optimal `k + 6`
+            $(($c, true) => disc::scan::<$c, { $c + 6 }, true>(self, kern, packed, r0, r_end, s_range, emit),)*
+            _ => unreachable!("no discontiguous kernel {a}"),
+        } } }
+        go!(0 1 2 3 4 5 6 7 8 9 10 11; 0 1 2 3 4 5);
+    }
+
+    /// Template-agnostic reference scan (the kernels' unit tests).
+    #[cfg(test)]
+    fn scan_discontiguous_ref(&self, packed: &[u8], r0: usize, r_end: usize, s_range: usize,
+                              emit: &mut impl FnMut(u32, u32, u32)) {
         let w = self.window();
         let wmask = if 2 * w == 64 { u64::MAX } else { (1u64 << (2 * w)) - 1 };
         let runs: Vec<Vec<(u64, u32)>> = self.plan.templates.iter().map(|t| t.runs()).collect();
@@ -564,6 +763,296 @@ impl Lookup {
                     emit(qo, pos as u32, s_range as u32);
                 }
             }
+        }
+    }
+}
+
+/// The discontiguous scan kernels, monomorphised per template (`A`, and
+/// `B` when `TWO`) and key builder.
+mod disc {
+    use super::{Lookup, TEMPLATES};
+    use crate::seq::packed::base_at;
+
+    pub(super) fn has_bmi2() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            std::arch::is_x86_feature_detected!("bmi2")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    }
+
+    /// The pext mask of a template over a window whose last base is lowest.
+    const fn pext_mask(pat: &str) -> u64 {
+        let b = pat.as_bytes();
+        let l = b.len();
+        let mut m = 0u64;
+        let mut i = 0;
+        while i < l {
+            if b[i] == b'1' {
+                m |= 3u64 << (2 * (l - 1 - i));
+            }
+            i += 1;
+        }
+        m
+    }
+
+    /// `Template::runs` at compile time, padded to 8 (count second).
+    const fn runs_of(pat: &str) -> ([(u64, u32); 8], usize) {
+        let b = pat.as_bytes();
+        let l = b.len();
+        let mut used = [0usize; 12];
+        let mut n = 0;
+        let mut i = 0;
+        while i < l {
+            if b[i] == b'1' {
+                used[n] = i;
+                n += 1;
+            }
+            i += 1;
+        }
+        let mut out = [(0u64, 0u32); 8];
+        let mut k = 0;
+        let mut j = 0;
+        while j < n {
+            let mut e = j;
+            while e + 1 < n && used[e + 1] == used[e] + 1 {
+                e += 1;
+            }
+            let (i0, i1) = (used[j], used[e]);
+            let lo = 2 * (l - 1 - i1);
+            let width = 2 * (i1 - i0 + 1);
+            out[k] = (((1u64 << width) - 1) << lo, (lo - 2 * (n - 1 - e)) as u32);
+            k += 1;
+            j = e + 1;
+        }
+        (out, k)
+    }
+
+    /// The key of window `win` (last base lowest; bits above the window
+    /// ignored) under template `T`; `P`: with `pext` (only inside a
+    /// `bmi2` function).
+    #[inline(always)]
+    pub(super) fn key<const T: usize, const P: bool>(win: u64) -> usize {
+        #[cfg(target_arch = "x86_64")]
+        if P {
+            // SAFETY: P is only set in kernels compiled with bmi2, entered
+            // after runtime detection
+            return unsafe { std::arch::x86_64::_pext_u64(win, const { pext_mask(TEMPLATES[T].3) }) as usize };
+        }
+        let (r, n) = const { runs_of(TEMPLATES[T].3) };
+        let mut c = 0u64;
+        macro_rules! term { ($($i:literal)*) => { $( if $i < n { c |= (win & r[$i].0) >> r[$i].1; } )* } }
+        term!(0 1 2 3 4 5 6 7);
+        c as usize
+    }
+
+    /// A table's presence bits as a slice covering every key of `bits`
+    /// bits, so the probe needs no bounds check.
+    #[inline(always)]
+    fn pv(t: &crate::seed::sparse::Chains, bits: usize) -> &[u64] {
+        let pv = &t.pv[..];
+        assert!(pv.len() << 6 >= 1usize << bits);
+        pv
+    }
+
+    #[inline(always)]
+    fn present(pv: &[u64], k: usize) -> bool {
+        // SAFETY: k < 2^bits <= 64 * pv.len() (checked in `pv`)
+        unsafe { *pv.get_unchecked(k >> 6) >> (k & 63) & 1 != 0 }
+    }
+
+    #[inline(always)]
+    fn bit(pv: &[u64], k: usize) -> u64 {
+        // SAFETY: as `present`
+        unsafe { *pv.get_unchecked(k >> 6) >> (k & 63) & 1 }
+    }
+
+    /// Prefetch the line holding `p` (a hint, never faults).
+    #[inline(always)]
+    fn prefetch<T>(p: *const T) {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: prefetch never faults
+        unsafe {
+            std::arch::x86_64::_mm_prefetch(p as *const i8, std::arch::x86_64::_MM_HINT_T0)
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = p;
+    }
+
+    /// Pipeline stages over the present keys `m` of a block: key (in
+    /// `k[i]`) → head index (prefetch the head), then head → chain bounds
+    /// `k[i]..e[i]` (prefetch the chain).
+    #[inline(always)]
+    fn stage(t: &crate::seed::sparse::Chains, k: &mut [u32; 64], e: &mut [u32; 64], m: u64) {
+        let (pv, rank, heads, offs) = t.parts();
+        let mut x = m;
+        while x != 0 {
+            let i = x.trailing_zeros() as usize;
+            x &= x - 1;
+            let c = k[i] as usize;
+            let w = c >> 6;
+            let h = rank[w] as usize + (pv[w] & ((1u64 << (c & 63)) - 1)).count_ones() as usize;
+            prefetch(heads.as_ptr().wrapping_add(h));
+            k[i] = h as u32;
+        }
+        let mut x = m;
+        while x != 0 {
+            let i = x.trailing_zeros() as usize;
+            x &= x - 1;
+            let h = k[i] as usize;
+            let (a, b) = (heads[h], heads[h + 1]);
+            prefetch(offs.as_ptr().wrapping_add(a as usize));
+            k[i] = a;
+            e[i] = b;
+        }
+    }
+
+    /// The scan proper: positions `r0..=r_end` in order.
+    #[inline(always)]
+    fn body<const A: usize, const B: usize, const TWO: bool, const P: bool, const PF: bool>(
+        l: &Lookup, packed: &[u8], r0: usize, r_end: usize, s_range: usize, emit: &mut impl FnMut(u32, u32, u32)) {
+        let w = const { TEMPLATES[A].3.len() };
+        let bits = 2 * l.plan.word_size;
+        debug_assert_eq!(bits, 2 * TEMPLATES[A].1);
+        let t0 = &l.tables[0];
+        let t1 = &l.tables[TWO as usize];
+        let (pv0, pv1) = (pv(t0, bits), pv(t1, bits));
+        let s_range = s_range as u32;
+        // a macro, not a closure: the probe must inline into the loop
+        macro_rules! probe { ($win:expr, $pos:expr) => {{
+            let (win, pos) = ($win, $pos);
+            let k = key::<A, P>(win);
+            if present(pv0, k) {
+                for &qo in t0.chain(k) {
+                    emit(qo, pos as u32, s_range);
+                }
+            }
+            if TWO {
+                let k = key::<B, P>(win);
+                if present(pv1, k) {
+                    for &qo in t1.chain(k) {
+                        emit(qo, pos as u32, s_range);
+                    }
+                }
+            }
+        }} }
+        // the window's newest base lowest; bits above it are don't-cares
+        let mut acc = 0u64;
+        for i in r0..r0 + w - 1 {
+            acc = acc << 2 | base_at(packed, i) as u64;
+        }
+        let mut pos = r0;
+        // to the first position whose newest base starts a byte
+        while pos <= r_end && (pos + w - 1) % 4 != 0 {
+            acc = acc << 2 | base_at(packed, pos + w - 1) as u64;
+            probe!(acc, pos);
+            pos += 1;
+        }
+        // blocks of 64 positions (16 packed bytes), pipelined: all keys and
+        // presence bits first, then for the present ones the head index
+        // (prefetching the head), the chain bounds (prefetching the
+        // chain), and the hits in order
+        if PF {
+            while pos + 63 <= r_end {
+                let b0 = (pos + w - 1) / 4;
+                let bytes: &[u8; 16] = packed[b0..b0 + 16].try_into().unwrap();
+                let mut k0 = [0u32; 64];
+                let mut k1 = [0u32; 64];
+                let (mut m0, mut m1) = (0u64, 0u64);
+                for (bi, &b) in bytes.iter().enumerate() {
+                    acc = acc << 8 | b as u64;
+                    for j in 0..4 {
+                        let win = acc >> (6 - 2 * j);
+                        let i = 4 * bi + j;
+                        let k = key::<A, P>(win);
+                        k0[i] = k as u32;
+                        m0 |= bit(pv0, k) << i;
+                        if TWO {
+                            let k = key::<B, P>(win);
+                            k1[i] = k as u32;
+                            m1 |= bit(pv1, k) << i;
+                        }
+                    }
+                }
+                if m0 | m1 != 0 {
+                    let (mut e0, mut e1) = ([0u32; 64], [0u32; 64]);
+                    stage(t0, &mut k0, &mut e0, m0);
+                    if TWO {
+                        stage(t1, &mut k1, &mut e1, m1);
+                    }
+                    let offs0 = t0.parts().3;
+                    let offs1 = t1.parts().3;
+                    let mut m = m0 | m1;
+                    while m != 0 {
+                        let i = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        let p = (pos + i) as u32;
+                        if m0 >> i & 1 != 0 {
+                            for &qo in &offs0[k0[i] as usize..e0[i] as usize] {
+                                emit(qo, p, s_range);
+                            }
+                        }
+                        if TWO && m1 >> i & 1 != 0 {
+                            for &qo in &offs1[k1[i] as usize..e1[i] as usize] {
+                                emit(qo, p, s_range);
+                            }
+                        }
+                    }
+                }
+                pos += 64;
+            }
+        }
+        // four positions per packed byte: their newest bases are its bases
+        if pos <= r_end {
+            let n4 = (r_end + 1 - pos) / 4;
+            let b0 = (pos + w - 1) / 4;
+            for &b in &packed[b0..b0 + n4] {
+                acc = acc << 8 | b as u64;
+                probe!(acc >> 6, pos);
+                probe!(acc >> 4, pos + 1);
+                probe!(acc >> 2, pos + 2);
+                probe!(acc, pos + 3);
+                pos += 4;
+            }
+        }
+        while pos <= r_end {
+            acc = acc << 2 | base_at(packed, pos + w - 1) as u64;
+            probe!(acc, pos);
+            pos += 1;
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "bmi2")]
+    unsafe fn body_bmi2<const A: usize, const B: usize, const TWO: bool, const PF: bool>(
+        l: &Lookup, packed: &[u8], r0: usize, r_end: usize, s_range: usize, emit: &mut impl FnMut(u32, u32, u32)) {
+        body::<A, B, TWO, true, PF>(l, packed, r0, r_end, s_range, emit)
+    }
+
+    /// Scan with variant `kern` (bit 0: pext, only after BMI2 detection;
+    /// bit 1: block pipeline).
+    #[inline(always)]
+    pub(super) fn scan<const A: usize, const B: usize, const TWO: bool>(
+        l: &Lookup, kern: u8, packed: &[u8], r0: usize, r_end: usize, s_range: usize,
+        emit: &mut impl FnMut(u32, u32, u32)) {
+        #[cfg(target_arch = "x86_64")]
+        if kern & 1 != 0 {
+            // SAFETY: the pext variants are only chosen when the CPU has bmi2
+            return unsafe {
+                if kern & 2 != 0 {
+                    body_bmi2::<A, B, TWO, true>(l, packed, r0, r_end, s_range, emit)
+                } else {
+                    body_bmi2::<A, B, TWO, false>(l, packed, r0, r_end, s_range, emit)
+                }
+            };
+        }
+        if kern & 2 != 0 {
+            body::<A, B, TWO, false, true>(l, packed, r0, r_end, s_range, emit)
+        } else {
+            body::<A, B, TWO, false, false>(l, packed, r0, r_end, s_range, emit)
         }
     }
 }
@@ -782,4 +1271,69 @@ mod tests {
         assert_eq!(word_at(&packed, 3, 8), 0b11_11_10_01_00_01_01_01);
         assert_eq!(word_at(&packed, 9, 4), 0b01_01_01_00);
     }
+
+    /// The specialised discontiguous kernels (runs and pext keys, one and
+    /// two templates) give the reference scan's hits in its order, over
+    /// random subjects seeded with query pieces and odd range ends.
+    #[test]
+    fn disc_kernels_match_reference() {
+        let mut x = 0x2545f4914f6cdd1du64;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let qs: Vec<u8> = (0..1500).map(|_| (rnd() & 3) as u8).collect();
+        let q = Query::from_seqs(&[&qs]);
+        let segs: Vec<(i64, i64)> = q.contexts.iter().map(|c| (c.start as i64, (c.start + c.len) as i64 - 1)).collect();
+        // subject: random with mutated query copies
+        let mut sb: Vec<u8> = Vec::new();
+        while sb.len() < 70000 {
+            if rnd() % 3 == 0 {
+                let st = (rnd() % 1400) as usize;
+                for &b in &qs[st..st + 100] {
+                    sb.push(if rnd() % 10 == 0 { (rnd() & 3) as u8 } else { b });
+                }
+            } else {
+                for _ in 0..50 {
+                    sb.push((rnd() & 3) as u8);
+                }
+            }
+        }
+        let packed: Vec<u8> = sb.chunks(4).map(|c| (0..4).fold(0u8, |a, i| a << 2 | c.get(i).copied().unwrap_or(0))).collect();
+        let n = sb.len();
+        let mut kinds: Vec<Vec<Template>> = Vec::new();
+        for &(_, w, kind, pat) in TEMPLATES {
+            kinds.push(vec![Template::get(w, pat.len(), kind).unwrap()]);
+            if kind == 0 {
+                kinds.push(vec![Template::get(w, pat.len(), 0).unwrap(), Template::get(w, pat.len(), 1).unwrap()]);
+            }
+        }
+        for ts in kinds {
+            let ws = ts[0].used.len();
+            let name = ts.iter().map(|t| t.name).collect::<Vec<_>>().join("+");
+            let l = Lookup::discontiguous(&q, ws, ts, &segs);
+            let w = l.window();
+            for (r0, right) in [(0, n), (1, n - 1), (3, n - 2), (5, 5 + w), (7, 7 + w + 3), (2, n - 3)] {
+                let r_end = right - w;
+                let mut want = Vec::new();
+                l.scan_discontiguous_ref(&packed, r0, r_end, right, &mut |a, b, c| want.push((a, b, c)));
+                for &kern in DiscChoice::candidates() {
+                    let mut got = Vec::new();
+                    l.disc_run(kern, &packed, r0, r_end, right, &mut |a, b, c| got.push((a, b, c)));
+                    assert!(want.len() > 0 || right - r0 < 100, "{name}: no hits to compare");
+                    assert_eq!(got, want, "{name} kernel {kern} range {r0}..{right}");
+                }
+                // the measuring path: slices on alternating variants
+                if DiscChoice::forced().is_none() {
+                    let fresh = Lookup::discontiguous(&q, ws, l.plan.templates.clone(), &segs);
+                    let mut got = Vec::new();
+                    fresh.scan_discontiguous(&packed, r0, r_end, right, &mut |a, b, c| got.push((a, b, c)));
+                    assert_eq!(got, want, "{name} measuring, range {r0}..{right}");
+                }
+            }
+        }
+    }
+
 }

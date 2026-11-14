@@ -291,13 +291,30 @@ pub fn extend_approx_score(q: &Query, packed: &[u8], s_len: usize, table: &[i32;
     (q_start, s_start, length, score)
 }
 
+/// `DiagHashCell`, 16 bytes as BLAST's: `level` (31 bits) and `hit_saved`
+/// share a word.
 #[derive(Clone, Copy, Default)]
 struct HashCell2 {
     diag: i32,
-    level: i32,
-    hit_saved: bool,
+    /// level in the low 31 bits, hit_saved in the top bit
+    level_saved: u32,
     hit_len: i32,
     next: u32,
+}
+
+impl HashCell2 {
+    #[inline(always)]
+    fn level(&self) -> i32 {
+        bits31(self.level_saved as i32)
+    }
+    #[inline(always)]
+    fn saved(&self) -> bool {
+        self.level_saved >> 31 != 0
+    }
+    #[inline(always)]
+    fn pack(level: i32, saved: bool) -> u32 {
+        (level as u32 & 0x7fff_ffff) | (saved as u32) << 31
+    }
 }
 
 /// `BLAST_DiagHash` with every field (two-hit needs `hit_len`, `hit_saved`).
@@ -325,28 +342,64 @@ impl DiagHash2 {
         while i != 0 {
             let c = &self.cells[i as usize];
             if c.diag == diag {
-                return Some((c.level, c.hit_len, c.hit_saved));
+                return Some((c.level(), c.hit_len, c.saved()));
             }
             i = c.next;
         }
         None
     }
-    /// `s_BlastDiagHashInsert`
+    /// [`Self::get`] and the cell [`Self::insert`] would write, in one walk
+    /// (the table does not change in between): the first cell holding
+    /// `diag` or stale (`s_off - level > window`), 0 for a new cell.
+    #[inline]
+    fn probe(&self, diag: i32, s_off: i32, window: i32) -> (Option<(i32, i32, bool)>, u32) {
+        let mut i = self.backbone[Self::bucket(diag)];
+        let mut slot = 0;
+        while i != 0 {
+            let c = &self.cells[i as usize];
+            if c.diag == diag {
+                if slot == 0 {
+                    slot = i;
+                }
+                return (Some((c.level(), c.hit_len, c.saved())), slot);
+            }
+            if slot == 0 && s_off - c.level() > window {
+                slot = i;
+            }
+            i = c.next;
+        }
+        (None, slot)
+    }
+    /// [`Self::insert`] into the cell [`Self::probe`] found.
+    #[inline]
+    fn put(&mut self, slot: u32, diag: i32, level: i32, len: i32, hit_saved: bool) {
+        if slot != 0 {
+            let c = &mut self.cells[slot as usize];
+            c.diag = diag;
+            c.level_saved = HashCell2::pack(level, hit_saved);
+            c.hit_len = len;
+        } else {
+            let b = Self::bucket(diag);
+            self.cells.push(HashCell2 { diag, level_saved: HashCell2::pack(level, hit_saved), hit_len: len, next: self.backbone[b] });
+            self.backbone[b] = (self.cells.len() - 1) as u32;
+        }
+    }
+    /// `s_BlastDiagHashInsert` (the reference for `probe` + `put`)
+    #[cfg(test)]
     fn insert(&mut self, diag: i32, level: i32, len: i32, hit_saved: bool, s_off: i32, window: i32) {
         let b = Self::bucket(diag);
         let mut i = self.backbone[b];
         while i != 0 {
             let c = &mut self.cells[i as usize];
-            if c.diag == diag || s_off - c.level > window {
+            if c.diag == diag || s_off - c.level() > window {
                 c.diag = diag;
-                c.level = bits31(level);
+                c.level_saved = HashCell2::pack(level, hit_saved);
                 c.hit_len = len;
-                c.hit_saved = hit_saved;
                 return;
             }
             i = c.next;
         }
-        self.cells.push(HashCell2 { diag, level: bits31(level), hit_len: len, hit_saved, next: self.backbone[b] });
+        self.cells.push(HashCell2 { diag, level_saved: HashCell2::pack(level, hit_saved), hit_len: len, next: self.backbone[b] });
         self.backbone[b] = (self.cells.len() - 1) as u32;
     }
 }
@@ -670,6 +723,7 @@ impl<'a> WordFinder<'a> {
     /// `s_BlastnDiagHashExtendInitialHit`): returns the extension it ran, if
     /// any. `packed`/`s_len`: the subject chunk; `s_range`: the scan range's
     /// open end.
+    #[inline(always)]
     pub fn hit(&mut self, subj: &SubjectView, q_off: u32, s_off: u32, s_range: u32) -> Option<NaExtension> {
         let (packed, s_len) = (subj.packed, subj.len);
         let wp = self.wp;
@@ -682,6 +736,8 @@ impl<'a> WordFinder<'a> {
         let mut s_end = s_off + wp.word_length;
         let s_off_pos = s_off + self.offset;
         let mut s_end_pos = s_end + self.offset;
+        // the hash cell the final insert writes (found by the first walk)
+        let mut slot = 0;
         let (last_hit, hit_saved, key) = match &self.diags {
             Diags2::Array { last_hit, flag, len, .. } => {
                 let real = ((s_off + len - q_off) & (len - 1)) as usize;
@@ -689,7 +745,9 @@ impl<'a> WordFinder<'a> {
             }
             Diags2::Hash(h) => {
                 let diag = s_off - q_off;
-                let (lh, _, hs) = h.get(diag).unwrap_or((0, 0, false));
+                let (found, at) = h.probe(diag, s_off_pos, window + delta_raw + 1);
+                slot = at;
+                let (lh, _, hs) = found.unwrap_or((0, 0, false));
                 (lh, hs, diag)
             }
             Diags2::Exact(t) => {
@@ -703,7 +761,13 @@ impl<'a> WordFinder<'a> {
         }
         let mut extended = 0;
         if two_hits && (hit_saved || s_end_pos > last_hit + window) {
-            let word_type = self.type_of_word(packed, &mut q_off, &mut s_off, s_range as i32, true, &mut extended);
+            // the whole word is the lookup word (discontiguous, megablast
+            // with lut = word size): a single word, nothing to check
+            let word_type = if wp.word_length == wp.lut_word_length {
+                1
+            } else {
+                self.type_of_word(packed, &mut q_off, &mut s_off, s_range as i32, true, &mut extended)
+            };
             if word_type == 0 {
                 return None;
             }
@@ -751,7 +815,7 @@ impl<'a> WordFinder<'a> {
                     hit_ready = false;
                 }
             }
-        } else if wp.check_masks {
+        } else if wp.check_masks && wp.word_length != wp.lut_word_length {
             if self.type_of_word(packed, &mut q_off, &mut s_off, s_range as i32, false, &mut extended) == 0 {
                 return None;
             }
@@ -793,7 +857,7 @@ impl<'a> WordFinder<'a> {
             }
             Diags2::Hash(h) => {
                 let len = if hit_ready { 0 } else { s_end_pos - s_off_pos };
-                h.insert(key, s_end_pos, len, hit_ready, s_off_pos, window + delta_raw + 1);
+                h.put(slot, key, s_end_pos, len, hit_ready);
             }
             Diags2::Exact(t) => {
                 let len = if hit_ready { 0 } else { s_end_pos - s_off_pos };
@@ -809,4 +873,45 @@ impl<'a> WordFinder<'a> {
 #[inline]
 fn context_at(q: &Query, q_off: usize) -> usize {
     q.context_at(q_off)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `probe` + `put` leave the diagonal hash as `get` + `insert` do
+    /// (same cells taken over, same chains), over random hit streams with
+    /// colliding diagonals and stale cells.
+    #[test]
+    fn diag_hash_probe_put_matches_insert() {
+        let mut x = 0x853c49e6748fea9bu64;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for round in 0..20 {
+            let (mut a, mut b) = (DiagHash2::new(), DiagHash2::new());
+            let window = 10 + (round % 5) as i32 * 20;
+            let mut s_off = 0i32;
+            for _ in 0..20000 {
+                s_off += (rnd() % 4) as i32;
+                let diag = (rnd() % 3000) as i32 - 1500;
+                let level = s_off + (rnd() % 30) as i32;
+                let len = (rnd() % 20) as i32;
+                let saved = rnd() % 3 == 0;
+                let want = a.get(diag);
+                a.insert(diag, level, len, saved, s_off, window);
+                let (got, slot) = b.probe(diag, s_off, window);
+                assert_eq!(got, want);
+                b.put(slot, diag, level, len, saved);
+            }
+            assert_eq!(a.backbone, b.backbone);
+            assert_eq!(a.cells.len(), b.cells.len());
+            for (c, d) in a.cells.iter().zip(&b.cells) {
+                assert_eq!((c.diag, c.level_saved, c.hit_len, c.next), (d.diag, d.level_saved, d.hit_len, d.next));
+            }
+        }
+    }
 }
