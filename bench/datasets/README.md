@@ -93,7 +93,7 @@ used.
 ## Anvil
 
 ```
-ROOT=/anvil/scratch/x-gerhardt/blastrs_bench
+ROOT=/anvil/scratch/x-gerhardt/blastrs
 mkdir -p $ROOT/{logs,cache}
 # upload: the blast_rs tree (or just bench/datasets), the stock BLAST tarball,
 # 16S_ribosomal_RNA.tar.gz (pinned) and optionally edta_gator.fa -> $ROOT/cache
