@@ -159,8 +159,10 @@ impl SubjView<'_> {
 pub struct SubjArena {
     pub buf: Vec<u8>,
     wins: Vec<(i32, u32)>,
-    /// per subject: (length, first window, first byte)
-    subj: Vec<(i32, u32, u32)>,
+    /// per subject: (length, first window, first byte); the bytes of a
+    /// group's subjects can pass 4 GiB (long queries' windows on a 2 Gb
+    /// genome), so the byte offset is a usize
+    subj: Vec<(i32, u32, usize)>,
     /// scratch for the window list and the override runs
     pub ranges: Vec<(usize, usize)>,
     pub runs: Vec<(u32, u32, u8)>,
@@ -175,21 +177,21 @@ impl SubjArena {
 
     /// Starts a subject of length `s_len`; its windows follow.
     pub fn push(&mut self, s_len: usize) {
-        self.subj.push((s_len as i32, self.wins.len() as u32, self.buf.len() as u32));
+        self.subj.push((s_len as i32, self.wins.len() as u32, self.buf.len()));
     }
 
     /// Starts a window of the current subject at sb index `lo`; its bytes
     /// are appended to `buf` next.
     pub fn window(&mut self, lo: usize) {
         let b0 = self.subj.last().unwrap().2;
-        self.wins.push((lo as i32, self.buf.len() as u32 - b0));
+        self.wins.push((lo as i32, (self.buf.len() - b0) as u32));
     }
 
     /// Subject `i` (in push order).
     pub fn subj(&self, i: usize) -> Subj<'_> {
         let (s_len, w0, b0) = self.subj[i];
-        let (w1, b1) = self.subj.get(i + 1).map_or((self.wins.len(), self.buf.len()), |s| (s.1 as usize, s.2 as usize));
-        Subj { s_len, wins: &self.wins[w0 as usize..w1], buf: &self.buf[b0 as usize..b1] }
+        let (w1, b1) = self.subj.get(i + 1).map_or((self.wins.len(), self.buf.len()), |s| (s.1 as usize, s.2));
+        Subj { s_len, wins: &self.wins[w0 as usize..w1], buf: &self.buf[b0..b1] }
     }
 }
 
