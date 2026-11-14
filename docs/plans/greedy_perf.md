@@ -52,6 +52,12 @@ q4 = diag_16s_mb/q4.fa (4 queries), q16s = part/q16s.fa (32 queries), megablast 
 Stock vs base vs branch (q4, 5 reps): 3.08 / 2.52 / 1.28 (2.4x stock).
 q16s full (5 reps, before the sentinel step): stock 21.73, base 18.11 (1.20x), branch 9.61 (2.26x).
 
+Final (84f0dbb), 5 reps each, paired interleaved:
+- 16S-mb (q16s): stock 21.88, base 18.07, final 9.16 s -> 2.39x stock, 1.97x base.
+- te-mb-zf subset (zfsub): stock 7.27, base 7.10, final 7.13 s (greedy <1%; unchanged).
+- 16S-bn: base 35.97, final 36.78 s; te-bn-edta: base 9.60, final 9.69 s (no greedy in
+  blastn; differences within this shared host's noise).
+
 ## Tried and dropped (measured, no gain or worse)
 
 - Integer division skip when the divisor is 1 (x-drop bound): no change.
