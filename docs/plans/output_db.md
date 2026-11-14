@@ -391,8 +391,19 @@ text (blast-rs's and stock's) imports into the same tables.
     (`cigar`, `qseq`, `stitle`, taxonomy, coverage, ...); `-btop` drops the
     default alignment column.
 - **Queries table** (`run, query_index, qseqid, query_title, qlen, subjects,
-  hsps`): every searched record, hits or not. SQLite: table `queries`.
-  Parquet/Arrow: companion file `<out>.queries` in the same format. Why a
+  hsps`): every searched record, hits or not. **Opt-in** with the blast-rs
+  flag `-query-table` (user, 2026-11-14: users rightly read "no rows" as "no
+  alignments", as with most read aligners; few use outfmt 7), for all three
+  formats and for `rmblastn::call_store`; recorded as `queries_table` in the
+  run metadata. SQLite: table `queries`. Parquet/Arrow: companion file
+  `<out>.queries` in the same format. Without it: `view -outfmt 7` lists the
+  queries with hits only, titled by their ids (`# Query: <qseqid>`), and
+  counts those in `# BLAST processed N queries` (`blastres` prints a note;
+  the rows are the same); `query_coverage` covers the queries with hits;
+  Python's `queries()` raises a ValueError naming the flag
+  (`has_queries()` tells); `convert` keeps the table only when present;
+  `merge` writes one only when every input has one; text imports have one
+  only from `-outfmt 7` (its comment blocks list every query). Why a
   companion and not footer metadata: the table grows with the query count
   (millions of reads), the footer is read on every open, and outfmt 7 /
   "queries without hits" need it as a table. Why `<out>.queries` and not
@@ -469,7 +480,9 @@ text (blast-rs's and stock's) imports into the same tables.
 - `assess_agent.sh` before each commit: RESULT: PASS (unit tests, 26/26
   targeted cmp vs 8ff8fa7, alu callmany md5, 646 rmblastn replays).
 - `tests/gates/store.sh` (localized; 7 searches × 4 column sets, 40 captured
-  rmblastn calls): **318 identical, 0 differ**:
+  rmblastn calls): **360 identical, 0 differ** after the opt-in change (318
+  before it; the 42 new checks: no queries table by default, the same
+  outfmt 6 and the same outfmt 7 rows without it):
   - view of `-outfmt parquet C` as `K C` == `blastn -outfmt "K C"` for
     K = 6 (all sets) and 7, 10, 20 (two sets, one with every id, title and
     taxonomy column); Arrow and SQLite files too; SAM and PAF == alnconvert;

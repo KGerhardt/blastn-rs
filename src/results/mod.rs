@@ -209,8 +209,9 @@ impl Filter {
 /// Where a [`Results`]' rows are.
 enum Backing {
     File(Format),
-    /// imported text, or tables built in memory
-    Memory { hits: Vec<RecordBatch>, queries: Vec<RecordBatch> },
+    /// imported text, or tables built in memory (`queries` `None`: no
+    /// queries table)
+    Memory { hits: Vec<RecordBatch>, queries: Option<Vec<RecordBatch>> },
 }
 
 /// A result file opened for reading (or text read into the same tables).
@@ -270,8 +271,9 @@ impl Results {
     }
 
     /// Tables already in memory (e.g. imported text): `hits` and `queries`
-    /// batches with the [`schema`] columns, and the file metadata.
-    pub fn from_batches(schema: SchemaRef, hits: Vec<RecordBatch>, queries: Vec<RecordBatch>,
+    /// batches (`None`: no queries table) with the [`schema`] columns, and
+    /// the file metadata.
+    pub fn from_batches(schema: SchemaRef, hits: Vec<RecordBatch>, queries: Option<Vec<RecordBatch>>,
                         meta: HashMap<String, String>) -> Self {
         Results { path: PathBuf::new(), backing: Backing::Memory { hits, queries }, schema: strip_meta(&schema), meta }
     }
@@ -354,11 +356,29 @@ impl Results {
         self.scan(f)?.collect()
     }
 
-    /// The `queries` table (empty when the file has none, e.g. a Parquet
-    /// file without its companion).
-    pub fn queries(&self) -> Result<Vec<RecordBatch>, String> {
+    /// Whether the file has the `queries` table (written with
+    /// `-query-table`; Parquet and Arrow: the companion `<file>.queries`).
+    /// Without it, only queries with hits are known.
+    pub fn has_queries(&self) -> bool {
         match &self.backing {
-            Backing::Memory { queries, .. } => Ok(queries.clone()),
+            Backing::Memory { queries, .. } => queries.is_some(),
+            Backing::File(Format::Sqlite) => sqlite(&self.path).is_ok_and(|db| {
+                db.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'queries'", [],
+                             |r| r.get::<_, i64>(0))
+                    .is_ok_and(|n| n > 0)
+            }),
+            Backing::File(_) => crate::output::store::companion(&self.path).exists(),
+        }
+    }
+
+    /// The `queries` table (empty when the file has none: see
+    /// [`Self::has_queries`]).
+    pub fn queries(&self) -> Result<Vec<RecordBatch>, String> {
+        if !self.has_queries() {
+            return Ok(Vec::new());
+        }
+        match &self.backing {
+            Backing::Memory { queries, .. } => Ok(queries.clone().unwrap_or_default()),
             Backing::File(fmt) => {
                 match fmt {
                     Format::Sqlite => {

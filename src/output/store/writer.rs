@@ -150,7 +150,8 @@ pub struct StoreWriter<'a> {
     cols: Vec<Col>,
     want: Want,
     hb: Builders,
-    qb: Builders,
+    /// the queries table (`-query-table`)
+    qb: Option<Builders>,
     sink: Option<Box<dyn Sink>>,
     kv: Vec<(String, String)>,
     run: serde_json::Map<String, serde_json::Value>,
@@ -203,7 +204,7 @@ impl<'a> StoreWriter<'a> {
         start.insert(schema::KEY_RUNS.to_string(), serde_json::Value::Array(vec![run.clone().into()]).to_string());
         let hs = schema::schema(&refs, start.clone())?;
         let qnames: Vec<&str> = schema::QUERIES.iter().map(|c| c.0).collect();
-        let qs: SchemaRef = schema::schema(&qnames, start)?;
+        let qs: Option<SchemaRef> = if spec.queries { Some(schema::schema(&qnames, start)?) } else { None };
         let sink = super::sink::create(spec.format, std::path::Path::new(&spec.path), hs.clone(), qs.clone())?;
         Ok(StoreWriter {
             r,
@@ -211,7 +212,7 @@ impl<'a> StoreWriter<'a> {
             cols,
             want,
             hb: Builders::new(hs)?,
-            qb: Builders::new(qs)?,
+            qb: qs.map(Builders::new).transpose()?,
             sink: Some(sink),
             kv: Vec::new(),
             run,
@@ -237,8 +238,8 @@ impl<'a> StoreWriter<'a> {
         if self.hb.rows > 0 && (all || self.hb.rows >= FLUSH_ROWS) {
             sink.hits(&self.hb.take()?)?;
         }
-        if self.qb.rows > 0 && (all || self.qb.rows >= FLUSH_ROWS) {
-            sink.queries(&self.qb.take()?)?;
+        if let Some(qb) = self.qb.as_mut().filter(|q| q.rows > 0 && (all || q.rows >= FLUSH_ROWS)) {
+            sink.queries(&qb.take()?)?;
         }
         Ok(())
     }
@@ -270,15 +271,17 @@ impl<'a> StoreWriter<'a> {
             let qi = &qids[rec.n - 1];
             let (nsubj, nhsp) = qh.map_or((0, 0), |h| (h.lists.len(), h.lists.iter().map(|l| l.hsps.len()).sum()));
             // the queries row: run, query_index, qseqid, query_title, qlen, subjects, hsps
-            let q = &mut self.qb.cols;
-            q[0].int(Some(0));
-            q[1].int(Some(rec.n as i64 - 1));
-            q[2].str(Some(&qi.seqid));
-            q[3].str(Some(&qi.header));
-            q[4].int(Some(lf_cov as i64));
-            q[5].int(Some(nsubj as i64));
-            q[6].int(Some(nhsp as i64));
-            self.qb.rows += 1;
+            if let Some(qb) = self.qb.as_mut() {
+                let q = &mut qb.cols;
+                q[0].int(Some(0));
+                q[1].int(Some(rec.n as i64 - 1));
+                q[2].str(Some(&qi.seqid));
+                q[3].str(Some(&qi.header));
+                q[4].int(Some(lf_cov as i64));
+                q[5].int(Some(nsubj as i64));
+                q[6].int(Some(nhsp as i64));
+                qb.rows += 1;
+            }
             if let Some(qh) = qh {
                 for (k, l) in qh.lists.iter().enumerate() {
                     jobs.push((rec, l, lf, ql, lf_cov, k as u32 + 1));
@@ -398,6 +401,7 @@ impl<'a> StoreWriter<'a> {
         self.run.insert("finished".into(), serde_json::Value::String(super::now()));
         self.run.insert("hits".into(), self.rows.into());
         self.run.insert("queries_searched".into(), self.processed.into());
+        self.run.insert("queries_table".into(), self.qb.is_some().into());
         self.kv.push((schema::KEY_SCHEMA.into(), schema::SCHEMA_VERSION.into()));
         self.kv.push((schema::KEY_RUNS.into(), serde_json::Value::Array(vec![self.run.clone().into()]).to_string()));
         let kv = std::mem::take(&mut self.kv);

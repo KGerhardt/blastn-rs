@@ -25,9 +25,11 @@ blastn -query q.fa -db nt -outfmt "sqlite" -out hits.sqlite       # or arrow / f
 
 Without `-out` (or with `-outfmt 6`) blastn prints its usual text. A
 database file holds everything the text would, unrounded, plus the alignment
-(`btop`), the query and subject ranks, and how the search was run. A Parquet
-or Arrow file comes with a small companion `hits.parquet.queries` listing every
-query (also those without hits); keep the two together.
+(`btop`), the query and subject ranks, and how the search was run. As with
+most aligners, a query with no rows had no hits. To also list every searched
+query (definition line, length, hit counts), add `-query-table`: SQLite then
+has a second table, `queries`; a Parquet or Arrow file gets a small companion
+`hits.parquet.queries` (keep the two together).
 
 ## Reading
 
@@ -54,8 +56,8 @@ pandas_df = hits.to_pandas()                           # if you need pandas
 blast_rs.best_hits("hits.parquet")                          # top hit per query
 blast_rs.best_hits("hits.parquet", 5, per_subject=True)     # top 5 subjects per query
 blast_rs.subject_summary("hits.parquet")                    # per subject: queries, hits, coverage
-blast_rs.query_coverage("hits.parquet")                     # per query: subjects, coverage (incl. no-hit queries)
-blast_rs.queries("hits.parquet").filter(pl.col("hsps") == 0) # queries without hits
+blast_rs.query_coverage("hits.parquet")                     # per query: subjects, coverage (no-hit queries too with -query-table)
+blast_rs.queries("hits.parquet").filter(pl.col("hsps") == 0) # queries without hits (-query-table)
 blast_rs.metadata("hits.parquet")["runs"][0]["command_line"] # how the search was run
 ```
 

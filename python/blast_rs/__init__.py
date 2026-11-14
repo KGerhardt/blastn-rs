@@ -36,6 +36,7 @@ __all__ = [
     "read",
     "scan",
     "queries",
+    "has_queries",
     "metadata",
     "best_hits",
     "subject_summary",
@@ -142,11 +143,21 @@ def queries(source: Source, *, format: Optional[str] = None) -> pl.DataFrame:
     ``qseqid``, ``query_title`` (the FASTA definition line), ``qlen``, and how
     many ``subjects`` and ``hsps`` it hit.
 
+    Only files searched with ``-query-table`` (or imported from ``-outfmt 7``
+    text) have this table; for others a ValueError is raised (see
+    :func:`has_queries`). Without it, a query that has no rows had no hits,
+    as with most aligners.
+
     Example (queries without any hit)::
 
         blast_rs.queries("hits.parquet").filter(pl.col("hsps") == 0)
     """
     return _frame(_native.queries(_src(source), format))
+
+
+def has_queries(source: Union[str, "os.PathLike[str]"], *, format: Optional[str] = None) -> bool:
+    """Whether the file lists every searched query (``-query-table``)."""
+    return _native.has_queries(os.fspath(source), format)
 
 
 def metadata(source: Union[str, "os.PathLike[str]"], *, format: Optional[str] = None) -> dict:
@@ -213,7 +224,8 @@ def subject_summary(source: Source, *, format: Optional[str] = None, **filters) 
 
 
 def query_coverage(source: Source, *, format: Optional[str] = None, **filters) -> pl.DataFrame:
-    """One row per query (also those without hits, when the file knows them):
+    """One row per query (also those without hits, when the file has the
+    queries table, ``-query-table``; else the queries with hits):
     how many subjects and alignments it has, the best e-value and bit score,
     and how much of the query the alignments cover (``covered`` bases and
     ``coverage``, the fraction of ``qlen``). ``filters`` as for :func:`read`.

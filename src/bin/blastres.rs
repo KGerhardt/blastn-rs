@@ -82,6 +82,10 @@ fn main() {
             let [file] = pos.as_slice() else { die(USAGE) };
             let r = open(file, opt.get("from"), None);
             let fmt = opt.get("outfmt").map(|s| s.as_str()).unwrap_or("6");
+            if fmt.trim_start().starts_with('7') && !r.has_queries() {
+                eprintln!("blastres: note: {file} has no queries table (-query-table): -outfmt 7 lists the queries \
+                           with hits only, titled by their ids");
+            }
             let mut out: Box<dyn Write> = match opt.get("out") {
                 Some(p) => Box::new(std::io::BufWriter::new(std::fs::File::create(p).unwrap_or_else(|e| die(format!("{p}: {e}"))))),
                 None => Box::new(std::io::BufWriter::new(std::io::stdout().lock())),
@@ -114,6 +118,7 @@ fn main() {
             let q: usize = r.queries().unwrap_or_else(|e| die(e)).iter().map(|b| b.num_rows()).sum();
             println!("format\t{}", r.format().map_or("text", |f| f.name()));
             println!("hits\t{rows}");
+            println!("queries_table\t{}", if r.has_queries() { "yes" } else { "no" });
             println!("queries\t{q}");
             println!("columns\t{}", r.column_names().join(" "));
             for (k, run) in r.runs().iter().enumerate() {
