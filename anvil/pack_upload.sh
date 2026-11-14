@@ -8,12 +8,16 @@
 #   cache/16S_ribosomal_RNA.tar.gz      the pinned 2026-11-05 build (md5 13447ce4...)
 #   maskeraide_src_A.tar.gz             MaskerAide MA_A_REF (old engine)
 #   maskeraide_src_B.tar.gz             MaskerAide MA_B_REF (current blast-rs)
+#   inputs/GATOR_GENOME.fa.mod.gz       the EDTA-renamed gator genome (MaskerAide runs, maskers)
+#   inputs/GCF_030867095.1.fa.mod.EDTA.TElib.fa   its EDTA library
+#   maskeraide_runs/rm_edta_lib/GATOR_GENOME.fa.mod.out.gz   stock RepeatMasker's .out on it
+#                                       (the reference MaskerAide is proved equal to; the masker truth set)
 #   logs/                               for the sbatch --output files
 #   MANIFEST.txt                        sha256 of every file here, root-relative
 #
 #   bash pack_upload.sh            (env: BLAST_RS_REF, MA_A_REF, MA_B_REF)
 #
-# The tarballs, cache/, logs/ and MANIFEST.txt are git-ignored.
+# The tarballs, cache/, inputs/, maskeraide_runs/, logs/ and MANIFEST.txt are git-ignored.
 
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,6 +28,10 @@ MA_A_REF=${MA_A_REF:-998c733}
 MA_B_REF=${MA_B_REF:-feat/blastrs-hits}
 STOCK_TGZ=${STOCK_TGZ:-$HOME/rmfast-work/tools/ncbi-blast-2.17.0/ncbi-blast-2.17.0+-x64-linux.tar.gz}
 TGZ16S=${TGZ16S:-$HOME/rmfast-work/blastn-corpus/dl/16S_ribosomal_RNA.tar.gz}
+NT=/mnt/c/Users/kenji/Desktop/kenji_side_hustles/new_tetrimmer/anvil
+GENOME_GZ=${GENOME_GZ:-$NT/upload/data/GATOR_GENOME.fa.mod.gz}
+TE_LIB=${TE_LIB:-$NT/upload/data/GCF_030867095.1.fa.mod.EDTA.TElib.fa}
+RM_REF_OUT=${RM_REF_OUT:-$NT/repeatmasker/GATOR_GENOME.fa.mod.out}
 STAGE=$(mktemp -d "$HOME/rmfast-work/pack.XXXX")      # ext4 staging (cargo vendor is many small files)
 trap 'rm -rf "$STAGE"' EXIT
 B=$HERE; T=$HERE
@@ -45,6 +53,13 @@ echo "[$(date)] stock BLAST, pinned 16S"
 [[ $(md5sum < "$TGZ16S" | cut -d' ' -f1) == 13447ce4e702ca82d7148c65f4cd6fdf ]] || { echo "16S tarball md5 mismatch" >&2; exit 1; }
 cp "$STOCK_TGZ" "$B/"
 cp "$TGZ16S" "$B/cache/"
+
+echo "[$(date)] gator genome, EDTA library, stock RepeatMasker .out (reference)"
+mkdir -p "$B/inputs" "$B/maskeraide_runs/rm_edta_lib"
+cp "$GENOME_GZ" "$B/inputs/GATOR_GENOME.fa.mod.gz"
+cp "$TE_LIB" "$B/inputs/"
+[[ -f $B/maskeraide_runs/rm_edta_lib/GATOR_GENOME.fa.mod.out.gz ]] \
+  || gzip -c "$RM_REF_OUT" > "$B/maskeraide_runs/rm_edta_lib/GATOR_GENOME.fa.mod.out.gz"
 
 for build in A B; do
   ref=MA_${build}_REF; ref=${!ref}

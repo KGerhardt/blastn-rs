@@ -5,3 +5,5 @@ cache/
 *.tar.gz
 MANIFEST.txt
 logs/
+inputs/
+maskeraide_runs/

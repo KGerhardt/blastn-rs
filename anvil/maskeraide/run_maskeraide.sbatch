@@ -29,7 +29,7 @@ set -euo pipefail
 # maskeraide_env.sh). -pa is the core count: every rmblastn/TRF job and every
 # ProcessRepeats worker is single-threaded.
 
-HERE=/anvil/scratch/x-gerhardt/tetrimmer_work
+HERE=/anvil/scratch/x-gerhardt/blastrs/maskeraide     # env_sandbox.sh
 
 module load anaconda
 CONDA_BASE="$(conda info --base)"
@@ -40,7 +40,7 @@ sandbox_report
 # MA_BUILD=X runs the build setup_maskeraide.sh made with MA_BUILD=X
 # (and writes its run, metrics and report under the blast-rs test root; the
 # stock reference run and the inputs are read from tetrimmer_work)
-METRICS=$HERE/metrics
+METRICS=$TT_RUNS/metrics
 MA_RUNS=$TT_RUNS
 if [[ -n ${MA_BUILD:-} ]]; then
   # this build belongs to the blast-rs test root: everything it writes goes
@@ -85,9 +85,9 @@ export MASKERAIDE_REPORT="$METRICS/${MA_RUN}.report"
 
 echo "[$(date)] done; $OUT"
 grep -E "Elapsed|Maximum resident|Percent of CPU" "$METRICS/${MA_RUN}.time" || true
-if [[ -f "$HERE/metrics/${RM_RUN}.time" ]]; then
+if [[ -f "$TT_RUNS/metrics/${RM_RUN}.time" ]]; then
   echo "--- stock ($RM_RUN):"
-  grep -E "Elapsed|Maximum resident|Percent of CPU" "$HERE/metrics/${RM_RUN}.time" || true
+  grep -E "Elapsed|Maximum resident|Percent of CPU" "$TT_RUNS/metrics/${RM_RUN}.time" || true
 fi
 
 cat "$MASKERAIDE_REPORT" 2>/dev/null || true

@@ -14,9 +14,9 @@ if [[ ${BT_LOCAL:-0} == 1 ]]; then
   export BT_STOCK_BIN=${BT_STOCK_BIN:-$HOME/rmfast-work/tools/ncbi-blast-2.17.0/ncbi-blast-2.17.0+/bin}
   export BT_RMB_BIN=${BT_RMB_BIN:-$HOME/rmfast-work/tools/rmblast-2.17.1/bin}
   export BLASTMAT=${BLASTMAT:-$HOME/rmfast-work/src/RepeatMasker/Matrices/ncbi/nt}
-  export BT_GENOME=${BT_GENOME:-$BT_ROOT/maskers_in/gator_slice.fa}     # maskers: genome
-  export BT_RM_OUT=${BT_RM_OUT:-$BT_ROOT/maskers_in/gator_slice.fa.out} # maskers: RM annotation
-  export BT_TE_LIB=${BT_TE_LIB:-$BT_ROOT/maskers_in/edta.fa}
+  export BT_GENOME=$BT_ROOT/inputs/GATOR_GENOME.fa.mod
+  export BT_RM_OUT=$BT_ROOT/maskeraide_runs/rm_edta_lib/GATOR_GENOME.fa.mod.out   # maskeraide/run_rm_ref.sbatch
+  export BT_TE_LIB=$BT_ROOT/inputs/GCF_030867095.1.fa.mod.EDTA.TElib.fa
   export BT_PY=${BT_PY:-python3}
   export BT_PAR_MAX=${BT_PAR_MAX:-2}       # local: at most 2 partition processes at once
   export BT_NICE=${BT_NICE:-nice -n 10}
@@ -31,12 +31,12 @@ else
   export BT_STOCK_BIN=$BT_ROOT/ncbi-blast-2.17.0+/bin
   # stock RMBlast 2.17.1, RepeatMasker's matrices, and the MaskerAide-run inputs
   # (the tetrimmer_work root; read only)
-  export TT_ROOT=/anvil/scratch/x-gerhardt/tetrimmer_work
-  export TT_RM_ENV=$TT_ROOT/env_rm
+  export TT_ROOT=$BT_ROOT                       # the RepeatMasker env, inputs and reference run live here too
+  export TT_RM_ENV=$BT_ROOT/env_rm              # built by maskeraide/setup_rm_env.sh
   export BT_RMB_BIN=$TT_RM_ENV/bin
-  export BT_GENOME=$TT_ROOT/data/GATOR_GENOME.fa.mod
-  export BT_RM_OUT=$TT_ROOT/runs/rm_edta_lib/GATOR_GENOME.fa.mod.out
-  export BT_TE_LIB=$TT_ROOT/data/GCF_030867095.1.fa.mod.EDTA.TElib.fa
+  export BT_GENOME=$BT_ROOT/inputs/GATOR_GENOME.fa.mod
+  export BT_RM_OUT=$BT_ROOT/maskeraide_runs/rm_edta_lib/GATOR_GENOME.fa.mod.out   # maskeraide/run_rm_ref.sbatch
+  export BT_TE_LIB=$BT_ROOT/inputs/GCF_030867095.1.fa.mod.EDTA.TElib.fa
   # a rust toolchain of this test's own (nothing is written under tetrimmer_work,
   # which is only read: genome, rm_edta_lib, the RepeatMasker env)
   export CARGO_HOME=$BT_ROOT/.cargo

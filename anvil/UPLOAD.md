@@ -1,16 +1,19 @@
 # Upload and run (blast-rs Anvil tests)
 
-Everything this test writes on Anvil is under one root,
-`/anvil/scratch/x-gerhardt/blastrs`. `/anvil/scratch/x-gerhardt/tetrimmer_work`
-is only read (the EDTA `.mod` gator genome and library, the stock RepeatMasker
-run `runs/rm_edta_lib`, the RepeatMasker env `env_rm` with RMBlast 2.17.1).
+Everything this test needs and writes on Anvil is under one root,
+`/anvil/scratch/x-gerhardt/blastrs`; nothing outside it is read (the earlier
+tetrimmer_work env and runs were purged from scratch). The upload carries the
+EDTA-renamed gator genome and library and stock RepeatMasker's `.out` on it;
+step 2 builds the stock RepeatMasker env (4.2.4, RMBlast 2.17.1) under the root.
 
 No SSH from the workstation; the transfer is by hand. Locally,
 `bash anvil/pack_upload.sh` adds the build inputs to `anvil/` itself
 (git-ignored): `blast_rs_src.tar.gz` (blast-rs at the pinned, pushed commit +
 vendored crates), `ncbi-blast-2.17.0+-x64-linux.tar.gz`, `cache/16S_ribosomal_RNA.tar.gz`
 (the pinned 2026-11-05 build), `maskeraide_src_A.tar.gz` (old engine) and
-`maskeraide_src_B.tar.gz` (current blast-rs), `logs/`, and `MANIFEST.txt`
+`maskeraide_src_B.tar.gz` (current blast-rs), `inputs/` (gator genome + EDTA
+library), `maskeraide_runs/rm_edta_lib/` (stock RepeatMasker `.out`, gzipped), `logs/`,
+and `MANIFEST.txt`
 (sha256 of every file).
 
 > Copy the **contents** of `anvil/` into `/anvil/scratch/x-gerhardt/blastrs`.
