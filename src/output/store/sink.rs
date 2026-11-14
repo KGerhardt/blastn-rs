@@ -5,9 +5,9 @@
 //!
 //! Every sink writes `<path>.partial` (and its companion) and renames on
 //! [`Sink::finish`]: a failed or killed run never leaves a file that looks
-//! complete. Parquet and Arrow files keep the `queries` table in a
-//! companion file of the same format, [`companion`]; SQLite keeps both
-//! tables in one file.
+//! complete. The `queries` table is optional (`-query-table`): Parquet and
+//! Arrow files keep it in a companion file of the same format,
+//! [`companion`]; SQLite keeps it as a second table in the same file.
 
 use arrow_array::{Array, RecordBatch};
 use arrow_schema::{DataType, SchemaRef};
@@ -92,25 +92,30 @@ fn partial(path: &Path) -> PathBuf {
 pub trait Sink {
     /// Rows of the `hits` table (its schema as given at creation).
     fn hits(&mut self, b: &RecordBatch) -> Result<(), String>;
-    /// Rows of the `queries` table.
+    /// Rows of the `queries` table (an error when the sink has none).
     fn queries(&mut self, b: &RecordBatch) -> Result<(), String>;
     /// Writes the file-level metadata `kv`, closes and renames into place.
     fn finish(self: Box<Self>, kv: &[(String, String)]) -> Result<(), String>;
 }
 
-/// A sink for `path` in `fmt`. `hits` / `queries`: the tables' schemas;
-/// their metadata is written at the start where the format needs it then
-/// (Arrow IPC's schema); [`Sink::finish`]'s `kv` is the complete set.
-pub fn create(fmt: Format, path: &Path, hits: SchemaRef, queries: SchemaRef) -> Result<Box<dyn Sink>, String> {
+/// A sink for `path` in `fmt`. `hits` / `queries`: the tables' schemas
+/// (`queries` `None`: no queries table); their metadata is written at the
+/// start where the format needs it then (Arrow IPC's schema);
+/// [`Sink::finish`]'s `kv` is the complete set.
+pub fn create(fmt: Format, path: &Path, hits: SchemaRef, queries: Option<SchemaRef>) -> Result<Box<dyn Sink>, String> {
     Ok(match fmt {
         Format::Parquet => Box::new(ParquetSink::new(path, hits, queries)?),
         Format::Arrow => Box::new(IpcSink::new(path, hits, queries)?),
-        Format::Sqlite => Box::new(SqliteSink::new(path, &hits, &queries)?),
+        Format::Sqlite => Box::new(SqliteSink::new(path, &hits, queries.as_ref())?),
     })
 }
 
 fn create_file(p: &Path) -> Result<std::io::BufWriter<std::fs::File>, String> {
     std::fs::File::create(p).map(|f| std::io::BufWriter::with_capacity(1 << 20, f)).map_err(|e| format!("{}: {e}", p.display()))
+}
+
+fn no_queries() -> String {
+    "this file has no queries table".into()
 }
 
 fn rename(from: &Path, to: &Path) -> Result<(), String> {
@@ -123,7 +128,7 @@ fn rename(from: &Path, to: &Path) -> Result<(), String> {
 struct ParquetSink {
     path: PathBuf,
     hits: parquet::arrow::ArrowWriter<std::io::BufWriter<std::fs::File>>,
-    queries: parquet::arrow::ArrowWriter<std::io::BufWriter<std::fs::File>>,
+    queries: Option<parquet::arrow::ArrowWriter<std::io::BufWriter<std::fs::File>>>,
 }
 
 fn parquet_props(s: &SchemaRef, sort: &[&str], table: &str) -> parquet::file::properties::WriterProperties {
@@ -149,7 +154,7 @@ fn parquet_props(s: &SchemaRef, sort: &[&str], table: &str) -> parquet::file::pr
 }
 
 impl ParquetSink {
-    fn new(path: &Path, hits: SchemaRef, queries: SchemaRef) -> Result<Self, String> {
+    fn new(path: &Path, hits: SchemaRef, queries: Option<SchemaRef>) -> Result<Self, String> {
         let open = |p: &Path, s: SchemaRef, table: &str| {
             let props = parquet_props(&s, &["run", "query_index"], table);
             // the footer's key/value map holds the metadata (at finish)
@@ -158,7 +163,7 @@ impl ParquetSink {
         };
         Ok(ParquetSink {
             hits: open(path, hits, "hits")?,
-            queries: open(&companion(path), queries, "queries")?,
+            queries: queries.map(|q| open(&companion(path), q, "queries")).transpose()?,
             path: path.to_path_buf(),
         })
     }
@@ -170,22 +175,23 @@ impl Sink for ParquetSink {
     }
 
     fn queries(&mut self, b: &RecordBatch) -> Result<(), String> {
-        self.queries.write(b).map_err(|e| e.to_string())
+        self.queries.as_mut().ok_or_else(no_queries)?.write(b).map_err(|e| e.to_string())
     }
 
     fn finish(self: Box<Self>, kv: &[(String, String)]) -> Result<(), String> {
         use parquet::file::metadata::KeyValue;
-        let ParquetSink { path, mut hits, mut queries } = *self;
-        for w in [&mut hits, &mut queries] {
+        let ParquetSink { path, hits, queries } = *self;
+        let has_q = queries.is_some();
+        for mut w in std::iter::once(hits).chain(queries) {
             for (k, v) in kv {
                 w.append_key_value_metadata(KeyValue::new(k.clone(), v.clone()));
             }
-        }
-        for w in [hits, queries] {
             w.into_inner().map_err(|e| e.to_string())?.into_inner().map_err(|e| e.to_string())?.sync_all().ok();
         }
-        let q = companion(&path);
-        rename(&partial(&q), &q)?;
+        if has_q {
+            let q = companion(&path);
+            rename(&partial(&q), &q)?;
+        }
         rename(&partial(&path), &path)
     }
 }
@@ -196,11 +202,11 @@ impl Sink for ParquetSink {
 struct IpcSink {
     path: PathBuf,
     hits: arrow_ipc::writer::FileWriter<std::io::BufWriter<std::fs::File>>,
-    queries: arrow_ipc::writer::FileWriter<std::io::BufWriter<std::fs::File>>,
+    queries: Option<arrow_ipc::writer::FileWriter<std::io::BufWriter<std::fs::File>>>,
 }
 
 impl IpcSink {
-    fn new(path: &Path, hits: SchemaRef, queries: SchemaRef) -> Result<Self, String> {
+    fn new(path: &Path, hits: SchemaRef, queries: Option<SchemaRef>) -> Result<Self, String> {
         use arrow_ipc::writer::{FileWriter, IpcWriteOptions};
         let open = |p: &Path, s: &SchemaRef, table: &str| -> Result<FileWriter<_>, String> {
             let o = IpcWriteOptions::default()
@@ -213,7 +219,7 @@ impl IpcSink {
         };
         Ok(IpcSink {
             hits: open(path, &hits, "hits")?,
-            queries: open(&companion(path), &queries, "queries")?,
+            queries: queries.map(|q| open(&companion(path), &q, "queries")).transpose()?,
             path: path.to_path_buf(),
         })
     }
@@ -225,25 +231,26 @@ impl Sink for IpcSink {
     }
 
     fn queries(&mut self, b: &RecordBatch) -> Result<(), String> {
-        self.queries.write(b).map_err(|e| e.to_string())
+        self.queries.as_mut().ok_or_else(no_queries)?.write(b).map_err(|e| e.to_string())
     }
 
     /// The schema metadata was written at the start; `kv` (complete, e.g.
     /// with the finish time) goes into the file footer's custom metadata,
     /// which readers here prefer.
     fn finish(self: Box<Self>, kv: &[(String, String)]) -> Result<(), String> {
-        let IpcSink { path, mut hits, mut queries } = *self;
-        for w in [&mut hits, &mut queries] {
+        let IpcSink { path, hits, queries } = *self;
+        let has_q = queries.is_some();
+        for mut w in std::iter::once(hits).chain(queries) {
             for (k, v) in kv {
                 w.write_metadata(k.clone(), v.clone());
             }
             w.finish().map_err(|e| e.to_string())?;
-        }
-        for w in [hits, queries] {
             w.into_inner().map_err(|e| e.to_string())?.into_inner().map_err(|e| e.to_string())?.sync_all().ok();
         }
-        let q = companion(&path);
-        rename(&partial(&q), &q)?;
+        if has_q {
+            let q = companion(&path);
+            rename(&partial(&q), &q)?;
+        }
         rename(&partial(&path), &path)
     }
 }
@@ -255,7 +262,8 @@ struct SqliteSink {
     path: PathBuf,
     db: rusqlite::Connection,
     hits_cols: Vec<String>,
-    query_cols: Vec<String>,
+    /// `None`: no queries table
+    query_cols: Option<Vec<String>>,
 }
 
 /// A column name as an SQL identifier.
@@ -275,21 +283,20 @@ fn sql_cols(s: &SchemaRef) -> Result<String, String> {
 }
 
 impl SqliteSink {
-    fn new(path: &Path, hits: &SchemaRef, queries: &SchemaRef) -> Result<Self, String> {
+    fn new(path: &Path, hits: &SchemaRef, queries: Option<&SchemaRef>) -> Result<Self, String> {
         let p = partial(path);
         let _ = std::fs::remove_file(&p);
         let db = rusqlite::Connection::open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
         // the file is renamed into place only when complete: no journal
         db.execute_batch("PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF; PRAGMA page_size = 65536;")
             .map_err(|e| e.to_string())?;
-        db.execute_batch(&format!(
-            "CREATE TABLE hits ({}); CREATE TABLE queries ({}); CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);",
-            sql_cols(hits)?,
-            sql_cols(queries)?
-        ))
-        .map_err(|e| e.to_string())?;
+        let mut ddl = format!("CREATE TABLE hits ({}); CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);", sql_cols(hits)?);
+        if let Some(q) = queries {
+            ddl += &format!(" CREATE TABLE queries ({});", sql_cols(q)?);
+        }
+        db.execute_batch(&ddl).map_err(|e| e.to_string())?;
         let names = |s: &SchemaRef| s.fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>();
-        Ok(SqliteSink { path: path.to_path_buf(), db, hits_cols: names(hits), query_cols: names(queries) })
+        Ok(SqliteSink { path: path.to_path_buf(), db, hits_cols: names(hits), query_cols: queries.map(names) })
     }
 
     fn insert(&mut self, table: &str, cols: &[String], b: &RecordBatch) -> Result<(), String> {
@@ -341,14 +348,14 @@ impl Sink for SqliteSink {
     }
 
     fn queries(&mut self, b: &RecordBatch) -> Result<(), String> {
-        let cols = std::mem::take(&mut self.query_cols);
+        let cols = self.query_cols.take().ok_or_else(no_queries)?;
         let r = self.insert("queries", &cols, b);
-        self.query_cols = cols;
+        self.query_cols = Some(cols);
         r
     }
 
     fn finish(self: Box<Self>, kv: &[(String, String)]) -> Result<(), String> {
-        let SqliteSink { path, db, hits_cols, .. } = *self;
+        let SqliteSink { path, db, hits_cols, query_cols } = *self;
         let e = |e: rusqlite::Error| e.to_string();
         let has = |c: &str| hits_cols.iter().any(|x| x == c);
         let mut idx = vec!["CREATE INDEX hits_query ON hits (run, query_index);".to_string()];
@@ -357,7 +364,9 @@ impl Sink for SqliteSink {
                 idx.push(format!("CREATE INDEX hits_{c} ON hits ({c});"));
             }
         }
-        idx.push("CREATE INDEX queries_query ON queries (run, query_index);".into());
+        if query_cols.is_some() {
+            idx.push("CREATE INDEX queries_query ON queries (run, query_index);".into());
+        }
         db.execute_batch(&idx.join("\n")).map_err(e)?;
         {
             let mut st = db.prepare("INSERT INTO meta (key, value) VALUES (?1, ?2)").map_err(e)?;

@@ -273,6 +273,10 @@ docs/plans/output_db.md (research, then Progress):
   import into the same tables; lossy values are kept as printed and missing
   columns are null; viewing an import back in its own format and columns
   gives the text byte for byte.
+- **The per-query table is opt-in** (`-query-table`): by default a result
+  file holds the hits only, and a query without rows had no alignments (as
+  with most read aligners). Database formats are on by default; off-by-
+  default features are only for licensing (tantan).
 
 ## Open topics
 

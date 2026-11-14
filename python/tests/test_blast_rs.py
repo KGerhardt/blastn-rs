@@ -41,6 +41,13 @@ def test_import_view_round_trip():
             assert blast_rs.view(out, fmt) == TEXT
             assert blast_rs.read(out).equals(hits)
         assert blast_rs.compare(os.path.join(d, "hits.parquet"), os.path.join(d, "hits.sqlite")) == []
+        # outfmt 6 lists queries with hits only: no queries table
+        assert not blast_rs.has_queries(os.path.join(d, "hits.parquet"))
+        try:
+            blast_rs.queries(os.path.join(d, "hits.parquet"))
+            raise AssertionError("queries() without a queries table")
+        except ValueError:
+            pass
         md = blast_rs.metadata(os.path.join(d, "hits.parquet"))
         assert md["runs"][0]["source"] == "import" and md["runs"][0]["format"] == "6"
 

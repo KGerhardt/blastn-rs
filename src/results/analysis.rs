@@ -272,9 +272,10 @@ pub fn query_coverage(res: &Results, f: &Filter) -> Result<RecordBatch, String> 
     bl.take()
 }
 
-/// Writes tables into a result file (`fmt`; else from `path`'s extension).
+/// Writes tables into a result file (`fmt`; else from `path`'s extension);
+/// `queries` `None`: no queries table.
 pub fn write(path: &Path, fmt: Option<Format>, hits_schema: SchemaRef,
-             hits: impl Iterator<Item = Result<RecordBatch, String>>, queries: &[RecordBatch],
+             hits: impl Iterator<Item = Result<RecordBatch, String>>, queries: Option<&[RecordBatch]>,
              meta: &HashMap<String, String>) -> Result<(), String> {
     let fmt = match fmt.or_else(|| Format::from_path(path)) {
         Some(f) => f,
@@ -287,14 +288,14 @@ pub fn write(path: &Path, fmt: Option<Format>, hits_schema: SchemaRef,
     let hs = Arc::new(hits_schema.as_ref().clone().with_metadata(start.clone()));
     let qnames: Vec<&str> = schema::QUERIES.iter().map(|c| c.0).collect();
     let qs = schema::schema(&qnames, start)?;
-    let mut sink = crate::output::store::sink::create(fmt, path, hs.clone(), qs.clone())?;
+    let mut sink = crate::output::store::sink::create(fmt, path, hs.clone(), queries.is_some().then(|| qs.clone()))?;
     let plain = |s: &SchemaRef| Arc::new(s.as_ref().clone().with_metadata(HashMap::<String, String>::new()));
     let (hs0, qs0) = (plain(&hs), plain(&qs));
     for b in hits {
         let b = b?;
         sink.hits(&b.with_schema(hs0.clone()).map_err(|e| e.to_string())?)?;
     }
-    for b in queries {
+    for b in queries.unwrap_or_default() {
         sink.queries(&b.clone().with_schema(qs0.clone()).map_err(|e| e.to_string())?)?;
     }
     sink.finish(&kv)
@@ -304,7 +305,8 @@ pub fn write(path: &Path, fmt: Option<Format>, hits_schema: SchemaRef,
 /// row and metadata entry, unchanged.
 pub fn convert(res: &Results, path: &Path, fmt: Option<Format>) -> Result<(), String> {
     let q = res.queries()?;
-    write(path, fmt, res.schema(), res.scan(&Filter::default())?, &q, res.metadata())
+    let q = res.has_queries().then_some(q.as_slice());
+    write(path, fmt, res.schema(), res.scan(&Filter::default())?, q, res.metadata())
 }
 
 /// `b` with `schema`'s columns (absent ones null) and `run` shifted by
@@ -349,8 +351,11 @@ pub fn merge(inputs: &[Results], path: &Path, fmt: Option<Format>) -> Result<(),
         }
         runs.extend(rr);
     }
+    // a queries table only when every input has one (a partial one would
+    // tell some runs' no-hit queries and not others')
+    let all_q = inputs.iter().all(|r| r.has_queries());
     let mut q = Vec::new();
-    for (r, &o) in inputs.iter().zip(&offsets) {
+    for (r, &o) in inputs.iter().zip(&offsets).filter(|_| all_q) {
         for b in r.queries()? {
             q.push(widen(&b, &qs, o)?);
         }
@@ -363,7 +368,7 @@ pub fn merge(inputs: &[Results], path: &Path, fmt: Option<Format>) -> Result<(),
         let s2 = s.clone();
         iters.push(Box::new(r.scan(&Filter::default())?.map(move |b| widen(&b?, &s2, o))));
     }
-    write(path, fmt, s, iters.into_iter().flatten(), &q, &meta)
+    write(path, fmt, s, iters.into_iter().flatten(), all_q.then_some(q.as_slice()), &meta)
 }
 
 /// How two result files differ (empty: the same columns, types, rows,
@@ -380,6 +385,9 @@ pub fn differences(a: &Results, b: &Results) -> Result<Vec<String>, String> {
     let plain = |s: SchemaRef| s.as_ref().clone().with_metadata(HashMap::<String, String>::new());
     if plain(a.schema()) != plain(b.schema()) {
         d.push(format!("columns differ: {:?} vs {:?}", a.schema().fields(), b.schema().fields()));
+    }
+    if a.has_queries() != b.has_queries() {
+        d.push(format!("queries table: {} vs {}", a.has_queries(), b.has_queries()));
     }
     for (q, what) in [(false, "hits"), (true, "queries")] {
         let (x, y) = (all(a, q)?, all(b, q)?);

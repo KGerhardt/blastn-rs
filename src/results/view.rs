@@ -283,6 +283,11 @@ fn by_run(res: &Results) -> Result<Vec<Run>, String> {
 
 /// Renders `res` as `outfmt`: `-outfmt` text (`"6 std"`, `"7 qseqid sseqid
 /// btop"`, `"10 delim=; std"`, …) or `sam` / `paf`.
+///
+/// `-outfmt 7` lists every searched query from the queries table
+/// (`-query-table`). A file without it gives the queries with hits only,
+/// each titled by its id (`# Query: <qseqid>`, not the definition line),
+/// and `# BLAST processed N queries` counts those; the rows are the same.
 pub fn view(res: &Results, outfmt: &str, out: &mut dyn Write) -> Result<(), String> {
     let w = |out: &mut dyn Write, b: &[u8]| out.write_all(b).map_err(|e| e.to_string());
     match outfmt.trim() {

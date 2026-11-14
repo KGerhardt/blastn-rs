@@ -2,10 +2,12 @@
 # store.sh <bin-dir> [--quick]: the result-database identity gate
 # (docs/plans/output_db.md, Progress). Localized: a few searches, no e2e.
 #
-# 1. view: `blastn -outfmt "parquet C"` rendered by `blastres view -outfmt
-#    "K C"` equals `blastn -outfmt "K C"` byte for byte (K = 6, 7, 10, 20;
-#    several column lists C; Arrow and SQLite files too), and SAM / PAF
-#    equal `alnconvert` of the direct text;
+# 1. view: `blastn -outfmt "parquet C" -query-table` rendered by `blastres
+#    view -outfmt "K C"` equals `blastn -outfmt "K C"` byte for byte (K = 6,
+#    7, 10, 20; several column lists C; Arrow and SQLite files too), and SAM /
+#    PAF equal `alnconvert` of the direct text; without -query-table (the
+#    default) no queries table is written, -outfmt 6 is the same and -outfmt
+#    7 keeps every row (only the comment lines degrade);
 # 2. round trip: Parquet -> Arrow -> SQLite -> Parquet is lossless
 #    (`blastres compare`);
 # 3. import: text (blast-rs's and stock BLAST's) -> `blastres import` ->
@@ -53,7 +55,7 @@ for ci in "${!CASES[@]}"; do
   read -ra args <<< "${CASES[$ci]}"
   for k in "${!COLS[@]}"; do
     cols=${COLS[$k]}
-    nice "$B/blastn" "${args[@]}" -outfmt "parquet $cols" -out $T/x.parquet || { bad=$((bad+1)); echo "FAILED: parquet $ci $k"; continue; }
+    nice "$B/blastn" "${args[@]}" -outfmt "parquet $cols" -query-table -out $T/x.parquet || { bad=$((bad+1)); echo "FAILED: parquet $ci $k"; continue; }
     kinds="6"; [ $k = 0 ] || [ $k = 2 ] && kinds="6 7 10 20"
     for K in $kinds; do
       nice "$B/blastn" "${args[@]}" -outfmt "$K $cols" > $T/t.txt
@@ -73,8 +75,19 @@ for ci in "${!CASES[@]}"; do
     if [ $k = 0 ]; then
       nice "$B/blastn" "${args[@]}" -outfmt "6 $cols" > $T/t.txt
       for f in arrow sqlite; do
-        nice "$B/blastn" "${args[@]}" -outfmt "$f $cols" -out $T/x.$f
+        nice "$B/blastn" "${args[@]}" -outfmt "$f $cols" -query-table -out $T/x.$f
         "$B/blastres" view $T/x.$f -outfmt "6 $cols" > $T/v.txt; check "view $f case $ci" $T/t.txt $T/v.txt
+      done
+      # the default: no queries table; the same rows
+      for f in parquet sqlite; do
+        rm -f $T/n.$f $T/n.$f.queries
+        nice "$B/blastn" "${args[@]}" -outfmt "$f $cols" -out $T/n.$f
+        "$B/blastres" info $T/n.$f | grep -qx "queries_table	no" && [ ! -e $T/n.$f.queries ] && ok=$((ok+1)) \
+          || { bad=$((bad+1)); echo "QUERIES TABLE WRITTEN: $f case $ci"; }
+        "$B/blastres" view $T/n.$f -outfmt "6 $cols" > $T/v.txt; check "view no-qt $f case $ci" $T/t.txt $T/v.txt
+        nice "$B/blastn" "${args[@]}" -outfmt "7 $cols" | grep -v '^#' > $T/t7.txt
+        "$B/blastres" view $T/n.$f -outfmt "7 $cols" 2>/dev/null | grep -v '^#' > $T/v7.txt
+        check "view 7 rows no-qt $f case $ci" $T/t7.txt $T/v7.txt
       done
       "$B/blastres" convert $T/x.parquet $T/r.arrow && "$B/blastres" convert $T/r.arrow $T/r.sqlite \
         && "$B/blastres" convert $T/r.sqlite $T/r.parquet && "$B/blastres" compare $T/x.parquet $T/r.parquet > $T/d.txt \

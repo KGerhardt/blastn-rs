@@ -25,13 +25,21 @@ use crate::cli::frontend::Resolved;
 use serde_json::{Map, Value, json};
 
 /// A database output request: format, file, the `-outfmt` column list
-/// (empty: `std`).
+/// (empty: `std`), and whether to write the queries table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoreSpec {
     pub format: Format,
     pub path: String,
     pub columns: Vec<String>,
+    /// `-query-table`: also write the `queries` table (every searched query,
+    /// with or without hits; `<out>.queries` beside a Parquet or Arrow
+    /// file, a second table in SQLite). Off by default: a query without
+    /// rows had no alignments.
+    pub queries: bool,
 }
+
+/// The flag asking for the queries table.
+pub const QUERY_TABLE_FLAG: &str = "-query-table";
 
 /// The value of `-name` in `argv` ("-name value" or "-name=value") and
 /// where it is.
@@ -45,8 +53,26 @@ fn find_opt(argv: &[String], name: &str) -> Option<(usize, bool)> {
 /// then exactly those of `-outfmt 6` with these columns); without
 /// `-outfmt`, an `-out` path with a database extension asks for that
 /// format with the default columns (the command line is unchanged, so the
-/// search is the default one). Returns the command line to resolve.
+/// search is the default one). `-query-table` (blast-rs) is taken out and
+/// asks for the queries table. Returns the command line to resolve.
 pub fn from_argv(argv: &[String]) -> Result<(Vec<String>, Option<StoreSpec>), String> {
+    let queries = argv.iter().any(|a| a == QUERY_TABLE_FLAG);
+    let argv: Vec<String> = argv.iter().filter(|a| *a != QUERY_TABLE_FLAG).cloned().collect();
+    let argv = argv.as_slice();
+    let (v, spec) = from_argv_inner(argv)?;
+    match spec {
+        Some(mut s) => {
+            s.queries = queries;
+            Ok((v, Some(s)))
+        }
+        None if queries => Err(format!(
+            "{QUERY_TABLE_FLAG} needs a database output (-outfmt parquet|arrow|sqlite, or -out with such an extension)"
+        )),
+        None => Ok((v, None)),
+    }
+}
+
+fn from_argv_inner(argv: &[String]) -> Result<(Vec<String>, Option<StoreSpec>), String> {
     let mut v = argv.to_vec();
     let out = find_opt(argv, "-out").and_then(|(i, eq)| {
         if eq { argv[i].split_once('=').map(|x| x.1.to_string()) } else { argv.get(i + 1).cloned() }
@@ -62,10 +88,10 @@ pub fn from_argv(argv: &[String]) -> Result<(Vec<String>, Option<StoreSpec>), St
             let path = out.ok_or_else(|| format!("-outfmt {} needs -out <file>", fmt.name()))?;
             let six = std::iter::once("6".to_string()).chain(rest.iter().cloned()).collect::<Vec<_>>().join(" ");
             v[at] = if eq { format!("-outfmt={six}") } else { six };
-            Ok((v, Some(StoreSpec { format: fmt, path, columns: rest })))
+            Ok((v, Some(StoreSpec { format: fmt, path, columns: rest, queries: false })))
         }
         None => match out.as_deref().and_then(|p| Format::from_path(std::path::Path::new(p)).map(|f| (p, f))) {
-            Some((p, f)) => Ok((v, Some(StoreSpec { format: f, path: p.to_string(), columns: Vec::new() }))),
+            Some((p, f)) => Ok((v, Some(StoreSpec { format: f, path: p.to_string(), columns: Vec::new(), queries: false }))),
             None => Ok((v, None)),
         },
     }

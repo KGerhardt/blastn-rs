@@ -352,6 +352,9 @@ pub fn import_text(text: &str, fmt: &TextFormat, name: &str) -> Result<Results, 
     run.insert("imported".into(), json!(crate::output::store::now()));
     run.insert("note".into(),
                json!("imported from text: values as printed (rounded); columns the text lacks are null"));
+    // only outfmt 7 lists every searched query (its comment blocks); the
+    // other formats know the queries with hits only: no queries table
+    let with_queries = matches!(fmt, TextFormat::Tabular { kind: 7, .. });
     let ing = match fmt {
         TextFormat::Tabular { kind, delim, columns } => tabular_text(text, *kind, delim, columns, &mut run)?,
         TextFormat::Sam | TextFormat::Paf => alignments(text, fmt)?,
@@ -362,7 +365,8 @@ pub fn import_text(text: &str, fmt: &TextFormat, name: &str) -> Result<Results, 
     meta.insert(schema::KEY_SCHEMA.to_string(), schema::SCHEMA_VERSION.to_string());
     meta.insert(schema::KEY_RUNS.to_string(), serde_json::Value::Array(vec![run.into()]).to_string());
     let s = hb.schema.clone();
-    Ok(Results::from_batches(s, vec![hb.take()?], vec![qb.take()?], meta))
+    let q = if with_queries { Some(vec![qb.take()?]) } else { None };
+    Ok(Results::from_batches(s, vec![hb.take()?], q, meta))
 }
 
 fn tabular_text(text: &str, kind: i32, delim: &str, columns: &[String], run: &mut serde_json::Map<String, serde_json::Value>)

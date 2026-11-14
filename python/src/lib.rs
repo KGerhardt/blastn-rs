@@ -87,7 +87,7 @@ fn source(src: &Bound<'_, PyAny>, fmt: Option<&str>) -> PyResult<Results> {
         let batches: Vec<RecordBatch> =
             reader.map(|b| normalize(&b.map_err(err)?).map_err(err)).collect::<PyResult<_>>()?;
         let s = batches.first().map(|b| b.schema()).unwrap_or_else(|| Arc::new(Schema::empty()));
-        return Ok(Results::from_batches(s, batches, Vec::new(), HashMap::new()));
+        return Ok(Results::from_batches(s, batches, None, HashMap::new()));
     }
     let path: std::path::PathBuf = src.extract()?;
     open(&path, fmt)
@@ -154,11 +154,17 @@ fn read(src: &Bound<'_, PyAny>, format: Option<&str>, columns: Option<Vec<String
     Ok(stream_of(b, r.schema()))
 }
 
-/// The queries table.
+/// The queries table (a ValueError when the file has none).
 #[pyfunction]
 #[pyo3(signature = (src, format = None))]
 fn queries(src: &Bound<'_, PyAny>, format: Option<&str>) -> PyResult<ArrowStream> {
     let r = source(src, format)?;
+    if !r.has_queries() {
+        return Err(PyValueError::new_err(
+            "this file has no queries table: search with -query-table to list every query (with or without hits); \
+             without it, a query with no rows had no hits",
+        ));
+    }
     let names: Vec<&str> = schema::QUERIES.iter().map(|c| c.0).collect();
     let s = schema::schema(&names, HashMap::new()).map_err(err)?;
     Ok(stream_of(r.queries().map_err(err)?, s))
@@ -170,6 +176,13 @@ fn queries(src: &Bound<'_, PyAny>, format: Option<&str>) -> PyResult<ArrowStream
 fn metadata(src: &Bound<'_, PyAny>, format: Option<&str>) -> PyResult<HashMap<String, String>> {
     let r = source(src, format)?;
     Ok(r.metadata().iter().filter(|(k, _)| k.starts_with("blast_rs.")).map(|(k, v)| (k.clone(), v.clone())).collect())
+}
+
+/// Whether the file has the queries table (`-query-table`).
+#[pyfunction]
+#[pyo3(signature = (src, format = None))]
+fn has_queries(src: &Bound<'_, PyAny>, format: Option<&str>) -> PyResult<bool> {
+    Ok(source(src, format)?.has_queries())
 }
 
 /// The file's format: parquet, arrow, sqlite, or text.
@@ -280,6 +293,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(read, m)?)?;
     m.add_function(wrap_pyfunction!(queries, m)?)?;
     m.add_function(wrap_pyfunction!(metadata, m)?)?;
+    m.add_function(wrap_pyfunction!(has_queries, m)?)?;
     m.add_function(wrap_pyfunction!(detect, m)?)?;
     m.add_function(wrap_pyfunction!(best_hits, m)?)?;
     m.add_function(wrap_pyfunction!(subject_summary, m)?)?;
