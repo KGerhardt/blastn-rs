@@ -64,4 +64,12 @@ impl Chains {
     pub(crate) fn get(&self, code: usize) -> &[u32] {
         if self.present(code) { self.chain(code) } else { &[] }
     }
+
+    /// The raw arrays (pv, rank, heads, offs), for scans that pipeline
+    /// the chain lookup (`chain` = offs[heads[i]..heads[i + 1]] with
+    /// i = rank[code >> 6] + set bits of pv[code >> 6] below the code).
+    #[inline(always)]
+    pub(crate) fn parts(&self) -> (&[u64], &[u32], &[u32], &[u32]) {
+        (&self.pv, &self.rank, &self.heads, &self.offs)
+    }
 }
