@@ -226,23 +226,48 @@ impl PackedQuery {
 
 /// The query as `BlastCompressBlastnaSequence` sees it: each blastna code
 /// masked to two bits (so N, code 14, reads as G), and 0 outside the buffer.
+/// The small-table extenders read it past a context's ends (the sentinel
+/// as a base, a neighbouring query's bases, 0 past the buffer) and skip a
+/// check at the buffer's end, so in a batch a query's seeds depend on its
+/// neighbours. `per_query` (the default mode) reads each query's own
+/// buffer, as alone: [`Self::frame`].
 pub struct CompressedQuery<'a> {
-    buf: &'a [u8],
+    q: &'a Query,
     len: isize,
+    per_query: bool,
 }
 
 impl<'a> CompressedQuery<'a> {
     pub fn new(q: &'a Query) -> Self {
-        CompressedQuery { buf: &q.buf, len: q.blast_len() as isize }
+        CompressedQuery { q, len: q.blast_len() as isize, per_query: false }
     }
+
+    /// Each query read in its own frame (the query searched alone).
+    pub fn per_query(q: &'a Query) -> Self {
+        CompressedQuery { per_query: true, ..Self::new(q) }
+    }
+
+    /// The buffer the extenders see for a hit in context `ctx`: (first
+    /// q_off, length) — the setup's, or with `per_query` the context's
+    /// query's ([`Query::query_frame`]).
     #[inline]
-    fn base(&self, p: isize) -> u8 {
-        if p < 0 || p >= self.len { 0 } else { self.buf[p as usize + 1] & 3 }
+    fn frame(&self, ctx: usize) -> (isize, isize) {
+        if self.per_query {
+            let (b, l) = self.q.query_frame(ctx);
+            (b as isize, l as isize)
+        } else {
+            (0, self.len)
+        }
+    }
+
+    #[inline]
+    fn base(&self, (lo, len): (isize, isize), p: isize) -> u8 {
+        if p < lo || p >= lo + len { 0 } else { self.q.buf[p as usize + 1] & 3 }
     }
     /// `compressed_nuc_seq[p]`: bases p..p+4, base p in the high bits
     #[inline]
-    fn byte(&self, p: isize) -> u8 {
-        (0..4).fold(0, |b, k| b << 2 | self.base(p + k))
+    fn byte(&self, f: (isize, isize), p: isize) -> u8 {
+        (0..4).fold(0, |b, k| b << 2 | self.base(f, p + k))
     }
 }
 
@@ -266,8 +291,10 @@ fn matches_right(x: u8) -> usize {
     if x == 0 { 4 } else { x.leading_zeros() as usize / 2 }
 }
 
-fn context_of(q: &Query, q_off: usize) -> &Context {
-    &q.contexts[q.context_at(q_off)]
+/// The context holding `q_off`, and the compressed query's frame for it.
+fn context_of<'q>(q: &'q Query, cq: &CompressedQuery, q_off: usize) -> (&'q Context, (isize, isize)) {
+    let k = q.context_at(q_off);
+    (&q.contexts[k], cq.frame(k))
 }
 
 /// `s_BlastSmallNaExtendAlignedOneByte`: the hit starts on a byte boundary in
@@ -276,16 +303,16 @@ fn context_of(q: &Query, q_off: usize) -> &Context {
 pub fn extend_small_one_byte(q: &Query, cq: &CompressedQuery, packed: &[u8], s_len: usize,
                          q_off: usize, s_off: usize, p: &SeedParams) -> Option<(usize, usize)> {
     let ext_to = p.word_size - p.lut;
-    let c = context_of(q, q_off);
+    let (c, f) = context_of(q, cq, q_off);
     let (q_start, q_range) = (c.start, c.start + c.len);
     let mut left = 0;
-    if s_off > 0 && q_off > 0 {
-        let x = cq.byte(q_off as isize - 4) ^ s_byte(packed, s_off / 4 - 1);
+    if s_off > 0 && q_off as isize > f.0 {
+        let x = cq.byte(f, q_off as isize - 4) ^ s_byte(packed, s_off / 4 - 1);
         left = matches_left(x).min(ext_to).min(q_off - q_start);
     }
     // BLAST skips the right check when the word ends at the query's end
-    if left < ext_to && q_off + p.lut < cq.len as usize {
-        let x = cq.byte((q_off + p.lut) as isize) ^ s_byte(packed, (s_off + p.lut) / 4);
+    if left < ext_to && ((q_off + p.lut) as isize) < f.0 + f.1 {
+        let x = cq.byte(f, (q_off + p.lut) as isize) ^ s_byte(packed, (s_off + p.lut) / 4);
         let right = matches_right(x).min(s_len - (s_off + p.lut)).min(q_range - (q_off + p.lut));
         if left + right < ext_to {
             return None;
@@ -301,18 +328,18 @@ pub fn extend_small_one_byte(q: &Query, cq: &CompressedQuery, packed: &[u8], s_l
 #[inline]
 pub fn extend_small(q: &Query, cq: &CompressedQuery, packed: &[u8], s_len: usize,
                 q_off: usize, s_off: usize, p: &SeedParams) -> Option<(usize, usize)> {
-    let c = context_of(q, q_off);
+    let (c, f) = context_of(q, cq, q_off);
     let (q_start, q_range) = (c.start, c.start + c.len);
     let rsdl = 4 - s_off % 4;
     let (s0, q0) = (s_off + rsdl, q_off + rsdl);
     let max_left = (p.word_size - p.lut).min(s_off).min(q_off - q_start) + rsdl;
     let mut left = 0;
-    while left < max_left && cq.base((q0 - 1 - left) as isize) == base_at(packed, s0 - 1 - left) {
+    while left < max_left && cq.base(f, (q0 - 1 - left) as isize) == base_at(packed, s0 - 1 - left) {
         left += 1;
     }
     let max_right = (p.word_size - left).min(s_len - s0).min(q_range - q0);
     let mut right = 0;
-    while right < max_right && cq.base((q0 + right) as isize) == base_at(packed, s0 + right) {
+    while right < max_right && cq.base(f, (q0 + right) as isize) == base_at(packed, s0 + right) {
         right += 1;
     }
     (left + right >= p.word_size).then(|| (q0 - left, s0 - left))
@@ -321,6 +348,79 @@ pub fn extend_small(q: &Query, cq: &CompressedQuery, packed: &[u8], s_len: usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The small-table extenders on a setup of several queries with a
+    /// per-query compressed query give, at every word match, what they give
+    /// on each query alone (shifted), with words at both ends of every
+    /// context; BLAST's batch reading (`CompressedQuery::new`) differs
+    /// there.
+    #[test]
+    fn small_extenders_per_query_as_alone() {
+        let mut x = 0x243f6a8885a308d3u64;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut differs_in_batch = 0;
+        for round in 0..30 {
+            let n = 3 + (rnd() % 4) as usize;
+            let seqs: Vec<Vec<u8>> = (0..n).map(|_| (0..20 + rnd() % 60).map(|_| (rnd() % 4) as u8).collect()).collect();
+            let (plus, minus) = [(true, true), (true, false), (false, true)][round % 3];
+            let q = Query::from_seqs_strands(&seqs, plus, minus);
+            // subject: every context's bases, each copy with random
+            // flanks and a mutation or two
+            let mut sb: Vec<u8> = Vec::new();
+            for c in &q.contexts {
+                for _ in 0..1 + rnd() % 3 {
+                    sb.push((rnd() % 4) as u8);
+                }
+                for k in 0..c.len {
+                    let b = q.buf[c.start + 1 + k];
+                    sb.push(if rnd() % 12 == 0 { (rnd() % 4) as u8 } else { b });
+                }
+                sb.extend((0..rnd() % 5).map(|_| (rnd() % 4) as u8));
+            }
+            let packed: Vec<u8> = sb.chunks(4).map(|c| (0..4).fold(0u8, |a, i| a << 2 | c.get(i).copied().unwrap_or(0))).collect();
+            for (ws, lut) in [(11usize, 8usize), (12, 8), (10, 7), (9, 8)] {
+                let step = ws - lut + 1;
+                let p = SeedParams { table: LutType::SmallNa, extender: Extender::Small, word_size: ws, lut, step };
+                let (cq, cq_batch) = (CompressedQuery::per_query(&q), CompressedQuery::new(&q));
+                for k in 0..n {
+                    let alone = Query::from_seqs_strands(&seqs[k..k + 1], plus, minus);
+                    let acq = CompressedQuery::new(&alone);
+                    let (base, _) = q.query_frame(2 * k);
+                    for ci in 0..2 {
+                        let c = &q.contexts[2 * k + ci];
+                        for qo in c.start..(c.start + c.len).saturating_sub(lut - 1) {
+                            for so in 0..sb.len().saturating_sub(lut - 1) {
+                                if (0..lut).any(|i| q.buf[qo + 1 + i] != sb[so + i]) {
+                                    continue;
+                                }
+                                let aq = qo - base as usize;
+                                let one = lut % 4 == 0 && step % 4 == 0 && so % 4 == 0;
+                                let (got, batch, want) = if one {
+                                    (extend_small_one_byte(&q, &cq, &packed, sb.len(), qo, so, &p),
+                                     extend_small_one_byte(&q, &cq_batch, &packed, sb.len(), qo, so, &p),
+                                     extend_small_one_byte(&alone, &acq, &packed, sb.len(), aq, so, &p))
+                                } else {
+                                    (extend_small(&q, &cq, &packed, sb.len(), qo, so, &p),
+                                     extend_small(&q, &cq_batch, &packed, sb.len(), qo, so, &p),
+                                     extend_small(&alone, &acq, &packed, sb.len(), aq, so, &p))
+                                };
+                                let want = want.map(|(a, b)| (a + base as usize, b));
+                                assert_eq!(got, want, "round {round} ws {ws} query {k} q_off {qo} s_off {so}");
+                                differs_in_batch += (batch != want) as usize;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // the batch reading does differ somewhere (the test sees the case)
+        assert!(differs_in_batch > 0);
+    }
 
     /// `PackedQuery::extend` agrees with `extend_exact` at every hit
     /// position, for word sizes whose extension is word-wise and beyond,

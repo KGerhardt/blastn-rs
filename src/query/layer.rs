@@ -215,6 +215,34 @@ pub fn build_masked(recs: &[&QueryRecord], stored: &[Vec<(u32, u32)>], o: &Layer
     Ok(QueryBatch { records: (0..recs.len()).collect(), query, nomask, masks, segments })
 }
 
+/// `EstimateNumTableEntries` over one record laid out alone (its lookup
+/// segments from its [`stored_masks`]): (approx entries, max q_off), what
+/// the table choice reads (`seed::choose_lookup`).
+pub fn query_estimate(rec: &QueryRecord, stored: &[(u32, u32)], o: &LayerOptions) -> (usize, usize) {
+    let len = rec.len();
+    let from = rec.range.as_ref().map_or(0, |x| x.start as u32);
+    let masks: Vec<(u32, u32)> = stored.iter().map(|&(a, b)| (a - from, b - from)).collect();
+    // the contexts `Query::from_seqs_strands` lays out, without the bases
+    let mut contexts = Vec::with_capacity(2);
+    let mut at = 0usize;
+    for on in [o.strand != Strand::Minus, o.strand != Strand::Plus] {
+        if !on || len == 0 {
+            contexts.push(crate::query::Context { start: at, len: 0 });
+            continue;
+        }
+        contexts.push(crate::query::Context { start: at, len });
+        at += len + 1;
+    }
+    let q = Query { buf: Vec::new(), contexts };
+    crate::seed::scan::estimate(&lookup_segments(&q, &[masks]))
+}
+
+/// A record's searched bases outside its [`stored_masks`].
+pub fn unmasked_len(rec: &QueryRecord, stored: &[(u32, u32)]) -> usize {
+    let masked: usize = stored.iter().map(|&(a, b)| (b - a + 1) as usize).sum();
+    rec.len().saturating_sub(masked)
+}
+
 /// `BlastSetUp_MaskQuery`: N (14) over every valid context's masked bases,
 /// mirrored for the minus context.
 fn hard_mask(q: &mut Query, masks: &[Vec<(u32, u32)>]) {

@@ -228,16 +228,20 @@ pub fn nucl_score_table(reward: i32, penalty: i32) -> [i32; 256] {
 pub fn extend_approx(q: &Query, packed: &[u8], s_len: usize, m: &[[i32; 16]; 16], table: &[i32; 256],
                      q_off: usize, s_match_end: usize, s_off: usize, x: i32, reduced_cutoff: i32)
                      -> (i32, i32, i32, i32) {
-    let r = extend_approx_score(q, packed, s_len, table, q_off, s_match_end, s_off, x);
+    let r = extend_approx_score(q, packed, s_len, table, q_off, s_match_end, s_off, x, (0, q.blast_len()));
     if r.3 >= reduced_cutoff { extend_exact(q, packed, s_len, m, q_off, s_off, x) } else { r }
 }
 
 /// The approximate pass of `s_NuclUngappedExtend` alone: (q_start,
 /// s_start, length, score) as it records them when the score stays below
-/// the reduced cutoff.
+/// the reduced cutoff. BLAST bounds it by the query buffer only (it reads
+/// through sentinels, into neighbouring queries of a batch): `(lo, hi)`
+/// is that buffer's q_off range, the setup's, or (the default mode) the
+/// hit's query's own frame, as the query alone.
 #[allow(clippy::too_many_arguments)]
 pub fn extend_approx_score(q: &Query, packed: &[u8], s_len: usize, table: &[i32; 256], q_off: usize,
-                           s_match_end: usize, s_off: usize, x: i32) -> (i32, i32, i32, i32) {
+                           s_match_end: usize, s_off: usize, x: i32, (lo, hi): (usize, usize))
+                           -> (i32, i32, i32, i32) {
     let xneg = -x;
     let qb = |k: isize| q.buf[(k + 1) as usize] as u32; // q_off k
     let pack = |a: u32, b: u32, c: u32, d: u32| ((a << 6) | (b << 4) | (c << 2) | d) as u8;
@@ -246,7 +250,7 @@ pub fn extend_approx_score(q: &Query, packed: &[u8], s_len: usize, table: &[i32;
     // left
     let mut qp = q_ext as isize; // q points at q_off qp
     let mut sp = (s_ext / 4) as isize; // s points at byte sp
-    let len = q_ext.min(s_ext) / 4;
+    let len = (q_ext - lo).min(s_ext) / 4;
     let (mut score, mut sum) = (0i32, 0i32);
     let mut new_q = qp;
     for _ in 0..len {
@@ -269,7 +273,7 @@ pub fn extend_approx_score(q: &Query, packed: &[u8], s_len: usize, table: &[i32;
     // right
     let mut qp = q_ext as isize;
     let mut sp = (s_ext / 4) as isize;
-    let len = (q.blast_len() - q_ext).min(s_len - s_ext) / 4;
+    let len = (hi - q_ext).min(s_len - s_ext) / 4;
     sum = 0;
     let mut new_q = qp;
     for _ in 0..len {
@@ -409,92 +413,137 @@ enum Diags2 {
     Array { last_hit: Vec<i32>, flag: Vec<bool>, hit_len: Vec<u8>, len: i32 },
     Hash(DiagHash2),
     /// not BLAST's: every diagonal kept exactly (no aliasing, no stale-cell
-    /// takeover), cleared per subject; for measuring what BLAST's
-    /// containers change
+    /// takeover), cleared per subject, keyed per query (the query's index
+    /// in the setup and the diagonal): the default mode's state, as stock
+    /// gives each query searched alone (docs/plans/parts_parallel.md C3–C5)
     Exact(ExactDiags),
 }
 
-/// Exact per-diagonal state (perf mode): open addressing on the diagonal,
-/// a multiplicative hash, linear probing, and a generation stamp per slot
-/// so `clear` (after every subject) costs nothing.
-#[derive(Default)]
+/// Exact per-diagonal state, keyed by [`exact_key`] (query and diagonal),
+/// laid out as BLAST's diagonal hash (a small bucket array and cells
+/// appended in insertion order, so the cells of recent diagonals sit
+/// together in cache), but with full keys and a cell taken over only when
+/// its entry is dead ([`ExactDiags::horizon`]): every live diagonal keeps
+/// its exact state, unlike BLAST's hash, whose takeover window is the
+/// two-hit window. Cleared per subject.
 pub(crate) struct ExactDiags {
-    keys: Vec<i32>,
-    vals: Vec<(i32, i32, bool)>,
-    stamp: Vec<u32>,
-    generation: u32,
-    used: usize,
+    backbone: Vec<u32>,
+    cells: Vec<ExactCell>,
+    /// an entry whose last hit ends more than this before the current
+    /// hit's start can never act differently from no entry, so its cell
+    /// may be reused. Hits come in scan order and the extender moves a
+    /// hit's start back from its scan position by less than
+    /// `word_length`, so every later hit starts after `now - word_length`.
+    /// An entry ending at `last < now - horizon` (`horizon = window +
+    /// 2·word_length + 1`) then reads as no entry for every later hit: it
+    /// cannot stop the hit (`s_off_pos < last_hit`), the two-hit test
+    /// passes as for a new diagonal (`s_end_pos > last_hit + window`), and
+    /// as a neighbour it ends before `s_a = s_off_pos + word_length -
+    /// window` (unit test `setup_queries_as_if_alone` compares it with no reuse).
+    horizon: i32,
+}
+
+/// 20 bytes: the key as two words (4-byte alignment), `last` in 31 bits
+/// with `saved` on top (as BLAST's cell).
+#[derive(Clone, Copy, Default)]
+struct ExactCell {
+    query: u32,
+    diag: i32,
+    level_saved: u32,
+    len: i32,
+    next: u32,
+}
+
+impl ExactCell {
+    #[inline(always)]
+    fn key(&self) -> u64 {
+        exact_key(self.query, self.diag)
+    }
+    #[inline(always)]
+    fn value(&self) -> (i32, i32, bool) {
+        (bits31(self.level_saved as i32), self.len, self.level_saved >> 31 != 0)
+    }
+    #[inline(always)]
+    fn set(&mut self, k: u64, v: (i32, i32, bool)) {
+        (self.query, self.diag) = ((k >> 32) as u32, k as u32 as i32);
+        self.level_saved = HashCell2::pack(v.0, v.2);
+        self.len = v.1;
+    }
 }
 
 impl ExactDiags {
-    #[inline]
-    fn slot(&self, k: i32) -> usize {
-        ((k as u32).wrapping_mul(0x9E37_79B9) as usize) & (self.keys.len() - 1)
+    const BUCKETS: usize = 1024;
+
+    fn new(horizon: i32) -> Self {
+        ExactDiags { backbone: vec![0; Self::BUCKETS], cells: vec![ExactCell::default()], horizon }
+    }
+
+    #[inline(always)]
+    fn bucket(k: u64) -> usize {
+        (k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize
     }
 
     #[inline]
-    fn get(&self, k: &i32) -> Option<&(i32, i32, bool)> {
-        if self.used == 0 {
-            return None;
-        }
-        let mask = self.keys.len() - 1;
-        let mut i = self.slot(*k);
-        while self.stamp[i] == self.generation {
-            if self.keys[i] == *k {
-                return Some(&self.vals[i]);
+    fn get(&self, k: &u64) -> Option<(i32, i32, bool)> {
+        let mut i = self.backbone[Self::bucket(*k)];
+        while i != 0 {
+            let c = &self.cells[i as usize];
+            if c.key() == *k {
+                return Some(c.value());
             }
-            i = (i + 1) & mask;
+            i = c.next;
         }
         None
     }
 
-    fn insert(&mut self, k: i32, v: (i32, i32, bool)) {
-        if (self.used + 1) * 2 > self.keys.len() {
-            self.grow();
-        }
-        let mask = self.keys.len() - 1;
-        let mut i = self.slot(k);
-        while self.stamp[i] == self.generation {
-            if self.keys[i] == k {
-                self.vals[i] = v;
-                return;
+    /// The value under `k`, and the cell [`Self::put`] writes: its own,
+    /// else a dead one in its bucket, else 0 (a new cell). `now`: the
+    /// current hit's start.
+    #[inline]
+    fn probe(&self, k: u64, now: i32) -> (Option<(i32, i32, bool)>, usize) {
+        let mut i = self.backbone[Self::bucket(k)];
+        let mut dead = 0;
+        while i != 0 {
+            let c = &self.cells[i as usize];
+            if c.key() == k {
+                return (Some(c.value()), i as usize);
             }
-            i = (i + 1) & mask;
+            if dead == 0 && c.value().0 < now - self.horizon {
+                dead = i as usize;
+            }
+            i = c.next;
         }
-        self.stamp[i] = self.generation;
-        self.keys[i] = k;
-        self.vals[i] = v;
-        self.used += 1;
+        (None, dead)
     }
 
-    fn grow(&mut self) {
-        let old: Vec<(i32, (i32, i32, bool))> = (0..self.keys.len())
-            .filter(|&i| self.stamp[i] == self.generation && self.used > 0)
-            .map(|i| (self.keys[i], self.vals[i]))
-            .collect();
-        let n = (self.keys.len() * 2).max(1024);
-        self.keys = vec![0; n];
-        self.vals = vec![(0, 0, false); n];
-        self.stamp = vec![0; n];
-        self.generation = 1;
-        self.used = 0;
-        for (k, v) in old {
-            self.insert(k, v);
+    /// Write `v` under `k` in the cell [`Self::probe`] returned.
+    #[inline]
+    fn put(&mut self, at: usize, k: u64, v: (i32, i32, bool)) {
+        if at != 0 {
+            self.cells[at].set(k, v);
+        } else {
+            let b = Self::bucket(k);
+            let mut c = ExactCell { next: self.backbone[b], ..Default::default() };
+            c.set(k, v);
+            self.cells.push(c);
+            self.backbone[b] = (self.cells.len() - 1) as u32;
         }
     }
 
     fn clear(&mut self) {
-        if self.used == 0 {
-            return;
-        }
-        self.used = 0;
-        self.generation = self.generation.wrapping_add(1);
-        if self.generation == 0 {
-            // stamps wrapped: start over
-            self.stamp.fill(0);
-            self.generation = 1;
+        if self.cells.len() > 1 {
+            self.backbone.fill(0);
+            self.cells.truncate(1);
         }
     }
+}
+
+/// An exact-state key: the query (its index in the setup) in the high
+/// word, the diagonal in the low one, so two queries never share a
+/// diagonal (each query's state is what it would be searched alone).
+#[inline(always)]
+fn exact_key(query: u32, diag: i32) -> u64 {
+    (query as u64) << 32 | diag as u32 as u64
 }
 
 /// The exact ungapped-extension kernels over one setup's query: SIMD when
@@ -504,13 +553,58 @@ impl ExactDiags {
 pub struct QueryKernels {
     simd: Option<crate::extend::xdrop_simd::SimdQuery>,
     prof: Option<Profile>,
+    /// the first q_off of every query but the first (exact keys); empty
+    /// for a setup of one query
+    starts: Vec<u32>,
+    /// per block of `1 << BLOCK_SHIFT` q_offs, how many of `starts` lie
+    /// at or before the block's first offset
+    blocks: Vec<u32>,
 }
 
 impl QueryKernels {
+    const BLOCK_SHIFT: u32 = 9;
+
     pub fn new(q: &Query, matrix: &[[i32; 16]; 16], x_dropoff: &[i32]) -> Self {
         let simd = crate::extend::xdrop_simd::SimdQuery::new(&q.buf, q.blast_len(), matrix, x_dropoff);
         let prof = simd.is_none().then(|| Profile::new(q, matrix));
-        QueryKernels { simd, prof }
+        // two contexts per query; a query's offsets run up to the next
+        // query's first context
+        let starts: Vec<u32> = (1..q.contexts.len() / 2).map(|k| q.contexts[2 * k].start as u32).collect();
+        let blocks = if starts.is_empty() {
+            Vec::new()
+        } else {
+            (0..q.buf.len().div_ceil(1 << Self::BLOCK_SHIFT))
+                .map(|b| starts.partition_point(|&x| x as usize <= b << Self::BLOCK_SHIFT) as u32)
+                .collect()
+        };
+        QueryKernels { simd, prof, starts, blocks }
+    }
+
+    /// The q_off range of query `k`'s frame ([`Query::query_frame`]: its
+    /// first offset to its `query->length` alone) in a setup of
+    /// `blast_len`.
+    #[inline(always)]
+    fn frame_of(&self, k: u32, blast_len: usize) -> (usize, usize) {
+        let lo = if k == 0 { 0 } else { self.starts[k as usize - 1] as usize };
+        let hi = self.starts.get(k as usize).map_or(blast_len, |&n| n as usize - 1);
+        (lo, hi)
+    }
+
+    /// The query holding `q_off` (exact keys).
+    #[inline(always)]
+    fn query_at(&self, q_off: i32) -> u32 {
+        // the block's count, then the few starts inside the block: small
+        // tables (cached) and predictable branches, where a per-offset
+        // table misses the cache and a binary search mispredicts
+        if self.starts.is_empty() {
+            return 0;
+        }
+        let q = q_off as u32;
+        let mut k = self.blocks[(q >> Self::BLOCK_SHIFT) as usize] as usize;
+        while k < self.starts.len() && self.starts[k] <= q {
+            k += 1;
+        }
+        k as u32
     }
 }
 
@@ -575,9 +669,18 @@ impl<'a> WordFinder<'a> {
         matches!(self.diags, Diags2::Hash(_))
     }
 
-    /// Switch to exact per-diagonal state (an experiment, not BLAST's).
+    /// Switch to exact per-query, per-diagonal state (the default mode;
+    /// `-warts-and-all` keeps BLAST's array or hash).
     pub fn exact_diagonals(&mut self) {
-        self.diags = Diags2::Exact(Default::default());
+        let horizon = self.wp.window.max(0) + 2 * self.wp.word_length + 1;
+        self.diags = Diags2::Exact(ExactDiags::new(horizon));
+    }
+
+    /// Exact state that never reuses a cell (tests: the reference for
+    /// the dead-cell reuse).
+    #[cfg(test)]
+    pub(crate) fn exact_no_reuse(&mut self) {
+        self.diags = Diags2::Exact(ExactDiags::new(i32::MAX / 2));
     }
 
     /// `s_NuclUngappedExtendExact` on the fastest kernel the subject view
@@ -738,6 +841,13 @@ impl<'a> WordFinder<'a> {
         let mut s_end_pos = s_end + self.offset;
         // the hash cell the final insert writes (found by the first walk)
         let mut slot = 0;
+        // the exact table's slot the final write uses
+        let mut eslot = 0usize;
+        // the exact state's query (its diagonals are its own)
+        let qi = match &self.diags {
+            Diags2::Exact(_) => self.kern.query_at(q_off),
+            _ => 0,
+        };
         let (last_hit, hit_saved, key) = match &self.diags {
             Diags2::Array { last_hit, flag, len, .. } => {
                 let real = ((s_off + len - q_off) & (len - 1)) as usize;
@@ -752,7 +862,9 @@ impl<'a> WordFinder<'a> {
             }
             Diags2::Exact(t) => {
                 let diag = s_off - q_off;
-                let (lh, _, hs) = t.get(&diag).copied().unwrap_or((0, 0, false));
+                let (found, at) = t.probe(exact_key(qi, diag), s_off_pos);
+                eslot = at;
+                let (lh, _, hs) = found.unwrap_or((0, 0, false));
                 (lh, hs, diag)
             }
         };
@@ -790,8 +902,8 @@ impl<'a> WordFinder<'a> {
                             h.get(key - delta).map(|(l, n, _)| (l, n)),
                         ),
                         Diags2::Exact(t) => (
-                            t.get(&(key + delta)).map(|&(l, n, _)| (l, n)),
-                            t.get(&(key - delta)).map(|&(l, n, _)| (l, n)),
+                            t.get(&exact_key(qi, key + delta)).map(|(l, n, _)| (l, n)),
+                            t.get(&exact_key(qi, key - delta)).map(|(l, n, _)| (l, n)),
                         ),
                     };
                     if let Some((off_s_end, off_s_l)) = plus
@@ -830,8 +942,13 @@ impl<'a> WordFinder<'a> {
                 self.exact_calls += 1;
                 self.extend_exact_any(subj, q_off as usize, s_off as usize, x)
             } else {
+                // the default mode: bounded by the query's own frame
+                let frame = match &self.diags {
+                    Diags2::Exact(_) => self.kern.frame_of(qi, self.q.blast_len()),
+                    _ => (0, self.q.blast_len()),
+                };
                 let r = extend_approx_score(self.q, packed, s_len, &self.table, q_off as usize, s_end as usize,
-                                            s_off as usize, x);
+                                            s_off as usize, x, frame);
                 if r.3 >= self.cut.reduced[ctx] {
                     self.exact_calls += 1;
                     self.extend_exact_any(subj, q_off as usize, s_off as usize, x)
@@ -861,7 +978,7 @@ impl<'a> WordFinder<'a> {
             }
             Diags2::Exact(t) => {
                 let len = if hit_ready { 0 } else { s_end_pos - s_off_pos };
-                t.insert(key, (bits31(s_end_pos), len, hit_ready));
+                t.put(eslot, exact_key(qi, key), (bits31(s_end_pos), len, hit_ready));
             }
         }
         ext

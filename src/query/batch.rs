@@ -129,6 +129,12 @@ impl Batcher {
     pub fn is_fixed(&self) -> bool {
         self.fixed.is_some()
     }
+
+    /// The mixer's largest batch (`SplitQuery_GetChunkSize - 1000`, an
+    /// `Int4`): the default mode's virtual batches and part cap.
+    pub fn max_size(&self) -> i32 {
+        self.mixer.max_batch_size
+    }
 }
 
 #[cfg(test)]

@@ -76,6 +76,16 @@ impl Query {
         self.contexts.partition_point(|c| c.start <= q_off) - 1
     }
 
+    /// The frame of context `ctx`'s query for BLAST's interval trees: its
+    /// first q_off and the `query->length` it would have alone (its
+    /// contexts and sentinels, up to the next query's first context).
+    pub fn query_frame(&self, ctx: usize) -> (i32, i32) {
+        let k = ctx / 2;
+        let base = self.contexts[2 * k].start;
+        let next = self.contexts.get(2 * k + 2).map_or(self.buf.len() - 1, |c| c.start);
+        (base as i32, (next - base - 1) as i32)
+    }
+
     /// BLAST's `query->length`: the contexts and the sentinels between them
     pub fn blast_len(&self) -> usize {
         self.buf.len() - 2

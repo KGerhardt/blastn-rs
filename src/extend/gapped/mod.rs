@@ -37,6 +37,10 @@ pub struct GappedParams {
     /// record every extension tried (`Try`): only the digest gates read
     /// them, and they outweigh the kept HSPs
     pub tries: bool,
+    /// one containment tree per query, in the query's own coordinates (the
+    /// default mode: each query as if searched alone); false: BLAST's one
+    /// tree over the setup (`-warts-and-all`)
+    pub per_query: bool,
 }
 
 impl GappedParams {
@@ -45,7 +49,7 @@ impl GappedParams {
                min_raw_gapped_score: i32, contexts: usize) -> Self {
         GappedParams { dp: *m, gap_open, gap_extend, x_dropoff: xdrop_gap,
                        cutoff: vec![min_raw_gapped_score; contexts], min_diag_separation: 50, greedy: None,
-                       tries: true }
+                       tries: true, per_query: false }
     }
 }
 

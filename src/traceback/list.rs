@@ -388,7 +388,7 @@ pub(crate) fn plan(q: &Query, sbj: Subj, list: &[Hsp], m: &[[i32; 16]; 16]) -> V
 pub fn traceback_list(p: &TbParams, q: &Query, nomask: Option<&[u8]>, sb: &[u8], list: &[Hsp])
                       -> (Vec<TbHsp>, Vec<TbTry>) {
     let sb = Subj::whole(sb);
-    let mut r = TbReplay::new(q, sb.s_len, list, plan(q, sb, list, &p.m));
+    let mut r = TbReplay::new(p, q, sb.s_len, list, plan(q, sb, list, &p.m));
     while let Some((index, pl)) = r.next(p, q) {
         let a = align_scalar(p, q, sb, &pl);
         r.record(p, q, nomask, sb, index, pl, a);
@@ -432,7 +432,7 @@ pub fn traceback_waves(eng: &mut Engine, p: &TbParams, q: &Query, nomask: Option
     let gp = GappedParams::new(&p.m, p.gap_open, p.gap_extend, p.x_dropoff, 0, 0);
     let lanes = if p.greedy.is_some() { 1 } else { crate::extend::gapped::lanes::lane_count(&gp) };
     let mut reps: Vec<TbReplay> =
-        jobs.iter().map(|(sb, list)| TbReplay::new(q, sb.s_len, list, plan(q, *sb, list, &p.m))).collect();
+        jobs.iter().map(|(sb, list)| TbReplay::new(p, q, sb.s_len, list, plan(q, *sb, list, &p.m))).collect();
     // (job, HSP index, plan)
     let mut pending: Vec<(usize, usize, Planned)> = Vec::new();
     for (k, r) in reps.iter_mut().enumerate() {
@@ -505,6 +505,8 @@ pub fn traceback_waves(eng: &mut Engine, p: &TbParams, q: &Query, nomask: Option
 /// own list.
 pub(crate) struct TbReplay {
     tree: Tree,
+    /// the first q_off of the tree's frame
+    base: i32,
     hsps: Vec<Option<TbHsp>>,
     mirror: Vec<Hsp>,
     tries: Vec<TbTry>,
@@ -513,9 +515,11 @@ pub(crate) struct TbReplay {
 }
 
 impl TbReplay {
-    fn new(q: &Query, s_len: i32, list: &[Hsp], plans: Vec<Option<Planned>>) -> Self {
+    fn new(p: &TbParams, q: &Query, s_len: i32, list: &[Hsp], plans: Vec<Option<Planned>>) -> Self {
+        let (base, qlen) = tree_frame(p, q, list.first().map_or(0, |h| h.context as usize));
         TbReplay {
-            tree: Tree::new(q.blast_len() as i32 + 1, s_len + 1),
+            tree: Tree::new(qlen + 1, s_len + 1),
+            base,
             hsps: list.iter().map(|h| Some(TbHsp::from_prelim(h))).collect(),
             mirror: list.to_vec(),
             tries: Vec::new(),
@@ -530,7 +534,7 @@ impl TbReplay {
             self.at += 1;
             let h0 = self.hsps[index].take().unwrap();
             let cs = q.contexts[h0.context as usize].start as i32;
-            if self.tree.contains(&self.mirror, &h0.coords(), cs, p.min_diag_separation) {
+            if self.tree.contains(&self.mirror, &h0.coords(), cs - self.base, p.min_diag_separation) {
                 if p.tries {
                     self.tries.push(TbTry { index: index as i32, done: None });
                 }
@@ -590,7 +594,7 @@ impl TbReplay {
         h.s_end += shift;
         h.s_gs += shift;
         self.mirror[index] = h.coords();
-        self.tree.add(&self.mirror, index, cs);
+        self.tree.add(&self.mirror, index, cs - self.base);
         self.hsps[index] = Some(h);
     }
 
@@ -598,9 +602,9 @@ impl TbReplay {
     fn finish(self, p: &TbParams, q: &Query, nomask: Option<&[u8]>, sbj: Subj) -> (Vec<TbHsp>, Vec<TbTry>) {
         let fails = |n: i32, len: i32| (n as f64) * 100.0 < (len as f64) * p.percent_identity;
         let s_len = sbj.s_len;
-        let qlen_all = q.blast_len() as i32;
         let ctx = |h: &TbHsp| (q.contexts[h.context as usize].start as i32, q.contexts[h.context as usize].len as i32);
         let TbReplay { mut hsps, tries, .. } = self;
+        let (base, qlen_all) = tree_frame(p, q, hsps.iter().flatten().next().map_or(0, |h| h.context as usize));
         hsps.retain(|h| h.is_some());
         // HSPs sharing an endpoint with a better one: trimmed to what lies
         // beyond it, then rescored with the true letters
@@ -639,7 +643,7 @@ impl TbReplay {
         let mirror: Vec<Hsp> = out.iter().map(|h| h.coords()).collect();
         let mut keep = vec![true; out.len()];
         for i in 0..out.len() {
-            let cs = ctx(&out[i]).0;
+            let cs = ctx(&out[i]).0 - base;
             if tree.contains(&mirror, &mirror[i], cs, p.min_diag_separation) {
                 keep[i] = false;
             } else {
@@ -661,3 +665,9 @@ impl TbReplay {
     }
 }
 
+
+/// The frame of a list's containment trees (one query's HSPs): the query's
+/// own with `per_query` ([`Query::query_frame`]), else the setup's.
+fn tree_frame(p: &TbParams, q: &Query, ctx: usize) -> (i32, i32) {
+    if p.per_query && !q.contexts.is_empty() { q.query_frame(ctx) } else { (0, q.blast_len() as i32) }
+}

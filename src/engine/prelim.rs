@@ -84,7 +84,7 @@ pub(crate) struct SubjOut {
 const UNIT_BASES: usize = 64 << 20;
 const UNIT_SUBJECTS: usize = 4096;
 /// the smallest unit when units are cut for threads (keeps SIMD waves full)
-const MIN_UNIT_BASES: usize = 256 << 10;
+pub(crate) const MIN_UNIT_BASES: usize = 256 << 10;
 
 /// The setup's subjects cut into units (ranges of `oids`).
 /// `BLAST_RS_UNIT_BASES` overrides the unit size (tests: many small units;
@@ -441,7 +441,7 @@ pub(crate) fn commit(ctx: &Ctx, obs: &mut impl Observer, writer: &mut Writer, dg
 /// would, in a pseudo-random order, before the caller walks them in order
 /// taking them and running the rest (merged at random): a one-core check of
 /// every path of `seq::sched::caller_first`.
-fn chaos_seed() -> Option<u64> {
+pub(crate) fn chaos_seed() -> Option<u64> {
     let v = std::env::var("BLAST_RS_SCHED").ok()?;
     let rest = v.strip_prefix("chaos")?;
     Some(rest.strip_prefix(':').and_then(|x| x.parse().ok()).unwrap_or(0x5eed))
@@ -453,7 +453,8 @@ fn chaos_seed() -> Option<u64> {
 /// extensions (the batch-size chain). `None` under `prelim_only`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], setup: &QueryBatch, bp: &BatchParams,
-                        opts: RunOptions, obs: &mut impl Observer, dg: &mut (i64, i64), saved_total: &mut i64)
+                        seed: Option<(LutType, usize)>, opts: RunOptions, obs: &mut impl Observer,
+                        dg: &mut (i64, i64), saved_total: &mut i64)
                         -> Result<Option<Vec<Vec<List<PHsp>>>>, String> {
     let o = &r.core;
     let q = &setup.query;
@@ -463,8 +464,8 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
     let t = std::time::Instant::now();
     // inside the run's pool the table is built in parallel (identical)
     let lookup = match run.th.pool() {
-        Some(p) => p.install(|| build_lookup(q, o, &setup.segments))?,
-        None => build_lookup(q, o, &setup.segments)?,
+        Some(p) => p.install(|| build_lookup(q, o, &setup.segments, seed))?,
+        None => build_lookup(q, o, &setup.segments, seed)?,
     };
     timing::add(3, t);
     obs.lookup(&lookup.plan);
@@ -486,7 +487,9 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
     let kern = QueryKernels::new(q, &matrix, &cut.x_dropoff);
     let new_wf = || {
         let mut w = WordFinder::new(q, &lookup, &kern, wp, matrix, o.reward, o.penalty, cut.clone());
-        if r.perf_mode {
+        // the default mode: exact per-query state (each query as if
+        // searched alone); -warts-and-all: BLAST's array or hash
+        if r.perf_mode || !r.warts_and_all {
             w.exact_diagonals();
         }
         w
@@ -509,10 +512,12 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
                 gap_extend: o.gap_extend,
             }),
             tries: digests(obs),
+            per_query: !r.warts_and_all,
         },
         cut: (*cuts.iter().min().unwrap(), *cuts.iter().max().unwrap(), cuts.iter().fold(0u64, |h, &c| mix(h, c as u32))),
     };
-    let cq = CompressedQuery::new(q);
+    // the default mode: the small-table extenders read each query alone
+    let cq = if r.warts_and_all { CompressedQuery::new(q) } else { CompressedQuery::per_query(q) };
     let ctx = Ctx {
         r, tgt, setup, bp, lookup: &lookup, cq: &cq, gs: &gs, matrix, opts, events: digests(obs),
         // the gapped DPs in SIMD waves (one pending extension per chunk per
@@ -569,4 +574,132 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
         return Ok(None);
     }
     Ok(Some(writer.finish(nq)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::query::Query;
+
+    fn rng(x: &mut u64) -> u64 {
+        *x ^= *x << 13;
+        *x ^= *x >> 7;
+        *x ^= *x << 17;
+        *x
+    }
+
+    /// (ungapped extensions, gapped HSPs) of `seqs` searched together as one
+    /// setup (`batch`) or each alone, per query in query-local coordinates:
+    /// the default mode's exact per-query diagonal keys and per-query
+    /// containment trees.
+    #[allow(clippy::type_complexity)]
+    fn search(seqs: &[Vec<u8>], plus_only: bool, subj: &[u8], ws: usize, lut: usize, window: i32, lanes: bool,
+              reuse: bool)
+              -> Vec<(Vec<(i32, i32, bool, i32, i32, i32, i32)>, Vec<(i32, i32, i32, i32, i32, i32)>)> {
+        let q = Query::from_seqs_strands(seqs, true, !plus_only);
+        let nq = seqs.len();
+        let segs = query_layer::lookup_segments(&q, &vec![Vec::new(); nq]);
+        let table = if lut <= 8 { LutType::SmallNa } else { LutType::Mb };
+        let lookup = Lookup::contiguous_with(&q, ws, &segs, Some((table, lut)));
+        let matrix = crate::scoring::ka::RpMatrix::new(1, -2).m;
+        let nctx = q.contexts.len();
+        let (lut_wl, wl) = lookup.word_lengths();
+        let wp = NaWordParams {
+            word_length: wl as i32,
+            lut_word_length: lut_wl as i32,
+            window,
+            scan_range: 0,
+            masked_locations: wl > lut_wl && table == LutType::SmallNa,
+            check_masks: true,
+            exact_extension: false,
+        };
+        let cut = NaCutoffs { x_dropoff: vec![16; nctx], cutoff: vec![18; nctx], reduced: vec![18; nctx] };
+        let kern = QueryKernels::new(&q, &matrix, &cut.x_dropoff);
+        let mut wf = WordFinder::new(&q, &lookup, &kern, wp, matrix, 1, -2, cut);
+        if reuse {
+            wf.exact_diagonals();
+        } else {
+            wf.exact_no_reuse();
+        }
+        let packed: Vec<u8> = subj.chunks(4).map(|c| (0..4).fold(0u8, |a, i| a << 2 | c.get(i).copied().unwrap_or(0))).collect();
+        let cq = CompressedQuery::per_query(&q);
+        let mut exts = Vec::new();
+        lookup.scan(&q, &cq, &packed, subj.len(), None, |qo, so, range| {
+            if let Some(e) = wf.hit(&SubjectView::packed(&packed, subj.len()), qo, so, range) {
+                exts.push(e);
+            }
+        });
+        let mut out: Vec<(Vec<_>, Vec<_>)> = (0..nq).map(|_| (Vec::new(), Vec::new())).collect();
+        let base = |k: usize| q.contexts[2 * k].start as i32;
+        let inits: Vec<InitHsp> = exts
+            .iter()
+            .filter(|e| e.saved)
+            .map(|e| InitHsp { q_off: e.q_off, s_off: e.s_off, q_start: e.q_start, s_start: e.s_start, length: e.length,
+                               score: e.score })
+            .collect();
+        for e in exts {
+            let k = q.context_at(e.q_off as usize) / 2;
+            out[k].0.push((e.q_off - base(k), e.s_off, e.saved, e.q_start - base(k), e.s_start, e.length, e.score));
+        }
+        let mut gp = GappedParams::new(&matrix, 2, 1, 30, 25, nctx);
+        gp.per_query = true;
+        gp.tries = false;
+        let mut sc = Scratch::default();
+        let hsps = if lanes {
+            let mut subjects = vec![(gapped::Sb::Packed(&packed, subj.len()), inits)];
+            gapped::run_subjects_waves(&mut sc.lanes, &mut sc.ws, &gp, &q, &mut subjects).remove(0).1
+        } else {
+            let mut inits = inits;
+            gapped::run_subject::<false>(&mut sc.ws, &gp, &q, subj, &mut inits).1
+        };
+        for h in hsps {
+            let k = h.context as usize / 2;
+            out[k].1.push((h.context % 2, h.score, h.q_off, h.q_end, h.s_off, h.s_end));
+        }
+        out
+    }
+
+    /// Queries searched together in one setup find, per query and in the
+    /// same order, exactly the ungapped extensions and gapped HSPs they
+    /// find searched alone: exact per-query diagonal keys (no two-hit
+    /// pairing across a context boundary, docs/plans/parts_parallel.md C5)
+    /// and per-query containment trees (C7). Fragments of one parent with a
+    /// one-base gap share the parent's diagonals across their boundaries,
+    /// the case BLAST's batch-wide diagonals couple.
+    #[test]
+    fn setup_queries_as_if_alone() {
+        let mut x = 0x9e3779b97f4a7c15u64;
+        let mut seen_cross = 0;
+        for round in 0..72 {
+            let plen = 3000 + (rng(&mut x) % 3000) as usize;
+            let parent: Vec<u8> = (0..plen).map(|_| (rng(&mut x) % 4) as u8).collect();
+            let flen = [40usize, 100, 250][round % 3];
+            let mut seqs: Vec<Vec<u8>> = Vec::new();
+            let mut st = 0;
+            while st + flen < plen && seqs.len() < 20 {
+                seqs.push(parent[st..st + flen].to_vec());
+                st += flen + 1;
+            }
+            // subject: the parent mutated, in random flanks, both strands
+            let mut subj: Vec<u8> = (0..2000).map(|_| (rng(&mut x) % 4) as u8).collect();
+            for &b in &parent {
+                subj.push(if rng(&mut x) % 16 == 0 { (rng(&mut x) % 4) as u8 } else { b });
+            }
+            subj.extend((0..1500).map(|_| (rng(&mut x) % 4) as u8));
+            for &b in parent.iter().rev().take(1500) {
+                subj.push(3 - b);
+            }
+            let (ws, lut, window) = [(11, 11, 40), (11, 8, 40), (16, 12, 0), (12, 8, 40), (11, 8, 0), (12, 8, 0)][round % 6];
+            let plus_only = round % 2 == 0;
+            let lanes = round % 3 == 0;
+            let together = search(&seqs, plus_only, &subj, ws, lut, window, lanes, true);
+            assert_eq!(together, search(&seqs, plus_only, &subj, ws, lut, window, lanes, false), "round {round}: reuse");
+            for (k, s) in seqs.iter().enumerate() {
+                let alone = search(std::slice::from_ref(s), plus_only, &subj, ws, lut, window, lanes, true);
+                assert_eq!(together[k], alone[0], "round {round} query {k}");
+            }
+            seen_cross += together.iter().map(|t| t.0.len()).sum::<usize>();
+        }
+        assert!(seen_cross > 300, "too few extensions: {seen_cross}");
+    }
 }

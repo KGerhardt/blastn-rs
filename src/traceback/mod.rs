@@ -63,6 +63,10 @@ pub struct TbParams {
     pub tries: bool,
     /// `-perc_identity` (`s_HSPTest`; 0 never rejects)
     pub percent_identity: f64,
+    /// containment trees in the list's query's own frame (the default
+    /// mode: as the query searched alone); false: the setup's
+    /// (`-warts-and-all`)
+    pub per_query: bool,
 }
 
 /// An HSP through traceback (the `BlastHSP` fields that matter here).

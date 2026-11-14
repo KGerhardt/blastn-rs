@@ -472,7 +472,7 @@ mod tests {
             let p = TbParams { m, gap_open, gap_extend, x_dropoff, cutoff: vec![0; 2], min_diag_separation: 0,
                                complexity: None, reward: 0, expect: 10.0, karlin: vec![None; 2],
                                eff_searchsp: vec![0; 2], round_down: false , greedy: None, percent_identity: 0.0,
-                               tries: true };
+                               tries: true, per_query: false };
             // subject: random bases, a few ambiguity codes; query: a mutated
             // slice of it
             let s_len = rng.range(20, 2500) as usize;

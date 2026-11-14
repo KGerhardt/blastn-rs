@@ -9,7 +9,10 @@ pub(crate) struct GapSetup {
 }
 
 
-pub(crate) fn build_lookup(q: &crate::query::Query, o: &crate::cli::options::CoreOptions, segs: &[(i64, i64)]) -> Result<Lookup, String> {
+/// The setup's lookup table; `forced`: a contiguous table's type and `lut`
+/// chosen for the run (the default mode's seed rule), else the setup's own.
+pub(crate) fn build_lookup(q: &crate::query::Query, o: &crate::cli::options::CoreOptions, segs: &[(i64, i64)],
+                           forced: Option<(LutType, usize)>) -> Result<Lookup, String> {
     let ws = o.word_size as usize;
     Ok(if o.mb_template_length > 0 {
         let len = o.mb_template_length as usize;
@@ -20,7 +23,7 @@ pub(crate) fn build_lookup(q: &crate::query::Query, o: &crate::cli::options::Cor
         let ts: Vec<Template> = ts.into_iter().collect::<Option<_>>().ok_or("no such discontiguous template")?;
         Lookup::discontiguous(q, ws, ts, segs)
     } else {
-        Lookup::contiguous(q, ws, segs)
+        Lookup::contiguous_with(q, ws, segs, forced)
     })
 }
 

@@ -301,7 +301,7 @@ fn extender_name(table: LutType, e: Extender, lut: usize, step: usize) -> &'stat
 }
 
 /// `EstimateNumTableEntries`: (Σ right - left, max right).
-fn estimate(segs: &[(i64, i64)]) -> (usize, usize) {
+pub fn estimate(segs: &[(i64, i64)]) -> (usize, usize) {
     let approx: i64 = segs.iter().map(|&(l, r)| r - l).sum();
     let max_q_off = segs.iter().map(|&(_, r)| r).max().unwrap_or(0);
     (approx.max(0) as usize, max_q_off.max(0) as usize)
@@ -418,11 +418,18 @@ impl Lookup {
     /// segment at least `word_size` long, the SmallNa overflow fallback,
     /// then the extender (`BlastChooseNaExtend`).
     pub fn contiguous(q: &Query, word_size: usize, segs: &[(i64, i64)]) -> Self {
+        Self::contiguous_with(q, word_size, segs, None)
+    }
+
+    /// [`Self::contiguous`], or with `forced` the table type and `lut`
+    /// given (chosen by the caller for more than this setup), with no
+    /// SmallNa overflow fallback.
+    pub fn contiguous_with(q: &Query, word_size: usize, segs: &[(i64, i64)], forced: Option<(LutType, usize)>) -> Self {
         let (approx, max_q_off) = estimate(segs);
-        let (mut table, lut) = seed::choose_lookup(word_size, approx, max_q_off);
+        let (mut table, lut) = forced.unwrap_or_else(|| seed::choose_lookup(word_size, approx, max_q_off));
         let mask = (1u64 << (2 * lut)) - 1;
         let words = collect_words(q, segs, lut, word_size, 2 * lut, |w| w & mask);
-        if table == LutType::SmallNa {
+        if table == LutType::SmallNa && forced.is_none() {
             // s_BlastSmallNaLookupFinalize: 2 + Σ (n+1) over cells with n > 1
             let mut cells = 2;
             let mut i = 0;
