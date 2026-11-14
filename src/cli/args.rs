@@ -216,6 +216,9 @@ pub const OPTIONS: &[Desc] = &[
     // performance mode: each query searched alone and whole (no BLAST
     // query splitting), exact per-diagonal state (docs/history/performance_mode.md)
     flag("perf-mode"),
+    // -warts-and-all's query parts P (docs/decisions.md, "Warts mode in
+    // query parts"); default: the thread count as given
+    key("query-parts", T::Int).c(C::IntGe(1)),
     // query maskers (src/mask): a union of the listed algorithms; `dust`
     // takes its parameters from BLAST's -dust
     key("mask-algo", T::Str),
@@ -262,7 +265,7 @@ pub fn rmblastn_options() -> &'static [Desc] {
 
 /// blast-rs's own options (accepted as `-name` or `--name`).
 pub const OWN: &[&str] = &[
-    "clean-input", "warts-and-all", "perf-mode", "mask-algo", "longdust", "tantan-period", "tantan-r", "tantan-min-prob",
+    "clean-input", "warts-and-all", "perf-mode", "query-parts", "mask-algo", "longdust", "tantan-period", "tantan-r", "tantan-min-prob",
     "ultra-period", "ultra-indel", "ultra-min-score", "ultra-window", "mask-out", "threads",
 ];
 

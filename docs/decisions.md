@@ -135,7 +135,7 @@ Register of warts (add each one as it is found):
 | qcovus range corruption (W1; align_format_util.cpp `GetUniqSeqCoverage`): a leftover subject piece whose end column is a query gap maps to query position −1 (`0xFFFFFFFF` in a `CRange<TSeqPos>`), and the bad range breaks the `CRangeCollection`'s sort order, whose binary-search merges then lose or invent coverage; values above 100 and above qcovs appear (conformance c0266: 116 on 43 rows). Decided (user, 2026-11-11) | each piece maps to the query residues aligned inside its columns, in a proper interval set (c0266: 89 on those rows) | BLAST's range collection, verbatim (`tabular::rangecoll`) | `blastn::tabular::qcovus`; conformance.sh (ours `-warts-and-all`) |
 | `-subject` with `-parse_deflines` and a local `Subject_*` id (W3; showdefline.cpp `GetSeqIdList`): sseqid, sacc, saccver and sgi show the title's first word instead of the id, while sallseqid and sallacc keep the id (`>Subject_77 foo`: sseqid `foo`, sallseqid `Subject_77`). Decided (user, 2026-11-11) | the id in every column | BLAST's replacement | `blastn::tabular::SubjectInfo`; e2e `tab/pd/` (ours `-warts-and-all`) |
 | qlen and qcovs with `-query_loc` past the query's end (W2): they use the argument's length while qcovhsp uses the searched length (a 600-base query with `-query_loc 501-800`: qlen 300, qcovs 33, qcovhsp 100). Decided (user, 2026-11-11) | the searched length for all three | the argument's length | `blastn::tabular::write` |
-| Query coupling through whole-file batches (docs/plans/parts_parallel.md §1.1 C1–C7): BLAST searches the queries of a batch together (batch boundaries from the mixer chain, i.e. from earlier batches' results), so a query's hits depend on its unrelated neighbours in the file and, in stock, on `-num_threads`: diagonals are kept in batch-concatenated coordinates (a hit near the end of query A pairs with query B's first hit on a shared diagonal, C5), the diagonal array/hash is sized and aliased by the batch (C3, C4), the containment trees of the gapped stage and traceback are shaped by the whole batch's HSPs and length (C7: `s_MidpointTreeHasHSPEndpoint`'s list walk unlinks depending on the other queries' entries), and the table type, `lut` and query splitting are batch properties (C2, C6). Evidence (stock 2.17.0, 2026-11-14): 0 differing lines on 10 natural cases at any partition; 37 lines on 2 queries of `frag100-dc-plus` (100-base fragments of one TE, dc-megablast, plus strand), which gain hits by pairing with the previous fragment's seed. Decided (user, 2026-11-14) | each query as if run alone (= stock with that query alone): exact per-query diagonal state, per-query containment trees in the query's own frame, no DiagHash; parts and threads are scheduling only | BLAST's whole-file serial batches (mixer chain, array/hash containers, batch-wide trees) | `engine::run_parts`, `ungapped::WordFinder` (exact keys), `gapped::prelim::Replay`, `traceback::list` trees; parts-bench `check.py` (self-consistency, vs stock alone) |
+| Query coupling through whole-file batches (docs/plans/parts_parallel.md §1.1 C1–C7): BLAST searches the queries of a batch together (batch boundaries from the mixer chain, i.e. from earlier batches' results), so a query's hits depend on its unrelated neighbours in the file and, in stock, on `-num_threads`: diagonals are kept in batch-concatenated coordinates (a hit near the end of query A pairs with query B's first hit on a shared diagonal, C5), the diagonal array/hash is sized and aliased by the batch (C3, C4), the containment trees of the gapped stage and traceback are shaped by the whole batch's HSPs and length (C7: `s_MidpointTreeHasHSPEndpoint`'s list walk unlinks depending on the other queries' entries), and the table type, `lut` and query splitting are batch properties (C2, C6). Evidence (stock 2.17.0, 2026-11-14): 0 differing lines on 10 natural cases at any partition; 37 lines on 2 queries of `frag100-dc-plus` (100-base fragments of one TE, dc-megablast, plus strand), which gain hits by pairing with the previous fragment's seed. Decided (user, 2026-11-14) | each query as if run alone (= stock with that query alone): exact per-query diagonal state, per-query containment trees in the query's own frame, no DiagHash; parts and threads are scheduling only | BLAST's whole-file serial batches (mixer chain, array/hash containers, batch-wide trees), per query part: P parts = stock on P partition files, P = `-query-parts`, else the thread count ("Warts mode in query parts") | `engine::default_plan`/`run_plan`, `ungapped::WordFinder` (exact keys), `gapped::prelim::Replay`, `traceback::list` trees; parts-bench `check.py` (self-consistency, vs stock alone) |
 | Database mask algorithm cache (seqdbimpl.cpp `CSeqDB_IdRemapper::GetVolAlgo`): with `-db_soft_mask`/`-db_hard_mask` on a multi-volume database where a volume lacks the requested algorithm, the lookup stores the new (volume, algorithm) key before `RealToVol` throws, so the next masked sequence of that volume hits the cache and reads the stale local id: the masks of whatever algorithm that volume has under it (or, before any successful lookup, an uninitialised value). Evidence (2026-11-11): alias over chr8 halves dusted at level 20 (ids 11) and level 40 (local 11, global 100); `-task blastn -db_soft_mask 11`: stock 1,298 rows vs 1,299 unmasked-volume rows, `-db_hard_mask 100`: 1,305 vs 1,311, i.e. stock masks sequences of the volume without the algorithm. Clearly wrong output (another algorithm's masks) | a volume without the algorithm is unmasked | **not reproduced** (the stale id depends on the fetch history across stages and batches and, at first use, on uninitialised memory); same as the default | `dbmask::DbMasks::masks` |
 
 WindowMasker departures (not warts; stock refuses or crashes, so there is no output to reproduce): ascii and oascii counts files are accepted (stock refuses them with "Only optimized binary windowmasker stat files are supported", although its WindowMasker reads them; superset principle); an unreadable `-window_masker_db` is an input error (stock: uncaught exception, exit 255); a `-window_masker_taxid` without a file is an input error up front (stock: engine error at search time, exit 3).
@@ -261,6 +261,59 @@ as if alone, exact per-query diagonal state; see "Query coupling through
 whole-file batches"), and `-perf-mode` is the default without query
 splitting (each query searched whole), run through the same in-memory
 parts. Its output is unchanged on the 646 captured calls and the 16S cases.
+
+## Warts mode in query parts (user, 2026-11-14)
+
+"Warts should scale … with the partitioning approach … some will choose to
+run it for continuity reasons." With P > 1, `-warts-and-all` cuts the query
+file into P contiguous parts in memory and searches each part with BLAST's
+whole-file semantics, as if that part were the whole query file (its own
+batch-size mixer chain from the first size, batches, array/hash
+containers, batch-wide trees, query splitting): parts run in parallel,
+output is committed in query order. The output equals stock blastn T=1 run
+on the same P partition files, outputs concatenated: what users who
+partition by hand get today. Output depends on P (BLAST's query coupling,
+"Query coupling through whole-file batches" in the warts register), so P is
+fixed by a documented rule on the options alone and recorded.
+
+- **P rule.** `-query-parts N` (blast-rs option, `-warts-and-all` only;
+  refused without it), else the thread count as given: `-threads`, else
+  `-num_threads`. Not capped at the CPU count and not read from
+  `BLAST_RS_THREADS`, so P never depends on the machine. `-num_threads 1`
+  (the default) = one part = the whole file = byte-identical to stock T=1,
+  as before; `-query-parts 1` keeps the whole file at any thread count
+  (serial batch chain, today's behaviour). The result database's run record
+  (`output::store`) records `query_parts`.
+- **Split rule** (`query::batch::query_parts`), exactly the benchmark's disk
+  partitioner (`bench/datasets/derive.py partition`, used by
+  new_tetrimmer/anvil/blastrs_tests/prepare.sh): with `len_i` record i's
+  length as read (every record, empty ones too; masks and `-query_loc` do
+  not count), `cum_i` the sum of the lengths before it and `tot` the sum of
+  all (1 if 0), record i goes to part
+  `min(P − 1, ⌊(2·cum_i + len_i)·P / (2·tot)⌋)`, the part holding its
+  midpoint on the cumulative-bases axis. Contiguous and monotone; ties
+  cannot arise (integer floor). Parts that get no record (fewer records
+  than P, or a record longer than a part) are left out, as the bench skips
+  empty part files; so at most min(P, records) parts. Lengths: blast-rs
+  counts the residues it keeps, derive.py the letters on the sequence
+  lines; equal for nucleotide FASTA (they would differ only for characters
+  BLAST's reader drops, e.g. digits).
+- **Inside a part**: the serial warts batch loop unchanged
+  (`engine::warts_chain`, the `Runner::Chain` of the one parts framework
+  `engine::run_plan`, which the default mode shares); array setups' subject units and a split batch's
+  chunk setups still use idle threads, as at P = 1. No speculation.
+- **Memory**: at most the scheduler's window (4T) of parts in flight; each
+  batch's tables are dropped after the batch; a part run by a helper keeps
+  its batches' hit lists until its commit, the caller's part streams.
+- **Not reproduced from per-file runs**: file-level framing. Formats with a
+  header or footer per output file (`-outfmt 0` report header and footer,
+  `-outfmt 7`'s final "BLAST processed" line, XML/JSON documents) are
+  written once per run, and `Query_<n>` numbering of id-less records
+  continues over the whole file (stock restarts it per partition file).
+  Hit rows (`-outfmt 6`, 10, the result databases) equal the concatenation.
+- **RepeatMasker / rmblastn**: the API is unchanged; P comes from the call's
+  options like every other option. Calls with one query are one part at any
+  P.
 
 ## Result databases (user, 2026-11-14)
 

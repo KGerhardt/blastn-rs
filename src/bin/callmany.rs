@@ -1,8 +1,9 @@
-//! callmany <run> [-threads T]: every captured rmblastn call of a RepeatMasker
+//! callmany <run> [-threads T] [-warts-and-all]: every captured rmblastn call of a RepeatMasker
 //! run (as tests/oracle/check_cli.sh finds them) through
 //! `rmblastn::call_many` on a pool of T workers (default 1), each call with
 //! `-num_threads T`; the outputs concatenated in call order on stdout (the
-//! threading benchmark's per-call-set workload: tests/bench/threads.py).
+//! threading benchmark's per-call-set workload: tests/bench/threads.py);
+//! `-warts-and-all` is passed on to every call.
 //! Runs from the oracle directory (`ORACLE`, default
 //! ~/rmfast-work/oracle/blastprof): the calls' -db paths are relative to it.
 
@@ -14,6 +15,7 @@ fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let run = a.first().expect("usage: callmany <run> [-threads T]");
     let threads: usize = a.iter().position(|x| x == "-threads").and_then(|i| a.get(i + 1)).map_or(1, |t| t.parse().unwrap());
+    let warts = a.iter().any(|x| x == "-warts-and-all");
     let home = std::env::var("HOME").unwrap();
     let e = PathBuf::from(format!("{home}/rmfast-work/runs/{run}/oracle/engine"));
     let mut names: Vec<String> = std::fs::read_dir(e.join("rmblastn"))
@@ -51,6 +53,9 @@ fn main() {
             }
         }
         kept.extend(["-num_threads".to_string(), threads.to_string()]);
+        if warts {
+            kept.push("-warts-and-all".into());
+        }
         calls.push((kept, mat, std::fs::read(e.join("blobs").join(&sha)).unwrap()));
     }
     std::env::set_current_dir(std::env::var("ORACLE").unwrap_or(format!("{home}/rmfast-work/oracle/blastprof"))).unwrap();

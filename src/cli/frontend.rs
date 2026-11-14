@@ -201,6 +201,13 @@ pub struct Resolved {
     /// query splitting), with exact per-diagonal state in the word finder
     /// (docs/history/performance_mode.md; a departure, decisions.md)
     pub perf_mode: bool,
+    /// `-warts-and-all`'s query parts P (blast-rs): the query file is cut
+    /// into P contiguous parts balanced by bases (`query::batch::parts`),
+    /// each searched with BLAST's whole-file semantics, as stock on P
+    /// partition files. `-query-parts`, else the thread count as given
+    /// (`-threads`, else `-num_threads`; never capped, so P depends on the
+    /// options alone). Output depends on it; the default mode ignores it
+    pub query_parts: usize,
     /// the query maskers (`-mask-algo` and their options; `dust` from
     /// `-dust`)
     pub masking: crate::query::mask::MaskConfig,
@@ -815,6 +822,17 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
         .unwrap_or_else(|| a.int("num_threads").unwrap())
         .min(std::thread::available_parallelism().map_or(1, |n| n.get()) as i32))
     .max(1) as usize;
+    // -warts-and-all's query parts: -query-parts, else the thread count as
+    // given (uncapped and without BLAST_RS_THREADS: options alone)
+    if a.given("query-parts") && !a.flag("warts-and-all") {
+        return Err(refuse(Class::Input,
+                          "-query-parts applies to -warts-and-all only (the default mode's output never depends on parts)"));
+    }
+    let query_parts = a
+        .int("query-parts")
+        .or_else(|| a.int("threads"))
+        .unwrap_or_else(|| a.int("num_threads").unwrap())
+        .max(1) as usize;
     let mut mt_mode = a.int("mt_mode").unwrap();
     if a.given("num_threads") {
         if num_threads > cpus {
@@ -922,6 +940,7 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
         clean_input: a.flag("clean-input"),
         warts_and_all: a.flag("warts-and-all"),
         perf_mode: a.flag("perf-mode"),
+        query_parts,
         masking,
         mask_out: a.get("mask-out").map(String::from),
         warnings,

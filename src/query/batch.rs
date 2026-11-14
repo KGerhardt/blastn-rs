@@ -79,6 +79,33 @@ pub fn take_batch(lens: &[usize], batch_size: i32) -> usize {
     n
 }
 
+/// `-warts-and-all`'s query parts (docs/decisions.md, "Warts mode in query
+/// parts"): the records cut into at most `p` contiguous parts balanced by
+/// bases, the rule of the benchmarks' disk partitions
+/// (`bench/datasets/derive.py partition`). With `lens[i]` record i's length
+/// as read (every record, empty ones too; masks and `-query_loc` do not
+/// count), `cum_i` the sum of the lengths before it and `tot` the sum of
+/// all (1 when 0), record i goes to part
+/// `min(p - 1, floor((2·cum_i + lens[i]) · p / (2·tot)))`: the part holding
+/// its midpoint on the cumulative-bases axis. Parts that get no record
+/// (fewer records than `p`, or a record longer than a part) are left out,
+/// so the result has at most `min(p, records)` ranges, each non-empty.
+pub fn query_parts(lens: &[usize], p: usize) -> Vec<std::ops::Range<usize>> {
+    let p = p.max(1) as u128;
+    let tot = (lens.iter().map(|&l| l as u128).sum::<u128>()).max(1);
+    let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+    let (mut cum, mut last) = (0u128, u128::MAX);
+    for (i, &l) in lens.iter().enumerate() {
+        let k = ((2 * cum + l as u128) * p / (2 * tot)).min(p - 1);
+        match out.last_mut() {
+            Some(r) if k == last => r.end = i + 1,
+            _ => out.push(i..i + 1),
+        }
+        (last, cum) = (k, cum + l as u128);
+    }
+    out
+}
+
 /// `SplitQuery_GetChunkSize`: `$CHUNK_SIZE` (any task) or the task's
 /// default, 5e6 for megablast and dc-megablast, else 1e6.
 pub fn chunk_size(megablast_family: bool) -> Result<i64, String> {
@@ -140,6 +167,67 @@ impl Batcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `derive.py partition` as written: every part, empty ones included
+    fn derive_py(lens: &[usize], p: usize) -> Vec<Vec<usize>> {
+        let tot = lens.iter().sum::<usize>().max(1) as u128;
+        let mut parts = vec![Vec::new(); p];
+        let mut cum = 0u128;
+        for (i, &l) in lens.iter().enumerate() {
+            let mid2 = 2 * cum + l as u128;
+            parts[((mid2 * p as u128) / (2 * tot)).min(p as u128 - 1) as usize].push(i);
+            cum += l as u128;
+        }
+        parts
+    }
+
+    #[test]
+    fn query_parts_match_the_bench_partitioner() {
+        let mut x = 0x9e3779b97f4a7c15u64;
+        let mut rnd = move |m: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % m
+        };
+        for case in 0..3000 {
+            let n = rnd(40) as usize;
+            let lens: Vec<usize> = (0..n)
+                .map(|_| match rnd(10) {
+                    0 => 0,
+                    1 => rnd(10_000_000) as usize,
+                    _ => rnd(3000) as usize,
+                })
+                .collect();
+            let p = 1 + rnd(if case % 2 == 0 { 8 } else { 70 }) as usize;
+            let want: Vec<std::ops::Range<usize>> = derive_py(&lens, p)
+                .into_iter()
+                .filter(|v| !v.is_empty())
+                .map(|v| {
+                    assert!(v.windows(2).all(|w| w[1] == w[0] + 1), "contiguous");
+                    v[0]..v[v.len() - 1] + 1
+                })
+                .collect();
+            assert_eq!(query_parts(&lens, p), want, "lens {lens:?} p {p}");
+        }
+    }
+
+    #[test]
+    fn query_parts_edges() {
+        // no records; one part = the whole file
+        assert!(query_parts(&[], 4).is_empty());
+        assert_eq!(query_parts(&[5, 6, 7], 1), vec![0..3]);
+        // fewer records than parts: one record each
+        assert_eq!(query_parts(&[100, 100, 100], 7), vec![0..1, 1..2, 2..3]);
+        // a single huge record takes its parts; the short ones beside it
+        // land where their midpoints are
+        assert_eq!(query_parts(&[10, 10_000, 10], 4), vec![0..1, 1..2, 2..3]);
+        assert_eq!(query_parts(&[10_000, 10, 10], 4), vec![0..1, 1..3]);
+        // empty records only: everything in part 0
+        assert_eq!(query_parts(&[0, 0, 0], 3), vec![0..3]);
+        // balanced: 8 equal records in 4 parts
+        assert_eq!(query_parts(&[50; 8], 4), vec![0..2, 2..4, 4..6, 6..8]);
+    }
 
     /// A first batch with no saved extensions: 1e6 / (1/5000) overflows
     /// Int4, so the next batch is the minimum size, then the ratio restarts.

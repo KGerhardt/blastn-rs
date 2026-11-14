@@ -4,8 +4,17 @@
 //! Two semantics (docs/decisions.md, "Query coupling through whole-file
 //! batches"): by default every query is searched as if alone (exact
 //! per-query diagonal state and containment trees), so the records are cut
-//! into parts by scheduling alone ([`run_parts`]); `-warts-and-all` keeps
-//! BLAST's batches, which couple the queries of a batch.
+//! into parts by scheduling alone ([`default_plan`]); `-warts-and-all` keeps
+//! BLAST's batches, which couple the queries of a batch. Warts mode cuts the
+//! query file into `-query-parts` parts (default: the thread count;
+//! `query::batch::query_parts`, the benchmark's partition rule) and searches
+//! each with BLAST's whole-file semantics ([`warts_plan`], [`warts_chain`]), in parallel: the
+//! output of stock on the P partition files, concatenated (decisions.md,
+//! "Warts mode in query parts").
+//!
+//! Both modes run through one parts framework ([`run_plan`]): a plan of
+//! contiguous parts, each with a [`Runner`] (one setup batch, or BLAST's
+//! batch chain), scheduled caller first and committed in query order.
 //!
 //! Per query batch or part (`-warts-and-all`: `batch::Batcher`, BLAST's
 //! mixer chain):
@@ -133,71 +142,17 @@ fn run_on_inner(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOpt
     }
     let run = Run::new(r, tgt, th)?;
     let scoring = run.scoring(o);
-    let (lo, space) = (&run.lo, &run.space);
-    let mut batcher = Batcher::new(run.mega, run.db_total)?;
-    let (chunk, overlap) = (run.chunk, run.overlap);
-    let lens: Vec<usize> = recs.iter().map(|x| if x.range.is_some() { x.residues.len() } else { 0 }).collect();
     let oids = tgt.oids();
-    if per_query(r) {
-        return run_parts(r, &run, tgt, &oids, recs, &scoring, &batcher, opts, obs, sink);
-    }
-    let b = BatchEnv { r, run: &run, tgt, oids: &oids, recs: &recs, scoring: &scoring, space, lo, chunk, overlap, opts,
-                       stored: None, seed: None };
-    // the digest gates' (batch, last oid) count across setups
-    let mut dg: (i64, i64) = (-1, -1);
-    let mut size = batcher.first();
-    if batcher.is_fixed() && !digests(obs) {
-        // every batch boundary known up front ($BATCH_SIZE): batches run
-        // at once, caller first, handed to the sink in order as they commit
-        let mut ranges = Vec::new();
-        let mut at = 0usize;
-        while at < recs.len() {
-            let n = take_batch(&lens[at..], size);
-            if n == 0 {
-                return Err("a query batch size that reads nothing (CHUNK_SIZE 1000?)".into());
-            }
-            ranges.push(at..at + n);
-            at += n;
-            size = batcher.next(0);
-        }
-        let one = |k: usize| {
-            let mut dg = (-1, -1);
-            search_batch(&b, ranges[k].clone(), true, &mut (), &mut dg)
-        };
-        let st = crate::seq::sched::caller_first(run.th.pool(), run.th.helpers(), ranges.len(), 4 * run.threads, one,
-                                                 |ks, x| {
-            let mut x = x;
-            for k in ks {
-                let out = match x.take() {
-                    Some(o) => o?,
-                    None => one(k)?,
-                };
-                if let Some(hits) = out.hits {
-                    let t = std::time::Instant::now();
-                    sink(tgt, &recs, ranges[k].clone(), hits)?;
-                    timing::add(6, t);
-                }
-            }
-            Ok(())
-        })?;
-        crate::seq::sched::record(&st);
-        return Ok(recs);
-    }
-    let mut at = 0usize;
-    while at < recs.len() {
-        let n = take_batch(&lens[at..], size);
-        if n == 0 {
-            return Err("a query batch size that reads nothing (CHUNK_SIZE 1000?)".into());
-        }
-        let out = search_batch(&b, at..at + n, true, obs, &mut dg)?;
-        size = batcher.next(out.extensions);
-        if let Some(hits) = out.hits {
-            let t = std::time::Instant::now();
-            sink(tgt, &recs, at..at + n, hits)?;
-            timing::add(6, t);
-        }
-        at += n;
-    }
+    // the part plan, and what the runners share
+    let (plan, stored, seed) = if per_query(r) {
+        default_plan(r, &run, tgt, &oids, &recs)?
+    } else {
+        (warts_plan(r, &run, &recs)?, None, None)
+    };
+    let b = BatchEnv { r, run: &run, tgt, oids: &oids, recs: &recs, scoring: &scoring, space: &run.space, lo: &run.lo,
+                       chunk: run.chunk, overlap: run.overlap, opts, stored: stored.as_deref(), seed };
+    run_plan(&b, &plan, obs, sink)?;
+    drop(b);
     Ok(recs)
 }
 
@@ -341,13 +296,43 @@ fn search_batch(b: &BatchEnv, range: std::ops::Range<usize>, split: bool, obs: &
 
 
 // ---------------------------------------------------------------------------
-// the default mode: in-memory query parts (docs/plans/parts_parallel.md)
+// the parts framework (docs/plans/parts_parallel.md, "One parts framework")
 
-/// The default mode's search: every query as if searched alone (exact
-/// per-query diagonal state and containment trees), so the records are
-/// cut into parts by scheduling alone: contiguous runs of records searched
-/// together (one setup each), run at once, caller first, and handed to
-/// the sink in order. Output never depends on the parts or the threads.
+/// What runs inside a part: every mode, task and API (blastn, megablast,
+/// dc-megablast, blastn-short, rmblastn; `run_on_in` serves the rmblastn
+/// library calls) goes through [`run_plan`] with one of these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Runner {
+    /// one setup batch over the part's records ([`search_batch`]);
+    /// `split`: BLAST's query splitting applies. The default mode's parts
+    /// (per-query semantics), `-perf-mode`'s, and `$BATCH_SIZE`'s fixed
+    /// batches under `-warts-and-all`
+    Batch { split: bool },
+    /// BLAST's whole-file batch chain over the part ([`warts_chain`]): the
+    /// part searched as if it were the whole query file (`-warts-and-all`)
+    Chain,
+}
+
+/// A part: a contiguous run of records and its runner.
+#[derive(Clone, Debug)]
+struct Part {
+    range: std::ops::Range<usize>,
+    runner: Runner,
+}
+
+/// A plan: the parts in query order, and what to report about the cut
+/// (`BLAST_RS_TIMING`).
+struct Plan {
+    parts: Vec<Part>,
+    /// the rule's target count (default: the axis rule's G; warts: P)
+    target: usize,
+    warts: bool,
+}
+
+/// The default mode's plan (`-perf-mode` too): every record's masks once
+/// (records in parallel), the run's table rule, and the parts of the axis
+/// rule, each a [`Runner::Batch`] (per-query semantics: the cut never
+/// changes output).
 ///
 /// What BLAST decides per batch, decided independently of the parts:
 /// - query splitting: each query BLAST would split searched alone is a part
@@ -355,85 +340,189 @@ fn search_batch(b: &BatchEnv, range: std::ops::Range<usize>, split: bool, obs: &
 /// - the contiguous table type and `lut`: BLAST's choice for the whole
 ///   input as one batch ([`run_seed_rule`]; per query, as alone, under
 ///   `BLAST_RS_SEED_RULE=query`: `prelim::seed_classes`).
-#[allow(clippy::too_many_arguments)]
-fn run_parts(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], recs: Vec<QueryRecord>, scoring: &params::Scoring,
-             batcher: &Batcher, opts: RunOptions, obs: &mut impl Observer, sink: &mut BatchSink)
-             -> Result<Vec<QueryRecord>, String> {
+#[allow(clippy::type_complexity)]
+fn default_plan(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], recs: &[QueryRecord])
+                -> Result<(Plan, Option<Vec<Vec<(u32, u32)>>>, Option<(LutType, usize)>), String> {
     let o = &r.core;
     let lo = &run.lo;
     let t = std::time::Instant::now();
-    // every record's masks once, records in parallel
     let stored: Vec<Vec<(u32, u32)>> =
-        run.map(&recs, |x| query_layer::stored_masks(x, lo)).into_iter().collect::<Result<_, _>>()?;
-    let seed = if o.mb_template_length > 0 { None } else { Some(run_seed_rule(&recs, &stored, lo, o.word_size as usize)?) };
+        run.map(recs, |x| query_layer::stored_masks(x, lo)).into_iter().collect::<Result<_, _>>()?;
+    let seed = if o.mb_template_length > 0 { None } else { Some(run_seed_rule(recs, &stored, lo, o.word_size as usize)?) };
     timing::add(2, t);
     let db_bases: usize = oids.iter().map(|&x| tgt.len(x)).sum();
+    let g = part_count(db_bases, run.threads);
+    let batcher = Batcher::new(run.mega, run.db_total)?;
     // -perf-mode: the default without query splitting
-    let parts = plan_parts(&recs, &stored, batcher.max_size(), run.chunk, run.overlap,
-                           o.gapped_calculation && !r.perf_mode, part_count(db_bases, run.threads))?;
-    let b = BatchEnv { r, run, tgt, oids, recs: &recs, scoring, space: &run.space, lo, chunk: run.chunk,
-                       overlap: run.overlap, opts, stored: Some(&stored), seed };
-    let mut emit = |k: usize, out: BatchOut| -> Result<(), String> {
-        if let Some(hits) = out.hits {
-            let t = std::time::Instant::now();
-            sink(tgt, &recs, parts[k].0.clone(), hits)?;
-            timing::add(6, t);
+    let parts = plan_parts(recs, &stored, batcher.max_size(), run.chunk, run.overlap,
+                           o.gapped_calculation && !r.perf_mode, g)?
+        .into_iter()
+        .map(|(range, split)| Part { range, runner: Runner::Batch { split } })
+        .collect();
+    Ok((Plan { parts, target: g, warts: false }, Some(stored), seed))
+}
+
+/// `-warts-and-all`'s plan: P = `r.query_parts` contiguous parts balanced
+/// by bases ([`crate::query::batch::query_parts`], the benchmark's
+/// partition rule), each a [`Runner::Chain`]: stock on P partition files.
+/// Under `$BATCH_SIZE` every batch boundary is known up front, so each
+/// part's fixed batches become parts of their own ([`Runner::Batch`]).
+fn warts_plan(r: &Resolved, run: &Run, recs: &[QueryRecord]) -> Result<Plan, String> {
+    let whole: Vec<usize> = recs.iter().map(|x| x.residues.len()).collect();
+    let mut parts = Vec::new();
+    for range in crate::query::batch::query_parts(&whole, r.query_parts) {
+        let mut batcher = Batcher::new(run.mega, run.db_total)?;
+        if !batcher.is_fixed() {
+            parts.push(Part { range, runner: Runner::Chain });
+            continue;
         }
+        let lens = batch_lens(recs);
+        let mut size = batcher.first();
+        let mut at = range.start;
+        while at < range.end {
+            let n = take_batch(&lens[at..range.end], size);
+            if n == 0 {
+                return Err("a query batch size that reads nothing (CHUNK_SIZE 1000?)".into());
+            }
+            parts.push(Part { range: at..at + n, runner: Runner::Batch { split: true } });
+            at += n;
+            size = batcher.next(0);
+        }
+    }
+    Ok(Plan { parts, target: r.query_parts, warts: true })
+}
+
+/// The lengths BLAST's batch reader adds up (0 for a record `-query_loc`
+/// drops).
+fn batch_lens(recs: &[QueryRecord]) -> Vec<usize> {
+    recs.iter().map(|x| if x.range.is_some() { x.residues.len() } else { 0 }).collect()
+}
+
+/// One part through its runner: each finished batch's hit lists to `emit`
+/// in order (none under `prelim_only`).
+fn run_part(b: &BatchEnv, part: &Part, obs: &mut impl Observer, dg: &mut (i64, i64), emit: &mut Emit)
+            -> Result<(), String> {
+    match part.runner {
+        Runner::Batch { split } => {
+            if let Some(hits) = search_batch(b, part.range.clone(), split, obs, dg)?.hits {
+                emit(part.range.clone(), hits)?;
+            }
+            Ok(())
+        }
+        Runner::Chain => warts_chain(b, part.range.clone(), obs, dg, emit),
+    }
+}
+
+type Emit<'e> = dyn FnMut(std::ops::Range<usize>, Vec<QueryHits>) -> Result<(), String> + 'e;
+
+/// BLAST's whole-file batch chain over records `part`, searched as stock
+/// searches a query file holding just those records: the batch-size mixer
+/// from its first size, each batch's setups, splitting and containers.
+fn warts_chain(b: &BatchEnv, part: std::ops::Range<usize>, obs: &mut impl Observer, dg: &mut (i64, i64), emit: &mut Emit)
+               -> Result<(), String> {
+    let lens = batch_lens(&b.recs[part.clone()]);
+    let mut batcher = Batcher::new(b.run.mega, b.run.db_total)?;
+    let mut size = batcher.first();
+    let mut at = 0usize;
+    while at < lens.len() {
+        let n = take_batch(&lens[at..], size);
+        if n == 0 {
+            return Err("a query batch size that reads nothing (CHUNK_SIZE 1000?)".into());
+        }
+        let range = part.start + at..part.start + at + n;
+        let out = search_batch(b, range.clone(), true, obs, dg)?;
+        size = batcher.next(out.extensions);
+        if let Some(hits) = out.hits {
+            emit(range, hits)?;
+        }
+        at += n;
+    }
+    Ok(())
+}
+
+/// Runs a plan: parts at once, caller first (`seq::sched::caller_first`,
+/// at most its window of 4T parts in flight; the chaos schedule under
+/// `BLAST_RS_SCHED`), committed to the sink in query order. The parts the
+/// caller runs stream their batches to the sink; a helper's part keeps its
+/// batches' hit lists until its commit. Digest observers number setups in
+/// order: the parts then run one after another on the caller.
+fn run_plan(b: &BatchEnv, plan: &Plan, obs: &mut impl Observer, sink: &mut BatchSink) -> Result<(), String> {
+    let (tgt, recs, parts) = (b.tgt, b.recs, &plan.parts);
+    let mut to_sink = |range: std::ops::Range<usize>, hits: Vec<QueryHits>| -> Result<(), String> {
+        let t = std::time::Instant::now();
+        sink(tgt, recs, range, hits)?;
+        timing::add(6, t);
         Ok(())
     };
     if digests(obs) {
-        // the digest gates number setups in order: one part after another
         let mut dg: (i64, i64) = (-1, -1);
-        for (k, (range, split)) in parts.iter().enumerate() {
-            let out = search_batch(&b, range.clone(), *split, obs, &mut dg)?;
-            emit(k, out)?;
+        for part in parts {
+            run_part(b, part, obs, &mut dg, &mut to_sink)?;
         }
-        return Ok(recs);
+        return Ok(());
     }
     // BLAST_RS_TIMING: per-part sizes, times, threads, RSS (stderr)
     let diag = timing::on().then(|| timing::PartDiag::new(parts.len()));
     if diag.is_some() {
-        eprintln!("timing parts G {} parts {} split {} threads {} window {} db_bases {} min_unit {}",
-                  part_count(db_bases, run.threads), parts.len(), parts.iter().filter(|p| p.1).count(), run.threads,
-                  4 * run.threads, db_bases, prelim::MIN_UNIT_BASES);
+        let db_bases: usize = b.oids.iter().map(|&x| tgt.len(x)).sum();
+        eprintln!("timing parts G {} parts {} split {} threads {} window {} db_bases {} min_unit {} warts {}",
+                  plan.target, parts.len(), parts.iter().filter(|p| p.runner == Runner::Batch { split: true } && !plan.warts).count(),
+                  b.run.threads, 4 * b.run.threads, db_bases, prelim::MIN_UNIT_BASES, u8::from(plan.warts));
     }
-    let one = |k: usize| {
-        let go = || search_batch(&b, parts[k].0.clone(), parts[k].1, &mut (), &mut (-1, -1));
+    type Held = Vec<(std::ops::Range<usize>, Vec<QueryHits>)>;
+    let one = |k: usize| -> Result<Held, String> {
+        let go = || {
+            let mut held = Vec::new();
+            run_part(b, &parts[k], &mut (), &mut (-1, -1), &mut |rg, h| {
+                held.push((rg, h));
+                Ok(())
+            })?;
+            Ok(held)
+        };
         match &diag {
             Some(d) => d.part(k, go),
             None => go(),
         }
     };
-    let step = |ks: std::ops::Range<usize>, x: Option<Result<BatchOut, String>>| {
-        let mut x = x;
+    let step = |ks: std::ops::Range<usize>, x: Option<Result<Held, String>>| {
+        if let Some(held) = x {
+            for (rg, h) in held? {
+                to_sink(rg, h)?;
+            }
+            return Ok(());
+        }
         for k in ks {
-            let out = match x.take() {
-                Some(o) => o?,
-                None => one(k)?,
-            };
-            emit(k, out)?;
+            let mut go = || run_part(b, &parts[k], &mut (), &mut (-1, -1), &mut to_sink);
+            match &diag {
+                Some(d) => d.part(k, go)?,
+                None => go()?,
+            }
         }
         Ok(())
     };
     let st = match prelim::chaos_seed() {
         Some(seed) => crate::seq::sched::chaos(seed, parts.len(), one, step)?,
-        None => crate::seq::sched::caller_first(run.th.pool(), run.th.helpers(), parts.len(), 4 * run.threads, one,
+        None => crate::seq::sched::caller_first(b.run.th.pool(), b.run.th.helpers(), parts.len(), 4 * b.run.threads, one,
                                                 step)?,
     };
     crate::seq::sched::record(&st);
     if let Some(d) = &diag {
         let sizes: Vec<(usize, usize, usize, usize, bool)> = parts
             .iter()
-            .map(|(rg, split)| {
+            .map(|p| {
+                let rg = p.range.clone();
                 let bases = rg.clone().map(|i| recs[i].len()).sum();
-                let um = rg.clone().map(|i| query_layer::unmasked_len(&recs[i], &stored[i])).sum();
-                (rg.start, rg.len(), bases, um, *split)
+                // unmasked bases where the masks are known up front (default)
+                let um = match b.stored {
+                    Some(st) => rg.clone().map(|i| query_layer::unmasked_len(&recs[i], &st[i])).sum(),
+                    None => bases,
+                };
+                (rg.start, rg.len(), bases, um, p.runner == Runner::Batch { split: true } && !plan.warts)
             })
             .collect();
         d.report(&sizes);
     }
-    drop(b);
-    Ok(recs)
+    Ok(())
 }
 
 /// The axis rule (docs/plans/parts_parallel.md §2): enough parts for the

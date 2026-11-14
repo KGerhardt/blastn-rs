@@ -126,6 +126,8 @@ pub fn run_metadata(program: &str, r: &Resolved, argv: &[String], db_arg: &str, 
         "masking": format!("{:?}", r.masking),
         "warts_and_all": r.warts_and_all,
         "perf_mode": r.perf_mode,
+        // -warts-and-all's query parts (output depends on them)
+        "query_parts": if r.warts_and_all && !r.perf_mode { r.query_parts } else { 1 },
         "threads": r.threads,
         "core": core,
     });

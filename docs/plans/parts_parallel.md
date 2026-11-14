@@ -15,7 +15,7 @@ Status: steps 1–4 and 6 implemented on `feat/parts` (2026-11-14, see "Progress
 |---|---|
 | What a part is | a contiguous run of queries searched together (its own lookup table per seed class, committed together): the in-memory counterpart of a part file. Under per-query semantics a part is only scheduling: it never changes output |
 | Default-mode semantics | **per-query = stock with each query alone**: a query's result depends on that query, the database and the options only. Exact per-query diagonal state, seed parameters from the query alone, long queries split on their own. Parts and threads are then pure scheduling, and the stock reference is "each query alone" (= stock partitioned at P = N) |
-| `-warts-and-all` | BLAST's whole-file serial batches, as today (identity gate vs stock whole file T=1) |
+| `-warts-and-all` | BLAST's whole-file serial batches per query part: P = `-query-parts`, else the thread count; P parts = stock on P partition files (see "Warts mode in query parts" below; P = 1 = the identity gate vs stock whole file T=1) |
 | Work item | (part g, subject unit u). Subject units are exact under per-query diagonals (as array mode already is, plan.md M9 T0) |
 | Axis choice | G = ⌈window·T / U_max⌉ parts (U_max = subject units the database cuts into at the existing minimum unit size); G = 1 when the database alone gives enough units (no rescans). No fitted constants |
 | Output | parts committed in query order through `seq::sched::caller_first` (exists) |
@@ -94,7 +94,7 @@ which blast-rs perf mode already matches.
 | Mode | Output equals | Invariant to | Gate |
 |---|---|---|---|
 | default | stock on each query alone (P = N). Exact diagonals instead of the containers inside one query: perf mode already does this and matched stock alone on every hunt case and on 646/646 RepeatMasker calls | T, parts, unit sizes | self-consistency at every (T, G, unit size); identity vs stock alone on sampled queries; differences vs stock whole T=1 counted as wart effects (anvil_tests.md §0) |
-| `-warts-and-all` | stock whole file T=1 | T | byte identity vs stock (as today) |
+| `-warts-and-all` | stock T=1 on the P partition files (P = `-query-parts`, else the thread count; P = 1: stock whole file T=1) | T at fixed P | byte identity vs stock (P = 1: whole file; P > 1: partition files) |
 | `-perf-mode` | default without query splitting (C6 off); becomes "default + no split" | T | as today |
 
 The default-mode change is a wart decision for the user (§6 Q1):
@@ -339,3 +339,40 @@ T1 1.84 vs 1.87 s, T8 1.30 vs 1.31 s. Per query kept, batch rule dropped.
   (four 5 Mb parts) limit it.
 - The digest gates (tests/gates seed_scan etc.) compare against BLAST's
   batches: run their blast-rs side with `-warts-and-all`.
+
+## Warts mode in query parts (2026-11-14, branch `feat/warts-parts`)
+
+User decision (2026-11-14): "Warts should scale … with the partitioning
+approach … some will choose to run it for continuity reasons." Registered
+in decisions.md, "Warts mode in query parts".
+
+| Item | Decision |
+|---|---|
+| Semantics | with P > 1, `-warts-and-all` cuts the query file into P contiguous parts in memory and searches each as if it were the whole query file (its own mixer chain, batches, containers, splitting); output = stock blastn T=1 on the P partition files, concatenated |
+| P | `-query-parts N` (warts only), else the thread count as given (`-threads`, else `-num_threads`; uncapped, no `BLAST_RS_THREADS`): options only. `-num_threads 1` = whole file = the stock T=1 identity gate; `-query-parts 1` = whole file at any T |
+| Split | `query::batch::query_parts` = `bench/datasets/derive.py partition` exactly: record i → part `min(P−1, ⌊(2·cum_i + len_i)·P / (2·tot)⌋)` on raw record lengths (no masks, empty records count as 0, `tot` = 1 if 0); empty parts dropped. The bench needs no change: its partitions are the same files |
+| Engine | the one parts framework below: `warts_plan` (P rule) + `Runner::Chain` (`warts_chain` = the serial warts batch loop over one part, fresh `Batcher`); `$BATCH_SIZE`: each part's fixed batches as `Runner::Batch { split: true }` parts |
+| Diagnostics | `BLAST_RS_TIMING`: `timing parts G <P> parts <n> split 0 threads <T> window <4T> warts 1`, then per-part lines and the summary as in default mode (bt.py parses both) |
+| Framing | file-level framing (outfmt 0 header/footer, outfmt 7 final line, XML/JSON) is written once per run and `Query_<n>` numbering continues over the file; hit rows equal the concatenation |
+
+### One parts framework (user direction 2026-11-14)
+
+"A single parallel partitioning architecture into which specific engine
+runners slot … blastn vs megablast vs rmblastn all fit that general model."
+Every mode, task and entry point goes through it (`src/engine/mod.rs`):
+
+| Piece | What |
+|---|---|
+| `run_on_inner` | the one entry: CLI `blastn`/`rmblastn` (`run_with`), the rmblastn library (`run_on`, `run_on_in`: `rmblastn::call`, `call_in`, `call_many`, `call_hits`). Builds `Run`, picks the plan, builds the shared `BatchEnv`, calls `run_plan` |
+| `Plan { parts: Vec<Part>, target, warts }`, `Part { range, runner }` | how the input is cut: contiguous record ranges in query order, each with its runner |
+| `default_plan` | default mode and `-perf-mode`: masks once, the run's seed rule, the axis rule (`part_count`, `plan_parts`; forced parts for queries split alone); parts are `Runner::Batch { split }`. Output never depends on the cut |
+| `warts_plan` | `-warts-and-all`: the P rule (`query::batch::query_parts`), parts are `Runner::Chain`; under `$BATCH_SIZE` each part's fixed batches are `Runner::Batch { split: true }` parts |
+| `enum Runner { Batch { split }, Chain }`, `run_part` | what happens inside a part: `Batch` = one setup batch (`search_batch`: setups, chunks, prelim per setup with subject units, traceback); `Chain` = BLAST's batch-size mixer chain over the part (`warts_chain`, a `search_batch` per batch). Tasks (blastn, megablast, dc-megablast, blastn-short, rmblastn) are parameters of `search_batch`/`Run`, not paths |
+| `run_plan` | scheduling and commit for every plan: `caller_first` over parts (window 4T in flight; chaos schedule under `BLAST_RS_SCHED`), the caller's parts stream batch by batch to the sink, a helper's part holds its batches' hit lists until its commit; digest observers run the plan serially on the caller; `BLAST_RS_TIMING` per-part diagnostics (`timing parts G … warts 0/1`) for both modes |
+
+No mode keeps its own loop: the old serial warts loop is `Runner::Chain`
+on a one-part plan (`-num_threads 1`), the old `$BATCH_SIZE` branch is a
+`warts_plan` of `Batch` parts, `-perf-mode` is `default_plan` without
+splitting. Memory: no explicit table-byte budget yet (step 5): the window
+bounds parts in flight, each batch's tables are dropped when the batch
+ends.
