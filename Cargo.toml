@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 description = "NCBI BLAST blastn and RMBlast rmblastn in Rust, byte-identical, one engine for every task"
 
+# python/: the Python package (PyO3 + maturin; `maturin develop` there)
+[workspace]
+members = ["python"]
+
 [features]
 # database result files (docs/plans/output_db.md): Parquet and Arrow IPC
 # (arrow-rs) beside SQLite, the `blastres` tool and `blast_rs::results`;

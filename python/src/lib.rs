@@ -1,0 +1,294 @@
+//! `blast_rs._native`: the Rust side of the `blast_rs` Python package.
+//! Tables cross into Python through the Arrow C stream interface (an
+//! object with `__arrow_c_stream__`, which polars, pyarrow, DuckDB and
+//! pandas read without copying), so the package depends on no particular
+//! polars or pyarrow version. The Python layer (`blast_rs/__init__.py`)
+//! turns them into polars DataFrames.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use arrow_array::ffi_stream::{RecordBatchStreamReader, FFI_ArrowArrayStream};
+use arrow_array::{RecordBatch, RecordBatchIterator};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use blast_rs::results::{self, Filter, Format, Results, TextFormat, schema};
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyCapsule, PyDict};
+
+fn err(e: impl std::fmt::Display) -> PyErr {
+    PyRuntimeError::new_err(e.to_string())
+}
+
+/// A table on its way to Python: read once through `__arrow_c_stream__`.
+#[pyclass(module = "blast_rs._native")]
+struct ArrowStream {
+    schema: SchemaRef,
+    batches: Option<Vec<RecordBatch>>,
+}
+
+#[pymethods]
+impl ArrowStream {
+    #[pyo3(signature = (requested_schema = None))]
+    fn __arrow_c_stream__<'py>(&mut self, py: Python<'py>, requested_schema: Option<Bound<'py, PyAny>>)
+                               -> PyResult<Bound<'py, PyCapsule>> {
+        let _ = requested_schema;
+        let batches = self.batches.take().ok_or_else(|| PyValueError::new_err("this table was already read"))?;
+        let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), self.schema.clone());
+        let stream = FFI_ArrowArrayStream::new(Box::new(reader));
+        PyCapsule::new_with_value(py, stream, c"arrow_array_stream")
+    }
+
+    /// Rows in the table.
+    fn __len__(&self) -> usize {
+        self.batches.as_ref().map_or(0, |b| b.iter().map(|b| b.num_rows()).sum())
+    }
+}
+
+fn stream(schema: SchemaRef, batches: Vec<RecordBatch>) -> ArrowStream {
+    ArrowStream { schema, batches: Some(batches) }
+}
+
+fn stream_of(batches: Vec<RecordBatch>, fallback: SchemaRef) -> ArrowStream {
+    let s = batches.first().map(|b| b.schema()).unwrap_or(fallback);
+    stream(s, batches)
+}
+
+/// Arrow types from other writers (polars' string views, large strings,
+/// other integer widths) as the result schema has them.
+fn normalize(b: &RecordBatch) -> Result<RecordBatch, String> {
+    let mut fields = Vec::new();
+    let mut cols = Vec::new();
+    for (f, a) in b.schema().fields().iter().zip(b.columns()) {
+        let want = match schema::ty_of(f.name()) {
+            Some(t) => t.arrow(),
+            None => match f.data_type() {
+                DataType::Utf8View | DataType::LargeUtf8 => DataType::Utf8,
+                t => t.clone(),
+            },
+        };
+        let a = if a.data_type() == &want { a.clone() } else { arrow_cast::cast(a, &want).map_err(|e| e.to_string())? };
+        fields.push(Field::new(f.name(), want, true));
+        cols.push(a);
+    }
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).map_err(|e| e.to_string())
+}
+
+/// A file (database, or text read as `fmt`), or an object exporting an
+/// Arrow stream (a polars DataFrame), as [`Results`].
+fn source(src: &Bound<'_, PyAny>, fmt: Option<&str>) -> PyResult<Results> {
+    if src.hasattr("__arrow_c_stream__")? {
+        let cap = src.call_method0("__arrow_c_stream__")?;
+        let cap = cap.cast::<PyCapsule>().map_err(|_| PyValueError::new_err("__arrow_c_stream__ did not return a capsule"))?;
+        let ptr = cap.pointer_checked(Some(c"arrow_array_stream"))?.as_ptr() as *mut FFI_ArrowArrayStream;
+        // the capsule's stream is moved out (released in the capsule)
+        let reader = unsafe { RecordBatchStreamReader::from_raw(ptr) }.map_err(err)?;
+        let batches: Vec<RecordBatch> =
+            reader.map(|b| normalize(&b.map_err(err)?).map_err(err)).collect::<PyResult<_>>()?;
+        let s = batches.first().map(|b| b.schema()).unwrap_or_else(|| Arc::new(Schema::empty()));
+        return Ok(Results::from_batches(s, batches, Vec::new(), HashMap::new()));
+    }
+    let path: std::path::PathBuf = src.extract()?;
+    open(&path, fmt)
+}
+
+fn open(path: &Path, fmt: Option<&str>) -> PyResult<Results> {
+    match fmt {
+        Some(f) if Format::from_name(f).is_none() => {
+            let tf = TextFormat::parse(f).map_err(PyValueError::new_err)?;
+            results::import(path, &tf).map_err(err)
+        }
+        _ => {
+            if !path.exists() {
+                return Err(pyo3::exceptions::PyFileNotFoundError::new_err(path.display().to_string()));
+            }
+            if Format::detect(path).is_err() {
+                // text: BLAST's default tabular layout
+                let tf = TextFormat::parse("6").unwrap();
+                return results::import(path, &tf).map_err(err);
+            }
+            Results::open(path).map_err(err)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn filter(columns: Option<Vec<String>>, query: Option<Bound<'_, PyAny>>, subject: Option<Bound<'_, PyAny>>,
+          max_evalue: Option<f64>, min_bitscore: Option<f64>, min_pident: Option<f64>, min_length: Option<u32>,
+          query_range: Option<(u32, u32)>, subject_range: Option<(u32, u32)>) -> PyResult<Filter> {
+    let ids = |v: Option<Bound<'_, PyAny>>| -> PyResult<Option<Vec<String>>> {
+        match v {
+            None => Ok(None),
+            Some(x) => match x.extract::<String>() {
+                Ok(s) => Ok(Some(vec![s])),
+                Err(_) => Ok(Some(x.extract::<Vec<String>>()?)),
+            },
+        }
+    };
+    Ok(Filter {
+        columns,
+        queries: ids(query)?,
+        subjects: ids(subject)?,
+        max_evalue,
+        min_bitscore,
+        min_pident,
+        min_length,
+        query_range,
+        subject_range,
+    })
+}
+
+/// The hits rows passing the filters.
+#[pyfunction]
+#[pyo3(signature = (src, format = None, columns = None, query = None, subject = None, max_evalue = None,
+                    min_bitscore = None, min_pident = None, min_length = None, query_range = None, subject_range = None))]
+#[allow(clippy::too_many_arguments)]
+fn read(src: &Bound<'_, PyAny>, format: Option<&str>, columns: Option<Vec<String>>, query: Option<Bound<'_, PyAny>>,
+        subject: Option<Bound<'_, PyAny>>, max_evalue: Option<f64>, min_bitscore: Option<f64>, min_pident: Option<f64>,
+        min_length: Option<u32>, query_range: Option<(u32, u32)>, subject_range: Option<(u32, u32)>)
+        -> PyResult<ArrowStream> {
+    let r = source(src, format)?;
+    let f = filter(columns, query, subject, max_evalue, min_bitscore, min_pident, min_length, query_range, subject_range)?;
+    let b = r.read(&f).map_err(err)?;
+    Ok(stream_of(b, r.schema()))
+}
+
+/// The queries table.
+#[pyfunction]
+#[pyo3(signature = (src, format = None))]
+fn queries(src: &Bound<'_, PyAny>, format: Option<&str>) -> PyResult<ArrowStream> {
+    let r = source(src, format)?;
+    let names: Vec<&str> = schema::QUERIES.iter().map(|c| c.0).collect();
+    let s = schema::schema(&names, HashMap::new()).map_err(err)?;
+    Ok(stream_of(r.queries().map_err(err)?, s))
+}
+
+/// The file-level metadata (values as stored: JSON text for the runs).
+#[pyfunction]
+#[pyo3(signature = (src, format = None))]
+fn metadata(src: &Bound<'_, PyAny>, format: Option<&str>) -> PyResult<HashMap<String, String>> {
+    let r = source(src, format)?;
+    Ok(r.metadata().iter().filter(|(k, _)| k.starts_with("blast_rs.")).map(|(k, v)| (k.clone(), v.clone())).collect())
+}
+
+/// The file's format: parquet, arrow, sqlite, or text.
+#[pyfunction]
+fn detect(path: std::path::PathBuf) -> String {
+    Format::detect(&path).map_or("text".into(), |f| f.name().into())
+}
+
+#[pyfunction]
+#[pyo3(signature = (src, n = 1, per_subject = false, format = None, columns = None, query = None, subject = None,
+                    max_evalue = None, min_bitscore = None, min_pident = None, min_length = None))]
+#[allow(clippy::too_many_arguments)]
+fn best_hits(src: &Bound<'_, PyAny>, n: usize, per_subject: bool, format: Option<&str>, columns: Option<Vec<String>>,
+             query: Option<Bound<'_, PyAny>>, subject: Option<Bound<'_, PyAny>>, max_evalue: Option<f64>,
+             min_bitscore: Option<f64>, min_pident: Option<f64>, min_length: Option<u32>) -> PyResult<ArrowStream> {
+    let r = source(src, format)?;
+    let f = filter(columns, query, subject, max_evalue, min_bitscore, min_pident, min_length, None, None)?;
+    let b = results::best_hits(&r, &f, n, per_subject).map_err(err)?;
+    Ok(stream(b.schema(), vec![b]))
+}
+
+#[pyfunction]
+#[pyo3(signature = (src, format = None, query = None, subject = None, max_evalue = None, min_bitscore = None,
+                    min_pident = None, min_length = None))]
+#[allow(clippy::too_many_arguments)]
+fn subject_summary(src: &Bound<'_, PyAny>, format: Option<&str>, query: Option<Bound<'_, PyAny>>,
+                   subject: Option<Bound<'_, PyAny>>, max_evalue: Option<f64>, min_bitscore: Option<f64>,
+                   min_pident: Option<f64>, min_length: Option<u32>) -> PyResult<ArrowStream> {
+    let r = source(src, format)?;
+    let f = filter(None, query, subject, max_evalue, min_bitscore, min_pident, min_length, None, None)?;
+    let b = results::subject_summary(&r, &f).map_err(err)?;
+    Ok(stream(b.schema(), vec![b]))
+}
+
+#[pyfunction]
+#[pyo3(signature = (src, format = None, query = None, subject = None, max_evalue = None, min_bitscore = None,
+                    min_pident = None, min_length = None))]
+#[allow(clippy::too_many_arguments)]
+fn query_coverage(src: &Bound<'_, PyAny>, format: Option<&str>, query: Option<Bound<'_, PyAny>>,
+                  subject: Option<Bound<'_, PyAny>>, max_evalue: Option<f64>, min_bitscore: Option<f64>,
+                  min_pident: Option<f64>, min_length: Option<u32>) -> PyResult<ArrowStream> {
+    let r = source(src, format)?;
+    let f = filter(None, query, subject, max_evalue, min_bitscore, min_pident, min_length, None, None)?;
+    let b = results::query_coverage(&r, &f).map_err(err)?;
+    Ok(stream(b.schema(), vec![b]))
+}
+
+/// Text: `-outfmt 6/7/10/20 [columns]`, `sam` or `paf`.
+#[pyfunction]
+#[pyo3(signature = (src, outfmt = "6", format = None, out = None))]
+fn view(src: &Bound<'_, PyAny>, outfmt: &str, format: Option<&str>, out: Option<std::path::PathBuf>)
+        -> PyResult<Option<String>> {
+    let r = source(src, format)?;
+    match out {
+        Some(p) => {
+            let f = std::fs::File::create(&p).map_err(err)?;
+            let mut w = std::io::BufWriter::new(f);
+            results::view(&r, outfmt, &mut w).map_err(err)?;
+            std::io::Write::flush(&mut w).map_err(err)?;
+            Ok(None)
+        }
+        None => {
+            let mut v = Vec::new();
+            results::view(&r, outfmt, &mut v).map_err(err)?;
+            Ok(Some(String::from_utf8(v).map_err(err)?))
+        }
+    }
+}
+
+fn to_format(to: Option<&str>) -> PyResult<Option<Format>> {
+    to.map(|t| Format::from_name(t).ok_or_else(|| PyValueError::new_err(format!("to={t}: parquet, arrow or sqlite"))))
+        .transpose()
+}
+
+#[pyfunction]
+#[pyo3(signature = (src, dst, to = None, format = None))]
+fn convert(src: &Bound<'_, PyAny>, dst: std::path::PathBuf, to: Option<&str>, format: Option<&str>) -> PyResult<()> {
+    let r = source(src, format)?;
+    results::convert(&r, &dst, to_format(to)?).map_err(err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (srcs, dst, to = None))]
+fn merge(srcs: Vec<Bound<'_, PyAny>>, dst: std::path::PathBuf, to: Option<&str>) -> PyResult<()> {
+    let rs: Vec<Results> = srcs.iter().map(|s| source(s, None)).collect::<PyResult<_>>()?;
+    results::merge(&rs, &dst, to_format(to)?).map_err(err)
+}
+
+/// Differences between two result files (empty: lossless copies).
+#[pyfunction]
+fn compare(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
+    results::differences(&source(a, None)?, &source(b, None)?).map_err(err)
+}
+
+/// Every known column and its type (the schema reference).
+#[pyfunction]
+fn columns(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+    let d = PyDict::new(py);
+    for (n, t) in schema::CORE.iter().chain(schema::OPTIONAL) {
+        d.set_item(n, format!("{:?}", t.arrow()))?;
+    }
+    Ok(d)
+}
+
+#[pymodule]
+fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<ArrowStream>()?;
+    m.add_function(wrap_pyfunction!(read, m)?)?;
+    m.add_function(wrap_pyfunction!(queries, m)?)?;
+    m.add_function(wrap_pyfunction!(metadata, m)?)?;
+    m.add_function(wrap_pyfunction!(detect, m)?)?;
+    m.add_function(wrap_pyfunction!(best_hits, m)?)?;
+    m.add_function(wrap_pyfunction!(subject_summary, m)?)?;
+    m.add_function(wrap_pyfunction!(query_coverage, m)?)?;
+    m.add_function(wrap_pyfunction!(view, m)?)?;
+    m.add_function(wrap_pyfunction!(convert, m)?)?;
+    m.add_function(wrap_pyfunction!(merge, m)?)?;
+    m.add_function(wrap_pyfunction!(compare, m)?)?;
+    m.add_function(wrap_pyfunction!(columns, m)?)?;
+    m.add("SCHEMA_VERSION", schema::SCHEMA_VERSION)?;
+    Ok(())
+}
