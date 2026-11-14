@@ -6,6 +6,8 @@
 pub mod alnfmt;
 pub mod render;
 pub mod rmblast;
+#[cfg(feature = "store")]
+pub mod store;
 pub mod tabular;
 pub mod text;
 

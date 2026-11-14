@@ -265,6 +265,32 @@ impl Sink for Hits {
     }
 }
 
+/// One call writing a result database (`-outfmt "parquet|arrow|sqlite
+/// [columns]"`, or an `-out` with a database extension;
+/// [`crate::output::store`]) instead of returning rows: `args` as the
+/// command line gave them (recorded in the file), the search as [`call`]'s.
+#[cfg(feature = "store")]
+pub fn call_store(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries) -> Result<(), String> {
+    use crate::{engine, cli::frontend, query::layer as query_layer, output::store, seq::pool::Threads};
+    let (argv, spec) = store::from_argv(args)?;
+    let spec = spec.ok_or("call_store needs -outfmt parquet|arrow|sqlite or a database -out")?;
+    let mut r = frontend::resolve_program(frontend::Program::Rmblastn, &argv).map_err(|e| e.msg)?;
+    r.matrix_dir = Some(matrix_dir.to_string_lossy().into_owned());
+    let tgt = libs.target(&r)?;
+    let recs = query_layer::read_bytes_rmblast(query, r.query_loc);
+    let db_arg = match &r.target {
+        frontend::Target::Db(n) => n.trim().to_string(),
+        frontend::Target::Subject { path, .. } => format!("User specified sequence set (Input: {path})"),
+    };
+    let th = Threads::process(r.threads)?;
+    let meta = store::run_metadata("rmblastn", &r, args, &db_arg, &spec.columns);
+    let mut sw = store::StoreWriter::new(&r, &spec, meta)?.with_threads(th.clone());
+    engine::run_on_in(&r, recs, &tgt, engine::RunOptions::default(), th, &mut (), &mut |t, recs, range, qh| {
+        sw.batch(t, recs, range, &qh)
+    })?;
+    sw.finish()
+}
+
 fn call_with<S: Sink>(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries,
                       pool: Option<&rayon::ThreadPool>, _sink: S) -> Result<S::Out, String> {
     use crate::{engine, cli::frontend, query::layer as query_layer, output::tabular, seq::pool::Threads};

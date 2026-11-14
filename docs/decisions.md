@@ -255,6 +255,25 @@ opt-in. M8 adds the library-indexed seeder (perf.rs `WordIndex`) as a
 second seeder for this mode, chosen by input sizes and gated identical to
 the scan seeder; region streaming (warm-up windows) waits for M9 threads.
 
+## Result databases (user, 2026-11-14)
+
+docs/plans/output_db.md (research, then Progress):
+
+- **Text stays the default.** Without `-outfmt` blastn prints `-outfmt 6`;
+  nothing about text output changes (it is the identity gate).
+- **Three opt-in database formats**, all from one Arrow batch builder and
+  losslessly interchangeable: Parquet (zstd, statistics, declared sort
+  order), Arrow IPC (Feather v2) and SQLite. Chosen by `-outfmt "parquet|arrow|
+  feather|sqlite [columns]"` or, when `-outfmt` is absent, by the `-out`
+  extension (`.parquet`, `.arrow`, `.feather`, `.sqlite`, `.db`). No
+  DuckDB-native files (their storage version breaks readers).
+- **Python helpers return polars** (pandas only via `.to_pandas()`), built on
+  Rust helpers (`blast_rs::results`) exposed through PyO3.
+- **Text in, too:** BLAST tabular (6, 7, 10, 20; stock's too), SAM and PAF
+  import into the same tables; lossy values are kept as printed and missing
+  columns are null; viewing an import back in its own format and columns
+  gives the text byte for byte.
+
 ## Open topics
 
 Each entry: what's open, where it shows up, what decides it.

@@ -5,6 +5,11 @@ edition = "2024"
 description = "NCBI BLAST blastn and RMBlast rmblastn in Rust, byte-identical, one engine for every task"
 
 [features]
+# database result files (docs/plans/output_db.md): Parquet and Arrow IPC
+# (arrow-rs) beside SQLite; on by default (easy install),
+# `--no-default-features` drops them
+default = ["store"]
+store = ["dep:arrow-array", "dep:arrow-schema", "dep:arrow-select", "dep:arrow-ipc", "dep:parquet", "dep:serde_json"]
 # kernel counters, off in production builds: the ungapped kernel's block
 # paths (ubench prints them) and the gapped lane engine's vector steps,
 # sweeps, re-centrings and evictions (the checker prints them)
@@ -61,6 +66,13 @@ memmap2 = "0.9"
 needletail = "0.7.4"
 # taxonomy4blast.sqlite3 for -taxids expansion (SQLite compiled in: self-contained)
 rusqlite = { version = "0.37", features = ["bundled"] }
+# database result files (feature "store")
+arrow-array = { version = "60", optional = true }
+arrow-schema = { version = "60", optional = true }
+arrow-select = { version = "60", optional = true }
+arrow-ipc = { version = "60", optional = true, features = ["zstd"] }
+parquet = { version = "60", optional = true, default-features = false, features = ["arrow", "zstd"] }
+serde_json = { version = "1", optional = true }
 
 [build-dependencies]
 cc = "1"
