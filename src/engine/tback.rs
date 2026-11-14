@@ -52,7 +52,7 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
         }),
         percent_identity: o.percent_identity,
         tries: digests(obs),
-        per_query: !r.warts_and_all,
+        per_query: per_query(r),
     };
     let mut fin: Vec<HitHeap<TbHsp>> = (0..nq).map(|_| HitHeap::new(o.hitlist_size.max(1) as usize)).collect();
     if !o.gapped_calculation {

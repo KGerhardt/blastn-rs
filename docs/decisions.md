@@ -256,6 +256,12 @@ opt-in. M8 adds the library-indexed seeder (perf.rs `WordIndex`) as a
 second seeder for this mode, chosen by input sizes and gated identical to
 the scan seeder; region streaming (warm-up windows) waits for M9 threads.
 
+Update (2026-11-14): the default mode now has these semantics (each query
+as if alone, exact per-query diagonal state; see "Query coupling through
+whole-file batches"), and `-perf-mode` is the default without query
+splitting (each query searched whole), run through the same in-memory
+parts. Its output is unchanged on the 646 captured calls and the 16S cases.
+
 ## Open topics
 
 Each entry: what's open, where it shows up, what decides it.

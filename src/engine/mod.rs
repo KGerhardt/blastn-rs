@@ -26,7 +26,8 @@
 //!    of lists (`traceback::traceback_waves`), the second hit-list heap, the
 //!    final sort and prune, each list sorted by e-value.
 //!
-//! `-perf-mode` searches each query alone and whole, with exact diagonals.
+//! `-perf-mode` is the default mode without query splitting (each query
+//! searched whole), also under `-warts-and-all`.
 //!
 //! An [`Observer`] sees each stage's output for the digest gates.
 
@@ -137,7 +138,7 @@ fn run_on_inner(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOpt
     let (chunk, overlap) = (run.chunk, run.overlap);
     let lens: Vec<usize> = recs.iter().map(|x| if x.range.is_some() { x.residues.len() } else { 0 }).collect();
     let oids = tgt.oids();
-    if !r.warts_and_all && !r.perf_mode {
+    if per_query(r) {
         return run_parts(r, &run, tgt, &oids, recs, &scoring, &batcher, opts, obs, sink);
     }
     let b = BatchEnv { r, run: &run, tgt, oids: &oids, recs: &recs, scoring: &scoring, space, lo, chunk, overlap, opts,
@@ -145,14 +146,13 @@ fn run_on_inner(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOpt
     // the digest gates' (batch, last oid) count across setups
     let mut dg: (i64, i64) = (-1, -1);
     let mut size = batcher.first();
-    if (r.perf_mode || batcher.is_fixed()) && !digests(obs) {
-        // every batch boundary known up front (perf mode: one query each;
-        // $BATCH_SIZE): batches run at once, caller first, handed to the
-        // sink in order as they commit
+    if batcher.is_fixed() && !digests(obs) {
+        // every batch boundary known up front ($BATCH_SIZE): batches run
+        // at once, caller first, handed to the sink in order as they commit
         let mut ranges = Vec::new();
         let mut at = 0usize;
         while at < recs.len() {
-            let n = if r.perf_mode { 1 } else { take_batch(&lens[at..], size) };
+            let n = take_batch(&lens[at..], size);
             if n == 0 {
                 return Err("a query batch size that reads nothing (CHUNK_SIZE 1000?)".into());
             }
@@ -185,8 +185,7 @@ fn run_on_inner(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOpt
     }
     let mut at = 0usize;
     while at < recs.len() {
-        // perf mode: every query is its own batch
-        let n = if r.perf_mode { 1 } else { take_batch(&lens[at..], size) };
+        let n = take_batch(&lens[at..], size);
         if n == 0 {
             return Err("a query batch size that reads nothing (CHUNK_SIZE 1000?)".into());
         }
@@ -245,7 +244,7 @@ fn search_batch(b: &BatchEnv, range: std::ops::Range<usize>, split: bool, obs: &
     let t_setup = std::time::Instant::now();
     let kept: Vec<&QueryRecord> = idx.iter().map(|&i| &recs[i]).collect();
     let qlens: Vec<usize> = kept.iter().map(|x| x.len()).collect();
-    let plan = if r.perf_mode || !split {
+    let plan = if !split {
         None
     } else {
         query_layer::plan_chunks(&qlens, chunk, overlap, o.gapped_calculation)
@@ -369,8 +368,9 @@ fn run_parts(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], recs: Vec<Qu
     let seed = if o.mb_template_length > 0 { None } else { Some(run_seed_rule(&recs, &stored, lo, o.word_size as usize)?) };
     timing::add(2, t);
     let db_bases: usize = oids.iter().map(|&x| tgt.len(x)).sum();
-    let parts = plan_parts(&recs, &stored, batcher.max_size(), run.chunk, run.overlap, o.gapped_calculation,
-                           part_count(db_bases, run.threads))?;
+    // -perf-mode: the default without query splitting
+    let parts = plan_parts(&recs, &stored, batcher.max_size(), run.chunk, run.overlap,
+                           o.gapped_calculation && !r.perf_mode, part_count(db_bases, run.threads))?;
     let b = BatchEnv { r, run, tgt, oids, recs: &recs, scoring, space: &run.space, lo, chunk: run.chunk,
                        overlap: run.overlap, opts, stored: Some(&stored), seed };
     let mut emit = |k: usize, out: BatchOut| -> Result<(), String> {
@@ -496,4 +496,11 @@ fn run_seed_rule(recs: &[QueryRecord], stored: &[Vec<(u32, u32)>], lo: &LayerOpt
     let whole = query_layer::build_masked(&kept, &ks, lo)?;
     let l = Lookup::contiguous(&whole.query, ws, &whole.segments);
     Ok((l.plan.table, l.plan.lut))
+}
+
+/// Whether queries are searched as if alone (exact per-query state, parts):
+/// the default and `-perf-mode`; `-warts-and-all` alone keeps BLAST's
+/// batches.
+pub(crate) fn per_query(r: &Resolved) -> bool {
+    !r.warts_and_all || r.perf_mode
 }

@@ -478,7 +478,7 @@ pub(crate) fn chaos_seed() -> Option<u64> {
 fn seed_classes(r: &Resolved, q: &crate::query::Query, segs: &[(i64, i64)], seed: Option<(LutType, usize)>)
                 -> Vec<(Option<(LutType, usize)>, Vec<(i64, i64)>)> {
     let run_rule = !std::env::var("BLAST_RS_SEED_RULE").is_ok_and(|v| v == "query");
-    if r.warts_and_all || r.core.mb_template_length > 0 || run_rule || segs.is_empty() {
+    if !per_query(r) || r.core.mb_template_length > 0 || run_rule || segs.is_empty() {
         return vec![(seed, segs.to_vec())];
     }
     let ws = r.core.word_size as usize;
@@ -562,7 +562,7 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
                 let mut w = WordFinder::new(q, l, &kern, wp, matrix, o.reward, o.penalty, cut.clone());
                 // the default mode: exact per-query state (each query as if
                 // searched alone); -warts-and-all: BLAST's array or hash
-                if r.perf_mode || !r.warts_and_all {
+                if per_query(r) {
                     w.exact_diagonals();
                 }
                 w
@@ -587,12 +587,12 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
                 gap_extend: o.gap_extend,
             }),
             tries: digests(obs),
-            per_query: !r.warts_and_all,
+            per_query: per_query(r),
         },
         cut: (*cuts.iter().min().unwrap(), *cuts.iter().max().unwrap(), cuts.iter().fold(0u64, |h, &c| mix(h, c as u32))),
     };
     // the default mode: the small-table extenders read each query alone
-    let cq = if r.warts_and_all { CompressedQuery::new(q) } else { CompressedQuery::per_query(q) };
+    let cq = if per_query(r) { CompressedQuery::per_query(q) } else { CompressedQuery::new(q) };
     let ctx = Ctx {
         r, tgt, setup, bp, lookups: &lookups, cq: &cq, gs: &gs, matrix, opts, events: digests(obs),
         // the gapped DPs in SIMD waves (one pending extension per chunk per
