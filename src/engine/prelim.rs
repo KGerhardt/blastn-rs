@@ -34,7 +34,8 @@ pub(crate) struct Ctx<'a> {
     pub(crate) tgt: &'a Target,
     pub(crate) setup: &'a QueryBatch,
     pub(crate) bp: &'a BatchParams,
-    pub(crate) lookup: &'a Lookup,
+    /// the setup's tables, one per seed class
+    pub(crate) lookups: &'a [Lookup],
     pub(crate) cq: &'a CompressedQuery<'a>,
     pub(crate) gs: &'a GapSetup,
     pub(crate) matrix: [[i32; 16]; 16],
@@ -135,11 +136,11 @@ fn unpack_padded_cold(s: &[u8], clen: usize) -> Vec<u8> {
 /// then per subject the chunk merge, prelim e-values and reap. Pure: every
 /// order-dependent effect (observer, digest numbering, the writer) is
 /// returned as data for [`commit`].
-pub(crate) fn run_unit(ctx: &Ctx, wf: &mut WordFinder, scratch: &mut Scratch, oids: &[usize])
+pub(crate) fn run_unit(ctx: &Ctx, wfs: &mut [WordFinder], scratch: &mut Scratch, oids: &[usize])
                        -> Result<Vec<SubjOut>, String> {
     let (tgt, setup) = (ctx.tgt, ctx.setup);
     let q = &setup.query;
-    let (lookup, cq) = (ctx.lookup, ctx.cq);
+    let cq = ctx.cq;
     let want = ctx.events;
     // phase A: scan and ungapped, subject chunk after subject chunk; the
     // gapped DPs of the chunks scanned so far (run_dps) whenever their
@@ -179,9 +180,18 @@ pub(crate) fn run_unit(ctx: &Ctx, wf: &mut WordFinder, scratch: &mut Scratch, oi
             // Long, sparsely hit chunks (genomes) stay packed; short, densely
             // hit ones (repeat libraries) are decoded. Without a SIMD
             // kernel the chunk is decoded on its first seed.
-            let bytes = wf.needs_bytes();
-            let (c0, walk) = (wf.exact_calls(), (clen as u64).div_ceil(32));
-            if clen > 0 {
+            // (seed classes: each class's table scans the chunk in turn,
+            // the walk counted over all of them)
+            let bytes = wfs[0].needs_bytes();
+            let walk = (clen as u64).div_ceil(32);
+            let c0: u64 = wfs.iter().map(|w| w.exact_calls()).sum();
+            for k in 0..wfs.len() {
+                if clen == 0 {
+                    break;
+                }
+                let lookup = &ctx.lookups[k];
+                let others: u64 = wfs.iter().enumerate().filter(|&(j, _)| j != k).map(|(_, w)| w.exact_calls()).sum();
+                let wf = &mut wfs[k];
                 lookup.scan(q, cq, s, clen, ranges, |qo, so, range| {
                     if want {
                         nseeds += 1;
@@ -190,7 +200,7 @@ pub(crate) fn run_unit(ctx: &Ctx, wf: &mut WordFinder, scratch: &mut Scratch, oi
                     // decoded before the first seed (no SIMD kernel) or
                     // before the seed after the walk passed the chunk's
                     // length (the same views as deciding after each hit)
-                    if unpacked.is_none() && (bytes || wf.exact_calls() - c0 >= walk) {
+                    if unpacked.is_none() && (bytes || others + wf.exact_calls() - c0 >= walk) {
                         unpacked = Some(unpack_padded_cold(s, clen));
                     }
                     let hit = match &unpacked {
@@ -214,7 +224,9 @@ pub(crate) fn run_unit(ctx: &Ctx, wf: &mut WordFinder, scratch: &mut Scratch, oi
                     }
                 });
             }
-            wf.subject_done_len(c.length);
+            for wf in wfs.iter_mut() {
+                wf.subject_done_len(c.length);
+            }
             // the gapped stage (DPs and greedy) reads the packed bases
             drop(unpacked);
             held += inits.len() * std::mem::size_of::<InitHsp>();
@@ -447,6 +459,49 @@ pub(crate) fn chaos_seed() -> Option<u64> {
     Some(rest.strip_prefix(':').and_then(|x| x.parse().ok()).unwrap_or(0x5eed))
 }
 
+/// The setup's seed classes: (forced table choice, lookup segments) per
+/// table to build.
+///
+/// By default (and with `-warts-and-all`, and for discontiguous tables)
+/// one table: `seed` (the default mode's run-wide choice, BLAST's for the
+/// whole input as one batch) or the setup's own (BLAST's).
+///
+/// `BLAST_RS_SEED_RULE=query` (user decision 2, 2026-11-14, measured and
+/// set aside: docs/plans/parts_parallel.md "Progress"): each query gets the
+/// table type and `lut` BLAST gives it searched alone ([`seed_choice`] on
+/// its own segments), and queries with equal choices share one table: its
+/// probes report each query's offsets in its own table's order, and every
+/// query's diagonal state is its own, so a query finds what its own table
+/// would (test `seed_class_probes_match_own_tables`). On a genome, short
+/// megablast queries then land in a lut-8 small table whose probes hit
+/// nearly every subject word (EDTA vs zebra finch: many times slower).
+fn seed_classes(r: &Resolved, q: &crate::query::Query, segs: &[(i64, i64)], seed: Option<(LutType, usize)>)
+                -> Vec<(Option<(LutType, usize)>, Vec<(i64, i64)>)> {
+    let run_rule = !std::env::var("BLAST_RS_SEED_RULE").is_ok_and(|v| v == "query");
+    if r.warts_and_all || r.core.mb_template_length > 0 || run_rule || segs.is_empty() {
+        return vec![(seed, segs.to_vec())];
+    }
+    let ws = r.core.word_size as usize;
+    let mut classes: Vec<(Option<(LutType, usize)>, Vec<(i64, i64)>)> = Vec::new();
+    let mut at = 0;
+    while at < segs.len() {
+        // the query's segments (contexts 2k and 2k + 1)
+        let k = q.context_at(segs[at].0.max(0) as usize) / 2;
+        let mut end = at + 1;
+        while end < segs.len() && q.context_at(segs[end].0.max(0) as usize) / 2 == k {
+            end += 1;
+        }
+        let (base, _) = q.query_frame(2 * k);
+        let choice = crate::seed::scan::seed_choice(q, ws, &segs[at..end], base as i64);
+        match classes.iter_mut().find(|c| c.0 == Some(choice)) {
+            Some(c) => c.1.extend_from_slice(&segs[at..end]),
+            None => classes.push((Some(choice), segs[at..end].to_vec())),
+        }
+        at = end;
+    }
+    classes
+}
+
 /// One setup's preliminary search over every subject, unit by unit: each
 /// unit run ([`run_unit`]), then committed in order ([`commit`]). `dg`:
 /// the digest gates' (batch, last oid) count; `saved_total`: saved ungapped
@@ -462,37 +517,57 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
     let nq = setup.records.len();
     let mut writer = Writer::new(o, nq, r.warts_and_all);
     let t = std::time::Instant::now();
-    // inside the run's pool the table is built in parallel (identical)
-    let lookup = match run.th.pool() {
-        Some(p) => p.install(|| build_lookup(q, o, &setup.segments, seed))?,
-        None => build_lookup(q, o, &setup.segments, seed)?,
-    };
+    // the seed classes (one table each); inside the run's pool a table
+    // is built in parallel (identical)
+    let classes = seed_classes(r, q, &setup.segments, seed);
+    let mut lookups = Vec::with_capacity(classes.len());
+    for (forced, segs) in &classes {
+        lookups.push(match run.th.pool() {
+            Some(p) => p.install(|| build_lookup(q, o, segs, *forced))?,
+            None => build_lookup(q, o, segs, *forced)?,
+        });
+    }
     timing::add(3, t);
-    obs.lookup(&lookup.plan);
-    let (lut_wl, wl) = lookup.word_lengths();
-    let wp = NaWordParams {
-        word_length: wl as i32,
-        lut_word_length: lut_wl as i32,
-        window: o.window_size,
-        scan_range: o.scan_range,
-        masked_locations: wl > lut_wl && (lookup.plan.table == LutType::SmallNa || o.mask_at_hash),
-        check_masks: true,
-        exact_extension: user_matrix.is_some() || wl < 11,
-    };
+    for l in &lookups {
+        obs.lookup(&l.plan);
+    }
+    let wps: Vec<NaWordParams> = lookups
+        .iter()
+        .map(|l| {
+            let (lut_wl, wl) = l.word_lengths();
+            NaWordParams {
+                word_length: wl as i32,
+                lut_word_length: lut_wl as i32,
+                window: o.window_size,
+                scan_range: o.scan_range,
+                masked_locations: wl > lut_wl && (l.plan.table == LutType::SmallNa || o.mask_at_hash),
+                check_masks: true,
+                exact_extension: user_matrix.is_some() || wl < 11,
+            }
+        })
+        .collect();
     let cut = NaCutoffs {
         x_dropoff: bp.context.x_dropoff.clone(),
         cutoff: bp.context.cutoff.clone(),
         reduced: bp.context.reduced_cutoff.clone(),
     };
     let kern = QueryKernels::new(q, &matrix, &cut.x_dropoff);
-    let new_wf = || {
-        let mut w = WordFinder::new(q, &lookup, &kern, wp, matrix, o.reward, o.penalty, cut.clone());
-        // the default mode: exact per-query state (each query as if
-        // searched alone); -warts-and-all: BLAST's array or hash
-        if r.perf_mode || !r.warts_and_all {
-            w.exact_diagonals();
-        }
-        w
+    // one word finder per class (a query's diagonal state lives in its
+    // class's)
+    let new_wf = || -> Vec<WordFinder> {
+        lookups
+            .iter()
+            .zip(&wps)
+            .map(|(l, &wp)| {
+                let mut w = WordFinder::new(q, l, &kern, wp, matrix, o.reward, o.penalty, cut.clone());
+                // the default mode: exact per-query state (each query as if
+                // searched alone); -warts-and-all: BLAST's array or hash
+                if r.perf_mode || !r.warts_and_all {
+                    w.exact_diagonals();
+                }
+                w
+            })
+            .collect()
     };
     let mut wf = new_wf();
     let first_ctx = usize::from(r.strand == Strand::Minus);
@@ -519,7 +594,7 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
     // the default mode: the small-table extenders read each query alone
     let cq = if r.warts_and_all { CompressedQuery::new(q) } else { CompressedQuery::per_query(q) };
     let ctx = Ctx {
-        r, tgt, setup, bp, lookup: &lookup, cq: &cq, gs: &gs, matrix, opts, events: digests(obs),
+        r, tgt, setup, bp, lookups: &lookups, cq: &cq, gs: &gs, matrix, opts, events: digests(obs),
         // the gapped DPs in SIMD waves (one pending extension per chunk per
         // round, so no DP runs that BLAST's containment test would skip)
         lanes: o.gapped_calculation && gs.gp.greedy.is_none() && !opts.prelim_only,
@@ -530,7 +605,7 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
     // setup's units run in order on this thread (no speculation: real
     // workloads are parallel across queries and calls); array and exact
     // tables carry nothing across units (docs/plan.md M9 T0)
-    let hash = wf.hash_mode();
+    let hash = wf.iter().any(|w| w.hash_mode());
     let units = units(tgt, oids, if hash { 1 } else { run.threads });
     let chaos = chaos_seed().filter(|_| !hash);
     // a setup of one unit runs on the calling thread (nothing to split)
@@ -544,10 +619,10 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
     } else {
         // units from a reset word finder, the caller's included; helper
         // state (a word finder and the DP buffers) reused from a stack
-        let states: std::sync::Mutex<Vec<(WordFinder, ScratchGuard)>> = std::sync::Mutex::new(Vec::new());
+        let states: std::sync::Mutex<Vec<(Vec<WordFinder>, ScratchGuard)>> = std::sync::Mutex::new(Vec::new());
         let spec = |k: usize| {
             let (mut w, mut sc) = states.lock().unwrap().pop().unwrap_or_else(|| (new_wf(), run.scratch()));
-            w.reset_unit();
+            w.iter_mut().for_each(|x| x.reset_unit());
             let r = run_unit(&ctx, &mut w, &mut sc, &oids[units[k].clone()]);
             states.lock().unwrap().push((w, sc));
             r
@@ -556,7 +631,7 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
             let outs = match x {
                 Some(r) => r?,
                 None => {
-                    wf.reset_unit();
+                    wf.iter_mut().for_each(|x| x.reset_unit());
                     run_unit(&ctx, &mut wf, &mut scratch, &oids[units[ks.start].start..units[ks.end - 1].end])?
                 }
             };

@@ -412,6 +412,35 @@ fn collect_words(q: &Query, segs: &[(i64, i64)], width: usize, min_seg: usize, b
     words
 }
 
+/// The contiguous table (type, `lut`) BLAST builds for the lookup
+/// segments `segs` of one query laid out alone from q_off `base`
+/// (`choose_lookup` on the segments' estimate in the query's own
+/// coordinates, then the SmallNa overflow fallback on its words).
+pub fn seed_choice(q: &Query, word_size: usize, segs: &[(i64, i64)], base: i64) -> (LutType, usize) {
+    let (approx, max_q_off) = estimate(segs);
+    let max_q_off = (max_q_off as i64 - base).max(0) as usize;
+    let (table, lut) = seed::choose_lookup(word_size, approx, max_q_off);
+    if table == LutType::SmallNa && small_overflows(&collect_words(q, segs, lut, word_size, 2 * lut, |w| w & ((1u64 << (2 * lut)) - 1))) {
+        return (LutType::Na, lut);
+    }
+    (table, lut)
+}
+
+/// `s_BlastSmallNaLookupFinalize`'s overflow: 2 + Σ (n+1) over cells with
+/// n > 1 reaches 32768 (`words` sorted by key).
+fn small_overflows(words: &[u64]) -> bool {
+    let mut cells = 2;
+    let mut i = 0;
+    while i < words.len() {
+        let n = words[i..].partition_point(|&x| x >> 32 == words[i] >> 32);
+        if n > 1 {
+            cells += n + 1;
+        }
+        i += n;
+    }
+    cells >= 32768
+}
+
 impl Lookup {
     /// `LookupTableWrapInit` for a contiguous blastn table over the lookup
     /// segments: table choice from the segments' estimate, words of each
@@ -429,20 +458,8 @@ impl Lookup {
         let (mut table, lut) = forced.unwrap_or_else(|| seed::choose_lookup(word_size, approx, max_q_off));
         let mask = (1u64 << (2 * lut)) - 1;
         let words = collect_words(q, segs, lut, word_size, 2 * lut, |w| w & mask);
-        if table == LutType::SmallNa && forced.is_none() {
-            // s_BlastSmallNaLookupFinalize: 2 + Σ (n+1) over cells with n > 1
-            let mut cells = 2;
-            let mut i = 0;
-            while i < words.len() {
-                let n = words[i..].partition_point(|&x| x >> 32 == words[i] >> 32);
-                if n > 1 {
-                    cells += n + 1;
-                }
-                i += n;
-            }
-            if cells >= 32768 {
-                table = LutType::Na;
-            }
+        if table == LutType::SmallNa && forced.is_none() && small_overflows(&words) {
+            table = LutType::Na;
         }
         let step = word_size - lut + 1;
         let extender = if lut == word_size {
@@ -1208,6 +1225,70 @@ mod tests {
                 let b = hits(&mut lk, true, &q, &packed, slen, r);
                 assert!(!a.is_empty(), "ws {ws}");
                 assert_eq!(a, b, "ws {ws} {:?}", lk.plan.extender);
+            }
+        }
+    }
+
+    /// A seed class's shared table (queries whose own choice is equal,
+    /// laid out together) reports per query exactly the hits, in the same
+    /// order, that the query's own table reports searched alone, for every
+    /// contiguous choice (SmallNa, Na, Mb; all extenders), with masks
+    /// (lookup segments) and masked subject ranges.
+    #[test]
+    fn seed_class_probes_match_own_tables() {
+        let mut x = 0x6a09e667f3bcc909u64;
+        for round in 0..40 {
+            let ws = [4usize, 7, 8, 11, 11, 12, 16, 20, 28, 28][round % 10];
+            let n = 2 + (rng(&mut x) % 6) as usize;
+            let unit: Vec<u8> = (0..23).map(|_| (rng(&mut x) % 4) as u8).collect();
+            let seqs: Vec<Vec<u8>> = (0..n)
+                .map(|_| {
+                    let len = 30 + (rng(&mut x) % [400u64, 3000, 20000][round % 3]) as usize;
+                    (0..len)
+                        .map(|k| if k % 97 < 20 { unit[k % 23] } else if rng(&mut x) % 400 == 0 { 14 } else { (rng(&mut x) % 4) as u8 })
+                        .collect()
+                })
+                .collect();
+            let strands = [(true, true), (true, false), (false, true)][round % 3];
+            // masks: a stretch per query
+            let masks: Vec<Vec<(u32, u32)>> = seqs.iter().map(|s| if s.len() > 60 { vec![(10, 25)] } else { vec![] }).collect();
+            let q = Query::from_seqs_strands(&seqs, strands.0, strands.1);
+            let segs = lookup_segments(&q, &masks);
+            // the subject: random with query pieces
+            let slen = 30000;
+            let mut subj: Vec<u8> = (0..slen).map(|_| (rng(&mut x) % 4) as u8).collect();
+            for _ in 0..150 {
+                let s = &seqs[(rng(&mut x) as usize) % n];
+                let (a, b) = ((rng(&mut x) as usize) % s.len(), (rng(&mut x) as usize) % (slen - 100));
+                for k in 0..(rng(&mut x) as usize % 90).min(s.len() - a) {
+                    subj[b + k] = s[a + k] & 3;
+                }
+            }
+            let packed: Vec<u8> = subj.chunks(4).map(|c| (0..4).fold(0u8, |a, i| a << 2 | c.get(i).copied().unwrap_or(0))).collect();
+            let ranges = [(0i32, 7000i32), (7100, 7130), (8000, slen as i32)];
+            let r = if round % 4 == 3 { Some(&ranges[..]) } else { None };
+            // every query's own choice; the class of the first query's
+            let segs_of = |k: usize| -> Vec<(i64, i64)> {
+                segs.iter().copied().filter(|&(l, _)| q.context_at(l as usize) / 2 == k).collect()
+            };
+            let choices: Vec<(LutType, usize)> =
+                (0..n).map(|k| seed_choice(&q, ws, &segs_of(k), q.query_frame(2 * k).0 as i64)).collect();
+            let class: Vec<usize> = (0..n).filter(|&k| choices[k] == choices[0]).collect();
+            let csegs: Vec<(i64, i64)> = class.iter().flat_map(|&k| segs_of(k)).collect();
+            let shared = Lookup::contiguous_with(&q, ws, &csegs, Some(choices[0]));
+            let cq = CompressedQuery::per_query(&q);
+            let mut got: Vec<Vec<(u32, u32, u32)>> = vec![Vec::new(); n];
+            shared.scan(&q, &cq, &packed, slen, r, |a, b, c| got[q.context_at(a as usize) / 2].push((a, b, c)));
+            for &k in &class {
+                let (base, _) = q.query_frame(2 * k);
+                let alone = Query::from_seqs_strands(&seqs[k..k + 1], strands.0, strands.1);
+                let asegs = lookup_segments(&alone, &masks[k..k + 1]);
+                let own = Lookup::contiguous(&alone, ws, &asegs);
+                assert_eq!((own.plan.table, own.plan.lut), choices[k], "round {round} query {k}: choice");
+                let acq = CompressedQuery::new(&alone);
+                let mut want = Vec::new();
+                own.scan(&alone, &acq, &packed, slen, r, |a, b, c| want.push((a + base as u32, b, c)));
+                assert_eq!(got[k], want, "round {round} query {k} ws {ws} {:?}", choices[k]);
             }
         }
     }
