@@ -65,8 +65,12 @@ elif [[ ! -e $BT_SRC ]]; then
   echo "[$(date)] no clone at $BT_SRC: unpacking blast_rs_src.tar.gz there"
   mkdir -p "$BT_SRC"
   tar xzf blast_rs_src.tar.gz -C "$BT_SRC" --exclude=./vendor-crates
+elif [[ $(cut -d' ' -f1 "$BT_SRC/BLAST_RS_COMMIT" 2> /dev/null) == "$PIN" ]]; then
+  echo "--- $BT_SRC: the tarball's copy of the pinned commit $PIN (unpacked earlier)"
 else
-  echo "ERROR: $BT_SRC exists but is not a git clone" >&2; exit 1
+  echo "[$(date)] $BT_SRC is neither a clone nor the pinned copy: replacing it with blast_rs_src.tar.gz's copy"
+  rm -rf "$BT_SRC"; mkdir -p "$BT_SRC"
+  tar xzf blast_rs_src.tar.gz -C "$BT_SRC" --exclude=./vendor-crates
 fi
 BR_COMMIT=$(tar xzOf blast_rs_src.tar.gz ./BLAST_RS_COMMIT)
 # the vendored crates (offline build) live beside the tree, not in it; cargo
