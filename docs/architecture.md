@@ -20,10 +20,11 @@ reorganisation; keep it that way):
 | `extend/` | `ungapped` (the word finder, diagonal state), `xdrop_simd` (its SIMD kernel), `edit` (edit scripts), `gapped/` (`dp`, `tree`, `prelim` with the wave scheduler, `lanes` (SIMD DPs), `greedy`) |
 | `traceback/` | `align_ex` (the DP with traceback, start points, trimming), `list` (one list's traceback, replay, waves) |
 | `hits/` | `list` (HSP and list types, orderings, the hit-list heap), `filters`, `writers` (prelim writers, traceback pipes), `hspfilter` (culling, best-hit), `merge` (purge, chunk and split-query merges), `reevaluate` (ungapped re-evaluation) |
-| `output/` | `tabular` (every column, outfmt 6/7/10/20), `text` (BLAST's number formatting), `rmblast` (RMBlast's statistics columns), `alnfmt/` (SAM, PAF, CIGAR) |
+| `output/` | `tabular` (every column, outfmt 6/7/10/20), `text` (BLAST's number formatting), `rmblast` (RMBlast's statistics columns), `alnfmt/` (SAM, PAF, CIGAR), `store/` (result databases: schema, `StoreWriter`, Parquet/Arrow/SQLite sinks; feature `store`) |
 | `engine/` | `run_on` (the batch loop), `setup` (`Run`, lookup building), `prelim` (`run_setup`: scan, ungapped, gapped waves per setup), `tback` (`traceback_batch`), `target` (opening the target), `observer` (digest hooks), `timing` |
 | `cli/` | `args` (CArgs), `frontend` (task defaults, checks, verdicts, exit codes), `options` (the resolved options) |
 | `repeatmasker/` | `rmblastn` (`call`, `Libraries`, `version`: the API MaskerAide uses) |
+| `results/` | reading result databases and BLAST text: filters, best hits, summaries, convert, merge, `view` back to text/SAM/PAF, `import` (feature `store`) |
 | `devtools/` | `digest` (the oracles' digest files; feature `devtools`) |
 
 The only aliases kept at the crate root are the public API's: `rmblastn` and `makeblastdb`.
@@ -38,6 +39,7 @@ The only aliases kept at the crate root are the public API's: `rmblastn` and `ma
 | Program | Build |
 |---|---|
 | `blastn`, `rmblastn`, `makeblastdb`, `alnconvert` | default |
+| `blastres` (result databases: view, convert, import, merge, info, compare) | default (feature `store`) |
 | `dbcheck`, `dustcheck`, `kacheck`, `paramcheck`, `qlayercheck`, `seedscan`, `winmaskcheck` (gate checkers) | `--features devtools` |
 
 | Feature | What it adds |
@@ -46,6 +48,7 @@ The only aliases kept at the crate root are the public API's: `rmblastn` and `ma
 | `tantan` | the tantan masker (GPL-3: a binary built with it is GPL) |
 | `ultra` | the ULTRA masker (C++ toolchain) |
 | `kstats` | kernel counters |
+| `store` (default) | result databases: Parquet / Arrow IPC (arrow-rs) beside SQLite, `results/`, `blastres`; `python/` (workspace member) builds the Python package on it |
 
 ## Where a search goes
 

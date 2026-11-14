@@ -12,6 +12,7 @@ superseded; their statements describe the code as it was when written.
 | [decisions.md](decisions.md) | Every user decision and its reason: identical output, warts-and-all, kernel selection, performance mode, open topics |
 | [architecture.md](architecture.md) | The module map, layer order, public API, programs and features, and where a search goes |
 | [parallel_proposals/](parallel_proposals/README.md) | M9 threading: three proposals, the user's decisions, the DiagHash measurement |
+| [plans/output_db.md](plans/output_db.md) | Result databases (Parquet, Arrow IPC, SQLite): research, schema v1, `blastres`, `blast_rs::results`, the Python package; Progress in §8 |
 
 ## spec/: how BLAST does it (read before changing the matching stage)
 

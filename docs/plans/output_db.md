@@ -1,5 +1,8 @@
 # Database output format: evaluation and proposal (2026-11-14, against bee02d8)
 
+> **Status:** built on feat/output-db; see §8 (Progress). The user kept text
+> as the default output; the database formats are opt-in (§8 supersedes §2).
+
 Goal: replace BLAST tabular text as blast-rs's **default** output with a
 typed, compressed, self-contained file that bioinformaticians can open
 without blast-rs. Text output (`-outfmt 6/7`, CSV, SAM/PAF via `alnfmt`)
@@ -349,3 +352,172 @@ optional sidecar `<out>.queries.parquet` (decision Q4).
 - The DuckDB `seqs` write was killed, not finished. Its large WAL churn may
   come from the prototype's 64 Ki-row appender flushes; a single flush at
   the end was tried only for `btop` (40.6 s, versus 47.1 s).
+
+## 8. Progress (2026-11-14, branch feat/output-db)
+
+User decisions (2026-11-14) replaced §2's recommendation: **text stays the
+default** (`-outfmt 6`, unchanged, the identity gate); Parquet, Arrow IPC and
+SQLite are opt-in, from one Arrow batch builder; SQLite is built now; Python
+helpers return polars. Then (same day): `view` covers SAM/PAF, and BLAST
+text (blast-rs's and stock's) imports into the same tables.
+
+### What exists
+
+- **Selection.** `-outfmt "parquet|arrow|feather|sqlite [columns]"` (the
+  column list as for `-outfmt 6`), or, when `-outfmt` is absent, an `-out`
+  extension `.parquet`/`.pq`, `.arrow`/`.feather`/`.ipc`, `.sqlite`/`.sqlite3`/`.db`.
+  `output::store::from_argv` rewrites the command line to `-outfmt "6 [columns]"`
+  before the front end, so verdicts, exit codes and the search are those of the
+  matching text run (and without `-outfmt` the command line is untouched, so the
+  default search's hit-list rules hold). A database format needs `-out`. Both
+  programs: blastn and rmblastn (`rmblastn::call_store`).
+- **Writer** (`output::store::writer::StoreWriter`): `new / batch / finish`
+  with `TabularWriter::batch`'s arguments, in the engine's commit order; each
+  hit list's rows computed on the pool by the tabular writer's own functions
+  (`QueryIds`, `SubjectInfo`, `coords`, `shape`, `Rendered`, `qcovs`/`qcovus`,
+  `TaxCols`, `rmblast_stats`), appended in order into Arrow builders, flushed
+  every 64 Ki rows. The identity rule (`nident` from letters or from the
+  traceback) is the text writer's for the stored column list.
+- **Schema v1** (`output::store::schema`), §3 with these changes:
+  - `run` is uint32 (not uint16); `sstrand` ("plus"/"minus", BLAST's name)
+    replaces `minus`; `subject_rank` added beside `hsp_rank` (both 1-based);
+  - every column nullable (imports have holes);
+  - the default column list stores `qaccver`/`saccver` too (std prints them;
+    they differ from `qseqid`/`sseqid` for databases with parsed seqids);
+  - RMBlast's `kdiv`, `cpg_kdiv`, `perc_*` are **unrounded float64** (like
+    evalue), not int32 hundredths; `transitions`/`transversions`/`cpg_sites`
+    hold the true counts (rmblastn files always have all eight);
+  - any other `-outfmt` column is stored under its BLAST name when listed
+    (`cigar`, `qseq`, `stitle`, taxonomy, coverage, ...); `-btop` drops the
+    default alignment column.
+- **Queries table** (`run, query_index, qseqid, query_title, qlen, subjects,
+  hsps`): every searched record, hits or not. SQLite: table `queries`.
+  Parquet/Arrow: companion file `<out>.queries` in the same format. Why a
+  companion and not footer metadata: the table grows with the query count
+  (millions of reads), the footer is read on every open, and outfmt 7 /
+  "queries without hits" need it as a table. Why `<out>.queries` and not
+  `x.queries.parquet`: a `*.parquet` glob would read two different tables
+  as one.
+- **Sinks** (`output::store::sink`): Parquet (zstd 3, page statistics,
+  `sorting_columns = [run, query_index]`, 1 Mi-row groups, no dictionary for
+  btop/qseq/sseq/cigar), Arrow IPC file (zstd), SQLite (journal off, one
+  transaction per batch, indexes `(run, query_index)`, `qseqid`, `sseqid`,
+  `qaccver`, `saccver` built at the end; `meta` key/value table + `runs`).
+  Everything goes to `<out>.partial` and is renamed on success.
+- **Metadata**: `blast_rs.schema_version = 1`, `blast_rs.runs` = JSON array
+  of run objects (program, task, version, blast_version, command_line,
+  columns, options {task, strand, query_loc, masking, ..., core: the
+  instrumented option dump}, database {arg, db, num_seqs, total_length},
+  query {path, records, total_length}, started, finished, hits,
+  queries_searched; imports: source, format, path, columns,
+  columns_present, program_line, note). Parquet: footer key/value. Arrow:
+  schema metadata at the start (no finish time yet) and the complete set in
+  the footer's custom metadata (preferred by the reader). SQLite: `meta`.
+- **`blast_rs::results`** (library): `Results::open` (format by magic
+  bytes), `metadata`/`runs`, `scan`/`read` with `Filter` (columns; query /
+  subject ids over every id column; max_evalue, min_bitscore, min_pident,
+  min_length; query or subject interval; SQLite gets it as SQL), `queries`,
+  derived `cigar`/`cigar_eqx`; `best_hits(n, per_subject)` (bit score desc,
+  e-value asc, BLAST order), `subject_summary`, `query_coverage` (with
+  zero-hit queries); `convert`, `merge` (union of columns, runs renumbered),
+  `differences`; `view`; `import` (+ `TextFormat`).
+- **`view`**: `-outfmt 6/7/10/20` with any column list and `delim=`, SAM,
+  PAF. Values print through BLAST's formatters (`tabular_evalue`,
+  `tabular_bit_score`, `%.3f`/`%.2f`, N/A rules, `TaxCols` CSV quoting,
+  RMBlast's printed swap); outfmt 7's blocks come from the queries table.
+  SAM/PAF: the rows as `-outfmt 6` text with the alignment columns the file
+  has (qseq/sseq, else btop), then `alnfmt` — the same bytes as `blastn
+  -outfmt "6 <those>" | alnconvert --to sam|paf`. A missing column is an
+  error naming the stored ones (SAM/PAF without btop/qseq/cigar: a clear
+  message). Derivations: positive, ppos, pident (from nident/length),
+  frames/qframe/sframe, cigar/cigar_eqx (from btop), and query
+  acc/accver/gi without `-parse_deflines`.
+- **`import`**: tabular 6 (column list as for `-outfmt`, default std), 7
+  (`# Fields:` lines; `# Query:` blocks become the queries table, zero-hit
+  queries included; `# Database:` and the program line kept for view), 10,
+  20 (header line), SAM and PAF (alnfmt records; the columns alnfmt derives,
+  the rest null). Lossy text stays as printed: numbers parse to typed
+  columns; a float whose formatter output differs from the text (bit scores
+  in (99.9, 100], printed as `%3d`; anything else odd) keeps the text in a
+  `<col>_text` shadow column, null elsewhere — the least ugly way that keeps
+  the typed column clean and `view` exact. Absent core columns are null; the
+  run records `columns_present`, and view refuses columns outside it.
+  `query_index`/`subject_rank`/`hsp_rank` count the text's own order. CSV
+  quirks handled: quoted taxonomy names (a quoted `"N/A"` is text, a bare
+  N/A is null), titles holding commas (BLAST does not quote them: the extra
+  fields are rejoined into `stitle`, or split between `stitle` and
+  `salltitles` where `salltitles` starts with `stitle`).
+- **`blastres`** binary (repo style: one binary per tool, like
+  `alnconvert`): `view`, `convert`, `import` (= convert from text, default
+  `-from "6 std"`), `merge`, `info`, `compare`.
+- **Python** (`python/`, workspace member, PyO3 0.29 abi3-py39 + maturin):
+  `blast_rs.read / scan / queries / metadata / best_hits / subject_summary /
+  query_coverage / view / convert / merge / compare / columns`. Paths or
+  polars DataFrames in; polars DataFrames out (`scan` gives a LazyFrame:
+  polars' own `scan_parquet`/`scan_ipc` for files, so pushdown is polars').
+  Bridge: the **Arrow C stream interface** (a `__arrow_c_stream__` capsule,
+  arrow-rs `ffi_stream`), not pyo3-polars. pyo3-polars must match the
+  Python polars' Rust version exactly (polars 2.1 here) and links all of
+  polars into the extension (minutes of build, tens of MB); the C stream is
+  a stable ABI that polars ≥ 1.0, pyarrow, DuckDB and pandas all read, so
+  the package works with whatever polars the user has. Incoming DataFrames
+  (string views, large strings, other int widths) are cast to the schema's
+  types.
+
+### Checks
+
+- `assess_agent.sh` before each commit: RESULT: PASS (unit tests, 26/26
+  targeted cmp vs 8ff8fa7, alu callmany md5, 646 rmblastn replays).
+- `tests/gates/store.sh` (localized; 7 searches × 4 column sets, 40 captured
+  rmblastn calls): **318 identical, 0 differ**:
+  - view of `-outfmt parquet C` as `K C` == `blastn -outfmt "K C"` for
+    K = 6 (all sets) and 7, 10, 20 (two sets, one with every id, title and
+    taxonomy column); Arrow and SQLite files too; SAM and PAF == alnconvert;
+  - Parquet → Arrow → SQLite → Parquet: `blastres compare` finds no
+    difference (columns, types, rows, queries, metadata);
+  - import → view == the text, for blast-rs's and stock BLAST 2.17.1's
+    output (6/7/10/20; cigar columns dropped for stock);
+  - rmblastn: `-outfmt=parquet <RM's columns>` viewed back == RMBlast's
+    captured output; the captured output imported and viewed == itself.
+- Unit tests: cigar-from-btop equals the text writer's (20k random rows),
+  CSV splitting, float round trip cases, view layouts.
+- Python: `python/tests/test_blast_rs.py` (import → 3 formats → view ==
+  text, filters, helpers, DataFrame input, merge): passes in
+  ~/rmfast-work/agents/outdb/venv (polars 2.1.0, Python 3.13).
+
+### Costs
+
+- Build (clean, release, `-j 4`, nice): 56 s without `store`, 91 s with it
+  (+35 s). Stripped `blastn`: 5.4 MB → 11.3 MB (+5.9 MB; Arrow kernels,
+  Parquet, zstd); unstripped with the repo's `debug = 1`: 53 → 115 MB.
+  Default-on (the user prefers easy installs); `--no-default-features`
+  builds without it (checked).
+- Write overhead, te-bn-edta (qte10.fa vs db/edta, 101,668 rows, default
+  columns), CPU seconds median of 3 interleaved: 1 thread: text 7.70,
+  Parquet 7.95 (+3 %), Arrow 7.79 (+1 %), SQLite 8.07 (+5 %); 4 threads:
+  wall 5.89 / 5.99 / 5.98 / 5.91 s (within noise). Most of the Parquet cost
+  is rendering the letters for `btop`, which `-outfmt 6 std` never does.
+  Files: text 8.6 MB, Parquet 5.1 MB (+22 KB queries), Arrow 7.1 MB, SQLite
+  36 MB.
+
+### Left / open
+
+- **Effective search space** per query (asked for in the queries table) and
+  the Karlin–Altschul statistics in the metadata are not stored: they live
+  in the engine's per-batch parameters (`BatchParams`), and the engine is
+  being changed on feat/parts. After that merge: a field on `QueryHits`
+  (or a per-query callback) gives both; the queries table then gains
+  `eff_searchsp` (schema stays v1: a new nullable column).
+- `version` is the crate version; no git commit is embedded (build.rs
+  would need to read `.git`, which in a worktree is a file).
+- `view` and `import` hold the whole table in memory (fine to tens of
+  millions of rows); streaming `view -outfmt 6/10` is a small change.
+- `view` does not open the database to print defline columns that were
+  not stored (§4's idea); it names the stored columns instead.
+- Under `-warts-and-all -db_hard_mask`, a view with a column list different
+  from the stored one may print the letters' identity count where text
+  would print the traceback's (a wart-mode-only corner).
+- `-out_parts N` (rolling files for very long runs) not built.
+- Running searches from Python (bindings for `rmblastn::call_hits` /
+  `engine::run_with` returning DataFrames) is possible but not requested.
+- R: not re-tested beyond the research (Parquet/SQLite read there).
