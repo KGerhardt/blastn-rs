@@ -553,9 +553,22 @@ struct RowSt {
 /// row `prev`, `xs` the row's X-drop bound.
 trait Cells<S: SSrc> {
     /// SAFETY: `prev` and `cur` readable / writable over
-    /// `from - 1 ..= to + 1 + LANES`.
-    unsafe fn cells(side: &Side<S>, st: &mut RowSt, prev: *const i32, cur: *mut i32, from: i32, to: i32, xs: i32,
+    /// `from - 1 ..= to + 1 + LANES`. Writes the [`sentinels`] into `prev`
+    /// (by the row's end at the latest).
+    unsafe fn cells(side: &Side<S>, st: &mut RowSt, prev: *mut i32, cur: *mut i32, from: i32, to: i32, xs: i32,
                     origin: i32);
+}
+
+/// BLAST's sentinels: diagonals `from - 1`, `from`, `to`, `to + 1` of the
+/// previous row read as `INVALID` (written there before the row's cells).
+#[inline(always)]
+unsafe fn sentinels(prev: *mut i32, from: i32, to: i32) {
+    unsafe {
+        *prev.add((from - 1) as usize) = INVALID;
+        *prev.add(from as usize) = INVALID;
+        *prev.add(to as usize) = INVALID;
+        *prev.add((to + 1) as usize) = INVALID;
+    }
 }
 
 /// One cell at a time (BLAST's loop).
@@ -563,9 +576,12 @@ struct Scalar;
 
 impl<S: SSrc> Cells<S> for Scalar {
     #[inline(always)]
-    unsafe fn cells(side: &Side<S>, st: &mut RowSt, prev: *const i32, cur: *mut i32, from: i32, to: i32, xs: i32,
+    unsafe fn cells(side: &Side<S>, st: &mut RowSt, prev: *mut i32, cur: *mut i32, from: i32, to: i32, xs: i32,
                     origin: i32) {
-        unsafe { cells_scalar(side, st, prev, cur, from, to, xs, origin) }
+        unsafe {
+            sentinels(prev, from, to);
+            cells_scalar(side, st, prev, cur, from, to, xs, origin)
+        }
     }
 }
 
@@ -635,7 +651,7 @@ struct Avx2<const UNC: bool>;
 #[cfg(target_arch = "x86_64")]
 impl<'a, const UNC: bool> Cells<&'a [u8]> for Avx2<UNC> {
     #[inline(always)]
-    unsafe fn cells(side: &Side<&'a [u8]>, st: &mut RowSt, prev: *const i32, cur: *mut i32, from: i32, to: i32,
+    unsafe fn cells(side: &Side<&'a [u8]>, st: &mut RowSt, prev: *mut i32, cur: *mut i32, from: i32, to: i32,
                     xs: i32, origin: i32) {
         unsafe { cells_avx2::<UNC>(side, st, prev, cur, from, to, xs, origin) }
     }
@@ -646,7 +662,7 @@ impl<'a, const UNC: bool> Cells<&'a [u8]> for Avx2<UNC> {
 // so the intrinsics inline there)
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn cells_avx2<const UNC: bool>(side: &Side<&[u8]>, st: &mut RowSt, prev: *const i32, cur: *mut i32, from: i32, to: i32, xs: i32,
+unsafe fn cells_avx2<const UNC: bool>(side: &Side<&[u8]>, st: &mut RowSt, prev: *mut i32, cur: *mut i32, from: i32, to: i32, xs: i32,
                      origin: i32) {
     use std::arch::x86_64::*;
     let (len1, len2) = (side.len1(), side.len2());
@@ -689,9 +705,21 @@ unsafe fn cells_avx2<const UNC: bool>(side: &Side<&[u8]>, st: &mut RowSt, prev: 
         let n = (to - k0 + 1).min(LANES as i32);
         unsafe {
             let p = prev.add(k0 as usize);
-            let a = _mm256_loadu_si256(p.add(1) as *const __m256i);
-            let b = _mm256_loadu_si256(p as *const __m256i);
-            let c = _mm256_loadu_si256(p.sub(1) as *const __m256i);
+            let mut a = _mm256_loadu_si256(p.add(1) as *const __m256i);
+            let mut b = _mm256_loadu_si256(p as *const __m256i);
+            let mut c = _mm256_loadu_si256(p.sub(1) as *const __m256i);
+            // the sentinels, applied here and stored at the row's end (a
+            // load overlapping a scalar store in flight would wait for it)
+            if k0 == from {
+                b = _mm256_blend_epi32::<0b0000_0001>(b, inv);
+                c = _mm256_blend_epi32::<0b0000_0011>(c, inv);
+            }
+            if to - k0 < LANES as i32 {
+                let t = _mm256_set1_epi32(to - k0);
+                let at = _mm256_cmpeq_epi32(lane, t);
+                b = _mm256_blendv_epi8(b, inv, at);
+                a = _mm256_blendv_epi8(a, inv, _mm256_or_si256(at, _mm256_cmpeq_epi32(_mm256_add_epi32(lane, one), t)));
+            }
             let j0 = _mm256_max_epi32(_mm256_add_epi32(_mm256_max_epi32(a, b), one), c);
             let i0 = _mm256_add_epi32(j0, _mm256_add_epi32(_mm256_set1_epi32(k0 - origin), lane));
             let sum = _mm256_add_epi32(i0, j0);
@@ -701,6 +729,7 @@ unsafe fn cells_avx2<const UNC: bool>(side: &Side<&[u8]>, st: &mut RowSt, prev: 
                                         _mm256_and_si256(_mm256_cmpgt_epi32(ilim, i0), _mm256_cmpgt_epi32(jlim, j0)));
             let slow = _mm256_andnot_si256(fast, pass);
             if _mm256_testz_si256(slow, slow) == 0 {
+                sentinels(prev, from, to);
                 cells_scalar(side, st, prev, cur, k0, k0 + n - 1, xs, origin);
                 k0 += LANES as i32;
                 continue;
@@ -756,6 +785,7 @@ unsafe fn cells_avx2<const UNC: bool>(side: &Side<&[u8]>, st: &mut RowSt, prev: 
                     ends |= ia[l] + r == len1 || ja[l] + r == len2;
                 }
                 if ends {
+                    sentinels(prev, from, to);
                     cells_scalar(side, st, prev, cur, k0, k0 + n - 1, xs, origin);
                     k0 += LANES as i32;
                     continue;
@@ -783,6 +813,7 @@ unsafe fn cells_avx2<const UNC: bool>(side: &Side<&[u8]>, st: &mut RowSt, prev: 
         }
         k0 += LANES as i32;
     }
+    unsafe { sentinels(prev, from, to) };
 }
 
 /// [`greedy_rows`] on the AVX2 cells.
@@ -834,12 +865,6 @@ fn greedy_rows<S: SSrc, C: Cells<S>, R: RowStore>(side: &Side<S>, k: &Kernel, ro
     for d in 1..=max_dist {
         let (tlo, thi) = (st.lo, st.hi);
         let (prev, cur) = rows.rows(d, tlo, thi);
-        unsafe {
-            *prev.add((tlo - 1) as usize) = INVALID;
-            *prev.add(tlo as usize) = INVALID;
-            *prev.add(thi as usize) = INVALID;
-            *prev.add((thi + 1) as usize) = INVALID;
-        }
         let xs = ceil_div(max_score[ms(d - xdrop_offset)] + (match_cost + mismatch_cost) * d - xdrop, half);
         (st.ext, st.ext_j, st.ext_k) = (0, 0, 0);
         out.cells += (thi - tlo + 1) as u64;
