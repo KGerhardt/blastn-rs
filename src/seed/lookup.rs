@@ -150,8 +150,8 @@ impl PackedQuery {
     pub fn new(q: &Query) -> Self {
         let n = q.buf.len();
         // 8 bytes / one word of slack: every read stays in bounds
-        let mut packed = vec![0u8; n.div_ceil(4) + 8];
-        let mut never = vec![0u64; n.div_ceil(64) + 1];
+        let mut packed = crate::seed::sparse::huge_zeroed::<u8>(n.div_ceil(4) + 8);
+        let mut never = crate::seed::sparse::huge_zeroed::<u64>(n.div_ceil(64) + 1);
         for (i, &c) in q.buf.iter().enumerate() {
             if c > 3 {
                 never[i / 64] |= 1 << (i % 64);

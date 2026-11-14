@@ -58,6 +58,58 @@ fn cpuid_l2() -> Option<usize> {
     None
 }
 
+/// The transparent huge page size (Linux: `hpage_pmd_size`, read once);
+/// `None` elsewhere or when THP is unavailable.
+fn huge_page_bytes() -> Option<usize> {
+    static HP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *HP.get_or_init(|| {
+        if !cfg!(target_os = "linux") {
+            return None;
+        }
+        let rd = |f: &str| std::fs::read_to_string(format!("/sys/kernel/mm/transparent_hugepage/{f}")).ok();
+        if rd("enabled").is_some_and(|e| e.contains("[never]")) {
+            return None;
+        }
+        rd("hpage_pmd_size")?.trim().parse().ok().filter(|&n: &usize| n.is_power_of_two())
+    })
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
+}
+
+/// An empty vector with room for `n` elements whose pages are advised as
+/// huge (`MADV_HUGEPAGE`) before anything touches them, when it spans at
+/// least two huge pages: the scan's random reads into big tables then
+/// miss the TLB far less. One huge page of extra capacity makes sure a
+/// whole aligned run lies inside; untouched capacity costs no memory.
+/// Elsewhere (or for small vectors) a plain `Vec::with_capacity`.
+pub(crate) fn huge_vec<T>(n: usize) -> Vec<T> {
+    let size = std::mem::size_of::<T>().max(1);
+    let Some(hp) = huge_page_bytes().filter(|&hp| n * size >= 2 * hp) else {
+        return Vec::with_capacity(n);
+    };
+    let mut v: Vec<T> = Vec::with_capacity(n + hp / size);
+    #[cfg(target_os = "linux")]
+    {
+        let a = v.as_mut_ptr() as usize;
+        let (lo, hi) = ((a + hp - 1) & !(hp - 1), (a + v.capacity() * size) & !(hp - 1));
+        if hi > lo {
+            // SAFETY: [lo, hi) lies inside the allocation; advice only
+            unsafe { madvise(lo as *mut std::ffi::c_void, hi - lo, 14 /* MADV_HUGEPAGE */) };
+        }
+    }
+    v
+}
+
+/// [`huge_vec`] of `n` zeroes (or defaults).
+pub(crate) fn huge_zeroed<T: Copy + Default>(n: usize) -> Vec<T> {
+    let mut v = huge_vec(n);
+    v.resize(n, T::default());
+    v
+}
+
 /// Sparse CSR over the word codes: only codes with a non-empty chain have
 /// a head, so building costs the query's words plus one bit per code.
 /// `pv` has one bit per code, set when its chain is not empty (BLAST's PV
@@ -77,9 +129,10 @@ impl Chains {
     /// chain's offsets ascending, or descending when `newest_first`.
     pub(crate) fn new(words: &[u64], bits: usize, newest_first: bool) -> Self {
         let n = 1usize << bits;
-        let mut pv = vec![0u64; n.div_ceil(64)];
-        let mut heads = Vec::new();
-        let mut offs: Vec<u32> = words.iter().map(|&w| w as u32).collect();
+        let mut pv = huge_zeroed::<u64>(n.div_ceil(64));
+        let mut heads = huge_vec::<u32>(words.len() + 1);
+        let mut offs = huge_vec::<u32>(words.len());
+        offs.extend(words.iter().map(|&w| w as u32));
         let mut i = 0;
         while i < words.len() {
             let code = (words[i] >> 32) as usize;
@@ -95,7 +148,7 @@ impl Chains {
             i = j;
         }
         heads.push(words.len() as u32);
-        let mut rank = Vec::with_capacity(pv.len());
+        let mut rank = huge_vec::<u32>(pv.len());
         let mut c = 0u32;
         for &x in &pv {
             rank.push(c);
