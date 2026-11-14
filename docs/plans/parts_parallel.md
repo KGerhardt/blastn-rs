@@ -376,3 +376,34 @@ on a one-part plan (`-num_threads 1`), the old `$BATCH_SIZE` branch is a
 splitting. Memory: no explicit table-byte budget yet (step 5): the window
 bounds parts in flight, each batch's tables are dropped when the batch
 ends.
+
+### Warts parts: checks and timings (commit `fc7d21b`)
+
+Checks (`~/rmfast-work/agents/parts-bench/check.py` v2, PASS): warts T=1 and
+T=4 `-query-parts 1` vs base-8ff8fa7 (whole file) and T=4 (P=4) vs stock on
+4 partition files, 25 cases: 75/75; warts `-num_threads P` vs stock T=1 on
+the derive.py partition files, 12 cases × P ∈ {2, 4, 7, 16}: 48/48 (incl.
+te-dc-zf vs whole zf, lq_bn whose P=7 output differs from the whole file by
+80 lines and equals the partitions, 2 records at P up to 16, one 200 kb
+record); fixed P across T 1/3/4/8, chaos schedules and unit sizes: 48/48;
+`$BATCH_SIZE` 20000, P 1/4/7 vs stock partitions: 9/9; 646 rmblastn
+replays identical in warts mode (RepeatMasker's `-num_threads 4` = P = 4
+on its multi-query calls) and default mode; alu callmany md5 identical
+(default, warts T=1, warts T=4).
+
+Timings (20-thread laptop, paired, interleaved, medians of 5, `-outfmt 6`;
+base = 43e3955 warts whole file; disk = blast-rs warts T=1 on the P
+partition files, P processes at once):
+
+| Case | base T1 | new T1 | new T4 (P4) | new T8 (P8) | disk P4 | disk P8 | E(4) / E(8) | disk E(4) / E(8) |
+|---|---|---|---|---|---|---|---|---|
+| te-mb-zf (EDTA 8301 TEs vs zf, megablast) | 22.82 s | 21.84 s | 8.58 s | 7.83 s | 8.39 s | 7.35 s | 64% / 35% | 65% / 37% |
+| te-dc-zf (qte160 vs zf, dc-megablast) | 8.36 s | 7.95 s | 5.48 s | 6.60 s | 5.54 s | 6.55 s | 36% / 15% | 36% / 15% |
+| 16S-bn (q16s vs 16S, blastn) | 42.59 s | 42.89 s | 11.94 s | 8.49 s | 12.52 s | 8.27 s | 90% / 63% | 86% / 65% |
+
+Warts T=1 is unchanged (0.95–1.01 of base, within noise). In-memory parts
+match disk partitions at equal P on all three cases, as they must: each
+part rescans the whole database, so database-heavy cases (te-dc-zf: 52
+queries vs a 1 Gb genome) stop gaining past P≈4 in either form. That cost
+is the warts semantics (stock partitions pay it too); the default mode's
+shared subject pass avoids it.
