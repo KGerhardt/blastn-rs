@@ -1,0 +1,457 @@
+//! A result file rendered as text: `-outfmt 6/7/10/20` with any column
+//! list (each value printed as the search's text output prints it: the
+//! same number formatting, coverage and taxonomy conventions, RMBlast's
+//! column swap), or SAM / PAF through the alignment converter
+//! ([`crate::output::alnfmt`]).
+
+use arrow_array::cast::AsArray;
+use arrow_array::types::{Float64Type, Int32Type, Int64Type, UInt32Type};
+use arrow_array::{Array, RecordBatch};
+use arrow_schema::DataType;
+use std::io::Write;
+
+use super::{Filter, Results};
+use crate::output::tabular::{self, Col, TaxCols};
+use crate::output::{tabular_bit_score, tabular_evalue};
+
+/// A text layout: kind (6, 7, 10, 20), delimiter, columns.
+struct Layout {
+    kind: i32,
+    delim: String,
+    cols: Vec<Col>,
+}
+
+/// `-outfmt` text as BLAST reads it: the number, `delim=X`, the columns.
+fn layout(s: &str) -> Result<Layout, String> {
+    let s = s.trim();
+    let (choice, spec) = s.split_once(' ').unwrap_or((s, ""));
+    let kind: i32 = choice.parse().map_err(|_| format!("'{choice}' is not an output format (6, 7, 10, 20, sam, paf)"))?;
+    if !matches!(kind, 6 | 7 | 10 | 20) {
+        return Err(format!("-outfmt {kind}: view writes 6, 7, 10, 20, sam and paf"));
+    }
+    let mut spec = spec.to_string();
+    let mut delim = String::new();
+    if spec.starts_with("delim") {
+        let first = spec.split(' ').next().unwrap_or("").to_string();
+        let (_, d) = first.split_once('=').ok_or("Delimiter format is invalid. Valid format is delim=<delimiter value>")?;
+        delim = d.to_string();
+        spec = spec.replace(&first, "").trim().to_string();
+    }
+    if delim.is_empty() {
+        delim = if matches!(kind, 10 | 20) { ",".into() } else { "\t".into() };
+    }
+    let toks: Vec<String> = spec.split(' ').filter(|t| !t.is_empty()).map(String::from).collect();
+    Ok(Layout { kind, delim, cols: tabular::parse_columns(&toks) })
+}
+
+/// `btop` (query on its plus strand, printed order) as a CIGAR along the
+/// subject's forward strand: the `cigar` (`eqx` false) and `cigar_eqx`
+/// columns.
+pub(crate) fn btop_cigar(btop: &str, minus: bool, eqx: bool) -> String {
+    let b = btop.as_bytes();
+    let mut ops: Vec<(u8, u64)> = Vec::new();
+    let mut push = |op: u8, n: u64| match ops.last_mut() {
+        Some(l) if l.0 == op => l.1 += n,
+        _ => ops.push((op, n)),
+    };
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_digit() {
+            let mut n = 0u64;
+            while i < b.len() && b[i].is_ascii_digit() {
+                n = n * 10 + (b[i] - b'0') as u64;
+                i += 1;
+            }
+            push(if eqx { b'=' } else { b'M' }, n);
+        } else {
+            let (q, s) = (b[i], b.get(i + 1).copied().unwrap_or(b'-'));
+            i += 2;
+            push(if q == b'-' { b'D' } else if s == b'-' { b'I' } else if eqx { b'X' } else { b'M' }, 1);
+        }
+    }
+    if minus {
+        ops.reverse();
+    }
+    ops.iter().map(|(o, n)| format!("{n}{}", *o as char)).collect()
+}
+
+type Cell<'a> = Box<dyn Fn(usize, &mut Vec<u8>) + 'a>;
+
+/// What a run's text needs from its metadata.
+struct RunInfo {
+    db_arg: String,
+    program_line: String,
+    parse_deflines: bool,
+    /// an imported run: the columns its text had (the others are null)
+    present: Option<Vec<String>>,
+}
+
+fn run_info(run: Option<&serde_json::Value>) -> RunInfo {
+    let s = |v: Option<&serde_json::Value>| v.and_then(|x| x.as_str()).map(String::from);
+    let r = run.cloned().unwrap_or_default();
+    RunInfo {
+        db_arg: s(r.get("database").and_then(|d| d.get("arg"))).unwrap_or_default(),
+        program_line: s(r.get("program_line")).unwrap_or_else(|| "BLASTN 2.17.0+".into()),
+        parse_deflines: r.get("options").and_then(|o| o.get("parse_deflines")).and_then(|v| v.as_bool()).unwrap_or(false),
+        present: r.get("columns_present").and_then(|v| v.as_array()).map(|a| {
+            a.iter().filter_map(|x| x.as_str().map(String::from)).collect()
+        }),
+    }
+}
+
+/// The printers of `cols` over batch `b` (`csv`: a "," delimiter).
+fn cells<'a>(b: &'a RecordBatch, cols: &[Col], csv: bool, info: &RunInfo) -> Result<Vec<Cell<'a>>, String> {
+    // an imported run's columns are those its text had
+    let get = |n: &str| {
+        let shadow = n.ends_with("_text");
+        match &info.present {
+            Some(p) if !shadow && !p.iter().any(|x| x == n) => None,
+            _ => b.column_by_name(n),
+        }
+    };
+    let missing = |c: Col| {
+        format!("column {} is not stored in this file (stored: {})", tabular::name(c),
+                b.schema().fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>().join(" "))
+    };
+    // a stored column printed as is: text, integers ("N/A" when null), or
+    // `fmt` for floats (the `_text` shadow when an import kept one)
+    let plain = |name: &str, c: Col| -> Result<Cell<'a>, String> {
+        let a = get(name).ok_or_else(|| missing(c))?;
+        let shadow = get(&format!("{name}_text")).map(|s| s.as_string::<i32>());
+        Ok(match a.data_type() {
+            DataType::Utf8 => {
+                let a = a.as_string::<i32>();
+                Box::new(move |i, o: &mut Vec<u8>| o.extend_from_slice(if a.is_valid(i) { a.value(i) } else { "N/A" }.as_bytes()))
+            }
+            DataType::UInt32 => {
+                let a = a.as_primitive::<UInt32Type>();
+                Box::new(move |i, o: &mut Vec<u8>| na(o, a.is_valid(i).then(|| a.value(i) as i64)))
+            }
+            DataType::Int32 => {
+                let a = a.as_primitive::<Int32Type>();
+                Box::new(move |i, o: &mut Vec<u8>| na(o, a.is_valid(i).then(|| a.value(i) as i64)))
+            }
+            DataType::Int64 => {
+                let a = a.as_primitive::<Int64Type>();
+                Box::new(move |i, o: &mut Vec<u8>| na(o, a.is_valid(i).then(|| a.value(i))))
+            }
+            DataType::Float64 => {
+                let a = a.as_primitive::<Float64Type>();
+                let f: fn(f64) -> String = match c {
+                    Col::Evalue => tabular_evalue,
+                    Col::Bitscore => tabular_bit_score,
+                    Col::Pident => |v| format!("{v:.3}"),
+                    _ => |v| format!("{v:.2}"),
+                };
+                Box::new(move |i, o: &mut Vec<u8>| match shadow.filter(|s| s.is_valid(i)) {
+                    Some(s) => o.extend_from_slice(s.value(i).as_bytes()),
+                    None if a.is_valid(i) => o.extend_from_slice(f(a.value(i)).as_bytes()),
+                    None => o.extend_from_slice(b"N/A"),
+                })
+            }
+            t => return Err(format!("column {name}: unexpected type {t}")),
+        })
+    };
+    let u32c = |n: &str| get(n).map(|a| a.as_primitive::<UInt32Type>());
+    let strc = |n: &str| get(n).map(|a| a.as_string::<i32>());
+    let mut v: Vec<Cell<'a>> = Vec::new();
+    for &c in cols {
+        let name = tabular::name(c);
+        if get(name).is_some() && !matches!(c, Col::Transi | Col::Transv | Col::CpgSites | Col::Pident | Col::Ppos) {
+            v.push(match c {
+                Col::Ssciname | Col::Scomname | Col::Sblastname | Col::Sskingdom => {
+                    let a = strc(name).unwrap();
+                    let q = csv && c != Col::Sskingdom;
+                    Box::new(move |i, o: &mut Vec<u8>| {
+                        o.extend_from_slice(TaxCols::one(if a.is_valid(i) { a.value(i) } else { "" }, q).as_bytes())
+                    })
+                }
+                Col::Sscinames | Col::Scomnames | Col::Sblastnames => {
+                    let a = strc(name).unwrap();
+                    Box::new(move |i, o: &mut Vec<u8>| {
+                        o.extend_from_slice(TaxCols::list(if a.is_valid(i) { a.value(i) } else { "N/A" }, csv).as_bytes())
+                    })
+                }
+                _ => plain(name, c)?,
+            });
+            continue;
+        }
+        v.push(match c {
+            // RMBlast's printed swap of the stored true counts
+            Col::Transi => plain("transversions", c)?,
+            Col::Transv => plain("cpg_sites", c)?,
+            Col::CpgSites => plain("transitions", c)?,
+            // percentages: as the text writer computes them when the counts
+            // are there (a zero-length row prints 0), else as stored
+            Col::Pident | Col::Ppos => {
+                let digits = if c == Col::Pident { 3 } else { 2 };
+                match (u32c("nident"), u32c("length")) {
+                    (Some(n), Some(l)) if get(name).is_none() || get(&format!("{name}_text")).is_none() => {
+                        Box::new(move |i, o: &mut Vec<u8>| {
+                            let (n, l) = (n.value(i), l.value(i));
+                            let s = if l > 0 { format!("{:.*}", digits, n as f64 / l as f64 * 100.0) } else { "0".into() };
+                            o.extend_from_slice(s.as_bytes())
+                        })
+                    }
+                    _ => plain(name, c)?,
+                }
+            }
+            Col::Positive => plain("nident", c)?,
+            Col::Qframe => Box::new(|_, o: &mut Vec<u8>| o.push(b'1')),
+            Col::Frames | Col::Sframe => {
+                let (s, e) = (u32c("sstart").ok_or_else(|| missing(c))?, u32c("send").ok_or_else(|| missing(c))?);
+                let fr = c == Col::Frames;
+                Box::new(move |i, o: &mut Vec<u8>| {
+                    let m = s.value(i) > e.value(i);
+                    o.extend_from_slice(match (fr, m) {
+                        (true, true) => b"1/-1".as_slice(),
+                        (true, false) => b"1/1",
+                        (false, true) => b"-1",
+                        (false, false) => b"1",
+                    })
+                })
+            }
+            Col::Cigar | Col::CigarEqx => {
+                let (bt, st) = (strc("btop").ok_or_else(|| missing(c))?, strc("sstrand").ok_or_else(|| missing(c))?);
+                let eqx = c == Col::CigarEqx;
+                Box::new(move |i, o: &mut Vec<u8>| {
+                    o.extend_from_slice(btop_cigar(bt.value(i), st.value(i) == "minus", eqx).as_bytes())
+                })
+            }
+            // without -parse_deflines a query's ids are all its first word
+            Col::Qacc | Col::Qaccver if !info.parse_deflines && get("qseqid").is_some() => plain("qseqid", c)?,
+            Col::Qgi if !info.parse_deflines && get("qseqid").is_some() => Box::new(|_, o: &mut Vec<u8>| o.push(b'0')),
+            _ => return Err(missing(c)),
+        });
+    }
+    Ok(v)
+}
+
+/// The batch's first query id column.
+fn query_ids(b: &RecordBatch) -> Option<arrow_array::StringArray> {
+    ["qseqid", "qaccver", "qacc"].iter().find_map(|c| b.column_by_name(c)).map(|a| a.as_string::<i32>().clone())
+}
+
+fn na(o: &mut Vec<u8>, v: Option<i64>) {
+    match v {
+        Some(x) => {
+            let _ = write!(o, "{x}");
+        }
+        None => o.extend_from_slice(b"N/A"),
+    }
+}
+
+/// One run's rows and queries.
+struct Run {
+    hits: Vec<RecordBatch>,
+    queries: Vec<RecordBatch>,
+}
+
+/// The file's runs (hits and queries split by the `run` column).
+fn by_run(res: &Results) -> Result<Vec<Run>, String> {
+    let hits = res.read(&Filter::default())?;
+    let queries = res.queries()?;
+    let mut runs: Vec<Run> = Vec::new();
+    let mut split = |batches: Vec<RecordBatch>, q: bool| -> Result<(), String> {
+        for b in batches {
+            if b.num_rows() == 0 {
+                continue;
+            }
+            let r = super::u32s(&b, "run").ok_or("no run column")?;
+            let mut start = 0;
+            for i in 1..=b.num_rows() {
+                if i == b.num_rows() || r.value(i) != r.value(start) {
+                    let k = r.value(start) as usize;
+                    while runs.len() <= k {
+                        runs.push(Run { hits: Vec::new(), queries: Vec::new() });
+                    }
+                    let part = b.slice(start, i - start);
+                    if q { runs[k].queries.push(part) } else { runs[k].hits.push(part) }
+                    start = i;
+                }
+            }
+        }
+        Ok(())
+    };
+    split(hits, false)?;
+    split(queries, true)?;
+    if runs.is_empty() {
+        runs.push(Run { hits: Vec::new(), queries: Vec::new() });
+    }
+    Ok(runs)
+}
+
+/// Renders `res` as `outfmt`: `-outfmt` text (`"6 std"`, `"7 qseqid sseqid
+/// btop"`, `"10 delim=; std"`, …) or `sam` / `paf`.
+pub fn view(res: &Results, outfmt: &str, out: &mut dyn Write) -> Result<(), String> {
+    let w = |out: &mut dyn Write, b: &[u8]| out.write_all(b).map_err(|e| e.to_string());
+    match outfmt.trim() {
+        "sam" | "paf" => return w(out, alignment_text(res, outfmt.trim())?.as_bytes()),
+        _ => {}
+    }
+    let l = layout(outfmt)?;
+    let csv = l.delim == ",";
+    let runs_meta = res.runs();
+    for (k, run) in by_run(res)?.iter().enumerate() {
+        let info = run_info(runs_meta.get(k));
+        let mut buf: Vec<u8> = Vec::with_capacity(1 << 20);
+        if l.kind == 20 {
+            let names: Vec<&str> = l.cols.iter().map(|&c| tabular::name(c)).collect();
+            buf.extend_from_slice(names.join(&l.delim).as_bytes());
+            buf.push(b'\n');
+        }
+        // each row's text, query by query
+        let mut rows: Vec<(u32, usize, usize)> = Vec::new(); // (query_index, batch, row)
+        let printers: Vec<Vec<Cell>> =
+            run.hits.iter().map(|b| cells(b, &l.cols, csv, &info)).collect::<Result<_, _>>()?;
+        for (bi, b) in run.hits.iter().enumerate() {
+            let qi = super::u32s(b, "query_index").ok_or("no query_index column")?;
+            rows.extend((0..b.num_rows()).map(|i| (qi.value(i), bi, i)));
+        }
+        let row = |buf: &mut Vec<u8>, bi: usize, i: usize| {
+            for (k, p) in printers[bi].iter().enumerate() {
+                if k > 0 {
+                    buf.extend_from_slice(l.delim.as_bytes());
+                }
+                p(i, buf);
+            }
+            buf.push(b'\n');
+        };
+        if l.kind != 7 {
+            for &(_, bi, i) in &rows {
+                row(&mut buf, bi, i);
+                if buf.len() > 1 << 20 {
+                    w(out, &buf)?;
+                    buf.clear();
+                }
+            }
+            w(out, &buf)?;
+            continue;
+        }
+        // -outfmt 7: every searched query (the queries table), its rows
+        let labels: Vec<&str> = l.cols.iter().map(|&c| tabular::label(c)).collect();
+        let mut queries: Vec<(u32, String)> = Vec::new();
+        for b in &run.queries {
+            let (qi, t) = (super::u32s(b, "query_index").ok_or("no query_index")?, b.column_by_name("query_title").ok_or("no query_title")?);
+            let t = t.as_string::<i32>();
+            queries.extend((0..b.num_rows()).map(|i| (qi.value(i), t.value(i).to_string())));
+        }
+        if queries.is_empty() {
+            // no queries table: the queries with hits, titled by id
+            let ids = run.hits.iter().map(query_ids).collect::<Vec<_>>();
+            for &(q, bi, i) in &rows {
+                if queries.last().is_none_or(|x| x.0 != q) {
+                    queries.push((q, ids[bi].as_ref().map_or(String::new(), |a| a.value(i).to_string())));
+                }
+            }
+        }
+        let mut at = 0;
+        for (q, title) in &queries {
+            let end = at + rows[at..].iter().take_while(|r| r.0 == *q).count();
+            let n = end - at;
+            let _ = writeln!(buf, "# {}", info.program_line);
+            let _ = writeln!(buf, "# Query: {title}");
+            let _ = writeln!(buf, "# Database: {}", info.db_arg);
+            if n > 0 {
+                let _ = writeln!(buf, "# Fields: {}", labels.join(", "));
+            }
+            let _ = writeln!(buf, "# {n} hits found");
+            for &(_, bi, i) in &rows[at..end] {
+                row(&mut buf, bi, i);
+            }
+            at = end;
+            if buf.len() > 1 << 20 {
+                w(out, &buf)?;
+                buf.clear();
+            }
+        }
+        if at != rows.len() {
+            return Err("hits rows are not in the queries table's order".into());
+        }
+        let _ = writeln!(buf, "# BLAST processed {} queries", queries.len());
+        w(out, &buf)?;
+    }
+    Ok(())
+}
+
+/// The columns SAM and PAF are made from (those the file has; the
+/// alignment from qseq/sseq when stored, else btop).
+pub(crate) fn alignment_columns(res: &Results) -> Result<String, String> {
+    let has = |c: &str| res.has(c);
+    let q = ["qseqid", "qaccver", "qacc"].into_iter().find(|c| has(c)).ok_or("no query id column")?;
+    let s = ["sseqid", "saccver", "sacc"].into_iter().find(|c| has(c)).ok_or("no subject id column")?;
+    let mut v = vec![q, s];
+    v.extend(["qlen", "slen", "qstart", "qend", "sstart", "send", "sstrand", "evalue", "bitscore", "score"].into_iter().filter(|c| has(c)));
+    if has("qseq") && has("sseq") {
+        v.extend(["qseq", "sseq"]);
+    } else if has("btop") {
+        v.push("btop");
+    } else if has("cigar_eqx") {
+        v.push("cigar_eqx");
+    } else if has("cigar") {
+        v.push("cigar");
+    } else {
+        return Err("SAM and PAF need the alignment: the file has no btop (or qseq and sseq, or cigar) column. \
+                    Re-run with the default columns (btop is stored unless -btop is given) or add qseq sseq"
+            .into());
+    }
+    Ok(format!("6 {}", v.join(" ")))
+}
+
+/// SAM or PAF: the rows as `-outfmt 6` text with [`alignment_columns`],
+/// converted by `alnfmt` (as `alnconvert --from tabular --fields <those
+/// columns> --to sam|paf` converts the search's text).
+fn alignment_text(res: &Results, to: &str) -> Result<String, String> {
+    use crate::output::alnfmt::{self, Format, tabular::Spec};
+    let spec = alignment_columns(res)?;
+    let mut text = Vec::new();
+    view(res, &spec, &mut text)?;
+    let text = String::from_utf8(text).map_err(|e| e.to_string())?;
+    let fmt = Format::Tabular(Spec::parse(&spec).map_err(|e| e.0)?);
+    let (recs, _) = alnfmt::read(&fmt, &text).map_err(|e| e.0)?;
+    let out = if to == "sam" { Format::Sam } else { Format::Paf };
+    alnfmt::write(&out, &recs).map_err(|e| e.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::output::tabular::Row;
+
+    /// The cigar columns made from btop equal the text writer's.
+    #[test]
+    fn cigar_from_btop() {
+        let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = |m: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % m
+        };
+        for _ in 0..20000 {
+            let n = next(60) as usize + 1;
+            let (mut qa, mut sa) = (Vec::new(), Vec::new());
+            for _ in 0..n {
+                let (q, s) = match next(5) {
+                    0 => (b'-', b"ACGTN"[next(5) as usize]),
+                    1 => (b"ACGTN"[next(5) as usize], b'-'),
+                    _ => (b"ACGTN"[next(5) as usize], b"ACGTN"[next(5) as usize]),
+                };
+                qa.push(q);
+                sa.push(s);
+            }
+            let row = Row { qa, sa, minus: next(2) == 1, cols: vec![] };
+            for eqx in [false, true] {
+                assert_eq!(btop_cigar(&row.btop(), row.minus, eqx), row.cigar(eqx));
+            }
+        }
+    }
+
+    #[test]
+    fn layouts() {
+        let l = layout("10 delim=; qseqid sseqid").unwrap();
+        assert_eq!((l.kind, l.delim.as_str(), l.cols.len()), (10, ";", 2));
+        assert_eq!(layout("7").unwrap().cols.len(), 12);
+        assert!(layout("5").is_err());
+    }
+}

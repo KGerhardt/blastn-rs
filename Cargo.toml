@@ -6,8 +6,8 @@ description = "NCBI BLAST blastn and RMBlast rmblastn in Rust, byte-identical, o
 
 [features]
 # database result files (docs/plans/output_db.md): Parquet and Arrow IPC
-# (arrow-rs) beside SQLite; on by default (easy install),
-# `--no-default-features` drops them
+# (arrow-rs) beside SQLite, the `blastres` tool and `blast_rs::results`;
+# on by default (easy install), `--no-default-features` drops them
 default = ["store"]
 store = ["dep:arrow-array", "dep:arrow-schema", "dep:arrow-select", "dep:arrow-ipc", "dep:parquet", "dep:serde_json"]
 # kernel counters, off in production builds: the ungapped kernel's block
@@ -22,6 +22,10 @@ ultra = []
 # the gate checkers (tests/blastn/*_gate.py run them): not part of a normal
 # build; `cargo build --release --features devtools` for the gates
 devtools = []
+
+[[bin]]
+name = "blastres"
+required-features = ["store"]
 
 [[bin]]
 name = "callcheck"
