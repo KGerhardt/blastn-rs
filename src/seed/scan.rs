@@ -153,81 +153,103 @@ fn estimate(segs: &[(i64, i64)]) -> (usize, usize) {
     (approx.max(0) as usize, max_q_off.max(0) as usize)
 }
 
-/// Every `width`-long window inside a segment with no ambiguous base, as
-/// (start, true); `min_seg`: segments shorter than this add nothing.
-fn windows(q: &Query, segs: &[(i64, i64)], width: usize, min_seg: usize, mut f: impl FnMut(usize)) {
-    for &(l, r) in segs {
-        if r < l || ((r - l + 1) as usize) < min_seg {
+/// The `width`-long windows with no ambiguous base that start in
+/// `from..=to`, scanning q_offs `l..=r` (`l` at most `width - 1` before
+/// `from`, so the run of clean bases is exact): `f(start, bases)`, the
+/// window's bases two bits each, its last base lowest.
+fn windows(q: &Query, (l, r): (usize, usize), (from, to): (usize, usize), width: usize, mut f: impl FnMut(usize, u64)) {
+    let wmask = if width >= 32 { u64::MAX } else { (1u64 << (2 * width)) - 1 };
+    let (mut acc, mut clean) = (0u64, 0usize);
+    // q_off k is buf[k + 1]
+    for (k, &c) in (l..).zip(&q.buf[l + 1..=r + 1]) {
+        if c & AMBIGUOUS != 0 {
+            clean = 0;
             continue;
         }
-        let mut clean = 0usize;
-        for k in l as usize..=r as usize {
-            if q.at(k) & AMBIGUOUS != 0 {
-                clean = 0;
-                continue;
+        acc = (acc << 2 | c as u64) & wmask;
+        clean += 1;
+        if clean >= width && k + 1 - width >= from {
+            if k + 1 - width > to {
+                break;
             }
-            clean += 1;
-            if clean >= width {
-                f(k + 1 - width);
-            }
+            f(k + 1 - width, acc);
         }
     }
 }
 
-/// The table's words, `key(st) << 32 | st` for every start `st` that
-/// `windows` yields, sorted. Inside a rayon pool (a run's `-threads` pool)
-/// the segments are cut into pieces collected in parallel and the words
-/// sorted in parallel; the keys are unique, so the table is the same either
-/// way. A piece emits the windows starting in its range: it scans from
-/// `width - 1` positions before (so the ambiguity run count is exact) to
-/// `width - 1` past its end (so its last windows are complete).
-fn collect_words(q: &Query, segs: &[(i64, i64)], width: usize, min_seg: usize,
-                 key: impl Fn(usize) -> u64 + Sync) -> Vec<u64> {
-    let piece = |l: usize, r: usize, from: usize, to: usize, out: &mut Vec<u64>| {
-        // windows starting in from..=to (scanned from l, which is width - 1
-        // before `from` or the segment start, to r, the last such window's
-        // end or the segment end)
-        let mut clean = 0usize;
-        for k in l..=r {
-            if q.at(k) & AMBIGUOUS != 0 {
-                clean = 0;
-                continue;
-            }
-            clean += 1;
-            if clean >= width && k + 1 - width >= from && k + 1 - width <= to {
-                let st = k + 1 - width;
-                out.push(key(st) << 32 | st as u64);
-            }
+/// Sort table words (`key << 32 | start`, keys of `bits` bits, the starts
+/// ascending) by key, then start: a stable LSD radix sort on the key in
+/// passes of at most 12 bits (the counts stay in L1), O(n) where a
+/// comparison sort is O(n log n).
+fn sort_words(words: &mut Vec<u64>, bits: usize) {
+    if words.len() < 4096 || !words.is_sorted_by_key(|&w| w as u32) {
+        words.sort_unstable();
+        return;
+    }
+    let passes = bits.div_ceil(12).max(1);
+    let digit = bits.div_ceil(passes);
+    let mut tmp = crate::seed::sparse::huge_zeroed::<u64>(words.len());
+    let mut count = vec![0usize; 1 << digit];
+    for pass in 0..passes {
+        let shift = 32 + pass * digit;
+        let m = (1u64 << digit) - 1;
+        count.fill(0);
+        for &w in words.iter() {
+            count[(w >> shift & m) as usize] += 1;
         }
-    };
+        let mut sum = 0;
+        for c in count.iter_mut() {
+            (*c, sum) = (sum, sum + *c);
+        }
+        for &w in words.iter() {
+            let d = (w >> shift & m) as usize;
+            tmp[count[d]] = w;
+            count[d] += 1;
+        }
+        std::mem::swap(words, &mut tmp);
+    }
+}
+
+/// The table's words, `key(window) << 32 | start` for every window
+/// [`windows`] yields in a segment at least `min_seg` long, sorted (keys
+/// of `bits` bits). Inside a rayon pool (a run's `-threads` pool) the
+/// segments are cut into pieces collected in parallel and the words
+/// sorted in parallel; the keys are unique, so the table is the same
+/// either way. A piece emits the windows starting in its range, scanning
+/// from `width - 1` positions before it.
+fn collect_words(q: &Query, segs: &[(i64, i64)], width: usize, min_seg: usize, bits: usize,
+                 key: impl Fn(u64) -> u64 + Sync) -> Vec<u64> {
+    let segs: Vec<(usize, usize)> = segs
+        .iter()
+        .filter(|&&(l, r)| r >= l && ((r - l + 1) as usize) >= min_seg)
+        .map(|&(l, r)| (l as usize, r as usize))
+        .collect();
     let threads = if crate::seq::pool::join_ok() { rayon::current_num_threads() } else { 1 };
     if threads <= 1 {
-        let mut words = Vec::new();
-        windows(q, segs, width, min_seg, |st| words.push(key(st) << 32 | st as u64));
-        words.sort_unstable();
+        let mut words = Vec::with_capacity(segs.iter().map(|&(l, r)| r + 1 - l).sum());
+        for &seg in &segs {
+            windows(q, seg, seg, width, |st, w| words.push(key(w) << 32 | st as u64));
+        }
+        sort_words(&mut words, bits);
         return words;
     }
     use rayon::prelude::*;
-    let total: usize = segs.iter().filter(|&&(l, r)| r >= l).map(|&(l, r)| (r - l + 1) as usize).sum();
+    let total: usize = segs.iter().map(|&(l, r)| r + 1 - l).sum();
     let size = (total / (4 * threads)).max(1 << 16);
-    let mut pieces: Vec<(usize, usize, usize, usize)> = Vec::new();
-    for &(l, r) in segs {
-        if r < l || ((r - l + 1) as usize) < min_seg {
-            continue;
-        }
-        let (l, r) = (l as usize, r as usize);
+    let mut pieces: Vec<((usize, usize), (usize, usize))> = Vec::new();
+    for &(l, r) in &segs {
         let mut a = l;
         while a <= r {
             let b = (a + size - 1).min(r);
-            pieces.push((a.saturating_sub(width - 1).max(l), (b + width - 1).min(r), a, b));
+            pieces.push(((a.saturating_sub(width - 1).max(l), r), (a, b)));
             a = b + 1;
         }
     }
     let parts: Vec<Vec<u64>> = pieces
         .par_iter()
-        .map(|&(scan_from, scan_to, from, to)| {
+        .map(|&(scan, range)| {
             let mut out = Vec::new();
-            piece(scan_from, scan_to, from, to, &mut out);
+            windows(q, scan, range, width, |st, w| out.push(key(w) << 32 | st as u64));
             out
         })
         .collect();
@@ -245,9 +267,7 @@ impl Lookup {
         let (approx, max_q_off) = estimate(segs);
         let (mut table, lut) = seed::choose_lookup(word_size, approx, max_q_off);
         let mask = (1u64 << (2 * lut)) - 1;
-        let words = collect_words(q, segs, lut, word_size, |st| {
-            (st..st + lut).fold(0u64, |c, k| c << 2 | q.at(k) as u64) & mask
-        });
+        let words = collect_words(q, segs, lut, word_size, 2 * lut, |w| w & mask);
         if table == LutType::SmallNa {
             // s_BlastSmallNaLookupFinalize: 2 + Σ (n+1) over cells with n > 1
             let mut cells = 2;
@@ -303,7 +323,9 @@ impl Lookup {
         let len = templates[0].length;
         let mut tables = Vec::new();
         for t in &templates {
-            let words = collect_words(q, segs, len, 0, |st| t.used.iter().fold(0u64, |k, &u| k << 2 | q.at(st + u) as u64));
+            let runs = t.runs();
+            let words = collect_words(q, segs, len, 0, 2 * word_size,
+                                      |w| runs.iter().fold(0u64, |c, &(m, sh)| c | (w & m) >> sh));
             tables.push(Chains::new(&words, 2 * word_size, true));
         }
         let params = SeedParams { table: LutType::Mb, extender: Extender::Direct, word_size: len, lut: len, step: 1 };
@@ -672,6 +694,48 @@ mod tests {
                 assert!(!a.is_empty(), "ws {ws}");
                 assert_eq!(a, b, "ws {ws} {:?}", lk.plan.extender);
             }
+        }
+    }
+
+    /// `collect_words` (rolling keys, radix sort) gives the words of the
+    /// direct definition: every clean window's key from its bases, sorted.
+    #[test]
+    fn collect_words_matches_definition() {
+        let mut x = 0x51afd7ed558ccd1du64;
+        let seq: Vec<u8> = (0..30000).map(|_| if rng(&mut x) % 300 == 0 { 14 } else { (rng(&mut x) % 4) as u8 }).collect();
+        let q = Query::from_seqs(&[&seq[..20000], &seq[20000..]]);
+        let mut segs = lookup_segments(&q, &[]);
+        // split one segment, add a short one
+        let (l, r) = segs[1];
+        segs[1] = (l, l + 5000);
+        segs.insert(2, (l + 5100, r));
+        segs.push((segs.last().unwrap().1 + 0, segs.last().unwrap().1));
+        let reference = |width: usize, min_seg: usize, key: &dyn Fn(usize) -> u64| {
+            let mut out = Vec::new();
+            for &(l, r) in &segs {
+                if r < l || ((r - l + 1) as usize) < min_seg {
+                    continue;
+                }
+                for st in l as usize..=(r as usize + 1).saturating_sub(width) {
+                    if st + width <= r as usize + 1 && (st..st + width).all(|k| q.at(k) & AMBIGUOUS == 0) {
+                        out.push(key(st) << 32 | st as u64);
+                    }
+                }
+            }
+            out.sort_unstable();
+            out
+        };
+        for lut in [4usize, 8, 11, 12] {
+            let mask = (1u64 << (2 * lut)) - 1;
+            let want = reference(lut, 28, &|st| (st..st + lut).fold(0u64, |c, k| c << 2 | q.at(k) as u64) & mask);
+            assert_eq!(collect_words(&q, &segs, lut, 28, 2 * lut, |w| w & mask), want, "lut {lut}");
+        }
+        for &(_, w, kind, pat) in TEMPLATES {
+            let t = Template::get(w, pat.len(), kind).unwrap();
+            let runs = t.runs();
+            let want = reference(t.length, 0, &|st| t.used.iter().fold(0u64, |k, &u| k << 2 | q.at(st + u) as u64));
+            let got = collect_words(&q, &segs, t.length, 0, 2 * w, |a| runs.iter().fold(0u64, |c, &(m, sh)| c | (a & m) >> sh));
+            assert_eq!(got, want, "{}", t.name);
         }
     }
 

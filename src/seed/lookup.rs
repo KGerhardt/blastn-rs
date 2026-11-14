@@ -152,12 +152,12 @@ impl PackedQuery {
         // 8 bytes / one word of slack: every read stays in bounds
         let mut packed = crate::seed::sparse::huge_zeroed::<u8>(n.div_ceil(4) + 8);
         let mut never = crate::seed::sparse::huge_zeroed::<u64>(n.div_ceil(64) + 1);
-        for (i, &c) in q.buf.iter().enumerate() {
-            if c > 3 {
-                never[i / 64] |= 1 << (i % 64);
-            } else {
-                packed[i / 4] |= c << (6 - 2 * (i % 4));
-            }
+        // branch-free: a never-matching code packs as 0
+        for (b, four) in packed.iter_mut().zip(q.buf.chunks(4)) {
+            *b = four.iter().enumerate().fold(0u8, |b, (k, &c)| b | (c & (((c < 4) as u8).wrapping_neg() & 3)) << (6 - 2 * k));
+        }
+        for (w, word) in never.iter_mut().zip(q.buf.chunks(64)) {
+            *w = word.iter().enumerate().fold(0u64, |w, (k, &c)| w | ((c > 3) as u64) << k);
         }
         PackedQuery { packed, never }
     }
