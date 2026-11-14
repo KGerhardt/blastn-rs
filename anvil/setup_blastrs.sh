@@ -98,9 +98,26 @@ fi
 "$BT_STOCK_BIN/blastn" -version | grep -q 'blastn: 2.17.0+' || { echo "ERROR: $BT_STOCK_BIN/blastn is not 2.17.0" >&2; exit 1; }
 
 # ---- 3. stock RMBlast and the matrices
-"$BT_RMB_BIN/rmblastn" -version | grep -q 'rmblastn: 2.17.1+' \
-  || { echo "ERROR: $BT_RMB_BIN/rmblastn is not RMBlast 2.17.1" >&2; exit 1; }
-MAT=$(find "$TT_RM_ENV/share" -maxdepth 4 -type d -path '*Matrices/ncbi/nt' | head -1)
+# the first rmblastn that reports 2.17.1, from: $BT_RMB_BIN, the RepeatMasker env,
+# RepeatMasker.conf's RMBLAST_DIR, anything named bin/rmblastn under tetrimmer_work,
+# and the PATH (every candidate is listed)
+cands=("$BT_RMB_BIN/rmblastn" "$TT_RM_ENV/bin/rmblastn")
+for conf in "$TT_RM_ENV"/share/RepeatMasker/RepeatMasker.conf "$TT_RM_ENV"/share/repeatmasker*/RepeatMasker.conf; do
+  [[ -f $conf ]] && cands+=("$(perl -0777 -ne "print \$1 if /'RMBLAST_DIR'\s*=>\s*\{.*?'value'\s*=>\s*'([^']*)'/s" "$conf")/rmblastn")
+done
+while IFS= read -r f; do cands+=("$f"); done < <(find "$TT_ROOT" -maxdepth 4 -path '*/bin/rmblastn' 2> /dev/null)
+command -v rmblastn > /dev/null && cands+=("$(command -v rmblastn)")
+RMB=""
+echo "--- rmblastn candidates"
+for f in "${cands[@]}"; do
+  [[ -x $f ]] || { echo "  (missing) $f"; continue; }
+  v=$("$f" -version 2> /dev/null | head -1); echo "  $f: $v"
+  [[ -z $RMB && $v == *"rmblastn: 2.17.1+"* ]] && RMB=$(dirname "$f")
+done
+[[ -n $RMB ]] || { echo "ERROR: no RMBlast 2.17.1 rmblastn found (candidates above)" >&2; exit 1; }
+export BT_RMB_BIN=$RMB
+echo "--- stock RMBlast: $BT_RMB_BIN"
+MAT=$(find "$TT_RM_ENV/share" "$BT_RMB_BIN/../share" -maxdepth 4 -type d -path '*Matrices/ncbi/nt' 2> /dev/null | head -1)
 bt_need "$MAT/20p43g.matrix" || exit 1
 
 # ---- 4. dataset builder inputs
@@ -122,6 +139,7 @@ fi
 cat > "$BT_ROOT/blastrs_env.sh" <<EOF
 # written by setup_blastrs.sh $(date -Iseconds)
 export BLASTMAT=$MAT
+export BT_RMB_BIN=$BT_RMB_BIN
 $( (( PY )) && echo "export BT_PY=$BT_ROOT/venv/bin/python" )
 EOF
 cat > "$BT_ROOT/BUILD_INFO" <<EOF
