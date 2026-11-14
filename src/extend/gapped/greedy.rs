@@ -74,6 +74,14 @@ impl SSrc for PackedSide<'_> {
     }
 }
 
+/// Bytes `at..at + 8` of `v`, little-endian, unchecked.
+/// SAFETY: the caller keeps `at + 8 <= v.len()`.
+#[inline(always)]
+fn load8(v: &[u8], at: usize) -> u64 {
+    debug_assert!(at + 8 <= v.len());
+    u64::from_le(unsafe { std::ptr::read_unaligned(v.as_ptr().add(at) as *const u64) })
+}
+
 /// One side's sequences: forward (base i of `q`, j of `s`) or reverse
 /// (counted back from the ends).
 struct Side<'a, S: SSrc> {
@@ -94,6 +102,11 @@ impl<S: SSrc> Side<'_, S> {
     #[inline]
     fn len2(&self) -> i32 {
         self.s.len() as i32
+    }
+    /// the SWAR mask of query ambiguity codes (traceback only)
+    #[inline(always)]
+    fn bad(&self) -> u64 {
+        if self.uncompressed { 0xFCFC_FCFC_FCFC_FCFC } else { 0 }
     }
     /// `s_FindFirstMismatch` (compressed branch): the run of equal bases
     /// from (i, j). Eight bases per step (SWAR): `x = (q ^ s) | (q & 0xFC…)`
@@ -133,6 +146,25 @@ impl<S: SSrc> Side<'_, S> {
             }
         }
         (a as i32 - i) + self.run_bytes(a as i32, b as i32)
+    }
+
+    /// [`Side::run`] for the wavefront (`l1`, `l2` the lengths): the first
+    /// eight bases compared inline, the rest (1.4% of runs) by `run`.
+    #[inline(always)]
+    fn run_at(&self, i: i32, j: i32, l1: usize, l2: usize) -> i32 {
+        let (a, b) = (i as usize, j as usize);
+        if i >= 0 && j >= 0 && a + 8 <= l1 && b + 8 <= l2 {
+            let (qw, sw) = if self.rev {
+                (load8(self.q, l1 - a - 8), self.s.word(l2 - b - 8))
+            } else {
+                (load8(self.q, a), self.s.word(b))
+            };
+            let x = (qw ^ sw) | (qw & self.bad());
+            if x != 0 {
+                return (if self.rev { x.leading_zeros() } else { x.trailing_zeros() } / 8) as i32;
+            }
+        }
+        self.run(i, j)
     }
 
     /// The byte-at-a-time run (BLAST's loop).
@@ -275,9 +307,171 @@ fn greedy_align<S: SSrc>(side: &Side<S>, xdrop: i32, match_cost: i32, mismatch_c
         let mut rows = AllRows::new(INVALID);
         greedy_align_rows(side, xdrop, match_cost, mismatch_cost, max_dist, &mut rows, true, origin)
     } else {
-        let mut rows = Cyclic::new(2, (2 * max_dist + 6) as usize, INVALID);
-        greedy_align_rows(side, xdrop, match_cost, mismatch_cost, max_dist, &mut rows, false, origin)
+        PRELIM_SCRATCH.with_borrow_mut(|sc| sc.run(side, xdrop, match_cost, mismatch_cost, max_dist))
     }
+}
+
+/// The prelim kernel's scratch, one per thread (megablast runs it ~10^5-10^6
+/// times per query): two rows of `width` cells, `INVALID` between calls,
+/// and `max_score`.
+struct PrelimScratch {
+    rows: Vec<i32>,
+    width: usize,
+    max_score: Vec<i32>,
+}
+
+thread_local! {
+    static PRELIM_SCRATCH: std::cell::RefCell<PrelimScratch> =
+        const { std::cell::RefCell::new(PrelimScratch { rows: Vec::new(), width: 0, max_score: Vec::new() }) };
+}
+
+impl PrelimScratch {
+    /// [`greedy_prelim`] on rows that are fresh (all `INVALID`): a wider
+    /// `max_dist` reallocates them; after the call, the band it can have
+    /// written (`origin ± (d + 2)`, `d` the last distance) is reset.
+    fn run<S: SSrc>(&mut self, side: &Side<S>, xdrop: i32, match_cost: i32, mismatch_cost: i32, max_dist: i32)
+                    -> Option<SideOut> {
+        let need = (2 * max_dist + 6) as usize;
+        if self.width < need {
+            self.width = need;
+            self.rows = vec![INVALID; 2 * need];
+        }
+        let w = self.width;
+        let mut last_d = max_dist;
+        let r = greedy_prelim(side, xdrop, match_cost, mismatch_cost, max_dist, &mut self.rows, w, &mut self.max_score,
+                              &mut last_d);
+        let origin = (max_dist + 2) as usize;
+        let band = (last_d + 2) as usize;
+        let (lo, hi) = (origin - band, (origin + band).min(w - 1));
+        self.rows[lo..=hi].fill(INVALID);
+        self.rows[w + lo..=w + hi].fill(INVALID);
+        r
+    }
+}
+
+/// The ceiling of `x / h` for `h > 0` (BLAST's `ceil((double) x / h)`;
+/// exact for every `i32`).
+#[inline(always)]
+fn ceil_div(x: i32, h: i32) -> i32 {
+    let q = x / h;
+    if x % h != 0 && x > 0 { q + 1 } else { q }
+}
+
+/// [`greedy_align_rows`] without traceback (the prelim's score-only
+/// non-affine extension, megablast's hot loop) over two flat rows of
+/// `width` cells each in `rows` (row `d & 1` at `(d & 1) * width`), read
+/// and written unchecked: every diagonal touched lies in
+/// `origin - d - 2 ..= origin + d + 2` with `d <= max_dist`, asserted once.
+/// The rows must hold `INVALID` in that band on entry (a fresh call), the
+/// cells and order of writes are those of the generic loop, so the result
+/// is the same. `max_score` is scratch; `last_d` is set to the last
+/// distance run (`max_dist` when not converged).
+#[allow(clippy::too_many_arguments)]
+fn greedy_prelim<S: SSrc>(side: &Side<S>, xdrop: i32, match_cost: i32, mismatch_cost: i32, max_dist: i32,
+                          rows: &mut [i32], width: usize, max_score: &mut Vec<i32>, last_d: &mut i32)
+                          -> Option<SideOut> {
+    let origin = max_dist + 2;
+    let (len1, len2) = (side.len1(), side.len2());
+    let xdrop_offset = (xdrop + match_cost / 2) / (match_cost + mismatch_cost) + 1;
+    let index = side.run(0, 0);
+    let mut out = SideOut { value: 0, len1: index, len2: index, seed: Seed { start_q: 0, start_s: 0, match_length: index },
+                            edit: Vec::new() };
+    let mut longest = index;
+    *last_d = 0;
+    if index == len1 || index == len2 {
+        return Some(out);
+    }
+    // max_score[-xdrop_offset ..= max_dist]: the band below 0 reads as 0
+    let xo = xdrop_offset as usize;
+    // (entries from xo on are written before they are read)
+    if max_score.len() < xo + max_dist as usize + 1 {
+        max_score.resize(xo + max_dist as usize + 1, 0);
+    }
+    max_score[..xo].fill(0);
+    let ms = |d: i32| (d + xdrop_offset) as usize;
+    assert!(rows.len() >= 2 * width && width >= (origin + max_dist + 4) as usize && origin >= max_dist + 2);
+    let base = rows.as_mut_ptr();
+    // SAFETY (all row accesses below): k in origin - d - 2 ..= origin + d + 2,
+    // d <= max_dist, inside a row by the assert
+    unsafe { *base.add(origin as usize) = index };
+    max_score[ms(0)] = index * match_cost;
+    let (mut lo, mut hi) = (origin - 1, origin + 1);
+    let (mut end1, mut end2) = (false, false);
+    let mut best_dist = 0;
+    let half = match_cost / 2;
+    let (l1u, l2u) = (len1 as usize, len2 as usize);
+    for d in 1..=max_dist {
+        let (prev, cur) = unsafe {
+            if d & 1 == 1 { (base, base.add(width)) } else { (base.add(width), base) }
+        };
+        unsafe {
+            *prev.add((lo - 1) as usize) = INVALID;
+            *prev.add(lo as usize) = INVALID;
+            *prev.add(hi as usize) = INVALID;
+            *prev.add((hi + 1) as usize) = INVALID;
+        }
+        let xs = ceil_div(max_score[ms(d - xdrop_offset)] + (match_cost + mismatch_cost) * d - xdrop, half);
+        let (mut ext, mut ext_j, mut ext_k) = (0, 0, 0);
+        let (tlo, thi) = (lo, hi);
+        for k in tlo..=thi {
+            let ku = k as usize;
+            let (a, b, c) = unsafe { (*prev.add(ku + 1), *prev.add(ku), *prev.add(ku - 1)) };
+            let mut j = (a.max(b) + 1).max(c);
+            let mut i = j + k - origin;
+            if j < 0 || i + j < xs {
+                if k == lo {
+                    lo += 1;
+                } else {
+                    unsafe { *cur.add(ku) = INVALID };
+                }
+                continue;
+            }
+            hi = k;
+            let m = side.run_at(i, j, l1u, l2u);
+            if m > longest {
+                out.seed = Seed { start_q: i, start_s: j, match_length: m };
+                longest = m;
+            }
+            i += m;
+            j += m;
+            unsafe { *cur.add(ku) = j };
+            if i + j > ext {
+                ext = i + j;
+                ext_j = j;
+                ext_k = k;
+            }
+            if j == len2 {
+                lo = k + 1;
+                end2 = true;
+            }
+            if i == len1 {
+                hi = k - 1;
+                end1 = true;
+            }
+        }
+        let cur_score = ext * half - d * (match_cost + mismatch_cost);
+        if cur_score >= max_score[ms(d - 1)] {
+            max_score[ms(d)] = cur_score;
+            best_dist = d;
+            out.len2 = ext_j;
+            out.len1 = ext_j + ext_k - origin;
+        } else {
+            max_score[ms(d)] = max_score[ms(d - 1)];
+        }
+        if lo > hi {
+            *last_d = d;
+            out.value = best_dist;
+            return Some(out);
+        }
+        if !end2 {
+            lo -= 1;
+        }
+        if !end1 {
+            hi += 1;
+        }
+    }
+    *last_d = max_dist;
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1049,6 +1243,78 @@ fn reduce_gaps(esp: &mut Vec<(u8, i32)>, qat: &impl Fn(i32) -> u8, sat: &impl Fn
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Random sequence pairs: the subject a mutated copy of the query
+    /// (substitutions, insertions, deletions at `rate` per mille), with a
+    /// random tail.
+    fn pair(next: &mut impl FnMut() -> u64, n: usize, rate: u64) -> (Vec<u8>, Vec<u8>) {
+        let q: Vec<u8> = (0..n).map(|_| (next() % 4) as u8).collect();
+        let mut s = Vec::with_capacity(n + 16);
+        let mut k = 0;
+        while k < q.len() {
+            match if next() % 1000 < rate { next() % 3 } else { 3 } {
+                0 => s.push((next() % 4) as u8),
+                1 => s.push(q[k]),
+                2 => {
+                    s.push(q[k]);
+                    s.push((next() % 4) as u8);
+                }
+                _ => s.push(q[k]),
+            }
+            if next() % 1000 >= rate / 3 {
+                k += 1;
+            } else {
+                k += 2;
+            }
+        }
+        let tail = (next() % 40) as usize;
+        s.extend((0..tail).map(|_| (next() % 4) as u8));
+        (q, s)
+    }
+
+    fn same_side(a: &Option<SideOut>, b: &Option<SideOut>) -> bool {
+        match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => (a.value, a.len1, a.len2, a.seed) == (b.value, b.len1, b.len2, b.seed),
+            _ => false,
+        }
+    }
+
+    /// The flat prelim kernel equals the generic loop on two cyclic rows,
+    /// with reused (reset) scratch, on bytes and packed subjects, both
+    /// directions, including non-convergence at a small `max_dist`.
+    #[test]
+    fn prelim_kernel_matches_generic() {
+        let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for t in 0..3000 {
+            let n = (next() % 600) as usize + 1;
+            let rate = [5, 30, 80, 200, 600][t % 5];
+            let (q, s) = pair(&mut next, n, rate);
+            let mut p = vec![0u8; s.len().div_ceil(4) + 4];
+            for (k, &c) in s.iter().enumerate() {
+                p[k / 4] |= c << (6 - 2 * (k % 4));
+            }
+            let packed = PackedSide { p: &p, off: 0, len: s.len() };
+            let (xdrop, mc, mm) = [(20, 2, 4), (40, 2, 6), (60, 4, 4), (10, 2, 3)][t % 4];
+            let max_dist = if t % 7 == 0 { 3 + (t % 13) as i32 } else { MAX_DIST0 };
+            for rev in [false, true] {
+                let bytes = Side { q: &q, s: &s[..], rev, uncompressed: false };
+                let pk = Side { q: &q, s: packed, rev, uncompressed: false };
+                let mut cy = Cyclic::new(2, (2 * max_dist + 6) as usize, INVALID);
+                let want = greedy_align_rows(&bytes, xdrop, mc, mm, max_dist, &mut cy, false, max_dist + 2);
+                let got = greedy_align(&bytes, xdrop, mc, mm, max_dist, false);
+                assert!(same_side(&want, &got), "bytes t {t} rev {rev}");
+                let got = greedy_align(&pk, xdrop, mc, mm, max_dist, false);
+                assert!(same_side(&want, &got), "packed t {t} rev {rev}");
+            }
+        }
+    }
 
     /// The SWAR run equals the byte loop, both directions, compressed and
     /// uncompressed (ambiguity codes), from every start.
