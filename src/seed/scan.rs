@@ -83,6 +83,22 @@ pub struct Lookup {
     pub plan: Plan,
     params: SeedParams,
     tables: Vec<Chains>,
+    /// scan contiguous tables in prefetched blocks ([`Lookup::scan_blocked`]):
+    /// set when the table and the query outgrow this core's L2 cache, so a
+    /// probe's reads would otherwise miss one after another
+    blocked: bool,
+}
+
+/// Probes per block of the pipelined contiguous scan: enough independent
+/// misses in flight per stage to cover memory latency, small enough that a
+/// block's prefetched lines are still in L1 when read.
+const BLOCK: usize = 64;
+
+/// Whether a table of `footprint` bytes scanned against a query buffer of
+/// `qlen` bytes is worth the block pipeline: it is when the two don't fit
+/// in L2 together (or L2's size is unknown; the result is the same).
+fn wants_blocks(footprint: usize, qlen: usize) -> bool {
+    crate::seed::sparse::l2_bytes().is_none_or(|l2| footprint + qlen > l2)
 }
 
 fn scanner_name(table: LutType, lut: usize, step: usize, templates: &[Template]) -> String {
@@ -268,7 +284,8 @@ impl Lookup {
             approx,
             max_q_off,
         };
-        Lookup { plan, params, tables: vec![chains] }
+        let blocked = wants_blocks(chains.footprint(), q.buf.len());
+        Lookup { plan, params, tables: vec![chains], blocked }
     }
 
     /// The discontiguous megablast table (`s_FillDiscMBTable`): one or two
@@ -296,7 +313,7 @@ impl Lookup {
             approx,
             max_q_off,
         };
-        Lookup { plan, params, tables }
+        Lookup { plan, params, tables, blocked: false }
     }
 
     /// The table's lookup callback (`s_SmallNaLookup`, `s_NaLookup`,
@@ -365,30 +382,132 @@ impl Lookup {
         }
     }
 
+    /// The contiguous scan with the extender chosen once, outside the
+    /// probe loop. `pf_q(q_off)` prefetches the query bytes the extender
+    /// will read for a hit at `q_off`.
     #[allow(clippy::too_many_arguments)]
     fn scan_contiguous(&self, q: &Query, cq: &CompressedQuery, packed: &[u8], r0: usize, r_end: usize, s_range: usize,
                        extender: Extender, emit: &mut impl FnMut(u32, u32, u32)) {
         let p = &self.params;
-        let t = &self.tables[0];
-        let lut = p.lut;
+        let ext_to = p.word_size - p.lut;
+        let qb = q.buf.as_ptr();
+        // the left extension reads back from q_off, the right one from
+        // q_off + lut (blastna buffer: q_off k is buf[k + 1])
+        let pf_q = |qo: usize| {
+            crate::seed::sparse::prefetch(qb.wrapping_add(qo).wrapping_sub(ext_to));
+            crate::seed::sparse::prefetch(qb.wrapping_add(qo + p.lut + ext_to + 1));
+        };
+        match extender {
+            Extender::Direct => self.scan_with(packed, r0, r_end, s_range, |_| {}, |qo, pos| Some((qo, pos)), emit),
+            Extender::Exact => self.scan_with(packed, r0, r_end, s_range, pf_q,
+                                              |qo, pos| seed::extend_exact(q, packed, s_range, qo, pos, p), emit),
+            Extender::SmallOneByte => self.scan_with(packed, r0, r_end, s_range, pf_q,
+                |qo, pos| seed::extend_small_one_byte(q, cq, packed, s_range, qo, pos, p), emit),
+            Extender::Small => self.scan_with(packed, r0, r_end, s_range, pf_q,
+                                              |qo, pos| seed::extend_small(q, cq, packed, s_range, qo, pos, p), emit),
+        }
+    }
+
+    /// Probe `r0, r0 + step, …, r_end`; every chain entry of a present
+    /// word goes through `ext(q_off, s_off)`, and the words it returns to
+    /// `emit` in scan order.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn scan_with(&self, packed: &[u8], r0: usize, r_end: usize, s_range: usize, pf_q: impl Fn(usize),
+                 ext: impl Fn(usize, usize) -> Option<(usize, usize)>, emit: &mut impl FnMut(u32, u32, u32)) {
+        if self.blocked {
+            return self.scan_blocked(packed, r0, r_end, s_range, pf_q, ext, emit);
+        }
+        let (t, lut, step) = (&self.tables[0], self.params.lut, self.params.step);
         let mut pos = r0;
         while pos <= r_end {
             let code = word_at(packed, pos, lut) as usize;
             if t.present(code) {
                 for &qo in t.chain(code) {
-                    let qo = qo as usize;
-                    let word = match extender {
-                        Extender::Direct => Some((qo, pos)),
-                        Extender::Exact => seed::extend_exact(q, packed, s_range, qo, pos, p),
-                        Extender::SmallOneByte => seed::extend_small_one_byte(q, cq, packed, s_range, qo, pos, p),
-                        Extender::Small => seed::extend_small(q, cq, packed, s_range, qo, pos, p),
-                    };
-                    if let Some((qw, sw)) = word {
+                    if let Some((qw, sw)) = ext(qo as usize, pos) {
                         emit(qw as u32, sw as u32, s_range as u32);
                     }
                 }
             }
-            pos += p.step;
+            pos += step;
+        }
+    }
+
+    /// `scan_with` for tables that don't fit in cache: the probes go in
+    /// blocks of [`BLOCK`], each table level read by a stage of its own
+    /// after the previous stage prefetched it, so a block's misses overlap
+    /// instead of each probe waiting out its PV -> rank -> head -> chain ->
+    /// query chain. The next block's codes and PV words are fetched while
+    /// this block's chains are in flight. The extensions and `emit` run
+    /// last, in scan order, so the hits (and everything the diagonal state
+    /// downstream does with them) are exactly the plain loop's.
+    #[allow(clippy::too_many_arguments)]
+    fn scan_blocked(&self, packed: &[u8], r0: usize, r_end: usize, s_range: usize, pf_q: impl Fn(usize),
+                    ext: impl Fn(usize, usize) -> Option<(usize, usize)>, emit: &mut impl FnMut(u32, u32, u32)) {
+        let (t, lut, step) = (&self.tables[0], self.params.lut, self.params.step);
+        // a block's codes, PV words prefetched; returns how many
+        let fill = |from: usize, codes: &mut [u32; BLOCK]| -> usize {
+            let mut n = 0;
+            let mut pos = from;
+            while n < BLOCK && pos <= r_end {
+                let c = word_at(packed, pos, lut);
+                t.pf_pv(c as usize);
+                codes[n] = c;
+                n += 1;
+                pos += step;
+            }
+            n
+        };
+        let mut codes = [0u32; BLOCK];
+        let mut codes_next = [0u32; BLOCK];
+        // present probes: (block index, code), then (pos, head index),
+        // then (pos, chain start, chain end)
+        let mut found = [(0u32, 0u32); BLOCK];
+        let mut chains = [(0u32, 0u32, 0u32); BLOCK];
+        let mut pos = r0;
+        let mut n = fill(pos, &mut codes);
+        while n > 0 {
+            // PV tests; rank words prefetched
+            let mut m = 0;
+            for (k, &c) in codes[..n].iter().enumerate() {
+                if t.present(c as usize) {
+                    t.pf_rank(c as usize);
+                    found[m] = (k as u32, c);
+                    m += 1;
+                }
+            }
+            // head indexes; heads prefetched
+            for f in &mut found[..m] {
+                let i = t.head_index(f.1 as usize);
+                t.pf_head(i);
+                *f = ((pos + f.0 as usize * step) as u32, i as u32);
+            }
+            // the next block's codes and PV words, overlapping the heads
+            let next = pos + n * step;
+            let n_next = if next <= r_end { fill(next, &mut codes_next) } else { 0 };
+            // chain ranges; chain starts prefetched
+            for (c, &(ps, i)) in chains.iter_mut().zip(&found[..m]) {
+                let (a, b) = t.range(i as usize);
+                t.pf_offs(a);
+                *c = (ps, a as u32, b as u32);
+            }
+            // the query bytes of every chain entry
+            for &(_, a, b) in &chains[..m] {
+                for &qo in &t.offs[a as usize..b as usize] {
+                    pf_q(qo as usize);
+                }
+            }
+            // extensions and hits, in scan order
+            for &(ps, a, b) in &chains[..m] {
+                for &qo in &t.offs[a as usize..b as usize] {
+                    if let Some((qw, sw)) = ext(qo as usize, ps as usize) {
+                        emit(qw as u32, sw as u32, s_range as u32);
+                    }
+                }
+            }
+            pos = next;
+            std::mem::swap(&mut codes, &mut codes_next);
+            n = n_next;
         }
     }
 
@@ -480,6 +599,68 @@ mod tests {
                 let want = t.used.iter().fold(0u64, |k, &u| k << 2 | base(u));
                 let got = r.iter().fold(0u64, |c, &(m, sh)| c | (acc & m) >> sh);
                 assert_eq!(got, want, "{}", t.name);
+            }
+        }
+    }
+
+    fn rng(x: &mut u64) -> u64 {
+        *x ^= *x << 13;
+        *x ^= *x >> 7;
+        *x ^= *x << 17;
+        *x
+    }
+
+    /// The hits of a scan, plain loop or block pipeline.
+    fn hits(lk: &mut Lookup, blocked: bool, q: &Query, packed: &[u8], len: usize, ranges: Option<&[(i32, i32)]>)
+            -> Vec<(u32, u32, u32)> {
+        lk.blocked = blocked;
+        let cq = CompressedQuery::new(q);
+        let mut out = Vec::new();
+        lk.scan(q, &cq, packed, len, ranges, |a, b, c| out.push((a, b, c)));
+        out
+    }
+
+    /// The block pipeline yields the plain loop's hits in the same order,
+    /// for every contiguous table and extender, with ambiguous query bases,
+    /// subjects sharing (mutated) query stretches, and masked ranges.
+    #[test]
+    fn blocked_scan_matches_plain() {
+        let mut x = 0x2545f4914f6cdd1du64;
+        for &(qlen, ws) in &[(300usize, 4usize), (2000, 7), (3000, 8), (20000, 11), (5000, 11), (40000, 12), (300000, 16),
+                             (100000, 20), (60000, 28), (500, 28)] {
+            let mut seq: Vec<u8> = (0..qlen).map(|_| (rng(&mut x) % 4) as u8).collect();
+            // repeats (long chains) and ambiguity codes
+            let unit: Vec<u8> = (0..37).map(|_| (rng(&mut x) % 4) as u8).collect();
+            for k in 0..qlen / 10 {
+                seq[k] = unit[k % unit.len()];
+            }
+            for _ in 0..qlen / 500 + 1 {
+                let i = (rng(&mut x) as usize) % qlen;
+                seq[i] = 14;
+            }
+            let q = Query::from_seqs(&[&seq]);
+            let segs = lookup_segments(&q, &[]);
+            let mut lk = Lookup::contiguous(&q, ws, &segs);
+            // subject: random with query pieces, a few bases mutated
+            let slen = 50000;
+            let mut subj: Vec<u8> = (0..slen).map(|_| (rng(&mut x) % 4) as u8).collect();
+            for _ in 0..200 {
+                let (a, b) = ((rng(&mut x) as usize) % qlen, (rng(&mut x) as usize) % (slen - 100));
+                for k in 0..(rng(&mut x) as usize % 80).min(qlen - a) {
+                    subj[b + k] = seq[a + k] & 3;
+                }
+                subj[b + 30] = (rng(&mut x) % 4) as u8;
+            }
+            let mut packed = vec![0u8; slen / 4 + 1];
+            for (i, &c) in subj.iter().enumerate() {
+                packed[i / 4] |= c << (6 - 2 * (i % 4));
+            }
+            let ranges = [(0i32, 900i32), (1000, 1013), (2000, 40000), (45000, slen as i32)];
+            for r in [None, Some(&ranges[..])] {
+                let a = hits(&mut lk, false, &q, &packed, slen, r);
+                let b = hits(&mut lk, true, &q, &packed, slen, r);
+                assert!(!a.is_empty(), "ws {ws}");
+                assert_eq!(a, b, "ws {ws} {:?}", lk.plan.extender);
             }
         }
     }
