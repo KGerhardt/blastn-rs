@@ -122,6 +122,13 @@ fn wave_bytes() -> usize {
     *B.get_or_init(|| std::env::var("BLAST_RS_WAVE_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(4 << 20))
 }
 
+/// `unpack_padded` off the per-hit path.
+#[cold]
+#[inline(never)]
+fn unpack_padded_cold(s: &[u8], clen: usize) -> Vec<u8> {
+    unpack_padded(s, clen)
+}
+
 /// One unit: the scan and the ungapped stage per subject chunk (diagonal
 /// state in `wf`, carried in order), the gapped DPs in SIMD waves over the
 /// chunks scanned (every `wave_bytes` of initial HSPs, and at the end),
@@ -180,19 +187,16 @@ pub(crate) fn run_unit(ctx: &Ctx, wf: &mut WordFinder, scratch: &mut Scratch, oi
                         nseeds += 1;
                         sh = mix(mix(mix(sh, oid as u32), qo), so);
                     }
-                    if bytes && unpacked.is_none() {
-                        unpacked = Some(unpack_padded(s, clen));
+                    // decoded before the first seed (no SIMD kernel) or
+                    // before the seed after the walk passed the chunk's
+                    // length (the same views as deciding after each hit)
+                    if unpacked.is_none() && (bytes || wf.exact_calls() - c0 >= walk) {
+                        unpacked = Some(unpack_padded_cold(s, clen));
                     }
-                    let hit = {
-                        let view = match &unpacked {
-                            Some(b) => SubjectView { packed: s, len: clen, decoded: Some((&b[..], PAD)) },
-                            None => SubjectView::packed(s, clen),
-                        };
-                        wf.hit(&view, qo, so, range)
+                    let hit = match &unpacked {
+                        None => wf.hit(&SubjectView::packed(s, clen), qo, so, range),
+                        Some(b) => wf.hit(&SubjectView { packed: s, len: clen, decoded: Some((&b[..], PAD)) }, qo, so, range),
                     };
-                    if unpacked.is_none() && wf.exact_calls() - c0 >= walk {
-                        unpacked = Some(unpack_padded(s, clen));
-                    }
                     if let Some(e) = hit {
                         if want {
                             let mut x = eh;
