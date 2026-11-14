@@ -101,8 +101,10 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
         let windows = |oid: u32, hsps: &[&[Hsp]], r: &mut Vec<(usize, usize)>, w: &mut Vec<(usize, usize)>| {
             tb_ranges(tgt.len(oid as usize), hsps.iter().flat_map(|l| l.iter()).map(|h| (h.s_off, h.s_end, ctx_len(h))), r, w);
         };
-        // a group's decoded bytes when traced alone (a piece of several
-        // groups decodes at most their sum: a shared subject once)
+        // a group's decoded bytes when traced alone, plus one merge gap per
+        // window: a piece of several groups decodes at most their sum (a
+        // shared subject once, its groups' windows merged, each merge
+        // bridging less than a gap)
         let group_bytes = |g: &Group| {
             let mut per: Vec<Vec<&[Hsp]>> = vec![Vec::new(); g.oids.len()];
             for (si, _, _, l) in &g.lists {
@@ -111,7 +113,7 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
             let (mut r, mut w) = (Vec::new(), Vec::new());
             g.oids.iter().zip(&per).map(|(&oid, l)| {
                 windows(oid, l, &mut r, &mut w);
-                w.iter().map(|&(a, b)| b - a).sum::<usize>()
+                w.iter().map(|&(a, b)| b - a + WINDOW_GAP).sum::<usize>()
             }).sum::<usize>()
         };
         // groups `gs` (consecutive) traced as one: a subject that ends one
@@ -357,25 +359,33 @@ mod tests {
     fn windows_cover_every_read_and_merge_per_subject() {
         // the windows of a piece's subject (all its lists together) cover
         // each HSP's reads, and take no more bytes than its lists' windows
-        // decoded separately (the old per-group decode)
+        // decoded separately (the old per-group decode) plus one merge gap
+        // per window (the piece cap's bound)
         let mut rnd = rng(0x9e37_79b9_7f4a_7c15);
         let (mut r, mut w, mut wl) = (Vec::new(), Vec::new(), Vec::new());
-        for _ in 0..2000 {
-            let n = rnd(3_000_000) as usize;
+        let mut bridged = 0;
+        for it in 0..4000 {
+            // half wide (long contexts, megabase subjects), half dense
+            // (short contexts just above WHOLE_BELOW: windows a gap apart)
+            let dense = it % 2 == 1;
+            let n = if dense { WHOLE_BELOW - 10 + rnd(40_000) as usize } else { rnd(3_000_000) as usize };
+            let (span, ctx) = if dense { (300, 50) } else { (30_000, 30_000) };
             let lists: Vec<Vec<(i32, i32, usize)>> = (0..1 + rnd(4)).map(|_| {
                 (0..rnd(30)).map(|_| {
                     let a = rnd(n as u64 + 1) as i32;
-                    let b = (a + rnd(30_000) as i32).min(n as i32);
-                    (a, b, 1 + rnd(30_000) as usize)
+                    let b = (a + rnd(span) as i32).min(n as i32);
+                    (a, b, 1 + rnd(ctx) as usize)
                 }).collect()
             }).collect();
             tb_ranges(n, lists.iter().flatten().copied(), &mut r, &mut w);
             let merged: usize = w.iter().map(|&(a, b)| b - a).sum();
-            let mut sep = 0;
+            let (mut sep, mut plain) = (0, 0);
             for l in &lists {
                 tb_ranges(n, l.iter().copied(), &mut r, &mut wl);
-                sep += wl.iter().map(|&(a, b)| b - a).sum::<usize>();
+                sep += wl.iter().map(|&(a, b)| b - a + WINDOW_GAP).sum::<usize>();
+                plain += wl.iter().map(|&(a, b)| b - a).sum::<usize>();
             }
+            bridged += (merged > plain && lists.iter().all(|l| !l.is_empty())) as usize;
             assert!(merged <= sep || lists.iter().all(|l| l.is_empty()), "n {n} merged {merged} separate {sep}");
             // sorted, disjoint, within the sb range
             assert!(w.windows(2).all(|p| p[0].1 < p[1].0) && w.iter().all(|&(a, b)| a <= b && b <= n + 2));
@@ -391,6 +401,9 @@ mod tests {
                 assert!(lo >= hi || w.iter().any(|&(x, y)| x <= lo && hi <= y), "n {n} read {lo}..{hi} not in {w:?}");
             }
         }
+        // the gap term is needed: windows of two lists less than a gap
+        // apart merge, bridging bytes neither list decodes
+        assert!(bridged > 0);
     }
 
     #[test]
