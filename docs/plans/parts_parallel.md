@@ -7,7 +7,7 @@ in-memory version of that, and better: one process, one database mapping,
 one masking pass, output streamed in order, no rescans where the database
 dominates, and output that does not depend on P or the thread count.
 
-Status: design only. Code citations at 8ff8fa7.
+Status: steps 1–4 and 6 implemented on `feat/parts` (2026-11-14, see "Progress" at the end); steps 5 (beyond the part cap) and 7 open. Code citations at 8ff8fa7.
 
 ## 0. Summary
 
@@ -228,3 +228,114 @@ summed PSS, the axis choice (G, U) per run.
    a clear loss.
 3. **Long queries (C6).** Split each long query on its own (= stock with
    that query alone) in default mode? Warts mode keeps the batch split.
+
+## Progress (2026-11-14, branch `feat/parts`)
+
+User decisions (2026-11-14): (1) default = each query as if run alone, BLAST's
+whole-file batches only under `-warts-and-all` (registered in decisions.md);
+(2) seed parameters per query with seed classes, falling back to the run rule
+on a clear 1-thread loss; (3) long queries split on their own.
+
+Commits (each with its checks in the message):
+
+| Commit | What | Default output |
+|---|---|---|
+| 1 `2e927b9` | exact per-query diagonal state; per-query frames for the trees (C7), the approximate ungapped extension and the small-table extenders; parts (`engine::run_parts`) with the axis rule; interim part-independent split and seed rules | = stock alone on the hunt cases |
+| 2 `d256e7f` | seed classes (`prelim::seed_classes`), per-query rule opt-in (`BLAST_RS_SEED_RULE=query`); default keeps the run rule (measured loss) | unchanged |
+| 3 `15b6100` | each long query split on its own | = stock alone, split queries included (modulo the chunk-mask wart) |
+| 4 `14c94e6` | `-perf-mode` = default without splitting, through the parts path | unchanged |
+
+### Couplings found beyond §1.1
+
+The hunt's list (C1–C8) missed three batch reads across query boundaries,
+found by the randomized as-if-alone tests; all are per query now (default
+and `-perf-mode`), BLAST's under `-warts-and-all`:
+
+- C7 holds only per query: `s_MidpointTreeHasHSPEndpoint`'s list walk
+  unlinks depending on which other entries share a midpoint list, and the
+  tree's shape depends on the batch's length and the query's offset. Trees
+  (prelim gapped, traceback) are per query in the query's own frame
+  (`Query::query_frame`).
+- The approximate ungapped extension (`s_NuclUngappedExtend`) is bounded by
+  the buffer only and reads through sentinels into neighbouring queries:
+  bounded by the query's frame.
+- The small-table extenders read the compressed query, where the sentinel
+  before a context reads as a base (3) instead of the 0 past the buffer
+  that a query alone sees, and `s_BlastSmallNaExtendAlignedOneByte` skips
+  its right check only for a word ending at the buffer's end (the batch's
+  last query): `CompressedQuery::per_query` reads each query's own frame.
+  On qte10 vs edta (830 TEs, blastn) 3 lines of 2 queries change vs stock
+  whole; both queries then equal stock alone.
+
+### Exact state cost
+
+Exact per-query state in a chained table laid out as BLAST's hash (cells in
+insertion order) with full (query, diagonal) keys; a cell is reused only
+when its entry is provably dead (last hit more than window + 2·word_length
+before the current hit). Tried and dropped: open addressing (scattered
+probes), a per-offset query-index table (a cache miss per hit), a binary
+search over the query starts (mispredicts); the query index comes from a
+block table (one count per 512 offsets) plus a short scan.
+
+| Case (1 thread) | develop `bee02d8` | default (exact) |
+|---|---|---|
+| te-bn-edta (qte10 vs edta, blastn) | 7.56 s | 8.04 s (+6%) |
+| 646 rmblastn replays, `-num_threads 1` | 116.6 s | 119.7 s (paired reps: +1–3%) |
+| 646 rmblastn replays as RepeatMasker calls them (`-num_threads 4`) | 113.4 s | 46.8 s (no serial hash setups) |
+| te-dc-zf (qte160 vs zf, dc-megablast) | 7.56 s | 6.70 s |
+| te-mb-zf (EDTA 8301 TEs vs zf, megablast) | 19.5 s | 17.9 s |
+
+### Threads (T = 8, 20-thread hybrid laptop CPU; medians of 5)
+
+| Case | develop T1 | develop T8 | default T1 | default T8 | E(8) |
+|---|---|---|---|---|---|
+| te-dc-zf | 7.56 s | 7.53 s | 6.70 s | 1.40 s | 60% |
+| te-mb-zf | 19.5 s | 17.6 s | 17.9 s | 7.11 s (4.1–7.7, bimodal) | 31–55% |
+
+te-mb-zf at T=8: 4 parts (5 Mb mixer cap), each a full table build
+(summed lookup 2.5–3.6 s) and a genome scan cut into units; the bimodal wall
+follows the scheduler/core placement (summed unit time 6.5 vs 10.2 s). Peak
+RSS 1.07–1.15 GB at T=8 (budget 16 GB).
+
+### Decision 2 measurement (seed classes)
+
+te-mb-zf at 1 thread, run rule vs per-query classes: zf subset (190 Mb)
+2.53 s vs 409.6 s (162x, identical output); whole zf 22.0 s vs killed after
+13 min. Short megablast TEs choose SmallNa lut 8 alone; their class table
+holds nearly every 8-mer, so each probe walks long chains. te400 vs edta
+(blastn): 4.4 vs 10.3 s. Default: run rule (BLAST's choice for the whole
+input as one batch). Per-query classes stay opt-in and equal stock alone
+(te400, q16s; identical at 1, 7 and 1000 parts).
+
+### Decision 3 measurement (splitting)
+
+Per query vs commit 1's virtual-batch rule (paired, 5 reps): lq_bn (3 chr21
+pieces of 1.3–2.2 Mb among 250 TEs) vs edta blastn T1 13.04 vs 13.30 s, T8
+3.83 vs 4.12 s; lq_mb (6 and 7.5 Mb pieces among 600 TEs) vs edta megablast
+T1 1.84 vs 1.87 s, T8 1.30 vs 1.31 s. Per query kept, batch rule dropped.
+
+### Checks (`~/rmfast-work/agents/parts-bench/check.py`)
+
+- `-warts-and-all` vs base-8ff8fa7 `-warts-and-all`, 25 targeted cases × T=1,4: 50/50
+- default self-consistency: 13 cases × 12 configs (T 4/8, `BLAST_RS_UNIT_BASES`,
+  `BLAST_RS_SCHED` chaos, `BLAST_RS_PARTS` 1/2/3/5/7/N): 156/156
+- default vs stock each query alone: frag100-dc-plus (stock whole differs by
+  37 lines/2 queries), frag100-mb-plus, te-bn-edta, 16S-mb, reads-mb-zfsub,
+  split cases with `-dust no` (CHUNK_SIZE 20000 blastn and dc-megablast;
+  lq_bn at the default chunk size): all 0/0. With DUST, split queries differ
+  from stock alone by the registered chunk-mask wart (2 lines/1 query on
+  splitq and lq_bn); the same query under `-warts-and-all` equals stock alone.
+- 646/646 rmblastn replays and the alu callmany md5 identical in default
+  mode and with `-perf-mode`.
+- randomized unit tests: `setup_queries_as_if_alone`,
+  `small_extenders_per_query_as_alone`, `seed_class_probes_match_own_tables`.
+
+### Open
+
+- Step 5 (memory): parts are capped at the mixer maximum and at most
+  `4T` are in flight (the scheduler window); no explicit table-byte budget.
+- Step 7 (measured axis refinement): not done.
+- te-mb-zf T=8 efficiency: per-part table builds and the part/unit balance
+  (four 5 Mb parts) limit it.
+- The digest gates (tests/gates seed_scan etc.) compare against BLAST's
+  batches: run their blast-rs side with `-warts-and-all`.
