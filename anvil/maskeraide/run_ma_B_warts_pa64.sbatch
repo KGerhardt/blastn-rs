@@ -22,4 +22,4 @@ export MA_BUILD=B
 export MA_RUN=${MA_RUN:-maB_warts_pa64}
 export MA_ENGINE=inproc
 export RMFAST_BLAST_WARTS=1
-exec bash /anvil/scratch/x-gerhardt/blastrs/anvil/maskeraide/run_maskeraide.sbatch
+exec bash /anvil/scratch/x-gerhardt/blastrs/maskeraide/run_maskeraide.sbatch

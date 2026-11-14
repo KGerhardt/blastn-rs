@@ -17,7 +17,7 @@
 #
 #   sbatch dbcheck.sbatch          (BT_LOCAL=1 bash dbcheck.sbatch locally)
 set -euo pipefail
-BT_HOME=${BT_HOME:-/anvil/scratch/x-gerhardt/blastrs/anvil}
+BT_HOME=${BT_HOME:-/anvil/scratch/x-gerhardt/blastrs}
 [[ -f $BT_HOME/bt_env.sh ]] || BT_HOME=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$BT_HOME/bt_env.sh"
 D=$BT_WORK/dbcheck; mkdir -p "$D"

@@ -22,13 +22,15 @@
 #
 # Inputs (the upload, see UPLOAD.md):
 #   $BT_ROOT/blast_rs_src.tar.gz  $BT_ROOT/ncbi-blast-2.17.0+-x64-linux.tar.gz
-#   $BT_ROOT/cache/16S_ribosomal_RNA.tar.gz  $BT_ROOT/anvil/*
+#   $BT_ROOT/cache/16S_ribosomal_RNA.tar.gz  $BT_ROOT/* (these scripts)
 
 set -euo pipefail
 BT_HOME=${BT_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 source "$BT_HOME/bt_env.sh"
 PY=0; for a in "$@"; do case $a in --python) PY=1 ;; *) echo "unknown option $a" >&2; exit 2 ;; esac; done
 cd "$BT_ROOT"
+mkdir -p cache
+[[ -f cache/16S_ribosomal_RNA.tar.gz ]] || cp "$BT_HOME/cache/16S_ribosomal_RNA.tar.gz" cache/ 2> /dev/null || true
 bt_need blast_rs_src.tar.gz cache/16S_ribosomal_RNA.tar.gz || exit 1
 
 # ---- 1. blast-rs

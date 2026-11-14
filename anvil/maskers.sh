@@ -25,7 +25,7 @@
 # query's own family).
 
 set -euo pipefail
-BT_HOME=${BT_HOME:-/anvil/scratch/x-gerhardt/blastrs/anvil}
+BT_HOME=${BT_HOME:-/anvil/scratch/x-gerhardt/blastrs}
 [[ ${1:-} == local ]] && export BT_LOCAL=1
 [[ -f $BT_HOME/bt_env.sh ]] || BT_HOME=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$BT_HOME/bt_env.sh"

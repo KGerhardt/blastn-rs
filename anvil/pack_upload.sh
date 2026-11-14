@@ -33,7 +33,7 @@ UP=$HERE/upload
 STAGE=$(mktemp -d "$HOME/rmfast-work/pack.XXXX")      # ext4 staging (cargo vendor is many small files)
 trap 'rm -rf "$STAGE"' EXIT
 B=$UP; T=$UP
-rm -rf "$UP"; mkdir -p "$B/cache" "$B/anvil/maskeraide" "$B/logs"
+rm -rf "$UP"; mkdir -p "$B/cache" "$B/maskeraide" "$B/logs"
 touch "$B/logs/.keep"
 
 echo "[$(date)] blast-rs $BLAST_RS_REF"
@@ -55,7 +55,7 @@ echo "[$(date)] scripts"
 for f in README.md UPLOAD.md bt_env.sh bt.py setup_blastrs.sh fetch_stock.sh prepare.sh run_task.sbatch submit_grid.sh \
          compare.sh dbcheck.sbatch maskers.sh masker_eval.py workloads.tsv dryrun_local.sh workloads_local.tsv \
          calibration.tsv pack_upload.sh; do
-  cp "$HERE/$f" "$B/anvil/"
+  cp "$HERE/$f" "$B/"
 done
 
 for build in A B; do
@@ -69,7 +69,7 @@ for build in A B; do
   echo "  $(cut -c1-90 "$STAGE/ma/MASKERAIDE_COMMIT")"
   echo "  blast-rs $(cut -c1-60 "$STAGE/ma/blast-rs/BLAST_RS_COMMIT" 2> /dev/null || echo '?')"
 done
-cp "$HERE"/maskeraide/* "$B/anvil/maskeraide/"
+cp "$HERE"/maskeraide/* "$B/maskeraide/"
 
 ( cd "$B" && find . -type f ! -name MANIFEST.txt ! -name .keep | sed 's|^\./||' | LC_ALL=C sort | xargs -d '\n' sha256sum > MANIFEST.txt )
 du -sh "$B"

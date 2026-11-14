@@ -32,7 +32,7 @@
 # Locally (dryrun_local.sh) the same file runs under bash with BT_LOCAL=1.
 
 set -euo pipefail
-BT_HOME=${BT_HOME:-/anvil/scratch/x-gerhardt/blastrs/anvil}
+BT_HOME=${BT_HOME:-/anvil/scratch/x-gerhardt/blastrs}
 source "$BT_HOME/bt_env.sh"
 WID=${1:?usage: run_task.sbatch WID WAY N}; WAY=${2:?}; N=${3:?}
 WL=${BT_WORKLOADS:-$BT_HOME/workloads.tsv}

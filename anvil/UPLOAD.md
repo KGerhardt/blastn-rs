@@ -26,32 +26,19 @@ in the upload is the same pinned file.
 
 ## Then, on Anvil
 
-```bash
-cd /anvil/scratch/x-gerhardt/blastrs
-sha256sum -c MANIFEST.txt                       # integrity AND placement
-bash anvil/setup_blastrs.sh --python            # build -> build/release (8 cores ok on the login node)
-# the large dataset tier, if not downloaded yet (login node; the pinned 16S
-# tarball must be in cache/ first, or the 16S fetch fails on NCBI's weekly rebuild):
-BENCH_SRC_CACHE=$PWD/cache BLAST_BIN=$PWD/ncbi-blast-2.17.0+/bin \
-  bash blast-rs/bench/datasets/build_datasets.sh --download-only $PWD/datasets large
-sbatch blast-rs/bench/datasets/build_datasets.sbatch     # derive + makeblastdb into datasets/
-(cd datasets && sha256sum --quiet -c ../blast-rs/bench/datasets/expected_small.sha256 && echo small tier identical)
-sbatch anvil/dbcheck.sbatch                     # blast-rs makeblastdb vs stock, every genome
-bash anvil/submit_grid.sh --dry                 # the job list and core-hour bound
-bash anvil/submit_grid.sh                       # submits (identity slices, then T=16 references first)
-bash anvil/maskers.sh submit                    # M1 + M2 (reads rm_edta_lib's .out)
-# when the jobs are done:
-bash anvil/compare.sh | tee results/compare.txt
-cat results/maskers.txt
+Every step is one script, run from the root (`/anvil/scratch/x-gerhardt/blastrs`);
+each writes a log under `logs/`. Nothing else is typed.
 
-# ---- MaskerAide A (old engine) vs B (current blast-rs), -pa 64
-MA_BUILD=A bash anvil/maskeraide/setup_maskeraide.sh   # -> maskeraide_A (50 kb smoke test vs stock RM)
-MA_BUILD=B bash anvil/maskeraide/setup_maskeraide.sh   # -> maskeraide_B
-sbatch anvil/maskeraide/run_ma_A_pa64.sbatch           # timing + identity (prove_equal vs rm_edta_lib)
-sbatch anvil/maskeraide/run_ma_B_warts_pa64.sbatch     # the identity gate (RMFAST_BLAST_WARTS=1)
-sbatch anvil/maskeraide/run_ma_B_pa64.sbatch           # default mode: timing; differences = wart effects
-# results: maskeraide_runs/metrics/<MA_RUN>.{time,report,prove_equal.txt}
-```
+| step | command | where | what |
+|---|---|---|---|
+| 1 | `bash 01_download_data.sh` | login node, any time | download + md5-verify every dataset source (~14 GB) |
+| 2 | `bash 02_setup.sh` | login node | check MANIFEST, build blast-rs (pinned) + Python package, stock BLAST, MaskerAide A and B |
+| 3 | `bash 03_build_datasets.sh` | login node (submits) | dataset build job, then the makeblastdb check job after it |
+| 4 | `bash 04_submit.sh` | login node (submits) | small tier vs workstation checksums, the grid (dry listing first), maskers, MaskerAide runs |
+| 5 | `bash 05_results.sh` | after the jobs | compare tables into `results/`, masker and MaskerAide summaries |
+
+Step 1 needs only `anvil/` (it carries the dataset scripts in `anvil/datasets/`
+and the pinned 16S build in `anvil/cache/`). Steps 2 on need the full upload.
 
 `blast-rs/` is the git clone of blast-rs (develop); `setup_blastrs.sh` checks
 out the pinned commit there (it says so, and refuses on local changes) or

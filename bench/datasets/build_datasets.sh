@@ -27,7 +27,7 @@
 #   BENCH_SEED           sampling seed (default 20261114)
 #
 # Idempotent and resumable: every output is written to *.tmp and renamed, so an
-# existing output is complete and is skipped; downloads resume (curl -C -).
+# existing output is complete and is skipped; downloads are one-shot (a failed one is removed and the run stops).
 # Derivations are pure functions of (source bytes, seed, sizes) -- see derive.py.
 # MANIFEST.sha256 lists every derived file; compare it across sites with
 # `--verify` or diff. Databases: .nin and .njs embed makeblastdb's build time
@@ -130,8 +130,8 @@ fetch() {
       return 1
     fi
     log "fetch $n: $u (${S_BYTES[$n]} bytes)"
-    curl -fsSL --speed-limit 10000 --speed-time 60 --retry 8 --retry-delay 15 --retry-all-errors -C - -A "$UA" -o "$f.part" "$u" \
-      || curl -fsSL --speed-limit 10000 --speed-time 60 --retry 8 --retry-delay 15 -A "$UA" -o "$f.part" "$u"
+    rm -f "$f.part"
+    wget -q -O "$f.part" "$u" || { log "ERROR $n: download failed"; rm -f "$f.part"; exit 1; }
     mv "$f.part" "$f"
   fi
   local got drift=no; got=$(md5sum < "$f" | cut -d' ' -f1)

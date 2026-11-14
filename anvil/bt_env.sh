@@ -22,7 +22,7 @@ if [[ ${BT_LOCAL:-0} == 1 ]]; then
   export BT_NICE=${BT_NICE:-nice -n 10}
 else
   export BT_ROOT=/anvil/scratch/x-gerhardt/blastrs
-  export BT_HOME=$BT_ROOT/anvil                 # this directory, uploaded
+  export BT_HOME=$BT_ROOT                       # these scripts sit in the root
   export BT_DATA=$BT_ROOT/datasets
   # the source tree: the git clone of blast-rs, at the pinned commit
   # (setup_blastrs.sh); its bench/datasets builds the datasets

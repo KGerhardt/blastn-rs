@@ -11,7 +11,7 @@ BT_HOME=${BT_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 source "$BT_HOME/bt_env.sh"
 P_LIST=${1:-${P_LIST:-16 32 64}}
 WL=${BT_WORKLOADS:-$BT_HOME/workloads.tsv}
-DERIVE=$BT_SRC/bench/datasets/derive.py
+DERIVE=$BT_HOME/dataset_scripts/derive.py
 bt_need "$WL" "$BT_DATA/cases.tsv" "$DERIVE" || exit 1
 
 while IFS=$'\t' read -r wid case qovr _outfmt kind _rest; do
