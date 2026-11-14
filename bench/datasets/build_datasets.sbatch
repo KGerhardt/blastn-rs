@@ -23,7 +23,7 @@
 
 set -euo pipefail
 ROOT=/anvil/scratch/x-gerhardt/blastrs
-HERE=${BENCH_DATASETS_DIR:-$ROOT/blast_rs/bench/datasets}
+HERE=${BENCH_DATASETS_DIR:-$ROOT/blast-rs/bench/datasets}
 export BLAST_BIN=${BLAST_BIN:-$ROOT/ncbi-blast-2.17.0+/bin}
 export BENCH_SRC_CACHE=${BENCH_SRC_CACHE:-$ROOT/cache}
 exec bash "$HERE/build_datasets.sh" "$@" "$ROOT/datasets" large

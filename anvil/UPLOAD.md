@@ -10,7 +10,7 @@ No SSH from the workstation; the transfer is by hand. `bash anvil/pack_upload.sh
 
 | path | what |
 |---|---|
-| `blast_rs_src.tar.gz` | blast-rs at the pinned commit + vendored crates (offline build) |
+| `blast_rs_src.tar.gz` | blast-rs at the pinned commit + vendored crates (offline build; its source is used only when `blast-rs/` is not a clone) |
 | `ncbi-blast-2.17.0+-x64-linux.tar.gz` | stock BLAST 2.17.0 (296 MB) |
 | `cache/16S_ribosomal_RNA.tar.gz` | the pinned 2026-11-05 16S build (73 MB) |
 | `anvil/` | these scripts; `anvil/maskeraide/` the MaskerAide setup/run scripts (MA_BUILD-aware) and wrappers |
@@ -33,9 +33,9 @@ bash anvil/setup_blastrs.sh --python            # build -> build/release (8 core
 # the large dataset tier, if not downloaded yet (login node; the pinned 16S
 # tarball must be in cache/ first, or the 16S fetch fails on NCBI's weekly rebuild):
 BENCH_SRC_CACHE=$PWD/cache BLAST_BIN=$PWD/ncbi-blast-2.17.0+/bin \
-  bash blast_rs/bench/datasets/build_datasets.sh --download-only $PWD/datasets large
-sbatch blast_rs/bench/datasets/build_datasets.sbatch     # derive + makeblastdb into datasets/
-(cd datasets && sha256sum --quiet -c ../blast_rs/bench/datasets/expected_small.sha256 && echo small tier identical)
+  bash blast-rs/bench/datasets/build_datasets.sh --download-only $PWD/datasets large
+sbatch blast-rs/bench/datasets/build_datasets.sbatch     # derive + makeblastdb into datasets/
+(cd datasets && sha256sum --quiet -c ../blast-rs/bench/datasets/expected_small.sha256 && echo small tier identical)
 sbatch anvil/dbcheck.sbatch                     # blast-rs makeblastdb vs stock, every genome
 bash anvil/submit_grid.sh --dry                 # the job list and core-hour bound
 bash anvil/submit_grid.sh                       # submits (identity slices, then T=16 references first)
@@ -53,7 +53,6 @@ sbatch anvil/maskeraide/run_ma_B_pa64.sbatch           # default mode: timing; d
 # results: maskeraide_runs/metrics/<MA_RUN>.{time,report,prove_equal.txt}
 ```
 
-`blast_rs/` is the pinned source from `blast_rs_src.tar.gz` (setup unpacks it
-there, where `build_datasets.sbatch` looks by default). The develop clone at
-`blast-rs/` serves the same purpose for the dataset steps
-(`BENCH_DATASETS_DIR=$PWD/blast-rs/bench/datasets sbatch blast-rs/bench/datasets/build_datasets.sbatch`).
+`blast-rs/` is the git clone of blast-rs (develop); `setup_blastrs.sh` checks
+out the pinned commit there (it says so, and refuses on local changes) or
+unpacks the tarball's copy when there is no clone.

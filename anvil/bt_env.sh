@@ -24,9 +24,9 @@ else
   export BT_ROOT=/anvil/scratch/x-gerhardt/blastrs
   export BT_HOME=$BT_ROOT/anvil                 # this directory, uploaded
   export BT_DATA=$BT_ROOT/datasets
-  # the pinned, vendored source the tests build (blast_rs_src.tar.gz); its
-  # bench/datasets is where build_datasets.sbatch looks by default
-  export BT_SRC=$BT_ROOT/blast_rs
+  # the source tree: the git clone of blast-rs, at the pinned commit
+  # (setup_blastrs.sh); its bench/datasets builds the datasets
+  export BT_SRC=$BT_ROOT/blast-rs
   export BT_BRS_BIN=$BT_ROOT/build/release
   export BT_STOCK_BIN=$BT_ROOT/ncbi-blast-2.17.0+/bin
   # stock RMBlast 2.17.1, RepeatMasker's matrices, and the MaskerAide-run inputs

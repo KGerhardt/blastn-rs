@@ -34,7 +34,8 @@ are uploaded to `<root>/anvil`.
 
 ## Order of operations
 
-1. `setup_blastrs.sh [--python]`: build blast-rs (offline, vendored crates,
+1. `setup_blastrs.sh [--python]`: check out the pinned commit in the clone
+   `<root>/blast-rs`, build it (offline, vendored crates in `<root>/vendor-crates`,
    `--features tantan`), unpack stock BLAST 2.17.0, check RMBlast 2.17.1 in
    `$TT_RM_ENV`, put the pinned 16S tarball and the EDTA library into `cache/`,
    optional venv with polars. Smoke test: stock vs blast-rs `-warts-and-all`.

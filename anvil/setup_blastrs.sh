@@ -4,8 +4,9 @@
 #
 #   bash setup_blastrs.sh [--python]
 #
-# 1. blast-rs: unpack blast_rs_src.tar.gz (a pinned commit + `cargo vendor`)
-#    into $BT_ROOT/blast_rs and build it offline: cargo build --release
+# 1. blast-rs: the clone at $BT_ROOT/blast-rs, checked out at the pinned commit
+#    (blast_rs_src.tar.gz's; unpacked there when no clone exists), the vendored
+#    crates from the tarball into $BT_ROOT/vendor-crates, and an offline build: cargo build --release
 #    --offline --locked --features tantan (tantan is GPL-3, used for the
 #    masker tests; longdust and sdust are always in). Binaries in build/release.
 # 2. stock BLAST 2.17.0: unpack the shipped tarball (fetch_stock.sh downloads
@@ -42,17 +43,44 @@ export RUSTUP_TOOLCHAIN=$RUST_VERSION
 command -v cc > /dev/null && command -v c++ > /dev/null || module load gcc
 command -v c++ > /dev/null || { echo "ERROR: no C/C++ compiler (module load gcc)" >&2; exit 1; }
 unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
-echo "[$(date)] unpacking blast_rs_src.tar.gz -> $BT_SRC"
-rm -rf "$BT_SRC"; mkdir -p "$BT_SRC"
-tar xzf blast_rs_src.tar.gz -C "$BT_SRC"
-BR_COMMIT=$(cat "$BT_SRC/BLAST_RS_COMMIT")
-mkdir -p "$BT_SRC/.cargo"
-cat > "$BT_SRC/.cargo/config.toml" <<EOF
+# the source tree is $BT_ROOT/blast-rs, a git clone of KGerhardt/blast-rs:
+# checked out at the pinned commit (the one blast_rs_src.tar.gz was packed from);
+# without a clone, the tarball's copy is unpacked there instead
+PIN=$(tar xzOf blast_rs_src.tar.gz ./BLAST_RS_COMMIT | cut -d' ' -f1)
+if [[ -d $BT_SRC/.git ]]; then
+  if [[ $(git -C "$BT_SRC" rev-parse HEAD) == "$PIN" ]]; then
+    echo "--- $BT_SRC: HEAD is the pinned commit $PIN"
+  else
+    git -C "$BT_SRC" cat-file -e "$PIN^{commit}" 2> /dev/null || git -C "$BT_SRC" fetch origin
+    git -C "$BT_SRC" cat-file -e "$PIN^{commit}" 2> /dev/null \
+      || { echo "ERROR: the pinned commit $PIN is not in $BT_SRC (pushed yet?)" >&2; exit 1; }
+    [[ -z $(git -C "$BT_SRC" status --porcelain --untracked-files=no) ]] \
+      || { echo "ERROR: $BT_SRC has local changes; commit or stash them first" >&2; exit 1; }
+    echo "--- $BT_SRC: HEAD $(git -C "$BT_SRC" rev-parse --short HEAD) -> checking out the pinned commit $PIN (detached)"
+    git -C "$BT_SRC" checkout -q --detach "$PIN"
+  fi
+elif [[ ! -e $BT_SRC ]]; then
+  echo "[$(date)] no clone at $BT_SRC: unpacking blast_rs_src.tar.gz there"
+  mkdir -p "$BT_SRC"
+  tar xzf blast_rs_src.tar.gz -C "$BT_SRC" --exclude=./vendor-crates
+else
+  echo "ERROR: $BT_SRC exists but is not a git clone" >&2; exit 1
+fi
+BR_COMMIT=$(tar xzOf blast_rs_src.tar.gz ./BLAST_RS_COMMIT)
+# the vendored crates (offline build) live beside the tree, not in it; cargo
+# finds them through this test's own CARGO_HOME
+if [[ ! -f $BT_ROOT/vendor-crates/.ok-$PIN ]]; then
+  rm -rf "$BT_ROOT/vendor-crates"
+  tar xzf blast_rs_src.tar.gz -C "$BT_ROOT" ./vendor-crates
+  touch "$BT_ROOT/vendor-crates/.ok-$PIN"
+fi
+mkdir -p "$CARGO_HOME"
+cat > "$CARGO_HOME/config.toml" <<EOF
 # written by setup_blastrs.sh: build from the vendored crates, offline
 [source.crates-io]
 replace-with = "vendored-sources"
 [source.vendored-sources]
-directory = "vendor-crates"
+directory = "$BT_ROOT/vendor-crates"
 EOF
 JOBS=${SLURM_CPUS_PER_TASK:-8}
 echo "[$(date)] cargo build --release --offline --locked --features tantan -j $JOBS  (blast-rs $BR_COMMIT)"
