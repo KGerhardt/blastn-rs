@@ -20,6 +20,11 @@ pub(crate) struct Cell {
 pub struct Workspace {
     cells: Vec<Cell>,
     pub stats: DpStats,
+    /// greedy prelim, measured in this run: (diagonal cells visited,
+    /// extensions), for the decode rule (`run_subject_s`)
+    pub greedy_cells: (u64, u64),
+    /// greedy prelim: the decoded subject chunk, reused
+    pub greedy_dec: Vec<u8>,
 }
 
 /// Per-DP counters (only with `STATS`): one entry per `align` call.

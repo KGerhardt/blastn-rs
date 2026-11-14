@@ -33,7 +33,12 @@ trait SSrc: Copy {
     fn len(&self) -> usize;
     fn at(&self, k: usize) -> u8;
     /// Bases `k..k + 8` as eight bytes, base `k` in the low byte.
-    fn word(&self, k: usize) -> u64;
+    /// SAFETY: `k + 8 <= len` (the byte form reads unchecked).
+    unsafe fn word(&self, k: usize) -> u64;
+    /// The bases as bytes, when that is the form.
+    fn bytes(&self) -> Option<&[u8]> {
+        None
+    }
 }
 
 impl SSrc for &[u8] {
@@ -46,8 +51,11 @@ impl SSrc for &[u8] {
         self[k]
     }
     #[inline(always)]
-    fn word(&self, k: usize) -> u64 {
-        u64::from_le_bytes(self[k..k + 8].try_into().unwrap())
+    unsafe fn word(&self, k: usize) -> u64 {
+        unsafe { load8(self, k) }
+    }
+    fn bytes(&self) -> Option<&[u8]> {
+        Some(self)
     }
 }
 
@@ -69,7 +77,7 @@ impl SSrc for PackedSide<'_> {
         crate::seq::packed::base_at(self.p, self.off + k)
     }
     #[inline(always)]
-    fn word(&self, k: usize) -> u64 {
+    unsafe fn word(&self, k: usize) -> u64 {
         crate::seq::packed::bytes8(self.p, self.off + k)
     }
 }
@@ -77,7 +85,7 @@ impl SSrc for PackedSide<'_> {
 /// Bytes `at..at + 8` of `v`, little-endian, unchecked.
 /// SAFETY: the caller keeps `at + 8 <= v.len()`.
 #[inline(always)]
-fn load8(v: &[u8], at: usize) -> u64 {
+unsafe fn load8(v: &[u8], at: usize) -> u64 {
     debug_assert!(at + 8 <= v.len());
     u64::from_le(unsafe { std::ptr::read_unaligned(v.as_ptr().add(at) as *const u64) })
 }
@@ -122,11 +130,12 @@ impl<S: SSrc> Side<'_, S> {
         }
         let (l1, l2) = (self.q.len(), self.s.len());
         let (mut a, mut b) = (i as usize, j as usize);
-        let bad: u64 = if self.uncompressed { 0xFCFC_FCFC_FCFC_FCFC } else { 0 };
-        let word = |v: &[u8], at: usize| u64::from_le_bytes(v[at..at + 8].try_into().unwrap());
+        let bad = self.bad();
+        // (the loop conditions keep every word inside both sequences)
+        let word = load8;
         if self.rev {
             while a + 8 <= l1 && b + 8 <= l2 {
-                let (qw, sw) = (word(self.q, l1 - a - 8), self.s.word(l2 - b - 8));
+                let (qw, sw) = unsafe { (word(self.q, l1 - a - 8), self.s.word(l2 - b - 8)) };
                 let x = (qw ^ sw) | (qw & bad);
                 if x != 0 {
                     return (a + (x.leading_zeros() / 8) as usize) as i32 - i;
@@ -136,7 +145,7 @@ impl<S: SSrc> Side<'_, S> {
             }
         } else {
             while a + 8 <= l1 && b + 8 <= l2 {
-                let (qw, sw) = (word(self.q, a), self.s.word(b));
+                let (qw, sw) = unsafe { (word(self.q, a), self.s.word(b)) };
                 let x = (qw ^ sw) | (qw & bad);
                 if x != 0 {
                     return (a + (x.trailing_zeros() / 8) as usize) as i32 - i;
@@ -154,10 +163,13 @@ impl<S: SSrc> Side<'_, S> {
     fn run_at(&self, i: i32, j: i32, l1: usize, l2: usize) -> i32 {
         let (a, b) = (i as usize, j as usize);
         if i >= 0 && j >= 0 && a + 8 <= l1 && b + 8 <= l2 {
-            let (qw, sw) = if self.rev {
-                (load8(self.q, l1 - a - 8), self.s.word(l2 - b - 8))
-            } else {
-                (load8(self.q, a), self.s.word(b))
+            // SAFETY: a + 8 <= l1, b + 8 <= l2
+            let (qw, sw) = unsafe {
+                if self.rev {
+                    (load8(self.q, l1 - a - 8), self.s.word(l2 - b - 8))
+                } else {
+                    (load8(self.q, a), self.s.word(b))
+                }
             };
             let x = (qw ^ sw) | (qw & self.bad());
             if x != 0 {
@@ -202,6 +214,8 @@ struct SideOut {
     len2: i32,
     seed: Seed,
     edit: Vec<(u8, i32)>,
+    /// diagonal cells the prelim visited (its cost; 0 with traceback)
+    cells: u64,
 }
 
 /// `GapPrelimEditBlockAdd`
@@ -307,7 +321,7 @@ fn greedy_align<S: SSrc>(side: &Side<S>, xdrop: i32, match_cost: i32, mismatch_c
         let mut rows = AllRows::new(INVALID);
         greedy_align_rows(side, xdrop, match_cost, mismatch_cost, max_dist, &mut rows, true, origin)
     } else {
-        PRELIM_SCRATCH.with_borrow_mut(|sc| sc.run(side, xdrop, match_cost, mismatch_cost, max_dist))
+        PRELIM_SCRATCH.with_borrow_mut(|sc| sc.run(side, xdrop, match_cost, mismatch_cost, max_dist, true))
     }
 }
 
@@ -328,21 +342,37 @@ thread_local! {
 impl PrelimScratch {
     /// [`greedy_prelim`] on rows that are fresh (all `INVALID`): a wider
     /// `max_dist` reallocates them; after the call, the band it can have
-    /// written (`origin ± (d + 2)`, `d` the last distance) is reset.
-    fn run<S: SSrc>(&mut self, side: &Side<S>, xdrop: i32, match_cost: i32, mismatch_cost: i32, max_dist: i32)
-                    -> Option<SideOut> {
-        let need = (2 * max_dist + 6) as usize;
+    /// written (`origin - (d + 2) ..= origin + d + 2 + LANES`, `d` the last
+    /// distance) is reset. A byte subject runs on the AVX2 kernel when the
+    /// CPU has it and `simd` is set (identical results).
+    fn run<S: SSrc>(&mut self, side: &Side<S>, xdrop: i32, match_cost: i32, mismatch_cost: i32, max_dist: i32,
+                    simd: bool) -> Option<SideOut> {
+        let need = (2 * max_dist + 6) as usize + LANES;
         if self.width < need {
             self.width = need;
             self.rows = vec![INVALID; 2 * need];
         }
         let w = self.width;
         let mut last_d = max_dist;
-        let r = greedy_prelim(side, xdrop, match_cost, mismatch_cost, max_dist, &mut self.rows, w, &mut self.max_score,
-                              &mut last_d);
+        let (rows, ms) = (&mut self.rows[..], &mut self.max_score);
+        let r = 'run: {
+            #[cfg(target_arch = "x86_64")]
+            if let Some(b) = side.s.bytes()
+                && simd
+                && std::is_x86_feature_detected!("avx2")
+            {
+                let bs = Side { q: side.q, s: b, rev: side.rev, uncompressed: side.uncompressed };
+                // SAFETY: the CPU has AVX2
+                break 'run unsafe {
+                    greedy_prelim_avx2(&bs, xdrop, match_cost, mismatch_cost, max_dist, rows, w, ms, &mut last_d)
+                };
+            }
+            let _ = simd;
+            greedy_prelim::<S, Scalar>(side, xdrop, match_cost, mismatch_cost, max_dist, rows, w, ms, &mut last_d)
+        };
         let origin = (max_dist + 2) as usize;
         let band = (last_d + 2) as usize;
-        let (lo, hi) = (origin - band, (origin + band).min(w - 1));
+        let (lo, hi) = (origin - band, (origin + band + LANES).min(w - 1));
         self.rows[lo..=hi].fill(INVALID);
         self.rows[w + lo..=w + hi].fill(INVALID);
         r
@@ -357,26 +387,275 @@ fn ceil_div(x: i32, h: i32) -> i32 {
     if x % h != 0 && x > 0 { q + 1 } else { q }
 }
 
+/// Diagonals per vector of the SIMD cell kernel (and the rows' slack for
+/// its whole-vector loads and stores past a row's last diagonal).
+const LANES: usize = 8;
+
+/// The prelim kernel's state across one distance row's cells: the low and
+/// high diagonal bounds, the sequence-end flags, the row's furthest point
+/// (`i + j`, its `j` and diagonal), and the longest run (the seed).
+struct RowSt {
+    lo: i32,
+    hi: i32,
+    end1: bool,
+    end2: bool,
+    ext: i32,
+    ext_j: i32,
+    ext_k: i32,
+    longest: i32,
+    seed: Seed,
+}
+
+/// The cells of one distance row: diagonals `from..=to` of row `cur` from
+/// row `prev`, `xs` the row's X-drop bound.
+trait Cells<S: SSrc> {
+    /// SAFETY: `prev` and `cur` readable / writable over
+    /// `from - 1 ..= to + 1 + LANES`.
+    unsafe fn cells(side: &Side<S>, st: &mut RowSt, prev: *const i32, cur: *mut i32, from: i32, to: i32, xs: i32,
+                    origin: i32);
+}
+
+/// One cell at a time (BLAST's loop).
+struct Scalar;
+
+impl<S: SSrc> Cells<S> for Scalar {
+    #[inline(always)]
+    unsafe fn cells(side: &Side<S>, st: &mut RowSt, prev: *const i32, cur: *mut i32, from: i32, to: i32, xs: i32,
+                    origin: i32) {
+        unsafe { cells_scalar(side, st, prev, cur, from, to, xs, origin) }
+    }
+}
+
+/// [`Cells::cells`], one cell at a time.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn cells_scalar<S: SSrc>(side: &Side<S>, st: &mut RowSt, prev: *const i32, cur: *mut i32, from: i32, to: i32,
+                                xs: i32, origin: i32) {
+    let (len1, len2) = (side.len1(), side.len2());
+    let (l1u, l2u) = (len1 as usize, len2 as usize);
+    for k in from..=to {
+        let ku = k as usize;
+        let (a, b, c) = unsafe { (*prev.add(ku + 1), *prev.add(ku), *prev.add(ku - 1)) };
+        let mut j = (a.max(b) + 1).max(c);
+        let mut i = j + k - origin;
+        if j < 0 || i + j < xs {
+            if k == st.lo {
+                st.lo += 1;
+            } else {
+                unsafe { *cur.add(ku) = INVALID };
+            }
+            continue;
+        }
+        st.hi = k;
+        let m = side.run_at(i, j, l1u, l2u);
+        if m > st.longest {
+            st.seed = Seed { start_q: i, start_s: j, match_length: m };
+            st.longest = m;
+        }
+        i += m;
+        j += m;
+        unsafe { *cur.add(ku) = j };
+        if i + j > st.ext {
+            st.ext = i + j;
+            st.ext_j = j;
+            st.ext_k = k;
+        }
+        if j == len2 {
+            st.lo = k + 1;
+            st.end2 = true;
+        }
+        if i == len1 {
+            st.hi = k - 1;
+            st.end1 = true;
+        }
+    }
+}
+
+/// Eight diagonals per AVX2 vector, byte subjects (the prelim's decoded
+/// chunks): the predecessors' max and the X-drop test for all lanes, the
+/// first four bases of every passing lane's run gathered and compared at
+/// once, a scalar run only for lanes whose four bases all match, the bounds,
+/// seed and furthest point from lane masks with BLAST's order (the first
+/// lane wins a tie, as the scalar loop's strict `>` does). A vector with a
+/// passing lane within four bases of a sequence end, or whose run reaches
+/// one, runs on [`cells_scalar`].
+///
+/// Equal to the scalar loop: the cells written are the same, except that a
+/// failing cell on the low edge (which the scalar loop leaves unwritten) and
+/// the lanes past `to` get `INVALID`; neither is read before it is
+/// rewritten (the next row reads `lo - 1 ..= hi + 1` of this one after
+/// overwriting its edges with `INVALID`).
+#[cfg(target_arch = "x86_64")]
+struct Avx2;
+
+#[cfg(target_arch = "x86_64")]
+impl<'a> Cells<&'a [u8]> for Avx2 {
+    #[inline(always)]
+    unsafe fn cells(side: &Side<&'a [u8]>, st: &mut RowSt, prev: *const i32, cur: *mut i32, from: i32, to: i32,
+                    xs: i32, origin: i32) {
+        unsafe { cells_avx2(side, st, prev, cur, from, to, xs, origin) }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn cells_avx2(side: &Side<&[u8]>, st: &mut RowSt, prev: *const i32, cur: *mut i32, from: i32, to: i32, xs: i32,
+                     origin: i32) {
+    use std::arch::x86_64::*;
+    debug_assert!(!side.uncompressed);
+    let (len1, len2) = (side.len1(), side.len2());
+    let (qp, sp) = (side.q.as_ptr() as *const i32, side.s.as_ptr() as *const i32);
+    let rev = side.rev;
+    let lane = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    let one = _mm256_set1_epi32(1);
+    let neg1 = _mm256_set1_epi32(-1);
+    let inv = _mm256_set1_epi32(INVALID);
+    let xs1 = _mm256_set1_epi32(xs - 1);
+    // a lane is fast when its first four bases lie inside both sequences
+    let ilim = _mm256_set1_epi32(len1 - 3);
+    let jlim = _mm256_set1_epi32(len2 - 3);
+    let (qend, send) = (_mm256_set1_epi32(len1 - 4), _mm256_set1_epi32(len2 - 4));
+    let bytes1 = _mm256_set1_epi32(0x0101_0101);
+    let low = _mm256_set1_epi32(0xFF);
+    // the first lane holding `v`'s maximum, and the maximum
+    let hmax = |v: __m256i| -> (i32, u32) {
+        let m = _mm256_max_epi32(v, _mm256_permute2x128_si256::<1>(v, v));
+        let m = _mm256_max_epi32(m, _mm256_shuffle_epi32::<0b01_00_11_10>(m));
+        let m = _mm256_max_epi32(m, _mm256_shuffle_epi32::<0b10_11_00_01>(m));
+        let at = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v, m))) as u32;
+        (_mm256_cvtsi256_si32(m), at.trailing_zeros())
+    };
+    let pick = |v: __m256i, l: u32| -> i32 { _mm256_cvtsi256_si32(_mm256_permutevar8x32_epi32(v, _mm256_set1_epi32(l as i32))) };
+    let mut k0 = from;
+    while k0 <= to {
+        let n = (to - k0 + 1).min(LANES as i32);
+        unsafe {
+            let p = prev.add(k0 as usize);
+            let a = _mm256_loadu_si256(p.add(1) as *const __m256i);
+            let b = _mm256_loadu_si256(p as *const __m256i);
+            let c = _mm256_loadu_si256(p.sub(1) as *const __m256i);
+            let j0 = _mm256_max_epi32(_mm256_add_epi32(_mm256_max_epi32(a, b), one), c);
+            let i0 = _mm256_add_epi32(j0, _mm256_add_epi32(_mm256_set1_epi32(k0 - origin), lane));
+            let sum = _mm256_add_epi32(i0, j0);
+            let inr = _mm256_cmpgt_epi32(_mm256_set1_epi32(n), lane);
+            let pass = _mm256_and_si256(inr, _mm256_and_si256(_mm256_cmpgt_epi32(j0, neg1), _mm256_cmpgt_epi32(sum, xs1)));
+            let fast = _mm256_and_si256(_mm256_cmpgt_epi32(i0, neg1),
+                                        _mm256_and_si256(_mm256_cmpgt_epi32(ilim, i0), _mm256_cmpgt_epi32(jlim, j0)));
+            let slow = _mm256_andnot_si256(fast, pass);
+            if _mm256_testz_si256(slow, slow) == 0 {
+                cells_scalar(side, st, prev, cur, k0, k0 + n - 1, xs, origin);
+                k0 += LANES as i32;
+                continue;
+            }
+            let pm = _mm256_movemask_ps(_mm256_castsi256_ps(pass)) as u32;
+            // the low edge advances over the failing cells it meets
+            if st.lo == k0 {
+                st.lo += (!pm & ((1u32 << n) - 1)).trailing_ones() as i32;
+            }
+            if pm == 0 {
+                _mm256_storeu_si256(cur.add(k0 as usize) as *mut __m256i, inv);
+                k0 += LANES as i32;
+                continue;
+            }
+            // the first four bases of each passing lane's run, in step order
+            // (low byte first forward, high byte first back)
+            let (qi, si) = if rev { (_mm256_sub_epi32(qend, i0), _mm256_sub_epi32(send, j0)) } else { (i0, j0) };
+            let z = _mm256_setzero_si256();
+            let qg = _mm256_mask_i32gather_epi32::<1>(z, qp, qi, pass);
+            let sg = _mm256_mask_i32gather_epi32::<1>(z, sp, si, pass);
+            let eq = _mm256_cmpeq_epi8(qg, sg);
+            // prefix AND of the equal bytes in step order, then count them
+            let pf = if rev {
+                let e = _mm256_and_si256(eq, _mm256_or_si256(_mm256_srli_epi32::<8>(eq), _mm256_set1_epi32(0xFF00_0000u32 as i32)));
+                _mm256_and_si256(e, _mm256_or_si256(_mm256_srli_epi32::<16>(e), _mm256_set1_epi32(0xFFFF_0000u32 as i32)))
+            } else {
+                let e = _mm256_and_si256(eq, _mm256_or_si256(_mm256_slli_epi32::<8>(eq), low));
+                _mm256_and_si256(e, _mm256_or_si256(_mm256_slli_epi32::<16>(e), _mm256_set1_epi32(0xFFFF)))
+            };
+            let cnt = _mm256_and_si256(pf, bytes1);
+            let cnt = _mm256_add_epi32(cnt, _mm256_srli_epi32::<16>(cnt));
+            let cnt = _mm256_add_epi32(cnt, _mm256_srli_epi32::<8>(cnt));
+            let mut m = _mm256_and_si256(_mm256_and_si256(cnt, low), pass);
+            let long = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(m, _mm256_set1_epi32(4)))) as u32;
+            if long != 0 {
+                // runs past four bases: the scalar run; a run reaching a
+                // sequence end moves the bounds, so the vector goes scalar
+                let (mut ia, mut ja, mut ma) = ([0i32; LANES], [0i32; LANES], [0i32; LANES]);
+                _mm256_storeu_si256(ia.as_mut_ptr() as *mut __m256i, i0);
+                _mm256_storeu_si256(ja.as_mut_ptr() as *mut __m256i, j0);
+                _mm256_storeu_si256(ma.as_mut_ptr() as *mut __m256i, m);
+                let mut ends = false;
+                let mut bits = long;
+                while bits != 0 {
+                    let l = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let r = 4 + side.run(ia[l] + 4, ja[l] + 4);
+                    ma[l] = r;
+                    ends |= ia[l] + r == len1 || ja[l] + r == len2;
+                }
+                if ends {
+                    cells_scalar(side, st, prev, cur, k0, k0 + n - 1, xs, origin);
+                    k0 += LANES as i32;
+                    continue;
+                }
+                m = _mm256_loadu_si256(ma.as_ptr() as *const __m256i);
+            }
+            let j = _mm256_add_epi32(j0, m);
+            _mm256_storeu_si256(cur.add(k0 as usize) as *mut __m256i, _mm256_blendv_epi8(inv, j, pass));
+            st.hi = k0 + 31 - pm.leading_zeros() as i32;
+            // the seed: the first lane with the longest run, if it beats the
+            // longest so far (failing lanes hold 0, never above it)
+            if _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(m, _mm256_set1_epi32(st.longest)))) != 0 {
+                let (hm, l) = hmax(m);
+                st.longest = hm;
+                st.seed = Seed { start_q: pick(i0, l), start_s: pick(j0, l), match_length: hm };
+            }
+            // the furthest point i + j: the first lane holding the maximum
+            let v = _mm256_blendv_epi8(_mm256_set1_epi32(i32::MIN), _mm256_add_epi32(sum, _mm256_add_epi32(m, m)), pass);
+            let (hv, l) = hmax(v);
+            if hv > st.ext {
+                st.ext = hv;
+                st.ext_j = pick(j, l);
+                st.ext_k = k0 + l as i32;
+            }
+        }
+        k0 += LANES as i32;
+    }
+}
+
+/// [`greedy_prelim`] on the AVX2 cell kernel.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn greedy_prelim_avx2(side: &Side<&[u8]>, xdrop: i32, match_cost: i32, mismatch_cost: i32, max_dist: i32,
+                             rows: &mut [i32], width: usize, max_score: &mut Vec<i32>, last_d: &mut i32)
+                             -> Option<SideOut> {
+    greedy_prelim::<&[u8], Avx2>(side, xdrop, match_cost, mismatch_cost, max_dist, rows, width, max_score, last_d)
+}
+
 /// [`greedy_align_rows`] without traceback (the prelim's score-only
 /// non-affine extension, megablast's hot loop) over two flat rows of
 /// `width` cells each in `rows` (row `d & 1` at `(d & 1) * width`), read
 /// and written unchecked: every diagonal touched lies in
-/// `origin - d - 2 ..= origin + d + 2` with `d <= max_dist`, asserted once.
-/// The rows must hold `INVALID` in that band on entry (a fresh call), the
-/// cells and order of writes are those of the generic loop, so the result
-/// is the same. `max_score` is scratch; `last_d` is set to the last
-/// distance run (`max_dist` when not converged).
+/// `origin - d - 2 ..= origin + d + 2 + LANES` with `d <= max_dist`,
+/// asserted once. The rows must hold `INVALID` in that band on entry (a
+/// fresh call); the cells each row computes are those of the generic loop
+/// (`C` computes them), so the result is the same. `max_score` is scratch;
+/// `last_d` is set to the last distance run (`max_dist` when not
+/// converged).
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn greedy_prelim<S: SSrc>(side: &Side<S>, xdrop: i32, match_cost: i32, mismatch_cost: i32, max_dist: i32,
-                          rows: &mut [i32], width: usize, max_score: &mut Vec<i32>, last_d: &mut i32)
-                          -> Option<SideOut> {
+fn greedy_prelim<S: SSrc, C: Cells<S>>(side: &Side<S>, xdrop: i32, match_cost: i32, mismatch_cost: i32, max_dist: i32,
+                                       rows: &mut [i32], width: usize, max_score: &mut Vec<i32>, last_d: &mut i32)
+                                       -> Option<SideOut> {
     let origin = max_dist + 2;
     let (len1, len2) = (side.len1(), side.len2());
     let xdrop_offset = (xdrop + match_cost / 2) / (match_cost + mismatch_cost) + 1;
     let index = side.run(0, 0);
     let mut out = SideOut { value: 0, len1: index, len2: index, seed: Seed { start_q: 0, start_s: 0, match_length: index },
-                            edit: Vec::new() };
-    let mut longest = index;
+                            edit: Vec::new(), cells: 0 };
     *last_d = 0;
     if index == len1 || index == len2 {
         return Some(out);
@@ -389,85 +668,51 @@ fn greedy_prelim<S: SSrc>(side: &Side<S>, xdrop: i32, match_cost: i32, mismatch_
     }
     max_score[..xo].fill(0);
     let ms = |d: i32| (d + xdrop_offset) as usize;
-    assert!(rows.len() >= 2 * width && width >= (origin + max_dist + 4) as usize && origin >= max_dist + 2);
+    assert!(rows.len() >= 2 * width && width >= (origin + max_dist + 4) as usize + LANES && origin >= max_dist + 2);
     let base = rows.as_mut_ptr();
-    // SAFETY (all row accesses below): k in origin - d - 2 ..= origin + d + 2,
+    // SAFETY (all row accesses): k in origin - d - 2 ..= origin + d + 2 + LANES,
     // d <= max_dist, inside a row by the assert
     unsafe { *base.add(origin as usize) = index };
     max_score[ms(0)] = index * match_cost;
-    let (mut lo, mut hi) = (origin - 1, origin + 1);
-    let (mut end1, mut end2) = (false, false);
+    let mut st = RowSt { lo: origin - 1, hi: origin + 1, end1: false, end2: false, ext: 0, ext_j: 0, ext_k: 0,
+                         longest: index, seed: out.seed };
     let mut best_dist = 0;
     let half = match_cost / 2;
-    let (l1u, l2u) = (len1 as usize, len2 as usize);
     for d in 1..=max_dist {
         let (prev, cur) = unsafe {
             if d & 1 == 1 { (base, base.add(width)) } else { (base.add(width), base) }
         };
         unsafe {
-            *prev.add((lo - 1) as usize) = INVALID;
-            *prev.add(lo as usize) = INVALID;
-            *prev.add(hi as usize) = INVALID;
-            *prev.add((hi + 1) as usize) = INVALID;
+            *prev.add((st.lo - 1) as usize) = INVALID;
+            *prev.add(st.lo as usize) = INVALID;
+            *prev.add(st.hi as usize) = INVALID;
+            *prev.add((st.hi + 1) as usize) = INVALID;
         }
         let xs = ceil_div(max_score[ms(d - xdrop_offset)] + (match_cost + mismatch_cost) * d - xdrop, half);
-        let (mut ext, mut ext_j, mut ext_k) = (0, 0, 0);
-        let (tlo, thi) = (lo, hi);
-        for k in tlo..=thi {
-            let ku = k as usize;
-            let (a, b, c) = unsafe { (*prev.add(ku + 1), *prev.add(ku), *prev.add(ku - 1)) };
-            let mut j = (a.max(b) + 1).max(c);
-            let mut i = j + k - origin;
-            if j < 0 || i + j < xs {
-                if k == lo {
-                    lo += 1;
-                } else {
-                    unsafe { *cur.add(ku) = INVALID };
-                }
-                continue;
-            }
-            hi = k;
-            let m = side.run_at(i, j, l1u, l2u);
-            if m > longest {
-                out.seed = Seed { start_q: i, start_s: j, match_length: m };
-                longest = m;
-            }
-            i += m;
-            j += m;
-            unsafe { *cur.add(ku) = j };
-            if i + j > ext {
-                ext = i + j;
-                ext_j = j;
-                ext_k = k;
-            }
-            if j == len2 {
-                lo = k + 1;
-                end2 = true;
-            }
-            if i == len1 {
-                hi = k - 1;
-                end1 = true;
-            }
-        }
-        let cur_score = ext * half - d * (match_cost + mismatch_cost);
+        (st.ext, st.ext_j, st.ext_k) = (0, 0, 0);
+        let (tlo, thi) = (st.lo, st.hi);
+        out.cells += (thi - tlo + 1) as u64;
+        unsafe { C::cells(side, &mut st, prev, cur, tlo, thi, xs, origin) };
+        let cur_score = st.ext * half - d * (match_cost + mismatch_cost);
         if cur_score >= max_score[ms(d - 1)] {
             max_score[ms(d)] = cur_score;
             best_dist = d;
-            out.len2 = ext_j;
-            out.len1 = ext_j + ext_k - origin;
+            out.len2 = st.ext_j;
+            out.len1 = st.ext_j + st.ext_k - origin;
         } else {
             max_score[ms(d)] = max_score[ms(d - 1)];
         }
-        if lo > hi {
+        if st.lo > st.hi {
             *last_d = d;
             out.value = best_dist;
+            out.seed = st.seed;
             return Some(out);
         }
-        if !end2 {
-            lo -= 1;
+        if !st.end2 {
+            st.lo -= 1;
         }
-        if !end1 {
-            hi += 1;
+        if !st.end1 {
+            st.hi += 1;
         }
     }
     *last_d = max_dist;
@@ -481,7 +726,7 @@ fn greedy_align_rows<S: SSrc>(side: &Side<S>, xdrop: i32, match_cost: i32, misma
     let xdrop_offset = (xdrop + match_cost / 2) / (match_cost + mismatch_cost) + 1;
     let index = side.run(0, 0);
     let mut out = SideOut { value: 0, len1: index, len2: index, seed: Seed { start_q: 0, start_s: 0, match_length: index },
-                            edit: Vec::new() };
+                            edit: Vec::new(), cells: 0 };
     let mut longest = index;
     if index == len1 || index == len2 {
         if tb {
@@ -505,7 +750,7 @@ fn greedy_align_rows<S: SSrc>(side: &Side<S>, xdrop: i32, match_cost: i32, misma
             rows.set(d - 1, k, INVALID);
         }
         let mut xs = max_score[ms(d - xdrop_offset)] + (match_cost + mismatch_cost) * d - xdrop;
-        xs = (xs as f64 / (match_cost / 2) as f64).ceil() as i32;
+        xs = ceil_div(xs, match_cost / 2);
         let (mut ext, mut ext_j, mut ext_k) = (0, 0, 0);
         let (tlo, thi) = (lo, hi);
         rows.start(d, tlo, thi);
@@ -683,7 +928,7 @@ fn affine_rows<S: SSrc>(side: &Side<S>, c: &AffineCosts, max_dist: i32, rows: &m
     let xdrop_offset = (xdrop + half) / g + 1;
     let index = side.run(0, 0);
     let mut out = SideOut { value: 0, len1: index, len2: index, seed: Seed { start_q: 0, start_s: 0, match_length: index },
-                            edit: Vec::new() };
+                            edit: Vec::new(), cells: 0 };
     let mut longest = index;
     if index == len1 || index == len2 {
         out.value = index * match_score;
@@ -713,12 +958,13 @@ fn affine_rows<S: SSrc>(side: &Side<S>, c: &AffineCosts, max_dist: i32, rows: &m
     let mut d = 1;
     while d <= scaled_max {
         let mut xs = max_score[ms(d - xdrop_offset)] + g * d - xdrop;
-        xs = (xs as f64 / half as f64).ceil() as i32;
+        xs = ceil_div(xs, half);
         if xs < 0 {
             xs = 0;
         }
         let (mut ext, mut ext_j, mut ext_k) = (0, 0, 0);
         let (tlo, thi) = (clo, chi);
+        out.cells += (thi - tlo + 1).max(0) as u64;
         rows.start(d, tlo, thi);
         for k in tlo..=thi {
             let inb = |k: i32, e: i32| k <= dhi[db(e)] && k >= dlo[db(e)];
@@ -898,6 +1144,8 @@ pub struct GreedyHit {
     pub s_stop: i32,
     pub q_seed: i32,
     pub s_seed: i32,
+    /// diagonal cells both sides visited (the extension's subject reads)
+    pub cells: u64,
 }
 
 /// One side with BLAST's retry: on non-convergence, double `max_dist` and
@@ -958,7 +1206,8 @@ fn prelim_sides<S: SSrc>(query: &[u8], sl: S, sr: S, sc: &GreedyScoring, x: i32,
         ssl = s_off;
     }
     let (q_seed, s_seed) = if vr > vl { (qsr + vr, ssr + vr) } else { (qsl - vl, ssl - vl) };
-    GreedyHit { score, q_start: q_box_l, q_stop: q_box_r, s_start: s_box_l, s_stop: s_box_r, q_seed, s_seed }
+    GreedyHit { score, q_start: q_box_l, q_stop: q_box_r, s_start: s_box_l, s_stop: s_box_r, q_seed, s_seed,
+                cells: r.cells + l.cells }
 }
 
 /// The greedy score from both sides (`BLAST_GreedyGappedAlignment`): the
@@ -1269,6 +1518,12 @@ mod tests {
         }
         let tail = (next() % 40) as usize;
         s.extend((0..tail).map(|_| (next() % 4) as u8));
+        // a few query ambiguity codes (never equal to a subject base)
+        let mut q = q;
+        for _ in 0..(next() % 3) {
+            let k = (next() as usize) % q.len();
+            q[k] = 4 + (next() % 11) as u8;
+        }
         (q, s)
     }
 
@@ -1292,7 +1547,7 @@ mod tests {
             x ^= x << 17;
             x
         };
-        for t in 0..3000 {
+        for t in 0..20000 {
             let n = (next() % 600) as usize + 1;
             let rate = [5, 30, 80, 200, 600][t % 5];
             let (q, s) = pair(&mut next, n, rate);
@@ -1310,6 +1565,8 @@ mod tests {
                 let want = greedy_align_rows(&bytes, xdrop, mc, mm, max_dist, &mut cy, false, max_dist + 2);
                 let got = greedy_align(&bytes, xdrop, mc, mm, max_dist, false);
                 assert!(same_side(&want, &got), "bytes t {t} rev {rev}");
+                let got = PRELIM_SCRATCH.with_borrow_mut(|sc| sc.run(&bytes, xdrop, mc, mm, max_dist, false));
+                assert!(same_side(&want, &got), "bytes scalar t {t} rev {rev}");
                 let got = greedy_align(&pk, xdrop, mc, mm, max_dist, false);
                 assert!(same_side(&want, &got), "packed t {t} rev {rev}");
             }

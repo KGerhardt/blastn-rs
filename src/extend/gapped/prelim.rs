@@ -140,25 +140,37 @@ pub fn run_subject_s<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, q
                                         inits: &mut [InitHsp]) -> (Vec<Try>, Vec<Hsp>) {
     inits.sort_by(compare_init);
     if let Some(sc) = gp.greedy {
-        // greedy reads the packed bases until its alignments have spanned
-        // as many subject bases as the chunk holds; then the chunk is
-        // decoded once and read as bytes (as the ungapped stage decides).
-        // Long, sparsely hit chunks (genomes) stay packed; short, densely
-        // hit ones are decoded. Either form gives the same alignment.
+        // greedy reads the packed bases until their extra cost reaches the
+        // cost of decoding the chunk, then decodes it once and reads bytes
+        // (ski rental, with the next extension's cost predicted). Measured
+        // in the run: each diagonal cell an extension visits reads at most
+        // one 8-base word, which packed costs two byte-table lookups more
+        // than as bytes, i.e. the decode of 8 bases. So the chunk is
+        // decoded before an extension once 8 x (cells spent on it + the
+        // mean cells per extension so far) >= its bases: dense hits on
+        // short subjects (16S) decode before their first extension, sparse
+        // genome chunks stay packed. Either form gives the same alignment.
         let n = sbs.len();
-        let (mut walked, mut dec): (usize, Option<Vec<u8>>) = (0, None);
+        let (mut cells, mut dec) = (0u64, false);
+        let (spent, exts) = &mut ws.greedy_cells;
+        let buf = &mut ws.greedy_dec;
         return replay(gp, q, n, inits, |_, st| {
-            let ctx = &q.buf[st.cs as usize + 1..(st.cs + st.clen) as usize + 1];
-            let sb = dec.as_deref().map_or(sbs, Sb::Bytes);
-            let h = crate::extend::gapped::greedy::greedy_gapped_alignment(ctx, sb, &sc, gp.x_dropoff, st.q_off, st.s_off);
-            walked += (h.s_stop - h.s_start) as usize;
-            if dec.is_none() && walked >= n {
+            if !dec {
                 if let Sb::Packed(p, _) = sbs {
-                    let mut v = Vec::with_capacity(n);
-                    crate::seq::packed::unpack_into(p, 0, n, &mut v);
-                    dec = Some(v);
+                    let mean = if *exts > 0 { *spent / *exts } else { 0 };
+                    if 8 * (cells + mean) >= n as u64 {
+                        buf.clear();
+                        crate::seq::packed::unpack_into(p, 0, n, buf);
+                        dec = true;
+                    }
                 }
             }
+            let ctx = &q.buf[st.cs as usize + 1..(st.cs + st.clen) as usize + 1];
+            let sb = if dec { Sb::Bytes(&buf[..]) } else { sbs };
+            let h = crate::extend::gapped::greedy::greedy_gapped_alignment(ctx, sb, &sc, gp.x_dropoff, st.q_off, st.s_off);
+            cells += h.cells;
+            *spent += h.cells;
+            *exts += 1;
             ((h.score, h.q_start, h.q_stop, h.s_start, h.s_stop), (h.q_seed, h.s_seed))
         });
     }
