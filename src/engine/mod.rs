@@ -350,12 +350,12 @@ fn search_batch(b: &BatchEnv, range: std::ops::Range<usize>, split: bool, obs: &
 /// together (one setup each), run at once, caller first, and handed to
 /// the sink in order. Output never depends on the parts or the threads.
 ///
-/// Part-independent rules for what BLAST decides per batch:
-/// - query splitting: the records fall in virtual batches of the mixer's
-///   maximum size (no result feedback); a virtual batch BLAST's splitter
-///   would cut is one part, split as BLAST splits it;
+/// What BLAST decides per batch, decided independently of the parts:
+/// - query splitting: each query BLAST would split searched alone is a part
+///   of its own, split as stock splits it alone ([`plan_parts`]);
 /// - the contiguous table type and `lut`: BLAST's choice for the whole
-///   input as one batch ([`run_seed_rule`]).
+///   input as one batch ([`run_seed_rule`]; per query, as alone, under
+///   `BLAST_RS_SEED_RULE=query`: `prelim::seed_classes`).
 #[allow(clippy::too_many_arguments)]
 fn run_parts(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], recs: Vec<QueryRecord>, scoring: &params::Scoring,
              batcher: &Batcher, opts: RunOptions, obs: &mut impl Observer, sink: &mut BatchSink)
@@ -428,29 +428,20 @@ fn part_count(db_bases: usize, threads: usize) -> usize {
     (4 * threads).div_ceil(units).max(1)
 }
 
-/// The default mode's parts, `(records, split)`: each virtual batch BLAST's
-/// splitter cuts (virtual batches: `take_batch` at the mixer's maximum
-/// `max`, as the full records' lengths fill them) is a part searched
-/// split; the records between are cut into `g` contiguous parts balanced
-/// by unmasked bases, each at most `max` searched bases (or one record).
+/// The default mode's parts, `(records, split)`: each query BLAST's
+/// splitter would cut searched alone (`plan_chunks` on its own length) is
+/// a part of its own, searched split, so its chunks are the ones stock
+/// gives it alone; the records between are cut into `g` contiguous parts
+/// balanced by unmasked bases, each at most `max` searched bases (or one
+/// record).
 #[allow(clippy::too_many_arguments)]
 fn plan_parts(recs: &[QueryRecord], stored: &[Vec<(u32, u32)>], max: i32, chunk: i64, overlap: i64, gapped: bool,
               g: usize) -> Result<Vec<(std::ops::Range<usize>, bool)>, String> {
-    let full: Vec<usize> = recs.iter().map(|x| if x.range.is_some() { x.residues.len() } else { 0 }).collect();
-    // the virtual batches BLAST would split
-    let mut forced: Vec<std::ops::Range<usize>> = Vec::new();
-    let mut at = 0usize;
-    while at < recs.len() {
-        let n = take_batch(&full[at..], max);
-        if n == 0 {
-            return Err("a query batch size that reads nothing (CHUNK_SIZE 1000?)".into());
-        }
-        let qlens: Vec<usize> = recs[at..at + n].iter().filter(|x| x.range.is_some()).map(|x| x.len()).collect();
-        if query_layer::plan_chunks(&qlens, chunk, overlap, gapped).is_some() {
-            forced.push(at..at + n);
-        }
-        at += n;
-    }
+    // every query BLAST would split searched alone
+    let forced: Vec<std::ops::Range<usize>> = (0..recs.len())
+        .filter(|&i| recs[i].range.is_some() && query_layer::plan_chunks(&[recs[i].len()], chunk, overlap, gapped).is_some())
+        .map(|i| i..i + 1)
+        .collect();
     let unmasked: Vec<usize> = recs.iter().zip(stored).map(|(x, m)| query_layer::unmasked_len(x, m)).collect();
     let mut free_total = unmasked.iter().sum::<usize>();
     for f in &forced {
