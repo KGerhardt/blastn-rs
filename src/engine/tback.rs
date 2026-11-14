@@ -147,7 +147,12 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
                 windows(oid, l, &mut r, &mut w);
                 w
             }).collect();
-            ar.buf.reserve(wins.iter().flatten().map(|&(a, b)| b - a).sum());
+            let need: usize = wins.iter().flatten().map(|&(a, b)| b - a).sum();
+            if ar.buf.capacity() < need {
+                // a fresh exact allocation: no copy of the old one, no
+                // doubling (the arena is empty here)
+                ar.buf = Vec::with_capacity(need);
+            }
             for (&oid, w) in oids.iter().zip(wins) {
                 let keep = std::mem::replace(&mut ar.ranges, w);
                 tgt.decode_windows(oid as usize, ar);
@@ -200,10 +205,6 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
             }
             groups.push(g);
         }
-        // a merged run's pieces: whole groups, each piece's decoded
-        // windows within a thread's share of the memory left (a piece holds
-        // at least one group); read at the first merged run
-        let mut piece_bytes: Option<usize> = None;
         let mut apply = |g: &Group, traced: Vec<(Vec<TbHsp>, Vec<TbTry>)>| {
             for ((_, oid, qi, _), (hsps, tries)) in g.lists.iter().zip(traced) {
                 obs.traced(*oid, *qi as u32, &tries, &hsps);
@@ -224,18 +225,19 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
                     // together (full SIMD waves, as at one thread) in
                     // pieces whose decoded windows stay within the cap,
                     // the results applied per group in order
+                    // each piece: whole groups, its decoded windows within
+                    // a thread's share of the memory left, measured before
+                    // the piece (a piece holds at least one group)
                     let gs = &groups[ks];
-                    let ps = if gs.len() > 1 {
-                        let cap = *piece_bytes.get_or_insert_with(|| tb_piece_bytes(t));
-                        pieces(&gs.iter().map(group_bytes).collect::<Vec<_>>(), cap)
-                    } else {
-                        vec![0..1]
-                    };
-                    for p in ps {
-                        let mut t = trace(&gs[p.clone()], &mut sc).into_iter();
-                        for g in &gs[p] {
-                            apply(g, t.by_ref().take(g.lists.len()).collect());
+                    let b: Vec<usize> = if gs.len() > 1 { gs.iter().map(group_bytes).collect() } else { vec![0] };
+                    let mut k = 0;
+                    while k < gs.len() {
+                        let end = if gs.len() > 1 { piece_end(&b, k, tb_piece_bytes(t, sc.wins.buf.capacity())) } else { 1 };
+                        let mut tr = trace(&gs[k..end], &mut sc).into_iter();
+                        for g in &gs[k..end] {
+                            apply(g, tr.by_ref().take(g.lists.len()).collect());
                         }
+                        k = end;
                     }
                 }
             }
@@ -306,12 +308,14 @@ pub(crate) fn tb_ranges(n: usize, hsps: impl Iterator<Item = (i32, i32, usize)>,
 /// `BLAST_RS_MEM_PER_THREAD` overrides it.
 const MEM_PER_THREAD: usize = 2 << 30;
 
-/// The decoded-window bytes one traced piece may take with `threads`
+/// The decoded-window bytes the next traced piece may take with `threads`
 /// working threads: a thread's share of what the memory rule
 /// ([`MEM_PER_THREAD`] per thread) leaves above the resident set now
-/// (VmRSS; where it is unreadable, the whole rule). `BLAST_RS_TB_BYTES`
-/// overrides it (tests: 1 = every group alone).
-fn tb_piece_bytes(threads: usize) -> usize {
+/// (VmRSS, read per piece; where it is unreadable, the whole rule), the
+/// caller's arena (`reused` bytes, which the piece overwrites) not counted
+/// as used. `BLAST_RS_TB_BYTES` overrides it (tests: 1 = every group
+/// alone).
+fn tb_piece_bytes(threads: usize, reused: usize) -> usize {
     let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<usize>().ok());
     static B: std::sync::OnceLock<(Option<usize>, Option<usize>)> = std::sync::OnceLock::new();
     let (fixed, per) = *B.get_or_init(|| (env("BLAST_RS_TB_BYTES"), env("BLAST_RS_MEM_PER_THREAD")));
@@ -319,26 +323,20 @@ fn tb_piece_bytes(threads: usize) -> usize {
         return b;
     }
     let t = threads.max(1);
-    let rss = crate::engine::timing::rss_kb().1 as usize * 1024;
+    let rss = (crate::engine::timing::rss_kb().1 as usize * 1024).saturating_sub(reused);
     (per.unwrap_or(MEM_PER_THREAD).saturating_mul(t)).saturating_sub(rss) / t
 }
 
-/// Consecutive items with bounds `b` cut into pieces whose bounds sum to at
-/// most `cap`, in order (an item above the cap alone).
-pub(crate) fn pieces(b: &[usize], cap: usize) -> Vec<std::ops::Range<usize>> {
-    let mut out = Vec::new();
-    let (mut start, mut sum) = (0, 0usize);
-    for (k, &x) in b.iter().enumerate() {
-        if k > start && sum.saturating_add(x) > cap {
-            out.push(start..k);
-            (start, sum) = (k, 0);
-        }
-        sum = sum.saturating_add(x);
+/// The end of the piece that starts at item `start` of items with bounds
+/// `b`: the most items whose bounds sum to at most `cap` (at least one).
+pub(crate) fn piece_end(b: &[usize], start: usize, cap: usize) -> usize {
+    let mut sum = b[start];
+    let mut k = start + 1;
+    while k < b.len() && sum.saturating_add(b[k]) <= cap {
+        sum += b[k];
+        k += 1;
     }
-    if start < b.len() {
-        out.push(start..b.len());
-    }
-    out
+    k
 }
 
 #[cfg(test)]
@@ -411,17 +409,24 @@ mod tests {
         let mut rnd = rng(12345);
         for _ in 0..2000 {
             let b: Vec<usize> = (0..rnd(40)).map(|_| rnd(200) as usize).collect();
-            let cap = rnd(400) as usize;
-            let p = pieces(&b, cap);
+            // a cap per piece, as each piece measures its own
+            let mut p: Vec<(std::ops::Range<usize>, usize)> = Vec::new();
+            let mut k = 0;
+            while k < b.len() {
+                let cap = rnd(400) as usize;
+                let e = piece_end(&b, k, cap);
+                p.push((k..e, cap));
+                k = e;
+            }
             // every item once, in order
-            let flat: Vec<usize> = p.iter().flat_map(|r| r.clone()).collect();
+            let flat: Vec<usize> = p.iter().flat_map(|(r, _)| r.clone()).collect();
             assert_eq!(flat, (0..b.len()).collect::<Vec<_>>());
-            for (i, r) in p.iter().enumerate() {
+            for (i, (r, cap)) in p.iter().enumerate() {
                 let s: usize = b[r.clone()].iter().sum();
-                assert!(!r.is_empty() && (r.len() == 1 || s <= cap));
+                assert!(!r.is_empty() && (r.len() == 1 || s <= *cap));
                 // greedy: the next item would not have fit
-                if let Some(nx) = p.get(i + 1) {
-                    assert!(s + b[nx.start] > cap);
+                if let Some((nx, _)) = p.get(i + 1) {
+                    assert!(s + b[nx.start] > *cap);
                 }
             }
         }
