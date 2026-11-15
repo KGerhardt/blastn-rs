@@ -201,7 +201,16 @@ if [[ -d "$SRC/trf-server" ]]; then
   echo "  trf-server: $REL/trf-server"
 fi
 
-# blast-rs's standalone rmblastn, from the same vendored crates.
+# blast-rs's standalone rmblastn. Cargo resolves optional dependencies even
+# with their features off, so a blast-rs with a `store` feature (arrow/parquet,
+# which MaskerAide's vendor set lacks) is built from blast-rs's own vendored
+# crates, unpacked to $TT_ROOT/vendor-crates by setup_blastrs.sh; an older
+# blast-rs from MaskerAide's.
+BR_VENDOR="$SRC/vendor-crates"
+if grep -q '^store *=' "$BR_SRC/Cargo.toml"; then
+  BR_VENDOR="$TT_ROOT/vendor-crates"
+  [[ -d $BR_VENDOR/arrow-array ]] || { echo "ERROR: $BR_VENDOR lacks arrow-array: run setup_blastrs.sh first" >&2; exit 1; }
+fi
 mkdir -p "$BR_SRC/.cargo"
 cat > "$BR_SRC/.cargo/config.toml" <<EOF
 # Written by setup_maskeraide.sh on Anvil.
@@ -209,15 +218,13 @@ cat > "$BR_SRC/.cargo/config.toml" <<EOF
 replace-with = "vendored-sources"
 
 [source.vendored-sources]
-directory = "$SRC/vendor-crates"
+directory = "$BR_VENDOR"
 EOF
 # blast-rs's own lockfile may name patch versions the vendor set (resolved
 # with MaskerAide's lockfile) lacks: without it cargo resolves against the
 # vendored crates, offline.
 rm -f "$BR_SRC/Cargo.lock"
-# A blast-rs with a `store` feature (result databases, arrow/parquet) is
-# vendored by MaskerAide without it, so those crates are not in vendor-crates:
-# build the drop-ins without default features (rmblastn/makeblastdb need none).
+# The drop-ins need no default features (store, python helpers).
 BR_FEAT=(); grep -q '^store *=' "$BR_SRC/Cargo.toml" && BR_FEAT=(--no-default-features)
 # its Python workspace member (python/) is not vendored either
 sed -i '/^\[workspace\]/,/^members/d' "$BR_SRC/Cargo.toml"
