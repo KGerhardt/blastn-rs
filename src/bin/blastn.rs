@@ -139,7 +139,13 @@ fn search_store(res: &Resolved, spec: &blast_rs::output::store::StoreSpec, argv:
         eprintln!("Command line argument error: Argument \"out\". File is not accessible:  `{}' ({e})", spec.path);
         exit(1);
     });
-    engine::run_with(res, RunOptions::default(), &mut (), &mut |tgt, recs, range, hits| sw.batch(tgt, recs, range, &hits))?;
+    // rows in completion order (each carries its query index and ranks:
+    // blastres puts them back in BLAST's order); parts waiting on a slow
+    // one spill beside the output
+    let out = engine::OutOptions { unordered: true, spill: Some(engine::spill::Spill::beside(&spec.path)) };
+    engine::run_with_out(res, RunOptions::default(), &out, &mut (), &mut |tgt, recs, range, hits| {
+        sw.batch(tgt, recs, range, &hits)
+    })?;
     sw.finish()
 }
 
@@ -149,8 +155,10 @@ fn search(res: &Resolved, mut w: Box<dyn Write>) -> Result<(), String> {
     let mut tw = tabular::TabularWriter::new(res, &db_arg);
     let mut buf = Vec::new();
     tw.start(&mut buf);
-    // each batch is written as soon as it is done
-    engine::run_with(res, RunOptions::default(), &mut (), &mut |tgt, recs, range, hits| {
+    // each batch is written as soon as it is done, in query order; parts
+    // that finish ahead of their turn spill beside the output
+    let out = engine::OutOptions { unordered: false, spill: Some(engine::spill::Spill::beside(&res.out)) };
+    engine::run_with_out(res, RunOptions::default(), &out, &mut (), &mut |tgt, recs, range, hits| {
         tw.batch(&mut buf, tgt, recs, range, &hits)?;
         w.write_all(&buf).and_then(|_| w.flush()).map_err(|e| e.to_string())?;
         buf.clear();

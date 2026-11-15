@@ -131,20 +131,17 @@ struct ParquetSink {
     queries: Option<parquet::arrow::ArrowWriter<std::io::BufWriter<std::fs::File>>>,
 }
 
-fn parquet_props(s: &SchemaRef, sort: &[&str], table: &str) -> parquet::file::properties::WriterProperties {
+/// No `sorting_columns`: a search writes the queries in the order their
+/// parts finish (each query's rows together, in BLAST's order), so the
+/// rows are not sorted by `query_index`; readers sort (`results::view`).
+fn parquet_props(table: &str) -> parquet::file::properties::WriterProperties {
     use parquet::basic::{Compression, ZstdLevel};
-    use parquet::file::metadata::{KeyValue, SortingColumn};
+    use parquet::file::metadata::KeyValue;
     use parquet::file::properties::{EnabledStatistics, WriterProperties};
-    let sorting: Vec<SortingColumn> = sort
-        .iter()
-        .filter_map(|c| s.index_of(c).ok())
-        .map(|i| SortingColumn { column_idx: i as i32, descending: false, nulls_first: false })
-        .collect();
     let mut p = WriterProperties::builder()
         .set_compression(Compression::ZSTD(ZstdLevel::try_new(3).unwrap()))
         .set_max_row_group_row_count(Some(1 << 20))
         .set_statistics_enabled(EnabledStatistics::Page)
-        .set_sorting_columns(Some(sorting))
         .set_key_value_metadata(Some(vec![KeyValue::new(schema::KEY_TABLE.into(), table.to_string())]));
     // per-row strings: dictionaries only waste time
     for c in ["btop", "qseq", "sseq", "cigar", "cigar_eqx"] {
@@ -156,7 +153,7 @@ fn parquet_props(s: &SchemaRef, sort: &[&str], table: &str) -> parquet::file::pr
 impl ParquetSink {
     fn new(path: &Path, hits: SchemaRef, queries: Option<SchemaRef>) -> Result<Self, String> {
         let open = |p: &Path, s: SchemaRef, table: &str| {
-            let props = parquet_props(&s, &["run", "query_index"], table);
+            let props = parquet_props(table);
             // the footer's key/value map holds the metadata (at finish)
             let s = Arc::new(s.as_ref().clone().with_metadata(std::collections::HashMap::<String, String>::new()));
             parquet::arrow::ArrowWriter::try_new(create_file(&partial(p))?, s, Some(props)).map_err(|e| e.to_string())

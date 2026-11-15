@@ -407,3 +407,74 @@ part rescans the whole database, so database-heavy cases (te-dc-zf: 52
 queries vs a 1 Gb genome) stop gaining past P≈4 in either form. That cost
 is the warts semantics (stock partitions pay it too); the default mode's
 shared subject pass avoids it.
+
+## Held results, commit order, part rule (2026-11-15, after the Anvil grid)
+
+The Anvil grid's default-mode runs (`bt`) ran out of memory where stock
+and the disk partitions did not (w04 at 16 and 32 threads, w10 at all;
+w04 at 64 peaked at 92 GB; w05 grew 13.5 → 22.6 GB from 16 to 64 threads).
+Cause: a helper's finished part holds its hit lists until the caller
+commits it in query order, and one slow part (w04: 1526 s of a 1546 s
+run) leaves the others waiting with their results. User direction:
+database outputs may be written out of order (identity is checked on a
+sorted extract against stock); text output spills to disk.
+
+- **Spill** (`engine::spill`): a held part whose hit lists reach 64 MiB
+  (`BLAST_RS_SPILL_BYTES`) goes to a file beside the output
+  (`.blast-rs-spill.<pid>.<n>`; working directory for stdout) and is
+  replayed at its commit, then removed. The blastn binary spills for every
+  output; library callers (`run_with`, `run_on_in`, rmblastn) hold in
+  memory as before (`OutOptions::default()`).
+- **Unordered commit** (`OutOptions::unordered`,
+  `seq::sched::caller_first_unordered`): Parquet/Arrow/SQLite output from
+  the default mode commits each helper's part as soon as the caller is
+  between pieces or parked, and helpers claim anywhere ahead (no window).
+  Each query's rows stay together and in BLAST's order; `results::view`
+  sorts by query index (stable), the Parquet file no longer declares
+  `sorting_columns`, and `subject_summary` breaks ties by first appearance
+  in BLAST's order. `-warts-and-all` commits in order regardless.
+- **`-part-rule load`** (optional, on trial; default `axis`): G = max(axis
+  rule, min(4T, unmasked query bases / 256 kb)) (`BLAST_RS_PART_MIN_BASES`).
+  Each part still splits its subjects into units for the threads, so parts
+  < T is not undersubscription (w01: 17 parts at T = 64 took 521 s; the 64
+  one-thread disk partitions took 2455 s); the rule is for a costly
+  stretch of queries on a small database (w04). `BLAST_RS_TIMING` prints
+  `timing parts spilled N bytes B unordered U`.
+
+### The OOM runs: what held the memory (2026-11-15)
+
+The OOM-killed blast-rs runs were not near the limit: each grew until the
+cgroup killed it at its allocation (w10 bt: 31 / 62 / 124 GB at T = 16 /
+32 / 64; w04 bt16/32: 31 / 62 GB with no output yet). Parts in flight never
+exceeded T (`in_flight_peak`), so the growth was per part. Local
+measurement (`~/rmfast-work/memtest`):
+
+- **w10 (HiFi reads vs gator, `-max_hsps 5`).** 60 synthetic 15-30 kb
+  reads from gator at T = 4: prelim lists 1.87 M HSPs (134 MB); traced
+  lists held until the batch ends 1.14 M HSPs with 56.7 M edit-script ops
+  (~550 MB, ~9 MB per read), of which the output keeps 25 per read; each
+  thread's traceback arena (decoded subject windows, margin 2 x query
+  length each side) 350-650 MB. A 227-read part held ~2 GB of traced lists.
+  Fix: `hits::trim_for_max_hsps` drops, when a list is traced, the HSPs
+  `filter_list`'s `-max_hsps` truncation can never keep (the first m in
+  traced order and the first m of the stable e-value sort are kept; either
+  is what the truncation keeps, depending on whether the hit-list heap
+  fills); not with culling or best-hit. Same slice: 1,500 HSPs held, peak
+  2.0 -> 1.45 GB at T = 1, 3.49 -> 3.0 GB at T = 4, output identical. The
+  arenas (~0.5 GB per thread here) remain.
+- **w04 (16S records vs the 16S db).** Every query hits most subjects;
+  a part's units run ahead of its caller within a window of 4T units
+  (256 at T = 64, more than the database's 153), each holding its unculled
+  lists until the caller commits them in order into the per-query heaps:
+  about the whole database's prelim lists per part, times the parts in
+  flight. Fix: a collector writer's heaps keep each query's best lists
+  under a total order (`cmp_lists`: e-value, score, OID; a subject lies in
+  one unit), so units commit as they finish
+  (`caller_first_unordered`); culling, best-hit and digest runs stay in
+  order. 200 records at T = 4, 4 parts: 1.29 -> 1.16 GB, identical (the
+  local window is only 16 units).
+- **Held finished parts** (w01, w04 text output): the spill above.
+
+Stock's own OOMs (w01 st16/32, w06 st16, w03 sp16/32/64: stock's memory
+grows with its threads, and one stock process on the probes takes 7.6 GB)
+are stock's; the grid reports them as they are.

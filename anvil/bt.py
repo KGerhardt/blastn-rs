@@ -235,8 +235,8 @@ def cmd_report(root):
     latest = {}
     for r in rows:
         latest[(r['wid'], r['way'], r['n'])] = r
-    rows = sorted(latest.values(), key=lambda r: (r['wid'], 'st sp bt bp bw bwp bq'.split().index(r['way'])
-                                                  if r['way'] in 'st sp bt bp bw bwp bq'.split() else 9, int(r['n'])))
+    rows = sorted(latest.values(), key=lambda r: (r['wid'], 'st sp bt bl bp bw bwp bq'.split().index(r['way'])
+                                                  if r['way'] in 'st sp bt bl bp bw bwp bq'.split() else 9, int(r['n'])))
     by = {(r['wid'], r['way'], int(r['n'])): r for r in rows}
     wids = sorted({r['wid'] for r in rows})
     out_lines = []
@@ -270,16 +270,28 @@ def cmd_report(root):
             cache[k] = '-' if d is None else str(d)
         return cache[k]
 
+    def warts_ref(r):
+        n = int(r['n'])
+        ok = lambda x: x if x and x['exit'] == '0' else None
+        sp = ok(by.get((r['wid'], 'sp', n)))
+        return sp or (ok(by.get((r['wid'], 'bwp', n))) if r['way'] == 'bw' else None)
+
+    def warts_ref_name(r):
+        x = warts_ref(r)
+        return f"{x['way']}{x['n']}" if x else f"sp{r['n']}"
+
     for r in rows:
         r['diff_stock_ref'] = dl(ref_of(r['wid'], 'st'), r)
         if r['prog'] != 'blast-rs':
             r['diff_brs_ref'] = '-'
         elif is_id(r['wid']):
             r['diff_brs_ref'] = r['diff_stock_ref']
-        elif r['way'] == 'bwp':
-            r['diff_brs_ref'] = dl(by.get((r['wid'], 'sp', int(r['n']))), r)
+        elif r['way'] in ('bw', 'bwp'):
+            # -warts-and-all is stock on P = T partitions: its reference is
+            # sp at that P (bw: else bwp at that P, the same output)
+            r['diff_brs_ref'] = dl(warts_ref(r), r)
         else:
-            r['diff_brs_ref'] = dl(ref_of(r['wid'], 'bw' if r['way'] == 'bw' else 'bt'), r)
+            r['diff_brs_ref'] = dl(ref_of(r['wid'], 'bt'), r)
     with open(os.path.join(res, 'runs_final.tsv'), 'w') as f:
         f.write('\t'.join(COLUMNS) + '\n')
         for r in rows:
@@ -289,12 +301,13 @@ def cmd_report(root):
         r = ref_of(wid, way)
         return r['n'] if r else '?'
 
-    gates_bad = []
+    gates_bad, unchecked = [], []
     p('== Identity (differing lines, multiset) ==')
     p('Identity slices (id): stock T=1 is the reference; GATE: blast-rs -warts-and-all (bw) at T=1 and T=16 == stock T=1.')
     p('Full size: references = stock and blast-rs (same mode) at the smallest T (T0 = 16). GATES (self-consistency):')
-    p('  bt at every T and bp at every P == bt T0; bw at every T == bw T0; bq viewed as text == bt same T;')
-    p('  bwp (-warts-and-all on disk partitions) == stock disk partitions sp at the same P (vs brs ref = vs sp P).')
+    p('  bt and bl (-part-rule load) at every T and bp at every P == bt T0; bq viewed as text == bt same T;')
+    p('  -warts-and-all is stock on P = T partitions, so its output depends on P: bw at T and bwp at P ==')
+    p('  stock disk partitions sp at the same P (bw: else bwp at that P); no such reference: unchecked.')
     p('  Every run vs stock T0 is informational (stock output depends on its thread count).')
     p(f"{'workload':10} {'way':3} {'n':>4} {'mode':7} {'exit':>4} {'lines':>11} {'vs stock ref':>12} {'vs brs ref':>10}  gate")
     for r in rows:
@@ -310,17 +323,18 @@ def cmd_report(root):
                     gates_bad.append(f"{wid} bw{r['n']}: {r['diff_stock_ref']} lines vs stock T=1")
             else:
                 gate = 'reference'
-        elif r['way'] in ('bt', 'bp', 'bw'):
+        elif r['way'] in ('bt', 'bp', 'bl'):
             d = r['diff_brs_ref']
             gate = 'PASS' if d == '0' else ('FAIL' if d != '-' else '?')
             if gate == 'FAIL':
-                gates_bad.append(f"{wid} {r['way']}{r['n']}: {d} lines vs {'bw' if r['way'] == 'bw' else 'bt'}"
-                                 f"{refn(wid, 'bw' if r['way'] == 'bw' else 'bt')}")
-        elif r['way'] == 'bwp':
-            d = r['diff_brs_ref']
-            gate = 'PASS (== sp)' if d == '0' else ('FAIL' if d != '-' else '? (no sp)')
-            if gate != 'PASS (== sp)':
-                gates_bad.append(f"{wid} bwp{r['n']}: {d} lines vs sp{r['n']}")
+                gates_bad.append(f"{wid} {r['way']}{r['n']}: {d} lines vs bt{refn(wid, 'bt')}")
+        elif r['way'] in ('bw', 'bwp'):
+            d, ref = r['diff_brs_ref'], warts_ref_name(r)
+            gate = f'PASS (== {ref})' if d == '0' else (f'FAIL (vs {ref})' if d != '-' else f'unchecked (no {ref})')
+            if d not in ('0', '-'):
+                gates_bad.append(f"{wid} {r['way']}{r['n']}: {d} lines vs {ref}")
+            elif d == '-':
+                unchecked.append(f"{wid} {r['way']}{r['n']}: no finished {ref}")
         elif r['way'] == 'bq':
             ref = by.get((wid, 'bt', int(r['n'])))
             d = dl(ref, r)
@@ -335,6 +349,10 @@ def cmd_report(root):
     p('GATES: ' + ('ALL PASS' if not gates_bad else f'{len(gates_bad)} FAILED'))
     for g in gates_bad:
         p('  ' + g)
+    if unchecked:
+        p(f'UNCHECKED (no reference run finished): {len(unchecked)}')
+        for g in unchecked:
+            p('  ' + g)
 
     p('')
     p('== Wart effects: blast-rs default (each query as if alone) vs -warts-and-all, same T ==')
@@ -351,7 +369,7 @@ def cmd_report(root):
     p('== Wall time, efficiency E(T) = T0*wall(T0) / (T*wall(T)), CPU-s ==')
     p(f"{'workload':10} {'way':3} {'n':>4} {'wall s':>10} {'cpu s':>10} {'E':>6} {'speed-up vs stock same n':>26}")
     for wid in wids:
-        for way in ('st', 'bt', 'bw', 'sp', 'bp', 'bwp', 'bq'):
+        for way in ('st', 'bt', 'bl', 'bw', 'sp', 'bp', 'bwp', 'bq'):
             ns = sorted(k[2] for k in by if k[0] == wid and k[1] == way and by[k]['exit'] == '0')
             if not ns:
                 continue
@@ -362,7 +380,7 @@ def cmd_report(root):
                 w = fnum(r['wall_s'])
                 cpu = (fnum(r['user_s']) or 0) + (fnum(r['sys_s']) or 0)
                 e = (n0 * w0) / (n * w) if (w and w0) else None
-                sway = {'bt': 'st', 'bw': 'st', 'bp': 'sp', 'bwp': 'sp', 'bq': 'st'}.get(way)
+                sway = {'bt': 'st', 'bl': 'st', 'bw': 'st', 'bp': 'sp', 'bwp': 'sp', 'bq': 'st'}.get(way)
                 su = ''
                 if sway:
                     s = by.get((wid, sway, n))
@@ -380,6 +398,19 @@ def cmd_report(root):
             rat = lambda a, b: f'{a / b:7.2f}' if a and b else f"{'-':>7}"
             p(f"{wid:10} {n:>5} {fmt(ws['bt'])} {fmt(ws['bw'])} {fmt(ws['sp'])} {fmt(ws['bp'])} {fmt(ws['bwp'])} "
               f"{fmt(ws['st'])} {rat(ws['sp'], ws['bt'])} {rat(ws['st'], ws['bt'])} {rat(ws['bwp'], ws['bw'])}")
+
+    p('')
+    p('== Part rule trial: -part-rule load (bl) vs the axis rule (bt), same T ==')
+    p(f"{'workload':10} {'T':>4} {'bt wall':>9} {'bl wall':>9} {'bt/bl':>7} {'bt parts':>8} {'bl parts':>8} {'bt MB':>8} {'bl MB':>8}")
+    for wid in wids:
+        for n in sorted({k[2] for k in by if k[0] == wid and k[1] == 'bl'}):
+            a, b = by.get((wid, 'bt', n)), by.get((wid, 'bl', n))
+            ok = lambda x: x if x and x['exit'] == '0' else None
+            wa, wb = (fnum(ok(a)['wall_s']) if ok(a) else None), (fnum(ok(b)['wall_s']) if ok(b) else None)
+            fmt = lambda x: f'{x:9.1f}' if x else f"{'-':>9}"
+            mb = lambda x: f"{(fnum(x['maxrss_kb']) or 0) / 1024:8.0f}" if x else f"{'-':>8}"
+            p(f"{wid:10} {n:>4} {fmt(wa)} {fmt(wb)} {(f'{wa / wb:7.2f}' if wa and wb else f'{chr(45):>7}')} "
+              f"{(a or {}).get('parts', '-'):>8} {(b or {}).get('parts', '-'):>8} {mb(a)} {mb(b)}")
 
     p('')
     p('== Memory (2 GB per core budget): threads: max RSS / T; partitions: peak summed PSS / P ==')

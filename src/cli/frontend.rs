@@ -208,6 +208,10 @@ pub struct Resolved {
     /// (`-threads`, else `-num_threads`; never capped, so P depends on the
     /// options alone). Output depends on it; the default mode ignores it
     pub query_parts: usize,
+    /// `-part-rule load` (blast-rs, on trial): the default mode's part
+    /// count also follows the query load (`engine::part_count`); `false`:
+    /// the axis rule alone. Output never depends on it
+    pub part_rule_load: bool,
     /// the query maskers (`-mask-algo` and their options; `dust` from
     /// `-dust`)
     pub masking: crate::query::mask::MaskConfig,
@@ -828,6 +832,9 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
         return Err(refuse(Class::Input,
                           "-query-parts applies to -warts-and-all only (the default mode's output never depends on parts)"));
     }
+    if a.given("part-rule") && a.flag("warts-and-all") && !a.flag("perf-mode") {
+        return Err(refuse(Class::Input, "-part-rule applies to the default mode only (-warts-and-all cuts -query-parts parts)"));
+    }
     let query_parts = a
         .int("query-parts")
         .or_else(|| a.int("threads"))
@@ -941,6 +948,7 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
         warts_and_all: a.flag("warts-and-all"),
         perf_mode: a.flag("perf-mode"),
         query_parts,
+        part_rule_load: a.get("part-rule") == Some("load"),
         masking,
         mask_out: a.get("mask-out").map(String::from),
         warnings,

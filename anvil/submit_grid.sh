@@ -3,7 +3,7 @@
 # stock T=1 first, then the full-size references (stock and blast-rs at the
 # smallest T), then the rest by core count.
 #
-#   bash submit_grid.sh [--dry] [--local] [--only w01,w03] [--ways st,sp,bt,bp,bw,bwp,bq]
+#   bash submit_grid.sh [--dry] [--local] [--only w01,w03] [--ways st,sp,bt,bp,bw,bwp,bq,bl]
 #
 #   --dry    print the jobs (cores, time limit, core-hour bound) and submit nothing
 #   --local  run every job here, one after another, under bash (the dry run)
@@ -12,6 +12,8 @@
 #   st  stock threads           T in T_LIST (default 16 32 64)
 #   sp  stock disk partitions   P in P_LIST (default 16 32 64)
 #   bt  blast-rs threads        T in T_LIST (default mode)
+#   bl  blast-rs threads        T in T_LIST (default mode, -part-rule load: the
+#       part-count trial; output == bt)
 #   bp  blast-rs disk parts     P in P_LIST (default mode)
 #   bw  blast-rs threads        T in W_LIST (default 16 32 64; -warts-and-all)
 #   bwp blast-rs disk parts     P in P_LIST (-warts-and-all; must equal sp at the same P)
@@ -30,7 +32,7 @@
 
 set -euo pipefail
 BT_HOME=${BT_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
-DRY=0; LOCAL=0; ONLY=""; WAYS="st,sp,bt,bp,bw,bwp,bq"
+DRY=0; LOCAL=0; ONLY=""; WAYS="st,sp,bt,bp,bw,bwp,bq,bl"
 while [[ $# -gt 0 ]]; do
   case $1 in
     --dry) DRY=1; shift ;;
@@ -61,14 +63,14 @@ while IFS=$'\t' read -r wid case qovr outfmt kind est mincpu note; do
   [[ -z $wid || $wid == \#* || $wid == wid ]] && continue
   [[ -n $ONLY ]] && ! has "$ONLY" "$wid" && continue
   awk -F'\t' -v c="$case" '$1==c{f=1} END{exit !f}' "$BT_DATA/cases.tsv" || { echo "skip $wid: case $case not built" >&2; continue; }
-  for way in st bt bw sp bp bwp bq; do
+  for way in st bt bw sp bp bwp bq bl; do
     has "$WAYS" "$way" || continue
     if [[ $kind == id ]]; then
       case $way in st) ns=1 ;; bw) ns=$ID_W_LIST ;; *) continue ;; esac
       ref=1
     else
       case $way in
-        st|bt) ns=$T_LIST ;;
+        st|bt|bl) ns=$T_LIST ;;
         bw) ns=$W_LIST ;;
         sp|bp|bwp) ns=$P_LIST ;;
         bq) [[ $note == *bq* ]] || continue; ns=$BQ_T ;;

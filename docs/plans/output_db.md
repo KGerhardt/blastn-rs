@@ -197,9 +197,13 @@ Main risk and its handling: see §5.
 
 ### 3.1 `hits` (the Parquet file's single table)
 
-Row order is blast-rs's commit order: query record order, then BLAST's hit
-order. The file declares `sorting_columns = [run, query_index]`, and its
-row-group statistics prune on `query_index` exactly.
+Row order is the order the search's parts finish (2026-11-15; the default
+mode commits a database output's parts as they finish, so a slow part never
+holds the others' results): each query's rows are together and in BLAST's
+hit order, but the queries come in any order. BLAST's order is the sort by
+`(run, query_index, subject_rank, hsp_rank)`; `blastres` renders in it, and
+identity checks compare such a sorted extract with stock. No
+`sorting_columns` is declared.
 
 | column | type | notes |
 |---|---|---|
@@ -261,8 +265,8 @@ optional sidecar `<out>.queries.parquet` (decision Q4).
   - It appends into Arrow builders, one builder set per pool worker for the
     batch's slice, joined in order.
   - It hands the `RecordBatch` to `parquet::arrow::ArrowWriter`, which
-    starts a row group every 1 Mi rows. The sequencer's in-order commit
-    stays exactly as it is.
+    starts a row group every 1 Mi rows. (Since 2026-11-15 the engine commits
+    a database output's parts in completion order: §3.1.)
   - `finish` writes the footer with the metadata of §3.2.
   - In the blastn binary the writer replaces the `Vec<u8>` sink at
     `src/bin/blastn.rs:116`. rmblastn's text calls are untouched.
@@ -410,7 +414,7 @@ text (blast-rs's and stock's) imports into the same tables.
   `x.queries.parquet`: a `*.parquet` glob would read two different tables
   as one.
 - **Sinks** (`output::store::sink`): Parquet (zstd 3, page statistics,
-  `sorting_columns = [run, query_index]`, 1 Mi-row groups, no dictionary for
+  no `sorting_columns` (rows in completion order, §3.1), 1 Mi-row groups, no dictionary for
   btop/qseq/sseq/cigar), Arrow IPC file (zstd), SQLite (journal off, one
   transaction per batch, indexes `(run, query_index)`, `qseqid`, `sseqid`,
   `qaccver`, `saccver` built at the end; `meta` key/value table + `runs`).

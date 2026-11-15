@@ -17,10 +17,10 @@ bt_need "$BT_RES/runs.tsv" || exit 1
 if [[ ${1:-} == --prune ]]; then
   for d in "$BT_RUNS"/*/*/; do
     w=$(basename "$(dirname "$d")"); r=$(basename "$d")
-    if [[ $r == bwp_* ]]; then ref=$BT_RUNS/$w/sp_${r#bwp_}       # bwp's reference: sp at the same P
+    if [[ $r == bwp_* || $r == bw_* ]]; then ref=$BT_RUNS/$w/sp_${r#*_}   # -warts-and-all's reference: sp at the same P
       [[ -f $d/out.tsv && -f $ref/out.tsv ]] && cmp -s "$d/out.tsv" "$ref/out.tsv" && { md5sum < "$d/out.tsv" > "$d/out.md5"; rm "$d/out.tsv"; echo "pruned $d"; }
       continue; fi
-    case $r in st_*|sp_*) way=st ;; bw_*) way=bw ;; *) way=bt ;; esac
+    case $r in st_*|sp_*) way=st ;; *) way=bt ;; esac
     # the way's reference: its smallest N (T0)
     ref=$(ls -d "$BT_RUNS/$w/${way}"_* 2> /dev/null | sort -t_ -k2,2n | head -1)
     [[ -n $ref ]] || continue

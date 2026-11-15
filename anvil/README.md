@@ -68,6 +68,7 @@ Full-size workloads (`kind = full` in workloads.tsv):
 | `st` | stock blastn/rmblastn, `-num_threads N` | T in 16 32 64 |
 | `sp` | stock, the query in N disk partitions (contiguous, balanced by bases, `derive.py partition`), N concurrent 1-thread processes, outputs concatenated in order | P in 16 32 64 |
 | `bt` | blast-rs default mode, `-num_threads N` | 16 32 64 |
+| `bl` | blast-rs default mode, `-num_threads N -part-rule load` (the part-count trial: at least one part per 256 kb of unmasked query, up to 4T) | 16 32 64 |
 | `bp` | blast-rs default mode, N disk partitions | 16 32 64 |
 | `bw` | blast-rs `-warts-and-all`, `-num_threads N` | 16 32 64 |
 | `bwp` | blast-rs `-warts-and-all`, N disk partitions (the same part files as `sp`) | 16 32 64 |
@@ -83,12 +84,13 @@ way's smallest N).
 
 **Gates** (compare.sh exits 1 on any):
 - identity slices: `bw` at T=1 and T=16 byte-identical to stock T=1;
-- full size (self-consistency): `bt` at every T and `bp` at every P identical
-  to `bt` T=16 (the default mode searches each query as if alone, so its output
-  depends neither on threads nor on partitions); `bw` at every T identical to
-  `bw` T=16; `bq` viewed as text identical to `bt` at the same T;
-- `bwp` at every P byte-identical to stock disk partitions `sp` at the same P
-  (the same part files, BLAST's whole-file semantics within each part).
+- full size (self-consistency): `bt` and `bl` at every T and `bp` at every P
+  identical to `bt` T=16 (the default mode searches each query as if alone, so
+  its output depends neither on threads, nor on partitions, nor on the part
+  rule); `bq` viewed as text identical to `bt` at the same T;
+- `-warts-and-all` is stock on P = T partitions: `bw` at T and `bwp` at P
+  byte-identical to stock disk partitions `sp` at the same P (`bw`: else `bwp`
+  at that P); with no finished reference the row is reported unchecked.
 
 Reported, not gated: every full-size run's differing lines vs stock T=16 whole
 file (stock's output depends on its thread count), stock partitions vs stock
@@ -200,6 +202,7 @@ at T=1 0.3-0.8, rW summed ~57 h):
 | stock `st` + `sp` (~8.5 W) | ~900 |
 | blast-rs `bt` + `bp` (~8.5 rW) | ~500 |
 | blast-rs `bwp` (~3.5 rW) | ~200 |
+| blast-rs `bl` (~4 rW, like `bt`) | ~250 |
 | blast-rs `bw` 16/32/64 | ~300 if it scales like `bt`; up to ~6,400 if the in-process batch chain stays serial (112 cores held for ~rW per workload) |
 | identity slices | ~15 |
 | maskers / MaskerAide (3 runs at -pa 64) | ~150 / ~200 |
@@ -211,7 +214,7 @@ Disk: 19 outputs per workload: ~250 GB for w01 (with btop), ~340 GB for w03,
 up to ~500 GB for w05 + w06 (capped reads), under 10 GB each for the rest;
 datasets ~40 GB; ~1.1 TB in all before pruning. `compare.sh --prune` (after
 `compare.sh`) deletes every output identical to its reference (bt/bp to bt
-T0, bw to bw T0, bwp to sp at its P, stock threads/parts to stock T0), which
+T0, bl to bt T0, bw and bwp to sp at the same P, stock threads/parts to stock T0), which
 should leave about a third.
 
 ## Maskers (`maskers.sh`, `masker_eval.py`)
@@ -266,7 +269,7 @@ Results: `<root>/maskeraide_runs/metrics/<MA_RUN>.{time,report,prove_equal.txt}`
 | `setup_blastrs.sh`, `fetch_stock.sh` | builds and tools |
 | `workloads.tsv` | wid, case (cases.tsv id), query override (`FILE` or `FILE@N`), outfmt, kind (full / id), est. stock T1 h, mincpu, note, extra_args |
 | `prepare.sh` | query prefixes and disk partitions (`work/`) |
-| `run_task.sbatch WID WAY N` (WAY st sp bt bp bw bwp bq) | one run -> `runs/WID/WAY_N/` + a `results/runs.tsv` row |
+| `run_task.sbatch WID WAY N` (WAY st sp bt bp bw bwp bq bl) | one run -> `runs/WID/WAY_N/` + a `results/runs.tsv` row |
 | `submit_grid.sh` | the grid (`--dry`, `--local`, `--only`, `--ways`) |
 | `compare.sh`, `bt.py` | tables and gates; the sampler and parsers |
 | `dbcheck.sbatch` | blast-rs makeblastdb vs stock |

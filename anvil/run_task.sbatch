@@ -16,6 +16,7 @@
 #   WAY  st  stock BLAST, its own threads      (-num_threads N)
 #        sp  stock BLAST, N disk partitions    (N concurrent 1-thread processes)
 #        bt  blast-rs default mode, threads    (-num_threads N)
+#        bl  blast-rs default mode, threads, -part-rule load (the part-count trial; == bt)
 #        bp  blast-rs default mode, N disk partitions
 #        bw  blast-rs -warts-and-all, threads  (the identity runs)
 #        bwp blast-rs -warts-and-all, N disk partitions (must equal sp N byte for byte)
@@ -55,9 +56,9 @@ bt_need "$QF" || exit 1
 
 case $WAY in
   st|sp) PROG=stock; MODE=stock ;;
-  bt|bp|bq) PROG=blast-rs; MODE=default ;;
+  bt|bp|bq|bl) PROG=blast-rs; MODE=default ;;
   bw|bwp) PROG=blast-rs; MODE=warts ;;
-  *) echo "WAY must be st sp bt bp bw bwp bq" >&2; exit 2 ;;
+  *) echo "WAY must be st sp bt bp bw bwp bq bl" >&2; exit 2 ;;
 esac
 if [[ $TASK == rmblastn ]]; then
   [[ $PROG == stock ]] && EXE=$BT_RMB_BIN/rmblastn || EXE=$BT_BRS_BIN/rmblastn
@@ -71,6 +72,7 @@ ARGS=(); [[ $CARGS != - ]] && read -r -a ARGS <<< "$CARGS"
 # the workload's own extra arguments (column 9, e.g. -max_target_seqs for read sets)
 XARGS=$(cut -f9 <<< "$row"); [[ -n $XARGS && $XARGS != - ]] && { read -r -a XA <<< "$XARGS"; ARGS+=("${XA[@]}"); }
 [[ $MODE == warts ]] && ARGS+=(-warts-and-all)
+[[ $WAY == bl ]] && ARGS+=(-part-rule load)
 
 OUT=$BT_RUNS/$WID/${WAY}_$N
 rm -rf "$OUT"; mkdir -p "$OUT"
@@ -99,7 +101,7 @@ EXTRA=""
 T0=$(date +%s.%N)
 rc=0
 case $WAY in
-  st|bt|bw)
+  st|bt|bw|bl)
     /usr/bin/time -v -o time.txt $BT_NICE "$EXE" "${TARGS[@]}" -query "$QF" -db "$DBP" -outfmt "$OUTFMT" \
       -num_threads "$N" "${ARGS[@]}" -out out.tsv 2> err.txt || rc=$?
     ;;
@@ -157,16 +159,20 @@ DIAG=""
 if [[ $PROG == blast-rs ]]; then
   if [[ -f err.txt ]]; then DIAG=$($BT_PY "$BT_HOME/bt.py" diag err.txt); else DIAG=$($BT_PY "$BT_HOME/bt.py" diag err.part*); fi
 fi
-# quick diffs against references that already exist (compare.sh recomputes all)
-dref() { local r=$BT_RUNS/$WID/$1/out.tsv; [[ -f $r && -f out.tsv ]] || { echo -; return; }
-  cmp -s "$r" out.tsv && { echo 0; return; }
-  LC_ALL=C comm -3 <(LC_ALL=C sort -T "$TMPDIR" "$r") <(LC_ALL=C sort -T "$TMPDIR" out.tsv) | wc -l; }
+# quick checks against references that have finished (their row.tsv is
+# written after their output): 0 = byte-identical, "differs" otherwise, "-"
+# = no finished reference. A byte compare only: sorting tens of millions of
+# lines here would count against this job's memory, and compare.sh
+# recomputes every diff (multiset line counts) from the finished outputs.
+dref() { local d=$BT_RUNS/$WID/$1; [[ -f $d/row.tsv && -f $d/out.tsv && -f out.tsv ]] || { echo -; return; }
+  if cmp -s "$d/out.tsv" out.tsv; then echo 0; else echo differs; fi; }
 # references: stock and blast-rs (same mode) at BT_REF_T (submit_grid.sh: 16 full size, 1 identity slices)
 R=${BT_REF_T:-16}
 DST=$(dref st_$R); DBR=-
 if [[ $PROG == blast-rs ]]; then
   if [[ $WAY == bwp ]]; then DBR=$(dref sp_$N)          # the same partition files, BLAST's semantics per part
-  elif [[ $MODE == warts ]]; then DBR=$(dref bw_$R); [[ $R == 1 ]] && DBR=$(dref st_1); else DBR=$(dref bt_$R); fi
+  elif [[ $MODE == warts ]]; then DBR=$(dref sp_$N); [[ $R == 1 ]] && DBR=$(dref st_1)   # stock on P = T partitions
+  else DBR=$(dref bt_$R); fi
 fi
 ROW=$($BT_PY "$BT_HOME/bt.py" row wid="$WID" case="$CASE" task="$TASK" prog="$PROG" way="$WAY" n="$N" mode="$MODE" \
   cpus="$CPUS" wall_s="$WALL" user_s="$USER_S" sys_s="$SYS_S" maxrss_kb="$MAXRSS" rss_sum_kb="$RSSSUM" \

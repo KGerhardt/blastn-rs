@@ -140,9 +140,13 @@ pub fn subject_summary(res: &Results, f: &Filter) -> Result<RecordBatch, String>
         ev: Option<f64>,
         bits: Option<f64>,
         iv: Vec<(u32, u32)>,
+        /// where the subject first appears in BLAST's order: (query
+        /// index, row); rows may come in any query order
+        first: (u32, u64),
     }
     let mut acc: HashMap<(u32, String), Acc> = HashMap::new();
     let mut order: Vec<(u32, String)> = Vec::new();
+    let mut seq = 0u64;
     for b in res.scan(&f)? {
         let b = b?;
         let (run, qi, id) = (super::u32s(&b, "run").unwrap(), super::u32s(&b, "query_index").unwrap(), strs(&b, sk).unwrap());
@@ -150,10 +154,14 @@ pub fn subject_summary(res: &Results, f: &Filter) -> Result<RecordBatch, String>
         let (ev, bits) = (f64s(&b, "evalue"), f64s(&b, "bitscore"));
         for i in 0..b.num_rows() {
             let k = (run.value(i), id.value(i).to_string());
+            seq += 1;
             let a = acc.entry(k.clone()).or_insert_with(|| {
                 order.push(k);
-                Acc::default()
+                Acc { first: (u32::MAX, 0), ..Default::default() }
             });
+            if qi.value(i) < a.first.0 {
+                a.first = (qi.value(i), seq);
+            }
             a.slen = slen.as_ref().filter(|x| x.is_valid(i)).map(|x| x.value(i)).or(a.slen);
             a.queries.insert(qi.value(i));
             a.hsps += 1;
@@ -170,7 +178,9 @@ pub fn subject_summary(res: &Results, f: &Filter) -> Result<RecordBatch, String>
         }
     }
     order.sort_by(|x, y| {
-        x.0.cmp(&y.0).then(acc[y].bits.unwrap_or(f64::NEG_INFINITY).total_cmp(&acc[x].bits.unwrap_or(f64::NEG_INFINITY)))
+        x.0.cmp(&y.0)
+            .then(acc[y].bits.unwrap_or(f64::NEG_INFINITY).total_cmp(&acc[x].bits.unwrap_or(f64::NEG_INFINITY)))
+            .then(acc[x].first.cmp(&acc[y].first))
     });
     let mut bl = Builders::new(s)?;
     for k in order {

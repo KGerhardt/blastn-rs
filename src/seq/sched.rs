@@ -43,6 +43,8 @@ const REAL: u8 = 1;
 const SPEC: u8 = 2;
 const DONE: u8 = 3;
 const FAILED: u8 = 4;
+/// done and committed ahead of the caller ([`caller_first_unordered`])
+const TAKEN: u8 = 5;
 
 struct Slot<X> {
     state: std::sync::atomic::AtomicU8,
@@ -144,7 +146,34 @@ pub(crate) struct CfStats {
 /// they go to the pool's injector.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn caller_first<X, F, C>(pool: Option<&rayon::ThreadPool>, helpers: usize, n: usize, window: usize,
-                                    spec: F, mut step: C) -> Result<CfStats, String>
+                                    spec: F, step: C) -> Result<CfStats, String>
+where
+    X: Send,
+    F: Fn(usize) -> X + Sync,
+    C: FnMut(std::ops::Range<usize>, Option<X>) -> Result<(), String>,
+{
+    caller_first_in(pool, helpers, n, window, false, spec, step)
+}
+
+/// [`caller_first`] for a consumer that takes items in any order: a
+/// helper's finished item is committed (`step(k..k+1, Some(x))`) as soon
+/// as the caller is between pieces or parked, not when the caller reaches
+/// it, and helpers claim anywhere ahead of the caller (no window). The
+/// caller's own pieces still run and commit as in [`caller_first`]; every
+/// item is committed exactly once.
+pub(crate) fn caller_first_unordered<X, F, C>(pool: Option<&rayon::ThreadPool>, helpers: usize, n: usize, spec: F,
+                                              step: C) -> Result<CfStats, String>
+where
+    X: Send,
+    F: Fn(usize) -> X + Sync,
+    C: FnMut(std::ops::Range<usize>, Option<X>) -> Result<(), String>,
+{
+    caller_first_in(pool, helpers, n, n, true, spec, step)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn caller_first_in<X, F, C>(pool: Option<&rayon::ThreadPool>, helpers: usize, n: usize, window: usize, eager: bool,
+                            spec: F, mut step: C) -> Result<CfStats, String>
 where
     X: Send,
     F: Fn(usize) -> X + Sync,
@@ -194,10 +223,31 @@ where
             }
         };
         spawn_up_to(&mut stats);
+        // eager: commit every finished helper item ahead of the caller
+        let any_done = |k: usize| (k + 1..n.min(k + 1 + sh.window)).any(|j| sh.slots[j].state.load(Acquire) == DONE);
+        let drain = |k: usize, stats: &mut CfStats, step: &mut C| -> Result<(), String> {
+            for j in k + 1..n.min(k + 1 + sh.window) {
+                let slot = &sh.slots[j];
+                if slot.state.load(Acquire) == DONE && slot.state.compare_exchange(DONE, TAKEN, AcqRel, Relaxed).is_ok() {
+                    let x = slot.out.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    stats.spec += 1;
+                    let _g = ItemGuard::enter();
+                    step(j..j + 1, x)?;
+                }
+            }
+            Ok(())
+        };
         let r = (|| {
             let mut k = 0;
             while k < n {
                 sh.head.store(k, Release);
+                if eager {
+                    drain(k, &mut stats, &mut step)?;
+                    if sh.slots[k].state.load(Acquire) == TAKEN {
+                        k += 1;
+                        continue;
+                    }
+                }
                 let x = loop {
                     let slot = &sh.slots[k];
                     match slot.state.load(Acquire) {
@@ -218,9 +268,17 @@ where
                             }
                             stats.waits += 1;
                             let t = std::time::Instant::now();
-                            let mut g = sh.park.0.lock().unwrap_or_else(|e| e.into_inner());
-                            while slot.state.load(Acquire) == SPEC {
-                                g = sh.park.1.wait(g).unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                let mut g = sh.park.0.lock().unwrap_or_else(|e| e.into_inner());
+                                while slot.state.load(Acquire) == SPEC && !(eager && any_done(k)) {
+                                    g = sh.park.1.wait(g).unwrap_or_else(|e| e.into_inner());
+                                }
+                                drop(g);
+                                if slot.state.load(Acquire) != SPEC {
+                                    break;
+                                }
+                                // eager: commit what finished meanwhile
+                                drain(k, &mut stats, &mut step)?;
                             }
                             stats.wait_ns += t.elapsed().as_nanos() as u64;
                         }
@@ -370,6 +428,32 @@ mod tests {
                     assert_eq!(st.spec, 0);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn caller_first_unordered_commits_every_item_once() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        for helpers in [0, 1, 3] {
+            let mut seen = Vec::new();
+            let st = super::caller_first_unordered(Some(&pool), helpers, 300, |k| {
+                std::thread::sleep(std::time::Duration::from_micros(((300 - k) % 11) as u64 * 40));
+                if k % 97 == 13 {
+                    panic!("a helper panic leaves the item to the caller");
+                }
+                k * 7
+            }, |ks, x| {
+                if let Some(v) = x {
+                    assert_eq!(ks.len(), 1);
+                    assert_eq!(v, ks.start * 7);
+                }
+                seen.extend(ks);
+                Ok(())
+            })
+            .unwrap();
+            seen.sort_unstable();
+            assert_eq!(seen, (0..300).collect::<Vec<_>>());
+            assert_eq!(st.real + st.merged + st.spec, 300);
         }
     }
 

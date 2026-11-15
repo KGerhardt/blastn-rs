@@ -313,6 +313,10 @@ pub fn view(res: &Results, outfmt: &str, out: &mut dyn Write) -> Result<(), Stri
             let qi = super::u32s(b, "query_index").ok_or("no query_index column")?;
             rows.extend((0..b.num_rows()).map(|i| (qi.value(i), bi, i)));
         }
+        // BLAST's order: a search writes each query's rows together and in
+        // order (subject rank, HSP rank) but the queries in the order their
+        // parts finished, so a stable sort by query index restores it
+        rows.sort_by_key(|r| r.0);
         let row = |buf: &mut Vec<u8>, bi: usize, i: usize| {
             for (k, p) in printers[bi].iter().enumerate() {
                 if k > 0 {
@@ -341,6 +345,7 @@ pub fn view(res: &Results, outfmt: &str, out: &mut dyn Write) -> Result<(), Stri
             let t = t.as_string::<i32>();
             queries.extend((0..b.num_rows()).map(|i| (qi.value(i), t.value(i).to_string())));
         }
+        queries.sort_by_key(|q| q.0);
         if queries.is_empty() {
             // no queries table: the queries with hits, titled by id
             let ids = run.hits.iter().map(query_ids).collect::<Vec<_>>();

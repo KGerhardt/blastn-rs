@@ -490,6 +490,15 @@ every task, rather than task by task.
   on blastn-corpus runs covering every lookup table kind and
   > 5 Mb subjects.
 
+**makeblastdb open items (Anvil dbcheck, 2026-11-14):** output is identical
+to stock 2.17.0 on all 9 databases (8/8 volume files each). Two items remain:
+- **Speed:** about 15% slower than stock on the large genomes: gator 2.2 Gb
+  29.0 s vs 25 s, zebrafish 20.6 vs 18, zebra finch 14.5 vs 12. Roughly equal
+  on the small ones (silva 11.6 vs 12, athal 1.5 vs 2). One thread, untuned.
+- **Memory:** peak RSS grows with database size: gator 3417 MB, zebrafish
+  2384, zebra finch 1585, silva 1242, athal 210. Stock's RSS was not measured;
+  measure it before deciding on a target.
+
 ### M2. Query layer
 
 1. **Reading queries:**

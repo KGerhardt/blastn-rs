@@ -219,6 +219,9 @@ pub const OPTIONS: &[Desc] = &[
     // -warts-and-all's query parts P (docs/decisions.md, "Warts mode in
     // query parts"); default: the thread count as given
     key("query-parts", T::Int).c(C::IntGe(1)),
+    // the default mode's part-count rule (engine::part_count): `axis`
+    // (default) or `load` (on trial; output never depends on it)
+    key("part-rule", T::Str).c(C::StrSet(&["axis", "load"])),
     // query maskers (src/mask): a union of the listed algorithms; `dust`
     // takes its parameters from BLAST's -dust
     key("mask-algo", T::Str),
@@ -265,7 +268,7 @@ pub fn rmblastn_options() -> &'static [Desc] {
 
 /// blast-rs's own options (accepted as `-name` or `--name`).
 pub const OWN: &[&str] = &[
-    "clean-input", "warts-and-all", "perf-mode", "query-parts", "mask-algo", "longdust", "tantan-period", "tantan-r", "tantan-min-prob",
+    "clean-input", "warts-and-all", "perf-mode", "query-parts", "part-rule", "mask-algo", "longdust", "tantan-period", "tantan-r", "tantan-min-prob",
     "ultra-period", "ultra-indel", "ultra-min-score", "ultra-window", "mask-out", "threads",
 ];
 

@@ -69,6 +69,8 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
                     t
                 })
                 .collect();
+            let mut hsps = hsps;
+            trim_for_max_hsps(&mut hsps, o);
             fin[qi].update(oid, hsps);
         }
     } else {
@@ -209,6 +211,8 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
             for ((_, oid, qi, _), (hsps, tries)) in g.lists.iter().zip(traced) {
                 obs.traced(*oid, *qi as u32, &tries, &hsps);
                 if !hsps.is_empty() {
+                    let mut hsps = hsps;
+                    trim_for_max_hsps(&mut hsps, o);
                     fin[*qi].update(*oid, hsps);
                 }
             }

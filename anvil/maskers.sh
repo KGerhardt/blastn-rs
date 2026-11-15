@@ -78,7 +78,12 @@ do_m1() {
   awk '/^>/{n=substr($1,2); next} {print n"\t"$1"\t"$3+1}' "$M/m1/dustmasker.txt" > "$M/m1/dustmasker.bed"
   for v in dust dust_warts; do
     if cmp -s "$M/m1/dustmasker.bed" "$M/m1/$v.bed"; then echo "  dustmasker == blast-rs $v (byte-identical BED)"
-    else echo "  dustmasker vs blast-rs $v: $(LC_ALL=C comm -3 <(sort "$M/m1/dustmasker.bed") <(sort "$M/m1/$v.bed") | wc -l) differing intervals"; fi
+    else
+      # sort and comm in one collation (C), or comm misreads the order
+      n=$(LC_ALL=C comm -3 <(LC_ALL=C sort "$M/m1/dustmasker.bed") <(LC_ALL=C sort "$M/m1/$v.bed") | wc -l)
+      if (( n == 0 )); then echo "  dustmasker vs blast-rs $v: same intervals, different order"
+      else echo "  dustmasker vs blast-rs $v: $n differing intervals (in one file only)"; fi
+    fi
   done
 }
 

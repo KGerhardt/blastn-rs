@@ -608,6 +608,7 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
     let hash = wf.iter().any(|w| w.hash_mode());
     let units = units(tgt, oids, if hash { 1 } else { run.threads });
     let chaos = chaos_seed().filter(|_| !hash);
+    let unordered = matches!(writer, Writer::Collector(_)) && !digests(obs);
     // a setup of one unit runs on the calling thread (nothing to split)
     let pool = run.th.pool().filter(|_| units.len() > 1 && !hash);
     let stats = if chaos.is_none() && pool.is_none() {
@@ -640,6 +641,15 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
         };
         match chaos {
             Some(seed) => crate::seq::sched::chaos(seed, units.len(), spec, step)?,
+            // a collector's heaps keep each query's best lists under a
+            // total order (`cmp_lists`: e-value, score, OID; each subject in
+            // one unit), so what they hold, and every list's HSP order, is
+            // the same in any commit order: units commit as they finish,
+            // and a part no longer holds the unculled lists of the units
+            // run ahead of a slow one (a query-heavy setup, each query
+            // hitting most subjects, held the whole database's). Culling,
+            // best-hit and the digest events stay in order.
+            None if unordered => crate::seq::sched::caller_first_unordered(pool, run.th.helpers(), units.len(), spec, step)?,
             None => crate::seq::sched::caller_first(pool, run.th.helpers(), units.len(), 4 * run.threads, spec, step)?,
         }
     };
