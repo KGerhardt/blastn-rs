@@ -1,57 +1,70 @@
 //! The default mode's part size, measured in the run (`-part-rule
 //! measure`, the default; docs/plans/subject_pieces.md step 2).
 //!
-//! The first part is small: a quarter of what keeps a part's lookup table
-//! and query kernels in the L2 cache (about 10 bytes per unmasked query
-//! base; one table over thousands of short probes cost 1.5-1.9x more per
-//! seed hit than many small ones, w03). It runs alone, on every thread
-//! (its subjects cut into units), and measures:
-//! - the database scan's floor: each part scans the whole database; the
-//!   first part probes each chunk a second time, the presence tests alone
-//!   (`Lookup::probe_only`), and times that: what every part repeats,
-//!   whatever its queries (their chains and extensions are query work);
-//! - the work per unmasked query base (the process's CPU time over the
-//!   part, less the floor);
-//! - the hit lists' bytes per unmasked query base (what a part holds until
-//!   its traceback and commit).
+//! Every part scans the whole database, so a part costs a fixed amount `a`
+//! (the scan, whatever its queries) plus `b` per unmasked query base. Both
+//! are measured from two parts run alone, on every thread (their subjects
+//! cut into units), before the rest is planned:
+//! - part A: a quarter of the cache size (what keeps a part's lookup table
+//!   and query kernels in L2, about 10 bytes per unmasked query base; one
+//!   table over thousands of short probes cost 1.5-1.9x more per seed hit
+//!   than many small ones, w03);
+//! - part B: the cache size.
+//!
+//! The line through their CPU times gives `a` and `b`. The run's one-time
+//! costs are kept out of both: the database's pages are touched before A
+//! (a cold file is read from disk once, by whichever part comes first), and
+//! the traceback's decodes of shared whole subjects ([`Once`]) are taken
+//! out of each part's CPU. Charged to A, those made a part's work look ten
+//! times its real rate (w05: 62.5k RNA-seq reads vs gator, 54 parts where
+//! about 3 do, 2.3x the wall of one).
 //!
 //! The other parts are then cut at `min(memory cap, max(floor size, cache
-//! size))` unmasked bases: as large as the cache size, larger when the
-//! scan would otherwise cost more than 5% of a part, and never so large
-//! that the parts in flight hold more than their share of memory. The cut
-//! never changes output (default mode: every query searched as if alone).
+//! size))` unmasked bases: as large as the cache size, larger when the scan
+//! would otherwise cost more than 5% of a part (`a <= 0.05 (a + b n)`), and
+//! never so large that the parts in flight hold more than their share of
+//! memory. The cut never changes output (default mode: every query searched
+//! as if alone).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-/// The database scan's cost, measured while the first part runs: its
-/// chunks probed a second time (presence tests alone), bases and ns.
+/// The run's one-time costs (CPU ns): the traceback's decodes of shared
+/// whole subjects, paid by the first part to reach each subject.
 #[derive(Default)]
-pub(crate) struct Probe {
-    on: AtomicBool,
-    bases: AtomicU64,
+pub(crate) struct Once {
     ns: AtomicU64,
 }
 
-impl Probe {
-    pub(crate) fn on(&self) -> bool {
-        self.on.load(Relaxed)
+impl Once {
+    /// `f`, its time added.
+    pub(crate) fn timed<R>(&self, f: impl FnOnce() -> R) -> R {
+        let t = std::time::Instant::now();
+        let r = f();
+        self.ns.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+        r
     }
 
-    pub(crate) fn set(&self, on: bool) {
-        self.on.store(on, Relaxed);
+    /// The seconds so far.
+    pub(crate) fn secs(&self) -> f64 {
+        self.ns.load(Relaxed) as f64 * 1e-9
     }
+}
 
-    pub(crate) fn add(&self, bases: u64, ns: u64) {
-        self.bases.fetch_add(bases, Relaxed);
-        self.ns.fetch_add(ns, Relaxed);
-    }
-
-    /// The probing's ns per database base, and its own CPU seconds (the
-    /// second probes: not part of the first part's work).
-    pub(crate) fn per_base(&self) -> Option<(f64, f64)> {
-        let (b, ns) = (self.bases.load(Relaxed), self.ns.load(Relaxed));
-        (b > 0).then(|| (ns as f64 / b as f64, ns as f64 * 1e-9))
-    }
+/// Touches every page of the subjects' packed bases (one byte per 4 kB,
+/// subjects in parallel): a cold database is read before the measured
+/// parts, not by them.
+pub(crate) fn touch(run: &super::setup::Run, tgt: &crate::db::target::Target, oids: &[usize]) {
+    let sums = run.map(oids, |&o| {
+        let p = tgt.packed(o);
+        let mut s = 0u8;
+        let mut i = 0;
+        while i < p.len() {
+            s = s.wrapping_add(p[i]);
+            i += 4096;
+        }
+        s
+    });
+    std::hint::black_box(sums);
 }
 
 /// Unmasked query bases a part's table and query kernels keep in the L2
@@ -73,9 +86,14 @@ pub(crate) fn cache_bases() -> usize {
     (l2.unwrap_or(1 << 20) / 10).max(1024)
 }
 
-/// The first part's unmasked bases.
+/// Part A's unmasked bases.
 pub(crate) fn first_bases() -> usize {
     (cache_bases() / 4).max(1)
+}
+
+/// Part B's unmasked bases.
+pub(crate) fn second_bases() -> usize {
+    cache_bases()
 }
 
 /// The bytes a part may hold (its hit lists until the commit): 512 MB, or
@@ -93,30 +111,47 @@ pub(crate) fn cpu_secs() -> Option<f64> {
     Some(ticks / 100.0)
 }
 
-/// What the first part measured.
-#[derive(Debug)]
-pub(crate) struct Measured {
-    /// its unmasked query bases
+/// One measured part: its unmasked query bases, CPU seconds (one-time
+/// costs out) and hit lists' bytes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Sample {
     pub q: usize,
-    /// its CPU seconds
     pub cpu: f64,
-    /// the scan's floor per part, CPU seconds
-    pub floor: f64,
-    /// its hit lists' bytes
     pub bytes: usize,
 }
 
-/// The unmasked bases of the parts after the first.
-pub(crate) fn rest_bases(m: &Measured) -> usize {
-    let q = m.q.max(1) as f64;
-    let work = (m.cpu - m.floor).max(1e-3) / q;
+/// The fixed cost per part and the cost per unmasked base, CPU seconds,
+/// from parts A and B (`b`: the line's slope, at least 5% of B's mean rate,
+/// at most its mean rate; `a`: the line's mean intercept, at least 0).
+pub(crate) fn fit(a: &Sample, b: &Sample) -> (f64, f64) {
+    let (qa, qb) = (a.q.max(1) as f64, b.q.max(1) as f64);
+    let mean_b = b.cpu.max(1e-6) / qb;
+    let slope = if qb >= 1.5 * qa { (b.cpu - a.cpu) / (qb - qa) } else { mean_b };
+    let per = slope.clamp(0.05 * mean_b, mean_b);
+    let fixed = (((a.cpu - per * qa) + (b.cpu - per * qb)) / 2.0).max(0.0);
+    (fixed, per)
+}
+
+/// The unmasked bases whose hit lists fit a part's memory share, at the
+/// highest rate measured (held hits: the lists and their traced copies).
+fn mem_bases(s: &[&Sample]) -> f64 {
+    let rate = s.iter().map(|s| s.bytes as f64 / s.q.max(1) as f64).fold(0.0, f64::max);
+    part_bytes() / (2.0 * rate).max(1.0)
+}
+
+/// The unmasked bases of the parts after A and B.
+pub(crate) fn rest_bases(a: &Sample, b: &Sample) -> usize {
+    let (fixed, per) = fit(a, b);
     // the scan at most 5% of a part's CPU
-    let floor = 19.0 * m.floor / work;
-    // held hits: the lists and their traced copies
-    let per = (2.0 * m.bytes as f64 / q).max(1.0);
-    let mem = part_bytes() / per;
-    let size = mem.min(floor.max(cache_bases() as f64));
+    let floor = 19.0 * fixed / per;
+    let size = mem_bases(&[a, b]).min(floor.max(cache_bases() as f64));
     size.max(1.0) as usize
+}
+
+/// The unmasked bases of the parts after A when B is not measured: the
+/// cache size, within A's memory cap.
+pub(crate) fn rest_bases_unmeasured(a: &Sample) -> usize {
+    (mem_bases(&[a]).min(cache_bases() as f64)).max(1.0) as usize
 }
 
 #[cfg(test)]
@@ -124,14 +159,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sizes_follow_the_floor_and_memory() {
-        // a floor of 4 s per part, 1.67 ms of work per base: floor size
-        // 19 * 4 / 1.67e-3 = 45.5 kb; memory: 87 kB held per base twice
-        let m = Measured { q: 13_000, cpu: 4.0 + 13_000.0 * 1.67e-3, floor: 4.0, bytes: 13_000 * 87_000 / 2 };
-        let b = rest_bases(&m);
-        assert!((5_000..7_000).contains(&b), "{b}");
-        let m = Measured { bytes: 1000, ..m };
-        let b = rest_bases(&m);
-        assert!((45_000..46_000).contains(&b) || b == cache_bases(), "{b}");
+    fn fit_recovers_fixed_and_per_base() {
+        // w05-like: 0.6 s per part, 4.9 us per base
+        let s = |q: usize| Sample { q, cpu: 0.6 + 4.9e-6 * q as f64, bytes: q * 4 };
+        let (a, b) = fit(&s(13_000), &s(52_000));
+        assert!((a - 0.6).abs() < 1e-6 && (b - 4.9e-6).abs() < 1e-12, "{a} {b}");
+        // floor size 19 * 0.6 / 4.9e-6 = 2.33 Mb
+        let n = rest_bases(&s(13_000), &s(52_000));
+        assert!((2_300_000..2_340_000).contains(&n), "{n}");
+    }
+
+    #[test]
+    fn fit_is_bounded() {
+        // noise: B no dearer than A gives the 5% slope floor, not a negative one
+        let (a, b) = fit(&Sample { q: 10_000, cpu: 2.0, bytes: 0 }, &Sample { q: 40_000, cpu: 1.9, bytes: 0 });
+        assert!(a > 0.0 && b > 0.0, "{a} {b}");
+        // all work, no fixed cost: the cache size
+        let s = |q: usize| Sample { q, cpu: 35e-3 * q as f64, bytes: 0 };
+        assert_eq!(rest_bases(&s(13_000), &s(52_000)), cache_bases());
+        // memory: 87 kB held per base twice caps the size
+        let s = |q: usize| Sample { q, cpu: 4.0 + 1.67e-3 * q as f64, bytes: q * 87_000 / 2 };
+        let n = rest_bases(&s(3_000), &s(13_000));
+        assert!((5_000..7_000).contains(&n), "{n}");
     }
 }

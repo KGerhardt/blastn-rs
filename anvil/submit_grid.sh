@@ -3,10 +3,20 @@
 # stock T=1 first, then the full-size references (stock and blast-rs at the
 # smallest T), then the rest by core count.
 #
-#   bash submit_grid.sh [--dry] [--local] [--only w01,w03] [--ways st,sp,bt,bp,bw,bwp,bq,bl]
+#   bash submit_grid.sh [--dry] [--local] [--redo-stock] [--only w01,w03] [--ways st,sp,bt,bp,bw,bwp,bq,bl]
 #
 #   --dry    print the jobs (cores, time limit, core-hour bound) and submit nothing
 #   --local  run every job here, one after another, under bash (the dry run)
+#   --redo-stock  also resubmit stock runs that are done or queued (below)
+#
+# Stock runs (st, sp) are not resubmitted when they are done (their run
+# directory has its row.tsv: finished, or killed for memory, which is their
+# result) or already queued or running (a job of the same name in squeue):
+# stock does not change between blast-rs builds, and a resubmitted run
+# would delete the finished one's output (run_task.sbatch starts from an
+# empty run directory) that blast-rs runs compare against. A stock run
+# killed at its time limit has no row and is submitted again. blast-rs runs
+# are always submitted.
 #
 # Full-size workloads (kind "full"; user, 2026-11-14: no full-size T=1 runs):
 #   st  stock threads           T in T_LIST (default 16 32 64)
@@ -32,11 +42,12 @@
 
 set -euo pipefail
 BT_HOME=${BT_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
-DRY=0; LOCAL=0; ONLY=""; WAYS="st,sp,bt,bp,bw,bwp,bq,bl"
+DRY=0; LOCAL=0; REDO_STOCK=0; ONLY=""; WAYS="st,sp,bt,bp,bw,bwp,bq,bl"
 while [[ $# -gt 0 ]]; do
   case $1 in
     --dry) DRY=1; shift ;;
     --local) LOCAL=1; export BT_LOCAL=1; shift ;;
+    --redo-stock) REDO_STOCK=1; shift ;;
     --only) ONLY=$2; shift 2 ;;
     --ways) WAYS=$2; shift 2 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
@@ -95,10 +106,25 @@ while IFS=$'\t' read -r wid case qovr outfmt kind est mincpu note; do
 done < "$WL"
 
 mapfile -t SORTED < <(printf '%s\n' "${JOBS[@]}" | sort -k1,1n -k2,2 -s)
-tot_up=0
+# job names queued or running (stock runs already submitted)
+QUEUED=""
+(( LOCAL )) || QUEUED=$(squeue -u "$USER" -h -o '%j' 2> /dev/null || true)
+tot_up=0; nsub=0; nskip=0
 printf '%-6s %-4s %5s %6s %8s %s\n' wid way n cores limit_h "core-h bound"
 for j in "${SORTED[@]}"; do
+  [[ -n $j ]] || continue
   read -r _ wid way n cpus lim ref <<< "$j"
+  if [[ $way == st || $way == sp ]] && (( ! REDO_STOCK )); then
+    why=""
+    if [[ -f $BT_RUNS/$wid/${way}_$n/row.tsv ]]; then why="done"
+    elif grep -qx "bt_${wid}_${way}${n}" <<< "$QUEUED"; then why="queued"; fi
+    if [[ -n $why ]]; then
+      printf '%-6s %-4s %5s %6s %8s %s\n' "$wid" "$way" "$n" "$cpus" "$lim" "- (stock, $why: not resubmitted)"
+      nskip=$((nskip + 1))
+      continue
+    fi
+  fi
+  nsub=$((nsub + 1))
   ch=$(awk -v c="$cpus" -v l="$lim" 'BEGIN{printf "%.0f", c*l}')
   tot_up=$((tot_up + ch))
   printf '%-6s %-4s %5s %6s %8s %s\n' "$wid" "$way" "$n" "$cpus" "$lim" "$ch"
@@ -113,4 +139,4 @@ for j in "${SORTED[@]}"; do
       --export=ALL,BT_HOME="$BT_HOME",BT_REF_T="$ref" "$BT_HOME/run_task.sbatch" "$wid" "$way" "$n"
   fi
 done
-echo "${#SORTED[@]} jobs; core-hours charged at most $tot_up (every job to its limit; expected use: README "Expected cost")"
+echo "$nsub jobs ($nskip stock runs done or queued, not resubmitted); core-hours charged at most $tot_up (every job to its limit; expected use: README "Expected cost")"

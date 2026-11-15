@@ -192,48 +192,81 @@ fn run_on_inner(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOpt
     Ok(recs)
 }
 
-/// `-part-rule measure`: the first part alone (the probe on), then the
-/// records after it cut at the measured size ([`sizing::rest_bases`]),
-/// and those parts run.
+/// `-part-rule measure`: parts A (the plan's one part) and B (the next
+/// records, the cache size) run alone and measured, then the records after
+/// them cut at the size the two give ([`sizing::rest_bases`]), and those
+/// parts run. With at most one cache-sized part per thread after A, B is
+/// not measured: the rest is cut at the cache size, within A's memory cap.
 fn run_measured(b: &BatchEnv, first: &Plan, rest: &Rest, out: &OutOptions, obs: &mut impl Observer,
                 sink: &mut BatchSink) -> Result<(), String> {
-    let (cpu0, t0) = (sizing::cpu_secs(), std::time::Instant::now());
-    let mut bytes = 0usize;
-    b.run.probe.set(true);
-    let r = run_plan(b, first, out, obs, &mut |tgt, recs, range, hits| {
-        bytes += spill::size_of(&hits);
-        sink(tgt, recs, range, hits)
-    });
-    b.run.probe.set(false);
-    r?;
-    let cpu = match (cpu0, sizing::cpu_secs()) {
-        (Some(a), Some(c)) => c - a,
-        _ => t0.elapsed().as_secs_f64() * b.run.threads as f64,
-    };
-    let db_bases: usize = b.oids.iter().map(|&x| b.tgt.len(x)).sum();
-    // the probe's own second scans are not the part's work
-    let (per_base, probe_cpu) = b.run.probe.per_base().unwrap_or((0.0, 0.0));
-    let cpu = (cpu - probe_cpu).max(0.0);
-    let floor = per_base * db_bases as f64 * 1e-9;
-    let m = sizing::Measured { q: rest.first_q, cpu, floor, bytes };
+    // a cold database is read here, not by part A
+    sizing::touch(b.run, b.tgt, b.oids);
     let stored = b.stored.expect("the default mode's masks");
-    // the measured size, and at least the axis rule's count of parts
-    let free: usize = (rest.from..b.recs.len())
-        .filter(|&i| b.recs[i].range.is_some())
-        .map(|i| query_layer::unmasked_len(&b.recs[i], &stored[i]))
-        .sum();
-    let size = sizing::rest_bases(&m).min(free.div_ceil(rest.axis).max(1));
-    if timing::on() {
-        eprintln!("timing sizing first_q {} cpu {:.3} floor {:.3} bytes {} cache {} rest_bases {}", m.q, m.cpu, m.floor,
-                  m.bytes, sizing::cache_bases(), size);
+    let unmasked = |r: std::ops::Range<usize>| -> usize {
+        r.filter(|&i| b.recs[i].range.is_some()).map(|i| query_layer::unmasked_len(&b.recs[i], &stored[i])).sum()
+    };
+    // one plan run alone: its CPU seconds less the one-time costs, and the
+    // bytes of its hit lists
+    let mut measure = |plan: &Plan, sink: &mut BatchSink| -> Result<(f64, usize), String> {
+        let (cpu0, once0, t0) = (sizing::cpu_secs(), b.run.once.secs(), std::time::Instant::now());
+        let mut bytes = 0usize;
+        run_plan(b, plan, out, obs, &mut |tgt, recs, range, hits| {
+            bytes += spill::size_of(&hits);
+            sink(tgt, recs, range, hits)
+        })?;
+        let cpu = match (cpu0, sizing::cpu_secs()) {
+            (Some(a), Some(c)) => c - a,
+            _ => t0.elapsed().as_secs_f64() * b.run.threads as f64,
+        };
+        Ok(((cpu - (b.run.once.secs() - once0)).max(0.0), bytes))
+    };
+    let (cpu, bytes) = measure(first, sink)?;
+    let sa = sizing::Sample { q: rest.first_q, cpu, bytes };
+    let rest_parts = |from: usize, size: usize| -> Result<Plan, String> {
+        let parts: Vec<Part> = plan_parts(b.recs, stored, from, rest.max, b.chunk, b.overlap, rest.gapped,
+                                          Size::Bases(size))?
+            .into_iter()
+            .map(|(range, split)| Part { range, runner: Runner::Batch { split } })
+            .collect();
+        let target = parts.len();
+        Ok(Plan { parts, target, warts: false, rest: None })
+    };
+    // at most one cache-sized part per thread left: they run at once, so
+    // their size needs no measuring (and B alone would idle threads)
+    let free = unmasked(rest.from..b.recs.len());
+    if free <= b.run.threads * sizing::second_bases() {
+        let size = sizing::rest_bases_unmeasured(&sa).min(free.div_ceil(rest.axis).max(1));
+        if timing::on() {
+            eprintln!("timing sizing a_q {} a_cpu {:.3} bytes {} cache {} rest_bases {} (b not measured)", sa.q, sa.cpu,
+                      sa.bytes, sizing::cache_bases(), size);
+        }
+        return run_plan(b, &rest_parts(rest.from, size)?, out, obs, sink);
     }
-    let parts: Vec<Part> = plan_parts(b.recs, stored, rest.from, rest.max, b.chunk, b.overlap, rest.gapped,
-                                      Size::Bases(size))?
-        .into_iter()
-        .map(|(range, split)| Part { range, runner: Runner::Batch { split } })
-        .collect();
-    let target = parts.len();
-    run_plan(b, &Plan { parts, target, warts: false, rest: None }, out, obs, sink)
+    let one = |range: std::ops::Range<usize>, split: bool| Plan {
+        parts: vec![Part { range, runner: Runner::Batch { split } }], target: 1, warts: false, rest: None };
+    // part B
+    let mut cut = plan_parts(b.recs, stored, rest.from, rest.max, b.chunk, b.overlap, rest.gapped,
+                             Size::Bases(sizing::second_bases()))?;
+    if cut.is_empty() {
+        return Ok(());
+    }
+    let (rb, split) = cut.swap_remove(0);
+    let (from, qb) = (rb.end, unmasked(rb.clone()));
+    let (cpu, bytes) = measure(&one(rb, split), sink)?;
+    let sb = sizing::Sample { q: qb, cpu, bytes };
+    if from >= b.recs.len() {
+        return Ok(());
+    }
+    // the measured size, and at least the axis rule's count of parts
+    let free = unmasked(from..b.recs.len());
+    let size = sizing::rest_bases(&sa, &sb).min(free.div_ceil(rest.axis).max(1));
+    if timing::on() {
+        let (fixed, per) = sizing::fit(&sa, &sb);
+        eprintln!("timing sizing a_q {} a_cpu {:.3} b_q {} b_cpu {:.3} once {:.3} fixed {:.3} per_kb {:.4} bytes {}+{} \
+                   cache {} rest_bases {}", sa.q, sa.cpu, sb.q, sb.cpu, b.run.once.secs(), fixed, per * 1e3, sa.bytes,
+                  sb.bytes, sizing::cache_bases(), size);
+    }
+    run_plan(b, &rest_parts(from, size)?, out, obs, sink)
 }
 
 /// What every batch of a run shares.

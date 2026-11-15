@@ -270,6 +270,7 @@ Results: `<root>/maskeraide_runs/metrics/<MA_RUN>.{time,report,prove_equal.txt}`
 | `workloads.tsv` | wid, case (cases.tsv id), query override (`FILE` or `FILE@N`), outfmt, kind (full / id), est. stock T1 h, mincpu, note, extra_args |
 | `prepare.sh` | query prefixes and disk partitions (`work/`) |
 | `run_task.sbatch WID WAY N` (WAY st sp bt bp bw bwp bq bl) | one run -> `runs/WID/WAY_N/` + a `results/runs.tsv` row |
+| `table.sh` | a short table of the finished triplets (stock / blast-rs / warts per workload and N), by workload: wall, RAM, warts = stock (`bash table.sh [N] [--lines]`) |
 | `submit_grid.sh` | the grid (`--dry`, `--local`, `--only`, `--ways`) |
 | `compare.sh`, `bt.py` | tables and gates; the sampler and parsers |
 | `dbcheck.sbatch` | blast-rs makeblastdb vs stock |

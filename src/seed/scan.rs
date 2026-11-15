@@ -594,25 +594,6 @@ impl Lookup {
         }
     }
 
-    /// The probing alone over a chunk's `len` bases: the presence test of
-    /// table 0 at every scanned position, no chains, no extensions (what
-    /// any scan of the chunk costs, whatever the table's queries; the
-    /// default mode's part-size probe, `engine::sizing`). Returns the
-    /// present count (to keep the loop).
-    pub fn probe_only(&self, packed: &[u8], len: usize) -> usize {
-        let (t, lut, step) = (&self.tables[0], self.params.lut, self.params.step);
-        let w = self.window();
-        if len < w || lut == 0 {
-            return 0;
-        }
-        let (mut pos, mut n) = (0usize, 0usize);
-        while pos <= len - w {
-            n += t.present(word_at(packed, pos, lut) as usize) as usize;
-            pos += step.max(1);
-        }
-        n
-    }
-
     /// The contiguous scan with the extender chosen once, outside the
     /// probe loop. `pf_q(q_off)` prefetches the query bytes the extender
     /// will read for a hit at `q_off`.

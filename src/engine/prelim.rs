@@ -44,8 +44,6 @@ pub(crate) struct Ctx<'a> {
     pub(crate) events: bool,
     /// the gapped DPs run in SIMD waves
     pub(crate) lanes: bool,
-    /// the scan's samples for the part size (the first part only)
-    pub(crate) probe: Option<&'a super::sizing::Probe>,
 }
 
 /// Per-thread buffers for the gapped stage.
@@ -220,8 +218,6 @@ pub(crate) fn run_unit(ctx: &Ctx, wfs: &mut [WordFinder], scratch: &mut Scratch,
     let mut out: Vec<UOut> = Vec::with_capacity(pieces.len());
     let mut group: Vec<(usize, Vec<(ChunkWork, ChunkOut)>)> = Vec::new();
     let mut metas: Vec<Piece> = Vec::new();
-    // the part-size probe: bases and ns of the scan alone
-    let (mut probe_bases, mut probe_ns) = (0u64, 0u64);
     for pc in pieces {
         let oid = pc.oid;
         let packed = tgt.packed(oid);
@@ -304,15 +300,6 @@ pub(crate) fn run_unit(ctx: &Ctx, wfs: &mut [WordFinder], scratch: &mut Scratch,
             for wf in wfs.iter_mut() {
                 wf.subject_done_len(c.length);
             }
-            if ctx.probe.is_some() && clen > 0 {
-                // the chunk probed again, chains and seeds left out: what
-                // every part pays for the database
-                let t = std::time::Instant::now();
-                let n: usize = ctx.lookups.iter().map(|l| l.probe_only(s, clen)).sum();
-                std::hint::black_box(n);
-                probe_ns += t.elapsed().as_nanos() as u64;
-                probe_bases += clen as u64;
-            }
             // the gapped stage (DPs and greedy) reads the packed bases
             drop(unpacked);
             held += inits.len() * std::mem::size_of::<InitHsp>();
@@ -323,9 +310,6 @@ pub(crate) fn run_unit(ctx: &Ctx, wfs: &mut [WordFinder], scratch: &mut Scratch,
     }
     run_dps(ctx, scratch, &mut group);
     out.extend(finalize(ctx, group, metas));
-    if let Some(p) = ctx.probe {
-        p.add(probe_bases, probe_ns);
-    }
     Ok(out)
 }
 
@@ -704,7 +688,6 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
         // the gapped DPs in SIMD waves (one pending extension per chunk per
         // round, so no DP runs that BLAST's containment test would skip)
         lanes: o.gapped_calculation && gs.gp.greedy.is_none() && !opts.prelim_only,
-        probe: run.probe.on().then_some(&run.probe),
     };
     let mut scratch = run.scratch();
     let t_units = std::time::Instant::now();

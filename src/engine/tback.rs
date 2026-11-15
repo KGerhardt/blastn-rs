@@ -143,7 +143,7 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
             // shared subjects read whole (decoded by the first group to
             // need them); the others in windows in this worker's arena
             let whole_of: Vec<Option<&[u8]>> = oids.iter().zip(&sh)
-                .map(|(&oid, s)| s.as_ref().map(|s| s.get_or_init(|| tgt.blastna_search(oid as usize)).as_slice()))
+                .map(|(&oid, s)| s.as_ref().map(|s| s.get_or_init(|| run.once.timed(|| tgt.blastna_search(oid as usize))).as_slice()))
                 .collect();
             let mut aidx: Vec<usize> = Vec::with_capacity(oids.len());
             let mut na = 0;

@@ -47,8 +47,9 @@ pub(crate) struct Run<'p> {
     /// the gapped and traceback DP buffers (query-independent), reused by
     /// every setup, unit and traceback group of the run
     scratch: std::sync::Mutex<Vec<super::prelim::Scratch>>,
-    /// the part-size measurement ([`super::sizing`])
-    pub(crate) probe: super::sizing::Probe,
+    /// the run's one-time costs, left out of the part-size measurement
+    /// ([`super::sizing`])
+    pub(crate) once: super::sizing::Once,
     /// whole decoded subjects for the traceback, shared by its groups and
     /// the run's parts
     pub(crate) subjects: SubjCache,
@@ -161,7 +162,7 @@ impl<'p> Run<'p> {
         let overlap = query_layer::overlap_size()?;
         let threads = th.count();
         Ok(Run { lo, space, user_matrix, matrix, mega, db_total, chunk, overlap, th, threads, scratch: Default::default(),
-                 probe: Default::default(), subjects: SubjCache::new(threads) })
+                 once: Default::default(), subjects: SubjCache::new(threads) })
     }
 
     /// Scratch buffers from the run's stack (or new ones).
