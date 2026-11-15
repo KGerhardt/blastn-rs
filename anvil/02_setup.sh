@@ -14,7 +14,7 @@ echo "log: $log"
   # inputs shipped gzipped: the gator genome and the stock RepeatMasker .out (reference + truth set)
   [[ -s inputs/GATOR_GENOME.fa.mod ]] || gunzip -k inputs/GATOR_GENOME.fa.mod.gz
   [[ -s maskeraide_runs/rm_edta_lib/GATOR_GENOME.fa.mod.out ]] || gunzip -k maskeraide_runs/rm_edta_lib/GATOR_GENOME.fa.mod.out.gz
-  bash "$BT_HOME/maskeraide/setup_rm_env.sh"      # stock RepeatMasker 4.2.4 + RMBlast 2.17.1 -> env_rm/
+  bash "$BT_HOME/maskeraide/setup_rm_env.sh"      # stock RepeatMasker 4.2.4 + its rmblast/trf -> env_rm/
   bash "$BT_HOME/setup_blastrs.sh" --python
   MA_BUILD=A bash "$BT_HOME/maskeraide/setup_maskeraide.sh"
   MA_BUILD=B bash "$BT_HOME/maskeraide/setup_maskeraide.sh"
