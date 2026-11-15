@@ -47,6 +47,58 @@ pub(crate) struct Run<'p> {
     /// the gapped and traceback DP buffers (query-independent), reused by
     /// every setup, unit and traceback group of the run
     scratch: std::sync::Mutex<Vec<super::prelim::Scratch>>,
+    /// the part-size measurement ([`super::sizing`])
+    pub(crate) probe: super::sizing::Probe,
+    /// whole decoded subjects for the traceback, shared by its groups and
+    /// the run's parts
+    pub(crate) subjects: SubjCache,
+}
+
+/// A decoded subject shared by the traceback's groups: decoded once (by the
+/// first group that reads it), read whole.
+pub(crate) type Shared = std::sync::Arc<std::sync::OnceLock<Vec<u8>>>;
+
+/// The traceback's whole decoded subjects (`Target::blastna_search`, the
+/// reference the windows are checked against), shared by every group and
+/// part of a run. Long subjects only (at least 1 Mb: a short one's windows
+/// cost about as much as the whole), first come first kept, within a
+/// budget (512 MB per thread, or `BLAST_RS_TB_SUBJECT_BYTES`; 0: none);
+/// a subject left out is decoded in windows per group, as before. Which
+/// subjects are kept never changes a result.
+pub(crate) struct SubjCache {
+    budget: usize,
+    held: std::sync::Mutex<(usize, std::collections::HashMap<u32, Shared>)>,
+}
+
+impl SubjCache {
+    const MIN_LEN: usize = 1 << 20;
+
+    fn new(threads: usize) -> Self {
+        let budget = std::env::var("BLAST_RS_TB_SUBJECT_BYTES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or((512usize << 20) * threads.max(1));
+        SubjCache { budget, held: Default::default() }
+    }
+
+    /// The subject's shared slot, when it is kept (admitted now if it fits).
+    pub(crate) fn admit(&self, tgt: &Target, oid: u32) -> Option<Shared> {
+        let n = tgt.len(oid as usize);
+        if n < Self::MIN_LEN || self.budget == 0 {
+            return None;
+        }
+        let mut h = self.held.lock().ok()?;
+        if let Some(s) = h.1.get(&oid) {
+            return Some(s.clone());
+        }
+        if h.0 + n + 2 > self.budget {
+            return None;
+        }
+        h.0 += n + 2;
+        let s = Shared::default();
+        h.1.insert(oid, s.clone());
+        Some(s)
+    }
 }
 
 /// A [`Run`]'s scratch buffers, returned to it on drop.
@@ -108,7 +160,8 @@ impl<'p> Run<'p> {
         let chunk = crate::query::batch::chunk_size(mega)?;
         let overlap = query_layer::overlap_size()?;
         let threads = th.count();
-        Ok(Run { lo, space, user_matrix, matrix, mega, db_total, chunk, overlap, th, threads, scratch: Default::default() })
+        Ok(Run { lo, space, user_matrix, matrix, mega, db_total, chunk, overlap, th, threads, scratch: Default::default(),
+                 probe: Default::default(), subjects: SubjCache::new(threads) })
     }
 
     /// Scratch buffers from the run's stack (or new ones).

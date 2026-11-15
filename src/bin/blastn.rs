@@ -159,7 +159,22 @@ fn search(res: &Resolved, mut w: Box<dyn Write>) -> Result<(), String> {
     // that finish ahead of their turn spill beside the output
     let out = engine::OutOptions { unordered: false, spill: Some(engine::spill::Spill::beside(&res.out)) };
     engine::run_with_out(res, RunOptions::default(), &out, &mut (), &mut |tgt, recs, range, hits| {
-        tw.batch(&mut buf, tgt, recs, range, &hits)?;
+        // formatted and written in slices of queries of about 64k rows, so
+        // a large batch's text is never held whole (hits are in record
+        // order)
+        const ROWS: usize = 1 << 16;
+        let (mut start, mut a, mut rows) = (range.start, 0usize, 0usize);
+        for (i, h) in hits.iter().enumerate() {
+            rows += h.lists.iter().map(|l| l.hsps.len()).sum::<usize>();
+            if rows >= ROWS && i + 1 < hits.len() {
+                let end = h.record + 1;
+                tw.batch(&mut buf, tgt, recs, start..end, &hits[a..=i])?;
+                w.write_all(&buf).map_err(|e| e.to_string())?;
+                buf.clear();
+                (start, a, rows) = (end, i + 1, 0);
+            }
+        }
+        tw.batch(&mut buf, tgt, recs, start..range.end, &hits[a..])?;
         w.write_all(&buf).and_then(|_| w.flush()).map_err(|e| e.to_string())?;
         buf.clear();
         Ok(())

@@ -67,7 +67,7 @@ Full-size workloads (`kind = full` in workloads.tsv):
 |---|---|---|
 | `st` | stock blastn/rmblastn, `-num_threads N` | T in 16 32 64 |
 | `sp` | stock, the query in N disk partitions (contiguous, balanced by bases, `derive.py partition`), N concurrent 1-thread processes, outputs concatenated in order | P in 16 32 64 |
-| `bt` | blast-rs default mode, `-num_threads N` | 16 32 64 |
+| `bt` | blast-rs default mode, `-num_threads N` (default `-part-rule measure`: measured part sizes, big subjects cut at chunk boundaries) | 16 32 64 |
 | `bl` | blast-rs default mode, `-num_threads N -part-rule load` (the part-count trial: at least one part per 256 kb of unmasked query, up to 4T) | 16 32 64 |
 | `bp` | blast-rs default mode, N disk partitions | 16 32 64 |
 | `bw` | blast-rs `-warts-and-all`, `-num_threads N` | 16 32 64 |

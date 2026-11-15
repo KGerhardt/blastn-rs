@@ -433,7 +433,11 @@ sorted extract against stock); text output spills to disk.
   sorts by query index (stable), the Parquet file no longer declares
   `sorting_columns`, and `subject_summary` breaks ties by first appearance
   in BLAST's order. `-warts-and-all` commits in order regardless.
-- **`-part-rule load`** (optional, on trial; default `axis`): G = max(axis
+- **`-part-rule measure`** (the default since 2026-11-15; docs/plans/subject_pieces.md
+  step 2): a small first part measures the database floor and the hits'
+  memory, and the other parts are sized from them. `axis` and `load` remain
+  options.
+- **`-part-rule load`** (optional, on trial): G = max(axis
   rule, min(4T, unmasked query bases / 256 kb)) (`BLAST_RS_PART_MIN_BASES`).
   Each part still splits its subjects into units for the threads, so parts
   < T is not undersubscription (w01: 17 parts at T = 64 took 521 s; the 64

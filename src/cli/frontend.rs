@@ -156,6 +156,21 @@ pub struct OutFmt {
     pub delim: String,
 }
 
+/// `-part-rule`: how the default mode cuts the queries into parts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PartRule {
+    /// measured in the run: a small first part measures the database
+    /// scan's floor and the hits' memory, the rest are sized from them
+    /// (`engine::sizing`; the default)
+    #[default]
+    Measure,
+    /// the axis rule alone (enough parts for the threads beyond the
+    /// database's units)
+    Axis,
+    /// the axis rule and the query load (256 kb of unmasked query per part)
+    Load,
+}
+
 #[derive(Clone, Debug)]
 pub struct Resolved {
     /// blastn, or RMBlast's rmblastn (whose query reader keeps every
@@ -208,10 +223,9 @@ pub struct Resolved {
     /// (`-threads`, else `-num_threads`; never capped, so P depends on the
     /// options alone). Output depends on it; the default mode ignores it
     pub query_parts: usize,
-    /// `-part-rule load` (blast-rs, on trial): the default mode's part
-    /// count also follows the query load (`engine::part_count`); `false`:
-    /// the axis rule alone. Output never depends on it
-    pub part_rule_load: bool,
+    /// `-part-rule` (blast-rs): how the default mode cuts the queries into
+    /// parts. Output never depends on it
+    pub part_rule: PartRule,
     /// the query maskers (`-mask-algo` and their options; `dust` from
     /// `-dust`)
     pub masking: crate::query::mask::MaskConfig,
@@ -948,7 +962,11 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
         warts_and_all: a.flag("warts-and-all"),
         perf_mode: a.flag("perf-mode"),
         query_parts,
-        part_rule_load: a.get("part-rule") == Some("load"),
+        part_rule: match a.get("part-rule") {
+            Some("axis") => PartRule::Axis,
+            Some("load") => PartRule::Load,
+            _ => PartRule::Measure,
+        },
         masking,
         mask_out: a.get("mask-out").map(String::from),
         warnings,

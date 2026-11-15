@@ -197,6 +197,7 @@ dependencies = [
  "arrow-select",
  "cc",
  "chrono",
+ "memchr",
  "memmap2",
  "needletail",
  "parquet",

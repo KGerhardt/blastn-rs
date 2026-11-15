@@ -71,6 +71,7 @@ required-features = ["devtools"]
 rayon = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 memmap2 = "0.9"
+memchr = "2"
 needletail = "0.7.4"
 # taxonomy4blast.sqlite3 for -taxids expansion (SQLite compiled in: self-contained)
 rusqlite = { version = "0.37", features = ["bundled"] }

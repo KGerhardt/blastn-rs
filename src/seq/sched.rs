@@ -290,7 +290,11 @@ where
                 } else {
                     stats.real += 1;
                     if k > 0 && !sh.started.load(Acquire) {
-                        let end = n.min(k + 1 + sh.window);
+                        // no helper has started (the pool is busy): one
+                        // more item with this one, then look again (a
+                        // whole window taken here ran serially on the
+                        // caller after the pool had freed up)
+                        let end = n.min(k + 2);
                         while m < end && sh.slots[m].state.compare_exchange(FREE, REAL, AcqRel, Relaxed).is_ok() {
                             m += 1;
                         }

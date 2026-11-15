@@ -92,6 +92,9 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
         // only the groups in flight hold subjects) and its lists
         struct Group {
             oids: Vec<u32>,
+            /// per subject: the run's shared decoded copy (`Run::subjects`),
+            /// or `None`: windows decoded by the group's worker
+            shared: Vec<Option<crate::engine::setup::Shared>>,
             lists: Vec<(usize, u32, usize, Vec<Hsp>)>,
         }
         let ctx_len = |h: &Hsp| q.contexts[h.context as usize].len;
@@ -113,7 +116,7 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
                 per[*si].push(&l[..]);
             }
             let (mut r, mut w) = (Vec::new(), Vec::new());
-            g.oids.iter().zip(&per).map(|(&oid, l)| {
+            g.oids.iter().zip(&per).zip(&g.shared).filter(|(_, s)| s.is_none()).map(|((&oid, l), _)| {
                 windows(oid, l, &mut r, &mut w);
                 w.iter().map(|&(a, b)| b - a + WINDOW_GAP).sum::<usize>()
             }).sum::<usize>()
@@ -127,14 +130,27 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
             // each group's subjects' arena numbers, then each arena
             // subject's lists
             let mut oids: Vec<u32> = Vec::new();
+            let mut sh: Vec<Option<crate::engine::setup::Shared>> = Vec::new();
             let map: Vec<Vec<usize>> = gs.iter().map(|g| {
-                g.oids.iter().map(|&oid| {
+                g.oids.iter().zip(&g.shared).map(|(&oid, s)| {
                     if oids.last() != Some(&oid) {
                         oids.push(oid);
+                        sh.push(s.clone());
                     }
                     oids.len() - 1
                 }).collect()
             }).collect();
+            // shared subjects read whole (decoded by the first group to
+            // need them); the others in windows in this worker's arena
+            let whole_of: Vec<Option<&[u8]>> = oids.iter().zip(&sh)
+                .map(|(&oid, s)| s.as_ref().map(|s| s.get_or_init(|| tgt.blastna_search(oid as usize)).as_slice()))
+                .collect();
+            let mut aidx: Vec<usize> = Vec::with_capacity(oids.len());
+            let mut na = 0;
+            for w in &whole_of {
+                aidx.push(na);
+                na += usize::from(w.is_none());
+            }
             let mut per: Vec<Vec<&[Hsp]>> = vec![Vec::new(); oids.len()];
             for (g, m) in gs.iter().zip(&map) {
                 for (si, _, _, l) in &g.lists {
@@ -144,18 +160,19 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
             // every subject's windows first, the arena sized once to
             // their bytes (no growth copies), then the decode
             let mut r = Vec::new();
-            let wins: Vec<Vec<(usize, usize)>> = oids.iter().zip(&per).map(|(&oid, l)| {
-                let mut w = Vec::new();
-                windows(oid, l, &mut r, &mut w);
-                w
-            }).collect();
-            let need: usize = wins.iter().flatten().map(|&(a, b)| b - a).sum();
+            let wins: Vec<(u32, Vec<(usize, usize)>)> = oids.iter().zip(&per).zip(&whole_of).filter(|(_, w)| w.is_none())
+                .map(|((&oid, l), _)| {
+                    let mut w = Vec::new();
+                    windows(oid, l, &mut r, &mut w);
+                    (oid, w)
+                }).collect();
+            let need: usize = wins.iter().flat_map(|(_, w)| w).map(|&(a, b)| b - a).sum();
             if ar.buf.capacity() < need {
                 // a fresh exact allocation: no copy of the old one, no
                 // doubling (the arena is empty here)
                 ar.buf = Vec::with_capacity(need);
             }
-            for (&oid, w) in oids.iter().zip(wins) {
+            for (oid, w) in wins {
                 let keep = std::mem::replace(&mut ar.ranges, w);
                 tgt.decode_windows(oid as usize, ar);
                 ar.ranges = keep;
@@ -163,7 +180,7 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
             let ar = &*ar;
             let refs: Vec<(crate::seq::packed::Subj, &[Hsp])> = gs.iter().zip(&map)
                 .flat_map(|(g, m)| g.lists.iter().map(move |(si, _, _, l)| (m[*si], &l[..])))
-                .map(|(k, l)| (ar.subj(k), l))
+                .map(|(k, l)| (whole_of[k].map_or_else(|| ar.subj(aidx[k]), crate::seq::packed::Subj::whole), l))
                 .collect();
             let r = traceback::traceback_waves(eng, &tp, q, setup.nomask.as_deref(), &refs);
             if check {
@@ -195,13 +212,19 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
         let mut groups: Vec<Group> = Vec::new();
         let mut jobs = jobs.into_iter().peekable();
         while jobs.peek().is_some() {
-            let mut g = Group { oids: Vec::new(), lists: Vec::new() };
+            let mut g = Group { oids: Vec::new(), shared: Vec::new(), lists: Vec::new() };
             let mut bytes = 0usize;
             while bytes < max_bytes && g.lists.len() < max_lists {
                 let Some((oid, qi, list)) = jobs.next() else { break };
                 if g.oids.last() != Some(&oid) {
-                    bytes += tgt.len(oid as usize) + 2;
+                    // a shared subject costs the group no decode: its
+                    // lists group by count alone
+                    let s = if check { None } else { run.subjects.admit(tgt, oid) };
+                    if s.is_none() {
+                        bytes += tgt.len(oid as usize) + 2;
+                    }
                     g.oids.push(oid);
+                    g.shared.push(s);
                 }
                 g.lists.push((g.oids.len() - 1, oid, qi, list.into_iter().map(|p| p.h).collect()));
             }

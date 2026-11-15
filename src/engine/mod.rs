@@ -47,6 +47,7 @@ pub mod spill;
 
 pub mod timing;
 mod setup;
+mod sizing;
 mod target;
 mod tback;
 
@@ -183,9 +184,56 @@ fn run_on_inner(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOpt
     };
     let b = BatchEnv { r, run: &run, tgt, oids: &oids, recs: &recs, scoring: &scoring, space: &run.space, lo: &run.lo,
                        chunk: run.chunk, overlap: run.overlap, opts, stored: stored.as_deref(), seed };
-    run_plan(&b, &plan, out, obs, sink)?;
+    match &plan.rest {
+        None => run_plan(&b, &plan, out, obs, sink)?,
+        Some(rest) => run_measured(&b, &plan, rest, out, obs, sink)?,
+    }
     drop(b);
     Ok(recs)
+}
+
+/// `-part-rule measure`: the first part alone (the probe on), then the
+/// records after it cut at the measured size ([`sizing::rest_bases`]),
+/// and those parts run.
+fn run_measured(b: &BatchEnv, first: &Plan, rest: &Rest, out: &OutOptions, obs: &mut impl Observer,
+                sink: &mut BatchSink) -> Result<(), String> {
+    let (cpu0, t0) = (sizing::cpu_secs(), std::time::Instant::now());
+    let mut bytes = 0usize;
+    b.run.probe.set(true);
+    let r = run_plan(b, first, out, obs, &mut |tgt, recs, range, hits| {
+        bytes += spill::size_of(&hits);
+        sink(tgt, recs, range, hits)
+    });
+    b.run.probe.set(false);
+    r?;
+    let cpu = match (cpu0, sizing::cpu_secs()) {
+        (Some(a), Some(c)) => c - a,
+        _ => t0.elapsed().as_secs_f64() * b.run.threads as f64,
+    };
+    let db_bases: usize = b.oids.iter().map(|&x| b.tgt.len(x)).sum();
+    // the probe's own second scans are not the part's work
+    let (per_base, probe_cpu) = b.run.probe.per_base().unwrap_or((0.0, 0.0));
+    let cpu = (cpu - probe_cpu).max(0.0);
+    let floor = per_base * db_bases as f64 * 1e-9;
+    let m = sizing::Measured { q: rest.first_q, cpu, floor, bytes };
+    let stored = b.stored.expect("the default mode's masks");
+    // the measured size, and at least the axis rule's count of parts
+    let free: usize = (rest.from..b.recs.len())
+        .filter(|&i| b.recs[i].range.is_some())
+        .map(|i| query_layer::unmasked_len(&b.recs[i], &stored[i]))
+        .sum();
+    let size = sizing::rest_bases(&m).min(free.div_ceil(rest.axis).max(1));
+    if timing::on() {
+        eprintln!("timing sizing first_q {} cpu {:.3} floor {:.3} bytes {} cache {} rest_bases {}", m.q, m.cpu, m.floor,
+                  m.bytes, sizing::cache_bases(), size);
+    }
+    let parts: Vec<Part> = plan_parts(b.recs, stored, rest.from, rest.max, b.chunk, b.overlap, rest.gapped,
+                                      Size::Bases(size))?
+        .into_iter()
+        .map(|(range, split)| Part { range, runner: Runner::Batch { split } })
+        .collect();
+    let target = parts.len();
+    run_plan(b, &Plan { parts, target, warts: false, rest: None }, out, obs, sink)
 }
 
 /// What every batch of a run shares.
@@ -359,6 +407,20 @@ struct Plan {
     /// the rule's target count (default: the axis rule's G; warts: P)
     target: usize,
     warts: bool,
+    /// `-part-rule measure`: `parts` is the first part alone, and the
+    /// records after it are cut once it has run ([`sizing`])
+    rest: Option<Rest>,
+}
+
+/// What cutting the records after the measured first part needs.
+struct Rest {
+    from: usize,
+    /// the axis rule's part count (a floor on the count)
+    axis: usize,
+    max: i32,
+    gapped: bool,
+    /// the first part's unmasked bases
+    first_q: usize,
 }
 
 /// The default mode's plan (`-perf-mode` too): every record's masks once
@@ -382,20 +444,28 @@ fn default_plan(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], recs: &[Q
         run.map(recs, |x| query_layer::stored_masks(x, lo)).into_iter().collect::<Result<_, _>>()?;
     let seed = if o.mb_template_length > 0 { None } else { Some(run_seed_rule(recs, &stored, lo, o.word_size as usize)?) };
     timing::add(2, t);
-    let db_bases: usize = oids.iter().map(|&x| tgt.len(x)).sum();
+    let units = db_units(tgt, oids);
     // -part-rule load: the query load too (unmasked bases)
-    let load = r.part_rule_load.then(|| {
+    let load = (r.part_rule == crate::cli::frontend::PartRule::Load).then(|| {
         recs.iter().zip(&stored).filter(|(x, _)| x.range.is_some()).map(|(x, m)| query_layer::unmasked_len(x, m)).sum()
     });
-    let g = part_count(db_bases, run.threads, load);
+    let g = part_count(units, run.threads, load);
     let batcher = Batcher::new(run.mega, run.db_total)?;
     // -perf-mode: the default without query splitting
-    let parts = plan_parts(recs, &stored, batcher.max_size(), run.chunk, run.overlap,
-                           o.gapped_calculation && !r.perf_mode, g)?
-        .into_iter()
-        .map(|(range, split)| Part { range, runner: Runner::Batch { split } })
-        .collect();
-    Ok((Plan { parts, target: g, warts: false }, Some(stored), seed))
+    let gapped = o.gapped_calculation && !r.perf_mode;
+    let measure = r.part_rule == crate::cli::frontend::PartRule::Measure && std::env::var_os("BLAST_RS_PARTS").is_none();
+    let size = if measure { Size::Bases(sizing::first_bases()) } else { Size::Count(g) };
+    let mut cut = plan_parts(recs, &stored, 0, batcher.max_size(), run.chunk, run.overlap, gapped, size)?;
+    let rest = if measure && cut.len() > 1 {
+        cut.truncate(1);
+        let first = cut[0].0.clone();
+        let first_q = first.clone().filter(|&i| recs[i].range.is_some()).map(|i| query_layer::unmasked_len(&recs[i], &stored[i])).sum();
+        Some(Rest { from: first.end, axis: g, max: batcher.max_size(), gapped, first_q })
+    } else {
+        None
+    };
+    let parts = cut.into_iter().map(|(range, split)| Part { range, runner: Runner::Batch { split } }).collect();
+    Ok((Plan { parts, target: g, warts: false, rest }, Some(stored), seed))
 }
 
 /// `-warts-and-all`'s plan: P = `r.query_parts` contiguous parts balanced
@@ -425,7 +495,7 @@ fn warts_plan(r: &Resolved, run: &Run, recs: &[QueryRecord]) -> Result<Plan, Str
             size = batcher.next(0);
         }
     }
-    Ok(Plan { parts, target: r.query_parts, warts: true })
+    Ok(Plan { parts, target: r.query_parts, warts: true, rest: None })
 }
 
 /// The lengths BLAST's batch reader adds up (0 for a record `-query_loc`
@@ -618,16 +688,33 @@ fn run_plan(b: &BatchEnv, plan: &Plan, out: &OutOptions, obs: &mut impl Observer
 /// hits per base) spread over the threads by queries as well as by
 /// subjects, and the floor keeps every part's query work large against
 /// its setup and scan.
-fn part_count(db_bases: usize, threads: usize, load: Option<usize>) -> usize {
+fn part_count(units: usize, threads: usize, load: Option<usize>) -> usize {
     if let Some(g) = std::env::var("BLAST_RS_PARTS").ok().and_then(|v| v.parse::<usize>().ok()) {
         return g.max(1);
     }
-    let units = db_bases.div_ceil(prelim::MIN_UNIT_BASES).max(1);
     let axis = (4 * threads).div_ceil(units).max(1);
     match load {
         None => axis,
         Some(q) => axis.max(q.div_ceil(part_min_bases()).min(4 * threads)),
     }
+}
+
+/// The units the database's subjects can be cut into ([`prelim::units`] at
+/// its smallest unit size): a subject longer than the smallest unit by its
+/// chunks (`MAX_DBSEQ_LEN` each, less the overlap), the others grouped.
+fn db_units(tgt: &Target, oids: &[usize]) -> usize {
+    use crate::db::seqdb::{DBSEQ_CHUNK_OVERLAP, MAX_DBSEQ_LEN};
+    let step = (MAX_DBSEQ_LEN - DBSEQ_CHUNK_OVERLAP) as usize;
+    let (mut big, mut small) = (0usize, 0usize);
+    for &o in oids {
+        let n = tgt.len(o);
+        if n > prelim::MIN_UNIT_BASES {
+            big += n.saturating_sub(DBSEQ_CHUNK_OVERLAP as usize).div_ceil(step).max(1);
+        } else {
+            small += n;
+        }
+    }
+    (big + small.div_ceil(prelim::MIN_UNIT_BASES)).max(1)
 }
 
 /// `-part-rule load`'s smallest part: 256 kb of unmasked query, or
@@ -643,19 +730,23 @@ fn part_min_bases() -> usize {
 /// balanced by unmasked bases, each at most `max` searched bases (or one
 /// record).
 #[allow(clippy::too_many_arguments)]
-fn plan_parts(recs: &[QueryRecord], stored: &[Vec<(u32, u32)>], max: i32, chunk: i64, overlap: i64, gapped: bool,
-              g: usize) -> Result<Vec<(std::ops::Range<usize>, bool)>, String> {
+fn plan_parts(recs: &[QueryRecord], stored: &[Vec<(u32, u32)>], from: usize, max: i32, chunk: i64, overlap: i64,
+              gapped: bool, size: Size) -> Result<Vec<(std::ops::Range<usize>, bool)>, String> {
     // every query BLAST would split searched alone
-    let forced: Vec<std::ops::Range<usize>> = (0..recs.len())
+    let forced: Vec<std::ops::Range<usize>> = (from..recs.len())
         .filter(|&i| recs[i].range.is_some() && query_layer::plan_chunks(&[recs[i].len()], chunk, overlap, gapped).is_some())
         .map(|i| i..i + 1)
         .collect();
     let unmasked: Vec<usize> = recs.iter().zip(stored).map(|(x, m)| query_layer::unmasked_len(x, m)).collect();
-    let mut free_total = unmasked.iter().sum::<usize>();
+    let mut free_total = unmasked[from..].iter().sum::<usize>();
     for f in &forced {
         free_total -= unmasked[f.clone()].iter().sum::<usize>();
     }
-    let target = free_total.div_ceil(g).max(1);
+    let target = match size {
+        Size::Count(g) => free_total.div_ceil(g),
+        Size::Bases(t) => t,
+    }
+    .max(1);
     let cap = if max > 0 { max as usize } else { usize::MAX };
     let mut out = Vec::new();
     let cut_free = |a: usize, b: usize, out: &mut Vec<(std::ops::Range<usize>, bool)>| {
@@ -673,7 +764,7 @@ fn plan_parts(recs: &[QueryRecord], stored: &[Vec<(u32, u32)>], max: i32, chunk:
             out.push((start..b, false));
         }
     };
-    let mut at = 0usize;
+    let mut at = from;
     for f in forced {
         cut_free(at, f.start, &mut out);
         at = f.end;
@@ -681,6 +772,14 @@ fn plan_parts(recs: &[QueryRecord], stored: &[Vec<(u32, u32)>], max: i32, chunk:
     }
     cut_free(at, recs.len(), &mut out);
     Ok(out)
+}
+
+/// How [`plan_parts`] sizes the parts between forced ones: a count over all
+/// of them, or unmasked bases each.
+#[derive(Clone, Copy, Debug)]
+enum Size {
+    Count(usize),
+    Bases(usize),
 }
 
 /// The default mode's contiguous table rule: BLAST's choice for the whole

@@ -491,13 +491,41 @@ every task, rather than task by task.
   > 5 Mb subjects.
 
 **makeblastdb open items (Anvil dbcheck, 2026-11-14):** output is identical
-to stock 2.17.0 on all 9 databases (8/8 volume files each). Two items remain:
+to stock 2.17.0 on all 9 databases (8/8 volume files each). Two items were
+open:
 - **Speed:** about 15% slower than stock on the large genomes: gator 2.2 Gb
   29.0 s vs 25 s, zebrafish 20.6 vs 18, zebra finch 14.5 vs 12. Roughly equal
   on the small ones (silva 11.6 vs 12, athal 1.5 vs 2). One thread, untuned.
-- **Memory:** peak RSS grows with database size: gator 3417 MB, zebrafish
-  2384, zebra finch 1585, silva 1242, athal 210. Stock's RSS was not measured;
-  measure it before deciding on a target.
+- **Memory:** peak RSS grew with database size (the whole FASTA, a list of
+  its lines and every output file were held): gator 3417 MB, zebrafish
+  2384, zebra finch 1585, silva 1242, athal 210.
+
+**Streaming, parallel build (2026-11-15):** both items done, the database
+unchanged (`src/db/makeblastdb/mod.rs` `build_into`, `fast.rs`):
+- The input is memory-mapped and read in windows (16 MB per thread, at
+  least 64 MB); `.nsq` and `.nhr` are written as records finish (under
+  temporary names until the build succeeds), and input pages are released
+  as each piece is done.
+- **Fast path:** a record whose data holds only residues, whitespace and
+  bytes the reader drops (no `-`, `;`, `!`, `#`, `>`, `?`) has the residue
+  bytes in order as its sequence, so it splits into 4 MB pieces at any
+  byte. A counting pass (byte histogram) gives each piece its first base
+  and its number of random draws; the generator (seeded with the record's
+  length) is advanced past the earlier pieces' draws; each piece then packs
+  alone, and the pieces' ambiguity runs are joined across boundaries and
+  cut at 0xFFF. Every other record goes through the full `CFastaReader`
+  port, so its quirks (gaps, comments, line rules, error messages with the
+  file's line numbers) are unchanged.
+- `-num_threads N` (a blast-rs option; default 1).
+- **Measured (workstation, 400 Mb gator):** one 400 Mb record: stock 4.1 s,
+  1.17 GB; old 3.8 s, 1.05 GB; new 0.61 s, 104 MB at 1 thread, 0.24 s at
+  4, 0.15 s at 8. The same bases as 1,067 records: stock 2.8 s, 26 MB; old
+  3.7 s, 584 MB; new 0.53 s, 34 MB at 1 thread, 0.15 s at 8 (61 MB).
+- **Identity:** old vs new on 400 generated edge-case files (CR/LF/CRLF,
+  comments, gaps, `>?_`, junk bytes, long N runs, data before the first
+  defline, empty records; 325 build, 75 refused) at 7 thread / window /
+  piece settings down to 1-byte pieces: every file, message and exit code
+  the same; and on the corpus genomes, EDTA library and the 400 Mb sets.
 
 ### M2. Query layer
 

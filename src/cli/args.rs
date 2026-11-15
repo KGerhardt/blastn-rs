@@ -221,7 +221,7 @@ pub const OPTIONS: &[Desc] = &[
     key("query-parts", T::Int).c(C::IntGe(1)),
     // the default mode's part-count rule (engine::part_count): `axis`
     // (default) or `load` (on trial; output never depends on it)
-    key("part-rule", T::Str).c(C::StrSet(&["axis", "load"])),
+    key("part-rule", T::Str).c(C::StrSet(&["measure", "axis", "load"])),
     // query maskers (src/mask): a union of the listed algorithms; `dust`
     // takes its parameters from BLAST's -dust
     key("mask-algo", T::Str),

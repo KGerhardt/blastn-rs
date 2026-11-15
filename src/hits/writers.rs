@@ -38,15 +38,20 @@ impl Writer {
     pub(crate) fn write(&mut self, oid: u32, list: Vec<PHsp>, qlen: &dyn Fn(i32) -> i32) {
         match self {
             Writer::Collector(heaps) => {
-                // s_BlastHSPCollectorRun: each query's part into its hit list
-                let mut parts: Vec<Vec<PHsp>> = (0..heaps.len()).map(|_| Vec::new()).collect();
-                for p in list {
-                    parts[p.h.context as usize / 2].push(p);
-                }
-                for (qi, part) in parts.into_iter().enumerate() {
-                    if !part.is_empty() {
-                        heaps[qi].update(oid, part);
+                // s_BlastHSPCollectorRun: each query's part into its hit
+                // list, queries ascending, each part in list order (a
+                // stable sort by query: the cost follows the list, not the
+                // number of queries)
+                let mut list = list;
+                list.sort_by_key(|p| p.h.context / 2);
+                let mut it = list.into_iter().peekable();
+                while let Some(p) = it.next() {
+                    let qi = p.h.context as usize / 2;
+                    let mut part = vec![p];
+                    while let Some(n) = it.next_if(|n| n.h.context as usize / 2 == qi) {
+                        part.push(n);
                     }
+                    heaps[qi].update(oid, part);
                 }
             }
             Writer::Culling(c) => c.run(oid, list, qlen),

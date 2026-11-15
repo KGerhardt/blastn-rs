@@ -30,6 +30,8 @@ use std::{io, path::Path};
 
 use crate::seq::crandom::CRandom;
 
+mod fast;
+
 /// A database's files, by extension.
 pub struct DbFiles {
     pub ndb: Vec<u8>,
@@ -169,6 +171,8 @@ fn is_space(c: u8) -> bool {
 struct Reader<'a> {
     lines: Vec<&'a [u8]>,
     at: usize,
+    /// lines before `text` in the file (for the line numbers in errors)
+    base: usize,
 }
 
 impl<'a> Reader<'a> {
@@ -196,7 +200,7 @@ impl<'a> Reader<'a> {
         if start < text.len() {
             lines.push(&text[start..]);
         }
-        Reader { lines, at: 0 }
+        Reader { lines, at: 0, base: 0 }
     }
 
     /// The next record (`ReadOneSeq` + `AssembleSeq`), or `None` at the end.
@@ -231,7 +235,7 @@ impl<'a> Reader<'a> {
                     line = [b">".as_slice(), &raw[3..]].concat();
                 }
                 if line.starts_with(b">?") {
-                    return Err(format!("gap lines ('>?' at line {}) are not supported", self.at + 1));
+                    return Err(format!("gap lines ('>?' at line {}) are not supported", self.base + self.at + 1));
                 }
                 if defline.is_none() {
                     defline = Some(line);
@@ -255,17 +259,17 @@ impl<'a> Reader<'a> {
                 continue;
             }
             if defline.is_none() {
-                return Err(format!("Input doesn't start with a defline or comment around line {}", self.at));
+                return Err(format!("Input doesn't start with a defline or comment around line {}", self.base + self.at));
             }
             if s.starts_with(b">?_") {
                 s = [b">".as_slice(), &s[3..]].concat();
             }
             if s.starts_with(b">?") {
-                return Err(format!("gap lines ('>?' at line {}) are not supported", self.at));
+                return Err(format!("gap lines ('>?' at line {}) are not supported", self.base + self.at));
             }
             if seq.is_empty() && !plausible(&s) {
                 return Err(format!("Near line {}, there's a line that doesn't look like plausible data, but it's \
-                                    not marked as defline or comment.", self.at));
+                                    not marked as defline or comment.", self.base + self.at));
             }
             // ParseDataLine
             seqdata_len = seq.len() + s.len();
@@ -297,7 +301,7 @@ impl<'a> Reader<'a> {
             seqdata_len = seq.len();
         }
         let Some(defline) = defline else {
-            return Err(format!("Expected defline around line {}", self.at));
+            return Err(format!("Expected defline around line {}", self.base + self.at));
         };
         // AssembleSeq: a gap still open ends the sequence
         let p = seq.len();
@@ -477,31 +481,39 @@ fn pack(seq: &[u8]) -> (Vec<u8>, Vec<u8>) {
                     Some(r) if r.0 == amb && r.2 == i && r.2 - r.1 < 0xFFF => r.2 += 1,
                     _ => runs.push((amb, i, i + 1)),
                 }
-                let r = rng.get_or_insert_with(|| CRandom::new(n as u32));
-                if amb == 15 {
-                    (r.get() & 3) as u8
-                } else {
-                    let bits = amb.count_ones();
-                    let mut pick = r.get() % bits;
-                    let mut v = 0u8;
-                    for k in 0..4 {
-                        if amb & (1 << k) == 0 {
-                            continue;
-                        }
-                        if pick == 0 {
-                            v = k;
-                            break;
-                        }
-                        pick -= 1;
-                    }
-                    v
-                }
+                resolve(amb, rng.get_or_insert_with(|| CRandom::new(n as u32)))
             }
         };
         out[i / 4] |= b << (6 - 2 * (i % 4));
     }
     let last = out.len() - 1;
     out[last] = (out[last] & !3) | (n & 3) as u8;
+    (out, amb_block(n, &runs))
+}
+
+/// The base an ambiguous NCBI4na code is stored as: one draw from the
+/// sequence's generator.
+fn resolve(amb: u8, r: &mut CRandom) -> u8 {
+    if amb == 15 {
+        return (r.get() & 3) as u8;
+    }
+    let bits = amb.count_ones();
+    let mut pick = r.get() % bits;
+    for k in 0..4 {
+        if amb & (1 << k) == 0 {
+            continue;
+        }
+        if pick == 0 {
+            return k;
+        }
+        pick -= 1;
+    }
+    0
+}
+
+/// The `.nsq` ambiguity block of a sequence of `n` bases with ambiguity
+/// runs `(code, start, end)` (each at most 0xFFF long).
+fn amb_block(n: usize, runs: &[(u8, usize, usize)]) -> Vec<u8> {
     let mut amb = Vec::new();
     if runs.is_empty() && n <= 2 {
         // CFastaReader packs a clean sequence of 1 or 2 bases as NCBI4na
@@ -512,7 +524,7 @@ fn pack(seq: &[u8]) -> (Vec<u8>, Vec<u8>) {
         let new_format = n > 0xFFFFFF || runs.iter().any(|r| r.2 - r.1 > 0xF);
         let words = if new_format { 0x8000_0000 | (runs.len() as u32 * 2) } else { runs.len() as u32 };
         amb.extend_from_slice(&words.to_be_bytes());
-        for &(v, s, e) in &runs {
+        for &(v, s, e) in runs {
             let lm1 = (e - s - 1) as u32;
             if new_format {
                 amb.extend_from_slice(&[(v << 4) | (lm1 >> 8) as u8, (lm1 & 0xFF) as u8, 0, 0]);
@@ -523,7 +535,7 @@ fn pack(seq: &[u8]) -> (Vec<u8>, Vec<u8>) {
             }
         }
     }
-    (out, amb)
+    amb
 }
 
 /// BER INTEGER contents (minimal two's complement).
@@ -621,48 +633,404 @@ pub struct BuildLog {
 
 /// Build the database for `fasta`: `title` is makeblastdb's `-title` (by
 /// default the `-in` argument as given), `dbname` the base name of `-out`
-/// (by default of `-in`).
+/// (by default of `-in`). One thread; [`run`] streams to files.
 pub fn build(fasta: &[u8], title: &str, dbname: &str, time: BuildTime) -> Result<(DbFiles, BuildLog), String> {
-    let mut reader = Reader::new(fasta);
-    let mut nhr = Vec::new();
-    let mut nsq = vec![0u8];
-    let (mut hdr_off, mut seq_off, mut amb_off) = (vec![0u32], vec![1u32], Vec::new());
-    let (mut letters, mut max_len) = (0u64, 0u32);
-    let mut log = BuildLog { added: 0, skipped: Vec::new() };
+    let (mut nsq, mut nhr) = (Vec::new(), Vec::new());
+    let body = build_into(fasta, 1, &mut nsq, &mut nhr, &|_, _| {})?;
+    let rest = finish(&body, title, dbname, time);
+    let Body { log, .. } = body;
+    Ok((DbFiles { ndb: rest.ndb, nhr, nin: rest.nin, njs: rest.njs, not: rest.not, nsq, ntf: rest.ntf, nto: rest.nto },
+        log))
+}
+
+/// What the sequence pass leaves for the index files.
+struct Body {
+    hdr_off: Vec<u32>,
+    seq_off: Vec<u32>,
+    amb_off: Vec<u32>,
+    letters: u64,
+    max_len: u32,
+    nsq_len: u64,
+    nhr_len: u64,
+    log: BuildLog,
+}
+
+/// The input read per step of the streaming build (the records that end
+/// in it are built and written; by default 16 MB per thread, at least
+/// 64 MB), and the size of a fast-path piece; `BLAST_RS_MKDB_WINDOW` / `BLAST_RS_MKDB_PIECE`
+/// override them (tests).
+fn window_piece() -> (usize, usize) {
+    let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).filter(|&v| v > 0).unwrap_or(d);
+    (env("BLAST_RS_MKDB_WINDOW", 0), env("BLAST_RS_MKDB_PIECE", fast::PIECE))
+}
+
+/// One record's text (`[start, end)`, from a line starting with `>`, or
+/// for the first record from the start of the input) and its plan.
+struct Slice {
+    start: usize,
+    end: usize,
+    plan: Plan,
+}
+
+enum Plan {
+    /// the full reader
+    Slow,
+    /// the fast path: the defline (as the reader sees it) and the data's
+    /// pieces `(from, to)` with their counts
+    Fast { defline: Vec<u8>, pieces: Vec<(usize, usize, fast::Count)> },
+}
+
+/// A record's results from the parallel pass.
+enum Done {
+    Skip,
+    GapsOnly,
+    TooLong,
+    Seq { title: Vec<u8>, len: usize, packed: Vec<u8>, amb: Vec<u8> },
+    /// the full reader failed (the message is rebuilt with the right line
+    /// numbers when it is reported)
+    Failed,
+}
+
+/// The record starts (`>` at the start of a line, not at 0) in `[a, b)`.
+fn starts_in(text: &[u8], a: usize, b: usize, release: &(dyn Fn(usize, usize) + Sync)) -> Vec<usize> {
+    use rayon::prelude::*;
+    let step = 4 << 20;
+    let chunks: Vec<(usize, usize)> = (a..b).step_by(step).map(|s| (s, (s + step).min(b))).collect();
+    chunks
+        .par_iter()
+        .map(|&(s, e)| {
+            let v = memchr::memchr_iter(b'>', &text[s..e])
+                .map(|i| s + i)
+                .filter(|&p| p > 0 && matches!(text[p - 1], b'\n' | b'\r'))
+                .collect::<Vec<_>>();
+            release(s, e);
+            v
+        })
+        .collect::<Vec<_>>()
+        .concat()
+}
+
+/// The end of the line starting at `p` and the start of the next.
+fn line_at(text: &[u8], p: usize) -> (usize, usize) {
+    match text[p..].iter().position(|&c| c == b'\n' || c == b'\r') {
+        None => (text.len(), text.len()),
+        Some(k) => {
+            let e = p + k;
+            (e, if text[e] == b'\r' && text.get(e + 1) == Some(&b'\n') { e + 2 } else { e + 1 })
+        }
+    }
+}
+
+/// The fast path's plan for a record's text, or `Slow`.
+fn plan(text: &[u8], start: usize, end: usize, piece: usize) -> Plan {
+    let s = &text[..end];
+    // blank lines before the first defline
+    let mut p = start;
+    loop {
+        if p >= end {
+            return Plan::Slow;
+        }
+        let (e, next) = line_at(s, p);
+        if s[p..e].iter().all(|&c| is_space(c)) {
+            p = next;
+            continue;
+        }
+        break;
+    }
+    if s[p] != b'>' || (p > 0 && !matches!(s[p - 1], b'\n' | b'\r')) {
+        return Plan::Slow;
+    }
+    let (e, data) = line_at(s, p);
+    let raw = &s[p..e];
+    let defline = if raw.starts_with(b">?_") {
+        [b">".as_slice(), &raw[3..]].concat()
+    } else if raw.starts_with(b">?") {
+        return Plan::Slow;
+    } else {
+        raw.to_vec()
+    };
+    let pieces = (data..end).step_by(piece).map(|a| (a, (a + piece).min(end), Default::default())).collect();
+    Plan::Fast { defline, pieces }
+}
+
+/// `CFastaReader::CheckDataLine` on the record's data lines up to the
+/// first one with a residue (the fast path has no comment lines).
+fn plausible_start(text: &[u8], mut p: usize, end: usize) -> bool {
+    let s = &text[..end];
+    while p < end {
+        let (e, next) = line_at(s, p);
+        let (mut a, mut b) = (p, e);
+        while a < b && is_space(s[a]) {
+            a += 1;
+        }
+        while b > a && is_space(s[b - 1]) {
+            b -= 1;
+        }
+        if a < b {
+            if !plausible(&s[a..b]) {
+                return false;
+            }
+            if s[a..b].iter().any(|&c| fast::TAB[c as usize] != 0) {
+                return true;
+            }
+        }
+        p = next;
+    }
+    true
+}
+
+/// The lines before `p` as `CBufferedLineReader` counts them.
+fn lines_before(text: &[u8], p: usize) -> usize {
+    let t = &text[..p];
+    t.iter().enumerate().filter(|&(i, &c)| c == b'\n' || (c == b'\r' && t.get(i + 1) != Some(&b'\n'))).count()
+}
+
+/// The sequence pass: reads `text`, writes `.nsq` and `.nhr` as they
+/// grow, and calls `release(a, b)` for input it is done with (for now:
+/// the build reads a piece once to count it and once to pack it, and the
+/// pages read back from the page cache).
+fn build_into(text: &[u8], threads: usize, nsq: &mut dyn io::Write, nhr: &mut dyn io::Write,
+              release: &(dyn Fn(usize, usize) + Sync)) -> Result<Body, String> {
+    use rayon::prelude::*;
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads.max(1)).build().map_err(|e| e.to_string())?;
+    let werr = |e: io::Error| format!("cannot write the database: {e}");
+    let mut b = Body { hdr_off: vec![0], seq_off: vec![1], amb_off: Vec::new(), letters: 0, max_len: 0, nsq_len: 1,
+                       nhr_len: 0, log: BuildLog { added: 0, skipped: Vec::new() } };
+    nsq.write_all(&[0]).map_err(werr)?;
     let mut rec = 0;
-    while let Some(r) = reader.next()? {
-        rec += 1;
-        let r = match r {
-            Read::Record(r) => r,
-            Read::Empty => {
-                log.skipped.push(rec);
+    let (window, piece) = window_piece();
+    // enough pieces for every thread, little held: 16 MB per thread, at least 64 MB
+    let window = if window > 0 { window } else { (16usize << 20) * threads.max(4) };
+    let (mut first, mut scanned) = (0usize, 0usize);
+    let mut prefix = text.first().is_some_and(|&c| c != b'>');
+    while scanned < text.len() {
+        let to = (scanned + window).min(text.len());
+        let mut bounds = vec![first];
+        let mut found = pool.install(|| starts_in(text, scanned, to, release));
+        if prefix && !found.is_empty() {
+            // lines before the first defline belong to the first record
+            // (the reader skips blank and comment lines there, or fails)
+            found.remove(0);
+            prefix = false;
+        }
+        bounds.extend(found);
+        if to == text.len() {
+            bounds.push(to);
+        }
+        scanned = to;
+        first = *bounds.last().unwrap();
+        if bounds.len() < 2 {
+            continue;
+        }
+        let mut slices: Vec<Slice> =
+            bounds.windows(2).map(|w| Slice { start: w[0], end: w[1], plan: plan(text, w[0], w[1], piece) }).collect();
+        // counting pass
+        pool.install(|| {
+            slices.par_iter_mut().for_each(|s| {
+                if let Plan::Fast { pieces, .. } = &mut s.plan {
+                    pieces.par_iter_mut().for_each(|(a, e, c)| {
+                        *c = fast::count(&text[*a..*e]);
+                        release(*a, *e);
+                    });
+                }
+            })
+        });
+        // each piece's first base and generator
+        struct Job {
+            slice: usize,
+            from: usize,
+            to: usize,
+            start: usize,
+            rng: Option<CRandom>,
+        }
+        let mut jobs: Vec<Job> = Vec::new();
+        let mut lens = vec![0usize; slices.len()];
+        for (k, s) in slices.iter_mut().enumerate() {
+            let Plan::Fast { pieces, .. } = &s.plan else { continue };
+            let data = pieces.first().map_or(s.end, |p| p.0);
+            if pieces.iter().any(|p| p.2.special) || !plausible_start(text, data, s.end) {
+                s.plan = Plan::Slow;
                 continue;
             }
-            Read::GapsOnly => return Err(format!("Unable to process sequence for entry [{rec}].")),
-        };
-        if r.seq.len() > 0x7fff_ffff {
-            return Err("Sequences longer than 2,147,483,647 bases are not supported".into());
+            let n: usize = pieces.iter().map(|p| p.2.res).sum();
+            lens[k] = n;
+            if n == 0 || n > 0x7fff_ffff {
+                continue;
+            }
+            let any_amb = pieces.iter().any(|p| p.2.amb > 0);
+            let mut g = any_amb.then(|| CRandom::new(n as u32));
+            let mut start = 0;
+            for &(a, e, c) in pieces.iter() {
+                let rng = if c.amb > 0 { g.clone() } else { None };
+                if let Some(g) = g.as_mut() {
+                    for _ in 0..c.amb {
+                        g.get();
+                    }
+                }
+                jobs.push(Job { slice: k, from: a, to: e, start, rng });
+                start += c.res;
+            }
         }
-        let oid = log.added;
-        nhr.extend_from_slice(&header(&title_of(&r.defline), oid));
-        let (packed, amb) = pack(&r.seq);
-        nsq.extend_from_slice(&packed);
-        amb_off.push(nsq.len() as u32);
-        nsq.extend_from_slice(&amb);
-        seq_off.push(nsq.len() as u32);
-        hdr_off.push(nhr.len() as u32);
-        letters += r.seq.len() as u64;
-        max_len = max_len.max(r.seq.len() as u32);
-        log.added += 1;
-        if nsq.len() > 3_000_000_000 || nhr.len() > 3_000_000_000 {
-            return Err("databases of more than one volume are not supported".into());
+        // packing pass: the fast path's pieces, the full reader's records
+        let packed: Vec<fast::Packed> =
+            pool.install(|| {
+                jobs.par_iter()
+                    .map(|j| {
+                        let p = fast::pack(&text[j.from..j.to], j.start, j.rng.clone());
+                        release(j.from, j.to);
+                        p
+                    })
+                    .collect()
+            });
+        let mut done: Vec<Done> = pool.install(|| {
+            slices
+                .par_iter()
+                .enumerate()
+                .map(|(k, s)| match &s.plan {
+                    Plan::Fast { defline, .. } => match lens[k] {
+                        0 => Done::Skip,
+                        n if n > 0x7fff_ffff => Done::TooLong,
+                        n => Done::Seq { title: title_of(defline), len: n, packed: Vec::new(), amb: Vec::new() },
+                    },
+                    Plan::Slow => match Reader::new(&text[s.start..s.end]).next() {
+                        Ok(None) | Ok(Some(Read::Empty)) => Done::Skip,
+                        Ok(Some(Read::GapsOnly)) => Done::GapsOnly,
+                        Ok(Some(Read::Record(r))) if r.seq.len() > 0x7fff_ffff => Done::TooLong,
+                        Ok(Some(Read::Record(r))) => {
+                            let (p, a) = pack(&r.seq);
+                            Done::Seq { title: title_of(&r.defline), len: r.seq.len(), packed: p, amb: a }
+                        }
+                        Err(_) => Done::Failed,
+                    },
+                })
+                .collect()
+        });
+        // the fast records' ambiguity blocks, and their pieces
+        let mut packed = packed;
+        let mut ranges: Vec<Option<(usize, usize)>> = vec![None; slices.len()];
+        let mut at = 0;
+        for (k, d) in done.iter_mut().enumerate() {
+            let Done::Seq { len, amb, .. } = d else { continue };
+            if !matches!(slices[k].plan, Plan::Fast { .. }) {
+                continue;
+            }
+            let first_job = at;
+            while at < jobs.len() && jobs[at].slice == k {
+                at += 1;
+            }
+            *amb = amb_block(*len, &fast::cap_runs(packed[first_job..at].iter().map(|p| p.runs.as_slice())));
+            ranges[k] = Some((first_job, at));
         }
+        // written in order
+        for (k, d) in done.into_iter().enumerate() {
+            rec += 1;
+            let (title, len, packed_seq, amb) = match d {
+                Done::Skip => {
+                    b.log.skipped.push(rec);
+                    continue;
+                }
+                Done::GapsOnly => return Err(format!("Unable to process sequence for entry [{rec}].")),
+                Done::TooLong => return Err("Sequences longer than 2,147,483,647 bases are not supported".into()),
+                Done::Failed => {
+                    let s = &slices[k];
+                    let mut r = Reader::new(&text[s.start..s.end]);
+                    r.base = lines_before(text, s.start);
+                    return Err(match r.next() {
+                        Err(e) => e,
+                        Ok(_) => "the FASTA reader failed".into(),
+                    });
+                }
+                Done::Seq { title, len, packed, amb } => (title, len, packed, amb),
+            };
+            let seq_bytes = match ranges[k] {
+                // the pieces in order: a piece starting inside a byte shares
+                // it with the piece before (the bases of each OR together)
+                Some((j0, j1)) => {
+                    let mut carry: Option<u8> = None;
+                    let mut wrote = 0u64;
+                    for j in j0..j1 {
+                        let bytes = std::mem::take(&mut packed[j].bytes);
+                        let (start, end) = (jobs[j].start, jobs.get(j + 1).filter(|n| n.slice == k).map_or(len, |n| n.start));
+                        let mut body: &[u8] = &bytes;
+                        if start % 4 != 0
+                            && let Some((&first, rest)) = body.split_first()
+                        {
+                            carry = Some(carry.unwrap_or(0) | first);
+                            body = rest;
+                        }
+                        if body.is_empty() {
+                            // the piece ends inside the shared byte, or completes it
+                            if end % 4 == 0
+                                && let Some(c) = carry.take()
+                            {
+                                nsq.write_all(&[c]).map_err(werr)?;
+                                wrote += 1;
+                            }
+                            continue;
+                        }
+                        // the piece goes past the shared byte: it is complete
+                        if let Some(c) = carry.take() {
+                            nsq.write_all(&[c]).map_err(werr)?;
+                            wrote += 1;
+                        }
+                        let (full, part) = if end % 4 != 0 { body.split_at(body.len() - 1) } else { (body, &[][..]) };
+                        nsq.write_all(full).map_err(werr)?;
+                        wrote += full.len() as u64;
+                        if let Some(&p) = part.first() {
+                            carry = Some(p);
+                        }
+                    }
+                    // the last byte: the bases left over, then n mod 4
+                    let last = (carry.unwrap_or(0) & !3) | (len & 3) as u8;
+                    nsq.write_all(&[last]).map_err(werr)?;
+                    wrote += 1;
+                    debug_assert_eq!(wrote, len as u64 / 4 + 1);
+                    wrote
+                }
+                None => {
+                    nsq.write_all(&packed_seq).map_err(werr)?;
+                    packed_seq.len() as u64
+                }
+            };
+            let oid = b.log.added;
+            let h = header(&title, oid);
+            nhr.write_all(&h).map_err(werr)?;
+            b.nhr_len += h.len() as u64;
+            b.nsq_len += seq_bytes;
+            b.amb_off.push(b.nsq_len as u32);
+            nsq.write_all(&amb).map_err(werr)?;
+            b.nsq_len += amb.len() as u64;
+            b.seq_off.push(b.nsq_len as u32);
+            b.hdr_off.push(b.nhr_len as u32);
+            b.letters += len as u64;
+            b.max_len = b.max_len.max(len as u32);
+            b.log.added += 1;
+            if b.nsq_len > 3_000_000_000 || b.nhr_len > 3_000_000_000 {
+                return Err("databases of more than one volume are not supported".into());
+            }
+        }
+        release(0, first);
     }
-    let n = log.added;
-    if n == 0 {
+    // (an input without a defline failed in the full reader above)
+    if b.log.added == 0 {
         return Err("No sequences added".into());
     }
+    Ok(b)
+}
 
+/// The index, taxonomy, LMDB and metadata files.
+struct Rest {
+    ndb: Vec<u8>,
+    nin: Vec<u8>,
+    njs: Vec<u8>,
+    not: Vec<u8>,
+    ntf: Vec<u8>,
+    nto: Vec<u8>,
+}
+
+fn finish(b: &Body, title: &str, dbname: &str, time: BuildTime) -> Rest {
+    let n = b.log.added;
+    let letters = b.letters;
     // .nin
     let lmdb = format!("{dbname}.ndb");
     let mut date = time.nin_date();
@@ -682,11 +1050,11 @@ pub fn build(fasta: &[u8], title: &str, dbname: &str, time: BuildTime) -> Result
     s(&mut nin, date.as_bytes());
     nin.extend_from_slice(&(n as u32).to_be_bytes());
     nin.extend_from_slice(&letters.to_le_bytes());
-    nin.extend_from_slice(&max_len.to_be_bytes());
-    for v in hdr_off.iter().chain(&seq_off).chain(&amb_off) {
+    nin.extend_from_slice(&b.max_len.to_be_bytes());
+    for v in b.hdr_off.iter().chain(&b.seq_off).chain(&b.amb_off) {
         nin.extend_from_slice(&v.to_be_bytes());
     }
-    nin.extend_from_slice(&seq_off.last().unwrap().to_be_bytes());
+    nin.extend_from_slice(&b.seq_off.last().unwrap().to_be_bytes());
 
     // taxonomy: every sequence has taxid 0
     let mut not = Vec::with_capacity(8 + 12 * n);
@@ -707,28 +1075,32 @@ pub fn build(fasta: &[u8], title: &str, dbname: &str, time: BuildTime) -> Result
     ndb.extend_from_slice(&lmdb_leaf(3, dbname.as_bytes()));
     ndb.extend_from_slice(&lmdb_leaf(4, &(n as u32).to_le_bytes()));
 
-    let total = ndb.len() + nhr.len() + nin.len() + not.len() + nsq.len() + ntf.len() + nto.len();
+    let total = ndb.len() as u64 + b.nhr_len + nin.len() as u64 + not.len() as u64 + b.nsq_len + ntf.len() as u64
+        + nto.len() as u64;
     let njs = format!(
         "{{\n  \"version\": \"1.2\",\n  \"dbname\": \"{name}\",\n  \"dbtype\": \"Nucleotide\",\n  \"db-version\": 5,\n  \
          \"description\": \"{desc}\",\n  \"number-of-letters\": {letters},\n  \"number-of-sequences\": {n},\n  \
          \"last-updated\": \"{date}\",\n  \"number-of-volumes\": 1,\n  \"bytes-total\": {total},\n  \
          \"bytes-to-cache\": {cache},\n  \"files\": [\n    \"{d}.ndb\",\n    \"{d}.nhr\",\n    \"{d}.nin\",\n    \
          \"{d}.not\",\n    \"{d}.nsq\",\n    \"{d}.ntf\",\n    \"{d}.nto\"\n  ]\n}}\n",
-        name = json_str(dbname), desc = json_str(title), date = time.njs_date(), cache = nin.len() + nsq.len(),
+        name = json_str(dbname), desc = json_str(title), date = time.njs_date(), cache = nin.len() as u64 + b.nsq_len,
         d = json_str(dbname));
-    Ok((DbFiles { ndb, nhr, nin, njs: njs.into_bytes(), not, nsq, ntf, nto }, log))
+    Rest { ndb, nin, njs: njs.into_bytes(), not, ntf, nto }
 }
 
 /// makeblastdb's command line, as RepeatMasker uses it: `-dbtype nucl -in
-/// <fasta> [-out <prefix>] [-title <title>] [-blastdb_version 5]`. Builds
-/// and writes the database; returns makeblastdb's log text.
+/// <fasta> [-out <prefix>] [-title <title>] [-blastdb_version 5]`, plus
+/// blast-rs's `-num_threads N` (default 1; the database is the same at
+/// any N). Streams the input (memory-mapped, its pages released as the
+/// build passes them) into the database files; returns makeblastdb's log
+/// text. On an error no database file is left behind.
 pub fn run(args: &[String], time: BuildTime) -> Result<String, String> {
     let mut opt: std::collections::BTreeMap<&str, &str> = Default::default();
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
         match a {
-            "-dbtype" | "-in" | "-out" | "-title" | "-blastdb_version" | "-max_file_sz" => {
+            "-dbtype" | "-in" | "-out" | "-title" | "-blastdb_version" | "-max_file_sz" | "-num_threads" => {
                 let v = args.get(i + 1).ok_or_else(|| format!("{a} needs a value"))?;
                 opt.insert(a, v);
                 i += 2;
@@ -744,16 +1116,78 @@ pub fn run(args: &[String], time: BuildTime) -> Result<String, String> {
     if let Some(v) = opt.get("-blastdb_version").filter(|&&v| v != "5") {
         return Err(format!("-blastdb_version {v} is not supported (only 5)"));
     }
+    let threads = match opt.get("-num_threads") {
+        None => 1,
+        Some(v) => v.parse::<usize>().ok().filter(|&t| t > 0).ok_or_else(|| format!("bad -num_threads {v}"))?,
+    };
     let input = *opt.get("-in").ok_or("-in is required")?;
     let out = opt.get("-out").copied().unwrap_or(input);
     let title = opt.get("-title").copied().unwrap_or(input);
-    let fasta = std::fs::read(input).map_err(|e| format!("cannot read {input}: {e}"))?;
     let dbname = Path::new(out).file_name().and_then(|f| f.to_str()).ok_or("bad -out")?;
-    let (files, log) = build(&fasta, title, dbname, time)?;
-    if let Some(v) = opt.get("-max_file_sz") {
-        let _ = v; // one volume always; larger inputs are refused in build
-    }
-    files.write(Path::new(out)).map_err(|e| format!("cannot write {out}: {e}"))?;
+    let f = std::fs::File::open(input).map_err(|e| format!("cannot read {input}: {e}"))?;
+    let len = f.metadata().map_err(|e| format!("cannot read {input}: {e}"))?.len();
+    // SAFETY: the input is read only; a file changed during the build
+    // gives a wrong database, as it would for makeblastdb
+    let map = if len == 0 { None } else { Some(unsafe { memmap2::Mmap::map(&f) }.map_err(|e| format!("cannot read {input}: {e}"))?) };
+    let text: &[u8] = map.as_deref().unwrap_or(&[]);
+    let path = |ext: &str| {
+        let mut p = std::ffi::OsString::from(out);
+        p.push(".");
+        p.push(ext);
+        std::path::PathBuf::from(p)
+    };
+    // .nsq and .nhr are written as the build goes, under temporary names
+    // until it has succeeded
+    let tmp = |ext: &str| {
+        let mut p = path(ext).into_os_string();
+        p.push(format!(".blast-rs-tmp.{}", std::process::id()));
+        std::path::PathBuf::from(p)
+    };
+    let open = |p: &Path| {
+        std::fs::File::create(p).map(|f| io::BufWriter::with_capacity(1 << 20, f)).map_err(|e| format!("cannot write {out}: {e}"))
+    };
+    let (tsq, thr) = (tmp("nsq"), tmp("nhr"));
+    let result = (|| {
+        let (mut nsq, mut nhr) = (open(&tsq)?, open(&thr)?);
+        // whole pages inside [a, b) dropped from this process (a read-only
+        // file mapping: they read back from the page cache or the file)
+        let release = |a: usize, b: usize| {
+            const PAGE: usize = 1 << 16;
+            let (a, b) = (a.div_ceil(PAGE) * PAGE, b / PAGE * PAGE);
+            #[cfg(unix)]
+            if let Some(m) = &map
+                && a < b
+            {
+                // SAFETY: see above; DONTNEED only drops the pages of this mapping
+                let _ = unsafe { m.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, a, b - a) };
+            }
+        };
+        let body = build_into(text, threads, &mut nsq, &mut nhr, &release)?;
+        use io::Write;
+        nsq.flush().map_err(|e| format!("cannot write {out}: {e}"))?;
+        nhr.flush().map_err(|e| format!("cannot write {out}: {e}"))?;
+        Ok::<_, String>(body)
+    })();
+    let body = match result {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tsq);
+            let _ = std::fs::remove_file(&thr);
+            return Err(e);
+        }
+    };
+    let rest = finish(&body, title, dbname, time);
+    let w = |ext: &str, bytes: &[u8]| std::fs::write(path(ext), bytes).map_err(|e| format!("cannot write {out}: {e}"));
+    let mv = |from: &Path, ext: &str| std::fs::rename(from, path(ext)).map_err(|e| format!("cannot write {out}: {e}"));
+    w("ndb", &rest.ndb)?;
+    mv(&thr, "nhr")?;
+    w("nin", &rest.nin)?;
+    w("njs", &rest.njs)?;
+    w("not", &rest.not)?;
+    mv(&tsq, "nsq")?;
+    w("ntf", &rest.ntf)?;
+    w("nto", &rest.nto)?;
+    let log = body.log;
     let mut text = format!("\n\nBuilding a new DB\nNew DB name:   {out}\nNew DB title:  {title}\nSequence type: Nucleotide\n");
     for k in &log.skipped {
         text.push_str(&format!("Ignoring sequence 'lcl|{k}' as it has no sequence data\n"));

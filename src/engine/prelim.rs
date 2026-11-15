@@ -44,6 +44,8 @@ pub(crate) struct Ctx<'a> {
     pub(crate) events: bool,
     /// the gapped DPs run in SIMD waves
     pub(crate) lanes: bool,
+    /// the scan's samples for the part size (the first part only)
+    pub(crate) probe: Option<&'a super::sizing::Probe>,
 }
 
 /// Per-thread buffers for the gapped stage.
@@ -87,29 +89,97 @@ const UNIT_SUBJECTS: usize = 4096;
 /// the smallest unit when units are cut for threads (keeps SIMD waves full)
 pub(crate) const MIN_UNIT_BASES: usize = 256 << 10;
 
-/// The setup's subjects cut into units (ranges of `oids`).
+/// The setup's subjects cut into units, each a list of [`Piece`]s.
 /// `BLAST_RS_UNIT_BASES` overrides the unit size (tests: many small units;
 /// output never depends on it).
 /// With `threads` > 1 units are smaller (about four per thread over the
-/// target, at least `MIN_UNIT_BASES`), so the pool has work to spread.
-pub(crate) fn units(tgt: &Target, oids: &[usize], threads: usize) -> Vec<std::ops::Range<usize>> {
+/// target, at least `MIN_UNIT_BASES`), so the pool has work to spread, and
+/// a subject longer than a unit is cut at its chunk boundaries (BLAST's
+/// subject chunks, `subject_chunks`) into pieces of its own: a chunk's
+/// search carries no state from the chunk before (`subject_done_len`
+/// clears the exact diagonals; array offsets only grow; hash setups are
+/// never cut), and the cut subject is finished once all its chunks are in
+/// ([`commit`]). Boundaries depend on the target and the thread count only.
+pub(crate) fn units(tgt: &Target, oids: &[usize], threads: usize) -> Vec<Vec<Piece>> {
     let total: usize = oids.iter().map(|&o| tgt.len(o)).sum();
     let auto = if threads > 1 { (total / (4 * threads)).clamp(MIN_UNIT_BASES, UNIT_BASES) } else { UNIT_BASES };
     let unit_bases = std::env::var("BLAST_RS_UNIT_BASES").ok().and_then(|v| v.parse().ok()).unwrap_or(auto);
-    let mut out = Vec::new();
-    let mut start = 0;
+    let mut out: Vec<Vec<Piece>> = Vec::new();
+    let mut cur: Vec<Piece> = Vec::new();
     let mut bases = 0usize;
-    for (i, &oid) in oids.iter().enumerate() {
-        if i > start && (bases >= unit_bases || i - start >= UNIT_SUBJECTS) {
-            out.push(start..i);
-            start = i;
+    for &oid in oids {
+        let n = tgt.len(oid);
+        if threads > 1 && n > unit_bases {
+            let (cks, _) = tgt.subject_chunks(oid);
+            if cks.len() > 1 {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                    bases = 0;
+                }
+                let nck = cks.len();
+                let (mut a, mut b) = (0usize, 0usize);
+                for (k, (c, _)) in cks.iter().enumerate() {
+                    b += c.length.max(0) as usize;
+                    if b >= unit_bases || k + 1 == nck {
+                        out.push(vec![Piece { oid, ck: a..k + 1, nck }]);
+                        (a, b) = (k + 1, 0);
+                    }
+                }
+                continue;
+            }
+        }
+        if !cur.is_empty() && (bases >= unit_bases || cur.len() >= UNIT_SUBJECTS) {
+            out.push(std::mem::take(&mut cur));
             bases = 0;
         }
-        bases += tgt.len(oid);
+        cur.push(Piece { oid, ck: 0..usize::MAX, nck: usize::MAX });
+        bases += n;
     }
-    if start < oids.len() {
-        out.push(start..oids.len());
+    if !cur.is_empty() {
+        out.push(cur);
     }
+    out
+}
+
+/// A unit's share of one subject: its chunks `ck` of `nck` (`nck` =
+/// `usize::MAX`: the whole subject).
+#[derive(Clone, Debug)]
+pub(crate) struct Piece {
+    pub(crate) oid: usize,
+    pub(crate) ck: std::ops::Range<usize>,
+    pub(crate) nck: usize,
+}
+
+impl Piece {
+    fn whole(&self) -> bool {
+        self.nck == usize::MAX || (self.ck.start == 0 && self.ck.end >= self.nck)
+    }
+}
+
+/// A unit's result per piece: a finished subject, or the chunks of a cut
+/// subject (DPs run), finished at the commit.
+pub(crate) enum UOut {
+    Done(SubjOut),
+    Part { oid: usize, first: usize, nck: usize, works: Vec<(ChunkWork, ChunkOut)> },
+}
+
+/// The pieces of cut subjects waiting for the rest of their chunks.
+pub(crate) type Pending = std::collections::HashMap<usize, Vec<(usize, Vec<(ChunkWork, ChunkOut)>)>>;
+
+/// The subjects of `group` finished (whole pieces) or handed on (the
+/// chunks of a cut subject), in order.
+fn finalize(ctx: &Ctx, group: Vec<(usize, Vec<(ChunkWork, ChunkOut)>)>, pieces: Vec<Piece>) -> Vec<UOut> {
+    let mut out = Vec::with_capacity(group.len());
+    let mut run: Vec<(usize, Vec<(ChunkWork, ChunkOut)>)> = Vec::new();
+    for (g, m) in group.into_iter().zip(pieces) {
+        if m.whole() {
+            run.push(g);
+        } else {
+            out.extend(finish_group(ctx, std::mem::take(&mut run)).into_iter().map(UOut::Done));
+            out.push(UOut::Part { oid: g.0, first: m.ck.start, nck: m.nck, works: g.1 });
+        }
+    }
+    out.extend(finish_group(ctx, run).into_iter().map(UOut::Done));
     out
 }
 
@@ -136,8 +206,8 @@ fn unpack_padded_cold(s: &[u8], clen: usize) -> Vec<u8> {
 /// then per subject the chunk merge, prelim e-values and reap. Pure: every
 /// order-dependent effect (observer, digest numbering, the writer) is
 /// returned as data for [`commit`].
-pub(crate) fn run_unit(ctx: &Ctx, wfs: &mut [WordFinder], scratch: &mut Scratch, oids: &[usize])
-                       -> Result<Vec<SubjOut>, String> {
+pub(crate) fn run_unit(ctx: &Ctx, wfs: &mut [WordFinder], scratch: &mut Scratch, pieces: &[Piece])
+                       -> Result<Vec<UOut>, String> {
     let (tgt, setup) = (ctx.tgt, ctx.setup);
     let q = &setup.query;
     let cq = ctx.cq;
@@ -147,19 +217,26 @@ pub(crate) fn run_unit(ctx: &Ctx, wfs: &mut [WordFinder], scratch: &mut Scratch,
     // initial HSPs pass the budget, and at the end
     let budget = wave_bytes();
     let mut held = 0usize;
-    let mut out: Vec<SubjOut> = Vec::with_capacity(oids.len());
+    let mut out: Vec<UOut> = Vec::with_capacity(pieces.len());
     let mut group: Vec<(usize, Vec<(ChunkWork, ChunkOut)>)> = Vec::new();
-    for &oid in oids {
+    let mut metas: Vec<Piece> = Vec::new();
+    // the part-size probe: bases and ns of the scan alone
+    let (mut probe_bases, mut probe_ns) = (0u64, 0u64);
+    for pc in pieces {
+        let oid = pc.oid;
         let packed = tgt.packed(oid);
         let (cks, masked) = tgt.subject_chunks(oid);
-        group.push((oid, Vec::with_capacity(cks.len())));
-        for (c, overlap) in cks {
+        let (skip, take) = if pc.nck == usize::MAX { (0, cks.len()) } else { (pc.ck.start, pc.ck.len()) };
+        group.push((oid, Vec::with_capacity(take)));
+        metas.push(pc.clone());
+        for (c, overlap) in cks.into_iter().skip(skip).take(take) {
             if held >= budget {
                 // the DPs so far, then every subject scanned to its end
                 // (all but the current one) finished and released
                 run_dps(ctx, scratch, &mut group);
                 let done: Vec<_> = group.drain(..group.len() - 1).collect();
-                out.extend(finish_group(ctx, done));
+                let dm: Vec<_> = metas.drain(..metas.len() - 1).collect();
+                out.extend(finalize(ctx, done, dm));
                 held = 0;
             }
             let s = &packed[c.offset as usize / 4..];
@@ -227,6 +304,15 @@ pub(crate) fn run_unit(ctx: &Ctx, wfs: &mut [WordFinder], scratch: &mut Scratch,
             for wf in wfs.iter_mut() {
                 wf.subject_done_len(c.length);
             }
+            if ctx.probe.is_some() && clen > 0 {
+                // the chunk probed again, chains and seeds left out: what
+                // every part pays for the database
+                let t = std::time::Instant::now();
+                let n: usize = ctx.lookups.iter().map(|l| l.probe_only(s, clen)).sum();
+                std::hint::black_box(n);
+                probe_ns += t.elapsed().as_nanos() as u64;
+                probe_bases += clen as u64;
+            }
             // the gapped stage (DPs and greedy) reads the packed bases
             drop(unpacked);
             held += inits.len() * std::mem::size_of::<InitHsp>();
@@ -236,7 +322,10 @@ pub(crate) fn run_unit(ctx: &Ctx, wfs: &mut [WordFinder], scratch: &mut Scratch,
         }
     }
     run_dps(ctx, scratch, &mut group);
-    out.extend(finish_group(ctx, group));
+    out.extend(finalize(ctx, group, metas));
+    if let Some(p) = ctx.probe {
+        p.add(probe_bases, probe_ns);
+    }
     Ok(out)
 }
 
@@ -420,9 +509,26 @@ fn finish_group(ctx: &Ctx, group: Vec<(usize, Vec<(ChunkWork, ChunkOut)>)>) -> V
 /// numbering, the saved total, the chunk and gapped events; per subject the
 /// prelim event and the HSP writer.
 pub(crate) fn commit(ctx: &Ctx, obs: &mut impl Observer, writer: &mut Writer, dg: &mut (i64, i64),
-                     saved_total: &mut i64, outs: Vec<SubjOut>) {
+                     saved_total: &mut i64, outs: Vec<UOut>, pend: &mut Pending) {
     let q = &ctx.setup.query;
-    for so in outs {
+    for uo in outs {
+        let so = match uo {
+            UOut::Done(so) => so,
+            UOut::Part { oid, first, nck, works } => {
+                // a cut subject: finished when all its chunks are in, as
+                // one subject (its chunks in order), where its last piece
+                // commits (in order: BLAST's position)
+                let v = pend.entry(oid).or_default();
+                v.push((first, works));
+                if v.iter().map(|x| x.1.len()).sum::<usize>() < nck {
+                    continue;
+                }
+                let mut v = pend.remove(&oid).unwrap();
+                v.sort_by_key(|x| x.0);
+                let works: Vec<_> = v.into_iter().flat_map(|x| x.1).collect();
+                finish_group(ctx, vec![(oid, works)]).pop().unwrap()
+            }
+        };
         for co in &so.chunks {
             let (digest_batch, last_oid) = dg;
             if so.oid as i64 <= *last_oid || *digest_batch < 0 {
@@ -598,6 +704,7 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
         // the gapped DPs in SIMD waves (one pending extension per chunk per
         // round, so no DP runs that BLAST's containment test would skip)
         lanes: o.gapped_calculation && gs.gp.greedy.is_none() && !opts.prelim_only,
+        probe: run.probe.on().then_some(&run.probe),
     };
     let mut scratch = run.scratch();
     let t_units = std::time::Instant::now();
@@ -611,10 +718,11 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
     let unordered = matches!(writer, Writer::Collector(_)) && !digests(obs);
     // a setup of one unit runs on the calling thread (nothing to split)
     let pool = run.th.pool().filter(|_| units.len() > 1 && !hash);
+    let mut pend = Pending::new();
     let stats = if chaos.is_none() && pool.is_none() {
         for u in &units {
-            let outs = run_unit(&ctx, &mut wf, &mut scratch, &oids[u.clone()])?;
-            commit(&ctx, obs, &mut writer, dg, saved_total, outs);
+            let outs = run_unit(&ctx, &mut wf, &mut scratch, u)?;
+            commit(&ctx, obs, &mut writer, dg, saved_total, outs, &mut pend);
         }
         crate::seq::sched::CfStats { real: units.len() as u64, ..Default::default() }
     } else {
@@ -624,19 +732,19 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
         let spec = |k: usize| {
             let (mut w, mut sc) = states.lock().unwrap().pop().unwrap_or_else(|| (new_wf(), run.scratch()));
             w.iter_mut().for_each(|x| x.reset_unit());
-            let r = run_unit(&ctx, &mut w, &mut sc, &oids[units[k].clone()]);
+            let r = run_unit(&ctx, &mut w, &mut sc, &units[k]);
             states.lock().unwrap().push((w, sc));
             r
         };
-        let step = |ks: std::ops::Range<usize>, x: Option<Result<Vec<SubjOut>, String>>| {
+        let step = |ks: std::ops::Range<usize>, x: Option<Result<Vec<UOut>, String>>| {
             let outs = match x {
                 Some(r) => r?,
                 None => {
                     wf.iter_mut().for_each(|x| x.reset_unit());
-                    run_unit(&ctx, &mut wf, &mut scratch, &oids[units[ks.start].start..units[ks.end - 1].end])?
+                    run_unit(&ctx, &mut wf, &mut scratch, &units[ks].concat())?
                 }
             };
-            commit(&ctx, obs, &mut writer, dg, saved_total, outs);
+            commit(&ctx, obs, &mut writer, dg, saved_total, outs, &mut pend);
             Ok(())
         };
         match chaos {
@@ -654,6 +762,7 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
         }
     };
     crate::seq::sched::record(&stats);
+    debug_assert!(pend.is_empty(), "a cut subject missing chunks");
     timing::add(4, t_units);
     if opts.prelim_only {
         return Ok(None);
