@@ -106,6 +106,52 @@ pub struct OutOptions {
 /// lists (records without hits get none).
 pub type BatchSink<'s> = dyn FnMut(&Target, &[QueryRecord], std::ops::Range<usize>, Vec<QueryHits>) -> Result<(), String> + 's;
 
+/// [`run_drained`]'s hook: called with each finished query batch on the
+/// thread that ran it, right after it (batches of different parts run
+/// concurrently, in any order); what it returns goes to the writer.
+pub type EachHook<'e, X> = dyn Fn(&Target, &[QueryRecord], std::ops::Range<usize>, &[QueryHits]) -> Result<X, String>
+    + Sync + 'e;
+
+/// [`run_drained`]'s sink: runs on the writer thread, fed what the hook
+/// made of every batch once, in completion order.
+pub type SendSink<'s, X> = dyn FnMut(&Target, &[QueryRecord], X) -> Result<(), String> + Send + 's;
+
+/// A finished batch on its way to the writer thread (records, hit lists).
+type DrainEmit<'e> = dyn Fn(std::ops::Range<usize>, Vec<QueryHits>) -> Result<(), String> + Sync + 'e;
+
+/// How a run hands out its batches.
+enum Output<'o, 's, X> {
+    /// on the calling thread, in the order and spilling of the options
+    Sink(&'o OutOptions, &'o mut BatchSink<'s>),
+    /// drained (docs/plans/output_spill.md): `each` on the batch's own
+    /// thread, then through a queue of at most `cap` batches to `sink` on
+    /// a writer thread of its own; nothing is held for ordering
+    Drain(&'o EachHook<'s, X>, &'o mut SendSink<'s, X>, usize),
+}
+
+/// Runs the search with drained output (docs/plans/output_spill.md): each
+/// finished query batch goes to `each` on the thread that ran it, and what
+/// `each` makes of it (rendered text, built rows) to `sink` on a writer
+/// thread through a queue of at most `cap` batches (a
+/// full queue blocks the search thread that hands over: memory stays
+/// bounded by the queue and the parts in flight). Batches arrive in
+/// completion order, in both modes (`-warts-and-all` too); the consumer
+/// orders them (each covers a contiguous record range, and together they
+/// cover every record once). Returns the query records.
+pub fn run_drained<X: Send>(r: &Resolved, opts: RunOptions, obs: &mut impl Observer, each: &EachHook<X>,
+                            sink: &mut SendSink<X>, cap: usize) -> Result<Vec<QueryRecord>, String> {
+    let t_all = std::time::Instant::now();
+    let recs = crate::cli::frontend::read_for(r)?;
+    let t = timing::add(0, t_all);
+    let tgt = Target::open(r)?;
+    timing::add(1, t);
+    let th = crate::seq::pool::Threads::process(r.threads)?;
+    let res = run_on_inner(r, recs, &tgt, opts, Output::Drain(each, sink, cap.max(1)), th, obs);
+    crate::query::mask::ultra::release();
+    timing::add(7, t_all);
+    res
+}
+
 /// Runs the search. Returns the query records and, per kept record, its hit
 /// lists in output order (records without hits get none).
 pub fn run(r: &Resolved, opts: RunOptions, obs: &mut impl Observer) -> Result<(Vec<QueryRecord>, Vec<QueryHits>), String> {
@@ -158,16 +204,14 @@ pub fn run_on_in(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOp
 pub fn run_on_in_out(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOptions, out: &OutOptions,
                      th: crate::seq::pool::Threads, obs: &mut impl Observer, sink: &mut BatchSink)
                      -> Result<Vec<QueryRecord>, String> {
-    let out = run_on_inner(r, recs, tgt, opts, out, th, obs, sink);
+    let out = run_on_inner::<()>(r, recs, tgt, opts, Output::Sink(out, sink), th, obs);
     // ULTRA's models (large) are kept only for the run
     crate::query::mask::ultra::release();
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_on_inner(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOptions, out: &OutOptions,
-                th: crate::seq::pool::Threads, obs: &mut impl Observer, sink: &mut BatchSink)
-                -> Result<Vec<QueryRecord>, String> {
+fn run_on_inner<X: Send>(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOptions, output: Output<X>,
+                th: crate::seq::pool::Threads, obs: &mut impl Observer) -> Result<Vec<QueryRecord>, String> {
     let o = &r.core;
     if r.parse_deflines {
         // refuse ids -parse_deflines can't read before searching
@@ -184,9 +228,39 @@ fn run_on_inner(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOpt
     };
     let b = BatchEnv { r, run: &run, tgt, oids: &oids, recs: &recs, scoring: &scoring, space: &run.space, lo: &run.lo,
                        chunk: run.chunk, overlap: run.overlap, opts, stored: stored.as_deref(), seed };
-    match &plan.rest {
-        None => run_plan(&b, &plan, out, obs, sink)?,
-        Some(rest) => run_measured(&b, &plan, rest, out, obs, sink)?,
+    let dispatch = |obs: &mut _, out: &OutOptions, sink: &mut BatchSink, drain: Option<&DrainEmit>| match &plan.rest {
+        None => run_plan(&b, &plan, out, obs, sink, drain),
+        Some(rest) => run_measured(&b, &plan, rest, out, obs, sink, drain),
+    };
+    match output {
+        Output::Sink(out, sink) => dispatch(obs, out, sink, None)?,
+        Output::Drain(each, sink, cap) => {
+            let recs = &recs;
+            std::thread::scope(|s| -> Result<(), String> {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<X>(cap);
+                let writer = s.spawn(move || -> Result<(), String> {
+                    for x in rx {
+                        let t = std::time::Instant::now();
+                        sink(tgt, recs, x)?;
+                        timing::add(6, t);
+                    }
+                    Ok(())
+                });
+                let emit = |range: std::ops::Range<usize>, hits: Vec<QueryHits>| -> Result<(), String> {
+                    let x = each(tgt, recs, range, &hits)?;
+                    // the hit lists are freed here, before the queue
+                    drop(hits);
+                    tx.send(x).map_err(|_| "the output writer stopped".to_string())
+                };
+                let out = OutOptions { unordered: true, spill: None };
+                let searched = dispatch(obs, &out, &mut |_, _, _, _| Err("drained output: no caller sink".into()),
+                                        Some(&emit));
+                drop(tx);
+                let written = writer.join().unwrap_or_else(|_| Err("the output writer panicked".into()));
+                // the writer's own error explains a search stopped by it
+                written.and(searched)
+            })?;
+        }
     }
     drop(b);
     Ok(recs)
@@ -198,7 +272,7 @@ fn run_on_inner(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOpt
 /// parts run. With at most one cache-sized part per thread after A, B is
 /// not measured: the rest is cut at the cache size, within A's memory cap.
 fn run_measured(b: &BatchEnv, first: &Plan, rest: &Rest, out: &OutOptions, obs: &mut impl Observer,
-                sink: &mut BatchSink) -> Result<(), String> {
+                sink: &mut BatchSink, drain: Option<&DrainEmit>) -> Result<(), String> {
     // a cold database is read here, not by part A
     sizing::touch(b.run, b.tgt, b.oids);
     let stored = b.stored.expect("the default mode's masks");
@@ -209,11 +283,19 @@ fn run_measured(b: &BatchEnv, first: &Plan, rest: &Rest, out: &OutOptions, obs: 
     // bytes of its hit lists
     let mut measure = |plan: &Plan, sink: &mut BatchSink| -> Result<(f64, usize), String> {
         let (cpu0, once0, t0) = (sizing::cpu_secs(), b.run.once.secs(), std::time::Instant::now());
-        let mut bytes = 0usize;
+        let bytes = std::sync::atomic::AtomicUsize::new(0);
+        let counted = drain.map(|d| {
+            let bytes = &bytes;
+            move |range: std::ops::Range<usize>, hits: Vec<QueryHits>| {
+                bytes.fetch_add(spill::size_of(&hits), std::sync::atomic::Ordering::Relaxed);
+                d(range, hits)
+            }
+        });
         run_plan(b, plan, out, obs, &mut |tgt, recs, range, hits| {
-            bytes += spill::size_of(&hits);
+            bytes.fetch_add(spill::size_of(&hits), std::sync::atomic::Ordering::Relaxed);
             sink(tgt, recs, range, hits)
-        })?;
+        }, counted.as_ref().map(|c| c as &DrainEmit))?;
+        let bytes = bytes.into_inner();
         let cpu = match (cpu0, sizing::cpu_secs()) {
             (Some(a), Some(c)) => c - a,
             _ => t0.elapsed().as_secs_f64() * b.run.threads as f64,
@@ -240,7 +322,7 @@ fn run_measured(b: &BatchEnv, first: &Plan, rest: &Rest, out: &OutOptions, obs: 
             eprintln!("timing sizing a_q {} a_cpu {:.3} bytes {} cache {} rest_bases {} (b not measured)", sa.q, sa.cpu,
                       sa.bytes, sizing::cache_bases(), size);
         }
-        return run_plan(b, &rest_parts(rest.from, size)?, out, obs, sink);
+        return run_plan(b, &rest_parts(rest.from, size)?, out, obs, sink, drain);
     }
     let one = |range: std::ops::Range<usize>, split: bool| Plan {
         parts: vec![Part { range, runner: Runner::Batch { split } }], target: 1, warts: false, rest: None };
@@ -266,7 +348,7 @@ fn run_measured(b: &BatchEnv, first: &Plan, rest: &Rest, out: &OutOptions, obs: 
                    cache {} rest_bases {}", sa.q, sa.cpu, sb.q, sb.cpu, b.run.once.secs(), fixed, per * 1e3, sa.bytes,
                   sb.bytes, sizing::cache_bases(), size);
     }
-    run_plan(b, &rest_parts(from, size)?, out, obs, sink)
+    run_plan(b, &rest_parts(from, size)?, out, obs, sink, drain)
 }
 
 /// What every batch of a run shares.
@@ -604,15 +686,21 @@ fn warts_chain(b: &BatchEnv, part: std::ops::Range<usize>, obs: &mut impl Observ
 /// (`seq::sched::caller_first_unordered`), in any order. Digest observers
 /// number setups in order: the parts then run one after another on the
 /// caller.
-fn run_plan(b: &BatchEnv, plan: &Plan, out: &OutOptions, obs: &mut impl Observer, sink: &mut BatchSink)
-            -> Result<(), String> {
+fn run_plan(b: &BatchEnv, plan: &Plan, out: &OutOptions, obs: &mut impl Observer, sink: &mut BatchSink,
+            drain: Option<&DrainEmit>) -> Result<(), String> {
     let (tgt, recs, parts) = (b.tgt, b.recs, &plan.parts);
     let mut to_sink = |range: std::ops::Range<usize>, hits: Vec<QueryHits>| -> Result<(), String> {
+        if let Some(d) = drain {
+            return d(range, hits);
+        }
         let t = std::time::Instant::now();
         sink(tgt, recs, range, hits)?;
         timing::add(6, t);
         Ok(())
     };
+    if let (Some(d), false) = (drain, digests(obs)) {
+        return run_plan_drained(b, plan, d);
+    }
     if digests(obs) {
         let mut dg: (i64, i64) = (-1, -1);
         for part in parts {
@@ -717,20 +805,62 @@ fn run_plan(b: &BatchEnv, plan: &Plan, out: &OutOptions, obs: &mut impl Observer
         use std::sync::atomic::Ordering::Relaxed;
         eprintln!("timing parts spilled {} bytes {} unordered {}", spilled.0.load(Relaxed), spilled.1.load(Relaxed),
                   u8::from(out.unordered && !plan.warts));
-        let sizes: Vec<(usize, usize, usize, usize, bool)> = parts
-            .iter()
-            .map(|p| {
-                let rg = p.range.clone();
-                let bases = rg.clone().map(|i| recs[i].len()).sum();
-                // unmasked bases where the masks are known up front (default)
-                let um = match b.stored {
-                    Some(st) => rg.clone().map(|i| query_layer::unmasked_len(&recs[i], &st[i])).sum(),
-                    None => bases,
-                };
-                (rg.start, rg.len(), bases, um, p.runner == Runner::Batch { split: true } && !plan.warts)
-            })
-            .collect();
-        d.report(&sizes);
+        d.report(&part_sizes(b, plan));
+    }
+    Ok(())
+}
+
+/// Each part's (first record, records, bases, unmasked bases, split) for
+/// the per-part timing lines.
+fn part_sizes(b: &BatchEnv, plan: &Plan) -> Vec<(usize, usize, usize, usize, bool)> {
+    let recs = b.recs;
+    plan.parts
+        .iter()
+        .map(|p| {
+            let rg = p.range.clone();
+            let bases = rg.clone().map(|i| recs[i].len()).sum();
+            // unmasked bases where the masks are known up front (default)
+            let um = match b.stored {
+                Some(st) => rg.clone().map(|i| query_layer::unmasked_len(&recs[i], &st[i])).sum(),
+                None => bases,
+            };
+            (rg.start, rg.len(), bases, um, p.runner == Runner::Batch { split: true } && !plan.warts)
+        })
+        .collect()
+}
+
+/// [`run_plan`] drained: every part, whoever runs it, hands each batch to
+/// `emit` from its own thread as soon as it is done (no held parts, no
+/// window: helpers claim anywhere ahead of the caller).
+fn run_plan_drained(b: &BatchEnv, plan: &Plan, emit: &DrainEmit) -> Result<(), String> {
+    let parts = &plan.parts;
+    let diag = timing::on().then(|| timing::PartDiag::new(parts.len()));
+    if diag.is_some() {
+        let db_bases: usize = b.oids.iter().map(|&x| b.tgt.len(x)).sum();
+        eprintln!("timing parts G {} parts {} split {} threads {} window {} db_bases {} min_unit {} warts {}",
+                  plan.target, parts.len(), parts.iter().filter(|p| p.runner == Runner::Batch { split: true } && !plan.warts).count(),
+                  b.run.threads, parts.len(), db_bases, prelim::MIN_UNIT_BASES, u8::from(plan.warts));
+    }
+    let run = |k: usize| -> Result<(), String> {
+        let go = || run_part(b, &parts[k], &mut (), &mut (-1, -1), &mut |rg, h| emit(rg, h));
+        match &diag {
+            Some(d) => d.part(k, go),
+            None => go(),
+        }
+    };
+    let one = |k: usize| run(k);
+    let step = |ks: std::ops::Range<usize>, x: Option<Result<(), String>>| match x {
+        Some(r) => r,
+        None => ks.into_iter().try_for_each(run),
+    };
+    let st = match prelim::chaos_seed() {
+        Some(seed) => crate::seq::sched::chaos(seed, parts.len(), one, step)?,
+        None => crate::seq::sched::caller_first_unordered(b.run.th.pool(), b.run.th.helpers(), parts.len(), one, step)?,
+    };
+    crate::seq::sched::record(&st);
+    if let Some(d) = &diag {
+        eprintln!("timing parts spilled 0 bytes 0 unordered 1 drained 1");
+        d.report(&part_sizes(b, plan));
     }
     Ok(())
 }

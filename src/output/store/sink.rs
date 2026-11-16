@@ -89,7 +89,7 @@ fn partial(path: &Path) -> PathBuf {
 }
 
 /// A result file being written.
-pub trait Sink {
+pub trait Sink: Send {
     /// Rows of the `hits` table (its schema as given at creation).
     fn hits(&mut self, b: &RecordBatch) -> Result<(), String>;
     /// Rows of the `queries` table (an error when the sink has none).

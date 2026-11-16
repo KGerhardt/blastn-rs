@@ -918,7 +918,7 @@ pub struct TabularWriter<'a> {
     subjects: HashMap<u32, SubjectInfo>,
     names: HashMap<u32, TaxCols>,
     taxdb: Option<crate::db::seqdb::TaxDb>,
-    qids: Option<Vec<QueryIds>>,
+    qids: Option<std::sync::Arc<Vec<QueryIds>>>,
     processed: usize,
     /// formatting threads (`-threads` > 1): the calling thread and helpers
     /// from the pool the search uses; the process's pool for `-threads`,
@@ -972,6 +972,27 @@ impl<'a> TabularWriter<'a> {
         self
     }
 
+    /// Use these query ids (every record's, as [`QueryIds::all`] gives
+    /// them) instead of computing them on the first batch: writers on
+    /// several threads share one copy.
+    pub fn with_ids(mut self, ids: std::sync::Arc<Vec<QueryIds>>) -> Self {
+        self.qids = Some(ids);
+        self
+    }
+
+    /// The queries written so far (`-outfmt 7`'s footer count).
+    pub fn processed(&self) -> usize {
+        self.processed
+    }
+
+    /// The `-outfmt 7` footer for `n` queries (writers on several threads:
+    /// the sum of their counts).
+    pub fn finish_n(&self, out: &mut Vec<u8>, n: usize) {
+        if self.comments {
+            let _ = writeln!(out, "# BLAST processed {n} queries");
+        }
+    }
+
     pub fn start(&self, out: &mut Vec<u8>) {
         if self.r.outfmt.kind == 20 {
             let names: Vec<&str> = self.cols.iter().map(|&c| SPECS.iter().find(|s| s.2 == c).unwrap().0).collect();
@@ -992,7 +1013,7 @@ impl<'a> TabularWriter<'a> {
     pub fn batch(&mut self, out: &mut Vec<u8>, tgt: &Target, recs: &[QueryRecord], range: std::ops::Range<usize>,
                  hits: &[QueryHits]) -> Result<(), String> {
         if self.qids.is_none() {
-            self.qids = Some(QueryIds::all(recs, self.r.parse_deflines)?);
+            self.qids = Some(std::sync::Arc::new(QueryIds::all(recs, self.r.parse_deflines)?));
         }
         if self.th.is_none() {
             self.th = Some(crate::seq::pool::Threads::process(self.r.threads)?);
@@ -1238,7 +1259,7 @@ impl TabularWriter<'_> {
                              -> Result<(), String> {
         use crate::repeatmasker::hits;
         if self.qids.is_none() {
-            self.qids = Some(QueryIds::all(recs, self.r.parse_deflines)?);
+            self.qids = Some(std::sync::Arc::new(QueryIds::all(recs, self.r.parse_deflines)?));
         }
         if self.th.is_none() {
             self.th = Some(crate::seq::pool::Threads::process(self.r.threads)?);

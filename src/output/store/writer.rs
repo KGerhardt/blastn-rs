@@ -143,8 +143,32 @@ struct Want {
     letter_ident: bool,
 }
 
-/// Writes a search's hits and queries into a result file.
+/// Writes a search's hits and queries into a result file: the file side
+/// (sink, metadata, totals), and for the serial [`Self::batch`] its own
+/// [`StoreRows`]. Parallel writers build rows on their own threads
+/// ([`Self::rows`], [`StoreRows::build`]) and hand the finished batches to
+/// [`Self::append`].
 pub struct StoreWriter<'a> {
+    r: &'a Resolved,
+    kinds: Vec<H>,
+    cols: Vec<Col>,
+    want: Want,
+    hs: SchemaRef,
+    qs: Option<SchemaRef>,
+    sink: Option<Box<dyn Sink>>,
+    kv: Vec<(String, String)>,
+    run: serde_json::Map<String, serde_json::Value>,
+    described: bool,
+    processed: usize,
+    rows: u64,
+    th: Option<crate::seq::pool::Threads<'a>>,
+    /// the serial path's builder (made on its first batch)
+    own: Option<StoreRows<'a>>,
+}
+
+/// Builds a result file's rows from the engine's batches, on whichever
+/// thread holds it (one per thread; [`StoreWriter::rows`]).
+pub struct StoreRows<'a> {
     r: &'a Resolved,
     kinds: Vec<H>,
     cols: Vec<Col>,
@@ -152,16 +176,21 @@ pub struct StoreWriter<'a> {
     hb: Builders,
     /// the queries table (`-query-table`)
     qb: Option<Builders>,
-    sink: Option<Box<dyn Sink>>,
-    kv: Vec<(String, String)>,
-    run: serde_json::Map<String, serde_json::Value>,
     subjects: HashMap<u32, SubjectInfo>,
     names: HashMap<u32, TaxCols>,
     taxdb: Option<crate::db::seqdb::TaxDb>,
-    qids: Option<Vec<QueryIds>>,
+    qids: Option<std::sync::Arc<Vec<QueryIds>>>,
     processed: usize,
     rows: u64,
     th: Option<crate::seq::pool::Threads<'a>>,
+}
+
+/// Rows built by [`StoreRows::build`], ready for [`StoreWriter::append`].
+pub struct StoreBatch {
+    hits: Option<arrow_array::RecordBatch>,
+    queries: Option<arrow_array::RecordBatch>,
+    rows: u64,
+    processed: usize,
 }
 
 /// Rows per written batch (Parquet row groups hold up to 1 Mi).
@@ -198,7 +227,6 @@ impl<'a> StoreWriter<'a> {
             render: need_letters,
             letter_ident: need_seq || !r.warts_and_all,
         };
-        let taxdb = if want.names { crate::db::seqdb::TaxDb::open() } else { None };
         let mut start = HashMap::new();
         start.insert(schema::KEY_SCHEMA.to_string(), schema::SCHEMA_VERSION.to_string());
         start.insert(schema::KEY_RUNS.to_string(), serde_json::Value::Array(vec![run.clone().into()]).to_string());
@@ -211,19 +239,56 @@ impl<'a> StoreWriter<'a> {
             kinds,
             cols,
             want,
-            hb: Builders::new(hs)?,
-            qb: qs.map(Builders::new).transpose()?,
+            hs,
+            qs,
             sink: Some(sink),
             kv: Vec::new(),
             run,
-            subjects: HashMap::new(),
-            names: HashMap::new(),
-            taxdb,
-            qids: None,
+            described: false,
             processed: 0,
             rows: 0,
             th: None,
+            own: None,
         })
+    }
+
+    /// A row builder for this file, formatting on one thread (a search
+    /// thread building its own batches).
+    pub fn rows(&self) -> Result<StoreRows<'a>, String> {
+        Ok(StoreRows {
+            r: self.r,
+            kinds: self.kinds.clone(),
+            cols: self.cols.clone(),
+            want: self.want,
+            hb: Builders::new(self.hs.clone())?,
+            qb: self.qs.clone().map(Builders::new).transpose()?,
+            subjects: HashMap::new(),
+            names: HashMap::new(),
+            taxdb: if self.want.names { crate::db::seqdb::TaxDb::open() } else { None },
+            qids: None,
+            processed: 0,
+            rows: 0,
+            th: Some(crate::seq::pool::Threads::process(1)?),
+        })
+    }
+
+    /// Writes rows built by a [`StoreRows`] (any order: each row carries
+    /// its query index and ranks). `tgt`/`recs`: the run's, for the
+    /// metadata.
+    pub fn append(&mut self, tgt: &Target, recs: &[QueryRecord], b: StoreBatch) -> Result<(), String> {
+        if !self.described {
+            self.describe(tgt, recs);
+        }
+        let sink = self.sink.as_mut().unwrap();
+        if let Some(h) = &b.hits {
+            sink.hits(h)?;
+        }
+        if let Some(q) = &b.queries {
+            sink.queries(q)?;
+        }
+        self.rows += b.rows;
+        self.processed += b.processed;
+        Ok(())
     }
 
     /// Work on these threads (a library caller's pool) instead of the
@@ -233,24 +298,71 @@ impl<'a> StoreWriter<'a> {
         self
     }
 
+    /// The serial path's pending rows to the file (all, or once a table
+    /// holds [`FLUSH_ROWS`]).
     fn flush(&mut self, all: bool) -> Result<(), String> {
+        let Some(own) = self.own.as_mut() else { return Ok(()) };
         let sink = self.sink.as_mut().unwrap();
-        if self.hb.rows > 0 && (all || self.hb.rows >= FLUSH_ROWS) {
-            sink.hits(&self.hb.take()?)?;
+        if own.hb.rows > 0 && (all || own.hb.rows >= FLUSH_ROWS) {
+            sink.hits(&own.hb.take()?)?;
         }
-        if let Some(qb) = self.qb.as_mut().filter(|q| q.rows > 0 && (all || q.rows >= FLUSH_ROWS)) {
+        if let Some(qb) = own.qb.as_mut().filter(|q| q.rows > 0 && (all || q.rows >= FLUSH_ROWS)) {
             sink.queries(&qb.take()?)?;
         }
         Ok(())
     }
 
     /// One batch: the records `range` of `recs` (all records of the run)
-    /// and their hit lists, as [`tabular::TabularWriter::batch`] takes them.
+    /// and their hit lists, as [`tabular::TabularWriter::batch`] takes them
+    /// (built on this writer's threads, written in this order).
     pub fn batch(&mut self, tgt: &Target, recs: &[QueryRecord], range: Range<usize>, hits: &[QueryHits])
                  -> Result<(), String> {
-        if self.qids.is_none() {
-            self.qids = Some(QueryIds::all(recs, self.r.parse_deflines)?);
+        if !self.described {
             self.describe(tgt, recs);
+        }
+        if self.own.is_none() {
+            let mut own = self.rows()?;
+            own.th = Some(match self.th.clone() {
+                Some(th) => th,
+                None => crate::seq::pool::Threads::process(self.r.threads)?,
+            });
+            self.own = Some(own);
+        }
+        let own = self.own.as_mut().unwrap();
+        let (p0, r0) = (own.processed, own.rows);
+        own.add(tgt, recs, range, hits)?;
+        self.processed += own.processed - p0;
+        self.rows += own.rows - r0;
+        self.flush(false)
+    }
+}
+
+impl<'a> StoreRows<'a> {
+    /// Use these query ids (every record's) instead of computing them on
+    /// the first batch: builders on several threads share one copy.
+    pub fn with_ids(mut self, ids: std::sync::Arc<Vec<QueryIds>>) -> Self {
+        self.qids = Some(ids);
+        self
+    }
+
+    /// One batch's rows as record batches for [`StoreWriter::append`].
+    pub fn build(&mut self, tgt: &Target, recs: &[QueryRecord], range: Range<usize>, hits: &[QueryHits])
+                 -> Result<StoreBatch, String> {
+        let (p0, r0) = (self.processed, self.rows);
+        self.add(tgt, recs, range, hits)?;
+        let hits = if self.hb.rows > 0 { Some(self.hb.take()?) } else { None };
+        let queries = match self.qb.as_mut() {
+            Some(q) if q.rows > 0 => Some(q.take()?),
+            _ => None,
+        };
+        Ok(StoreBatch { hits, queries, rows: self.rows - r0, processed: self.processed - p0 })
+    }
+
+    /// One batch's rows into the builders.
+    fn add(&mut self, tgt: &Target, recs: &[QueryRecord], range: Range<usize>, hits: &[QueryHits])
+           -> Result<(), String> {
+        if self.qids.is_none() {
+            self.qids = Some(std::sync::Arc::new(QueryIds::all(recs, self.r.parse_deflines)?));
         }
         if self.th.is_none() {
             self.th = Some(crate::seq::pool::Threads::process(self.r.threads)?);
@@ -376,11 +488,14 @@ impl<'a> StoreWriter<'a> {
             }
             self.rows += o.rows.len() as u64;
         }
-        self.flush(false)
+        Ok(())
     }
+}
 
+impl StoreWriter<'_> {
     /// The target and query summary for the run's metadata (first batch).
     fn describe(&mut self, tgt: &Target, recs: &[QueryRecord]) {
+        self.described = true;
         use serde_json::json;
         let t = tgt.totals();
         if let Some(serde_json::Value::Object(d)) = self.run.get_mut("database") {
@@ -401,7 +516,7 @@ impl<'a> StoreWriter<'a> {
         self.run.insert("finished".into(), serde_json::Value::String(super::now()));
         self.run.insert("hits".into(), self.rows.into());
         self.run.insert("queries_searched".into(), self.processed.into());
-        self.run.insert("queries_table".into(), self.qb.is_some().into());
+        self.run.insert("queries_table".into(), self.qs.is_some().into());
         self.kv.push((schema::KEY_SCHEMA.into(), schema::SCHEMA_VERSION.into()));
         self.kv.push((schema::KEY_RUNS.into(), serde_json::Value::Array(vec![self.run.clone().into()]).to_string()));
         let kv = std::mem::take(&mut self.kv);

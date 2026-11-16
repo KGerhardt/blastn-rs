@@ -51,6 +51,11 @@ fn main() {
     });
     #[cfg(not(feature = "store"))]
     let argv = given.clone();
+    // -store PATH (blast-rs): where text output's result database goes
+    let (argv, store_arg) = take_store_flag(argv).unwrap_or_else(|e| {
+        eprintln!("Command line argument error: {e}");
+        exit(1)
+    });
     if argv.iter().any(|a| a == "-h" || a == "-help") {
         println!("USAGE\n  blastn [options]: BLAST 2.17 blastn options; see `blastn -help` of NCBI BLAST+ 2.17.");
         println!("  blast-rs adds: -task rmblastn with RMBlast's -matrix, -complexity_adjust, -mask_level,");
@@ -91,7 +96,7 @@ fn main() {
         return;
     }
     // -out is opened before the search, as BLAST's argument check does
-    let out: Box<dyn Write> = if res.out == "-" {
+    let out: Box<dyn Write + Send> = if res.out == "-" {
         Box::new(std::io::stdout())
     } else {
         match std::fs::File::create(&res.out) {
@@ -102,7 +107,28 @@ fn main() {
             }
         }
     };
-    finish(search(&res, out));
+    #[cfg(feature = "store")]
+    let kept = Some((store_path(&res, store_arg.as_deref()), given.as_slice()));
+    #[cfg(not(feature = "store"))]
+    let kept: Option<(String, &[String])> = store_arg.map(|_| (String::new(), given.as_slice())).filter(|_| false);
+    finish(search(&res, out, kept));
+}
+
+/// Takes `-store PATH` out of a command line.
+fn take_store_flag(argv: Vec<String>) -> Result<(Vec<String>, Option<String>), String> {
+    let mut out = Vec::with_capacity(argv.len());
+    let mut path = None;
+    let mut it = argv.into_iter();
+    while let Some(a) = it.next() {
+        if a == "-store" {
+            path = Some(it.next().ok_or("-store needs a file path")?);
+        } else if let Some(p) = a.strip_prefix("-store=") {
+            path = Some(p.to_string());
+        } else {
+            out.push(a);
+        }
+    }
+    Ok((out, path))
 }
 
 /// Reports the search's outcome with BLAST's messages and exit codes.
@@ -129,7 +155,8 @@ fn db_arg(res: &Resolved) -> String {
     }
 }
 
-/// The search into a result database (Parquet, Arrow IPC or SQLite).
+/// The search into a result database (Parquet, Arrow IPC or SQLite), the
+/// writer on a thread of its own fed in completion order.
 #[cfg(feature = "store")]
 fn search_store(res: &Resolved, spec: &blast_rs::output::store::StoreSpec, argv: &[String]) -> Result<(), String> {
     use blast_rs::output::store;
@@ -139,46 +166,284 @@ fn search_store(res: &Resolved, spec: &blast_rs::output::store::StoreSpec, argv:
         eprintln!("Command line argument error: Argument \"out\". File is not accessible:  `{}' ({e})", spec.path);
         exit(1);
     });
-    // rows in completion order (each carries its query index and ranks:
-    // blastres puts them back in BLAST's order); parts waiting on a slow
-    // one spill beside the output
-    let out = engine::OutOptions { unordered: true, spill: Some(engine::spill::Spill::beside(&spec.path)) };
-    engine::run_with_out(res, RunOptions::default(), &out, &mut (), &mut |tgt, recs, range, hits| {
-        sw.batch(tgt, recs, range, &hits)
-    })?;
+    // rows built on the search threads, written in completion order (each
+    // carries its query index and ranks: blastres puts them back in
+    // BLAST's order)
+    let builders = StoreBuilders::new(&sw, res)?;
+    let ids = SharedIds::default();
+    let each = |tgt: &engine::Target, recs: &[query_layer::QueryRecord], range: std::ops::Range<usize>,
+                hits: &[engine::QueryHits]| builders.build(ids.get(recs, res)?, tgt, recs, range, hits);
+    engine::run_drained(res, RunOptions::default(), &mut (), &each,
+                        &mut |tgt, recs, b| sw.append(tgt, recs, b), drain_cap(res))?;
     sw.finish()
 }
 
-/// The search and its tabular output (`-outfmt 6` / `7`).
-fn search(res: &Resolved, mut w: Box<dyn Write>) -> Result<(), String> {
-    let db_arg = db_arg(res);
-    let mut tw = tabular::TabularWriter::new(res, &db_arg);
-    let mut buf = Vec::new();
-    tw.start(&mut buf);
-    // each batch is written as soon as it is done, in query order; parts
-    // that finish ahead of their turn spill beside the output
-    let out = engine::OutOptions { unordered: false, spill: Some(engine::spill::Spill::beside(&res.out)) };
-    engine::run_with_out(res, RunOptions::default(), &out, &mut (), &mut |tgt, recs, range, hits| {
-        // formatted and written in slices of queries of about 64k rows, so
-        // a large batch's text is never held whole (hits are in record
-        // order)
-        const ROWS: usize = 1 << 16;
-        let (mut start, mut a, mut rows) = (range.start, 0usize, 0usize);
-        for (i, h) in hits.iter().enumerate() {
-            rows += h.lists.iter().map(|l| l.hsps.len()).sum::<usize>();
-            if rows >= ROWS && i + 1 < hits.len() {
-                let end = h.record + 1;
-                tw.batch(&mut buf, tgt, recs, start..end, &hits[a..=i])?;
-                w.write_all(&buf).map_err(|e| e.to_string())?;
-                buf.clear();
-                (start, a, rows) = (end, i + 1, 0);
+/// Every record's query ids, computed once on the first batch and shared
+/// by all writers and row builders.
+#[derive(Default)]
+struct SharedIds(std::sync::OnceLock<Result<std::sync::Arc<Vec<tabular::QueryIds>>, String>>);
+
+impl SharedIds {
+    fn get(&self, recs: &[query_layer::QueryRecord], res: &Resolved) -> Result<std::sync::Arc<Vec<tabular::QueryIds>>, String> {
+        self.0.get_or_init(|| tabular::QueryIds::all(recs, res.parse_deflines).map(std::sync::Arc::new)).clone()
+    }
+}
+
+/// Row builders for a result file, one per search thread at a time (made
+/// up front: the writer they belong to is on the writer thread).
+#[cfg(feature = "store")]
+struct StoreBuilders<'a> {
+    free: std::sync::Mutex<Vec<blast_rs::output::store::writer::StoreRows<'a>>>,
+}
+
+#[cfg(feature = "store")]
+impl<'a> StoreBuilders<'a> {
+    fn new(sw: &blast_rs::output::store::StoreWriter<'a>, res: &Resolved) -> Result<Self, String> {
+        // the search threads and the caller
+        let n = res.threads.max(1) + 1;
+        let free = (0..n).map(|_| sw.rows()).collect::<Result<Vec<_>, String>>()?;
+        Ok(StoreBuilders { free: std::sync::Mutex::new(free) })
+    }
+
+    fn build(&self, ids: std::sync::Arc<Vec<tabular::QueryIds>>, tgt: &engine::Target, recs: &[query_layer::QueryRecord],
+             range: std::ops::Range<usize>, hits: &[engine::QueryHits])
+             -> Result<blast_rs::output::store::writer::StoreBatch, String> {
+        let mut b = self.free.lock().unwrap_or_else(|e| e.into_inner()).pop().ok_or("no free row builder")?;
+        b = b.with_ids(ids);
+        let r = b.build(tgt, recs, range, hits);
+        self.free.lock().unwrap_or_else(|e| e.into_inner()).push(b);
+        r
+    }
+}
+
+/// What a search thread hands the writer thread: the result database's
+/// rows for the batch.
+#[cfg(feature = "store")]
+type Built = Option<blast_rs::output::store::writer::StoreBatch>;
+#[cfg(not(feature = "store"))]
+type Built = Option<()>;
+
+/// Batches queued for the writer thread at most (a full queue holds the
+/// search thread handing over).
+fn drain_cap(res: &Resolved) -> usize {
+    2 * res.threads.max(1)
+}
+
+/// The run's work directory beside the output (the working directory for
+/// stdout; never /tmp), removed when dropped, on success and on failure.
+struct WorkDir(std::path::PathBuf);
+
+impl WorkDir {
+    fn beside(out: &str) -> Result<WorkDir, String> {
+        let parent = match std::path::Path::new(out).parent() {
+            Some(p) if out != "-" && !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => std::path::PathBuf::from("."),
+        };
+        let dir = parent.join(format!(".blast_rs.{}.work", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        Ok(WorkDir(dir))
+    }
+}
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A rendered batch for the streamer: its records, its text (a file in the
+/// work directory; `None`: no text), its queries for `-outfmt 7`'s count,
+/// and the run's record count.
+struct Rendered {
+    range: std::ops::Range<usize>,
+    text: Option<std::path::PathBuf>,
+    processed: usize,
+    total: usize,
+}
+
+/// Writes the rendered batches to `w` in record order as they become
+/// contiguous, deleting each file once copied: the batches tile the
+/// records, so the next one to write starts where the last ended.
+/// `head`/`foot`: the format's header, and its footer given the query
+/// count.
+fn stream(rx: std::sync::mpsc::Receiver<Rendered>, w: &mut dyn Write, head: &[u8],
+          foot: &dyn Fn(usize) -> Vec<u8>) -> Result<(), String> {
+    let io = |e: std::io::Error| e.to_string();
+    w.write_all(head).map_err(io)?;
+    let mut pending: std::collections::BTreeMap<usize, Rendered> = Default::default();
+    let (mut next, mut processed, mut total) = (0usize, 0usize, None);
+    for r in rx {
+        total = Some(r.total);
+        pending.insert(r.range.start, r);
+        while let Some(r) = pending.remove(&next) {
+            if let Some(p) = &r.text {
+                let mut f = std::fs::File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
+                std::io::copy(&mut f, w).map_err(io)?;
+                let _ = std::fs::remove_file(p);
             }
+            w.flush().map_err(io)?;
+            processed += r.processed;
+            next = r.range.end;
         }
-        tw.batch(&mut buf, tgt, recs, start..range.end, &hits[a..])?;
-        w.write_all(&buf).and_then(|_| w.flush()).map_err(|e| e.to_string())?;
-        buf.clear();
-        Ok(())
+    }
+    if let Some(t) = total {
+        if next != t || !pending.is_empty() {
+            return Err(format!("output: batches end at record {next} of {t} ({} not written)", pending.len()));
+        }
+    }
+    w.write_all(&foot(processed)).and_then(|_| w.flush()).map_err(io)
+}
+
+/// The run's kept result database for text output (docs/plans/
+/// output_spill.md): `-store PATH`, else `<out>.parquet`, else (stdout)
+/// `<query>.vs.<db>.parquet` in the working directory.
+#[cfg(feature = "store")]
+fn store_path(res: &Resolved, given: Option<&str>) -> String {
+    if let Some(p) = given {
+        return p.to_string();
+    }
+    if res.out != "-" {
+        return format!("{}.parquet", res.out);
+    }
+    let stem = |p: &str| {
+        std::path::Path::new(p.trim()).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "stdin".into())
+    };
+    let q = if res.query == "-" { "stdin".to_string() } else { stem(&res.query) };
+    let db = match &res.target {
+        Target::Db(name) => std::path::Path::new(name.trim()).file_name().map_or("db".into(), |s| s.to_string_lossy().into_owned()),
+        Target::Subject { path, .. } => stem(path),
+    };
+    format!("{q}.vs.{db}.parquet")
+}
+
+/// The search and its tabular output (`-outfmt 6/7/10/20`), drained
+/// (docs/plans/output_spill.md): each finished batch is rendered on the
+/// thread that ran it into a file in the work directory, and a streamer
+/// thread writes the files to the output in query order as they become
+/// contiguous; the run's result database (`store`) is written on the
+/// engine's writer thread in completion order.
+fn search(res: &Resolved, w: Box<dyn Write + Send>, store: Option<(String, &[String])>) -> Result<(), String> {
+    let db_arg = db_arg(res);
+    let work = WorkDir::beside(&res.out)?;
+    let proto = tabular::TabularWriter::new(res, &db_arg);
+    let mut head = Vec::new();
+    proto.start(&mut head);
+    // the writers rendering on the search threads (one per concurrent
+    // batch), sharing the query ids
+    let ids = SharedIds::default();
+    let writers: std::sync::Mutex<Vec<tabular::TabularWriter>> = Default::default();
+    let (tx, rx) = std::sync::mpsc::channel::<Rendered>();
+    // taken (closing the stream) when the search ends
+    let tx = std::sync::Mutex::new(Some(tx));
+    #[cfg(feature = "store")]
+    let mut sw = match &store {
+        Some((path, argv)) => {
+            use blast_rs::output::store;
+            let spec = store::StoreSpec { format: store::Format::Parquet, path: path.clone(),
+                                          columns: res.outfmt.columns.clone(), queries: false };
+            let meta = store::run_metadata("blastn", res, argv, &db_arg, &spec.columns);
+            Some(store::StoreWriter::new(res, &spec, meta).map_err(|e| format!("{path}: {e}"))?)
+        }
+        None => None,
+    };
+    #[cfg(feature = "store")]
+    let builders = match &sw {
+        Some(sw) => Some(StoreBuilders::new(sw, res)?),
+        None => None,
+    };
+    #[cfg(not(feature = "store"))]
+    let _ = &store;
+    let each = |tgt: &engine::Target, recs: &[query_layer::QueryRecord], range: std::ops::Range<usize>,
+                hits: &[engine::QueryHits]| -> Result<Built, String> {
+        let ids = ids.get(recs, res)?;
+        let mut tw = match writers.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            Some(tw) => tw,
+            None => tabular::TabularWriter::new(res, &db_arg)
+                .with_threads(blast_rs::seq::pool::Threads::process(1)?)
+                .with_ids(ids.clone()),
+        };
+        let before = tw.processed();
+        // formatted in slices of about 64k rows, so a large batch's text is
+        // never held whole (hits are in record order)
+        const ROWS: usize = 1 << 16;
+        let mut file: Option<(std::path::PathBuf, std::io::BufWriter<std::fs::File>)> = None;
+        let mut buf = Vec::new();
+        let mut put = |buf: &mut Vec<u8>| -> Result<(), String> {
+            if buf.is_empty() {
+                return Ok(());
+            }
+            if file.is_none() {
+                let p = work.0.join(format!("{}.txt", range.start));
+                let f = std::fs::File::create(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+                file = Some((p, std::io::BufWriter::new(f)));
+            }
+            file.as_mut().unwrap().1.write_all(buf).map_err(|e| e.to_string())?;
+            buf.clear();
+            Ok(())
+        };
+        let (mut start, mut a, mut rows) = (range.start, 0usize, 0usize);
+        let r = (|| {
+            for (i, h) in hits.iter().enumerate() {
+                rows += h.lists.iter().map(|l| l.hsps.len()).sum::<usize>();
+                if rows >= ROWS && i + 1 < hits.len() {
+                    let end = h.record + 1;
+                    tw.batch(&mut buf, tgt, recs, start..end, &hits[a..=i])?;
+                    put(&mut buf)?;
+                    (start, a, rows) = (end, i + 1, 0);
+                }
+            }
+            tw.batch(&mut buf, tgt, recs, start..range.end, &hits[a..])?;
+            put(&mut buf)
+        })();
+        let processed = tw.processed() - before;
+        writers.lock().unwrap_or_else(|e| e.into_inner()).push(tw);
+        r?;
+        let text = match file {
+            Some((p, mut f)) => {
+                f.flush().map_err(|e| e.to_string())?;
+                Some(p)
+            }
+            None => None,
+        };
+        let msg = Rendered { range: range.clone(), text, processed, total: recs.len() };
+        {
+            let tx = tx.lock().unwrap_or_else(|e| e.into_inner());
+            tx.as_ref().map_or(Err(()), |t| t.send(msg).map_err(|_| ())).map_err(|_| "the output streamer stopped".to_string())?;
+        }
+        // the result database's rows, built here too
+        #[cfg(feature = "store")]
+        if let Some(b) = &builders {
+            return b.build(ids, tgt, recs, range, hits).map(Some);
+        }
+        Ok(None)
+    };
+    let foot = |n: usize| {
+        let mut v = Vec::new();
+        proto.finish_n(&mut v, n);
+        v
+    };
+    std::thread::scope(|s| -> Result<(), String> {
+        let streamer = s.spawn(move || {
+            let mut w = w;
+            stream(rx, &mut *w, &head, &foot)
+        });
+        let searched = engine::run_drained(res, RunOptions::default(), &mut (), &each, &mut |tgt, recs, b| {
+            #[cfg(feature = "store")]
+            if let (Some(sw), Some(b)) = (sw.as_mut(), b) {
+                return sw.append(tgt, recs, b);
+            }
+            #[cfg(not(feature = "store"))]
+            let _ = (tgt, recs, b);
+            Ok(())
+        }, drain_cap(res));
+        tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let streamed = streamer.join().unwrap_or_else(|_| Err("the output streamer panicked".into()));
+        searched.and(streamed)
     })?;
-    tw.finish(&mut buf);
-    w.write_all(&buf).and_then(|_| w.flush()).map_err(|e| e.to_string())
+    #[cfg(feature = "store")]
+    if let Some(sw) = sw {
+        sw.finish()?;
+    }
+    drop(work);
+    Ok(())
 }
