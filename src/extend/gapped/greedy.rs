@@ -1420,8 +1420,11 @@ pub fn greedy_traceback(query: &[u8], subject: &[u8], sc: &GreedyScoring, x: i32
     // Blast_PrelimEditBlockToGapEditScript(rev = left, fwd = right): the
     // left block as is, the right one reversed, the two runs at the seed
     // merged when they are the same operation
-    let mut esp: Vec<(u8, i32)> = l.edit.clone();
+    // allocated at its final size: the script stays with its HSP until the
+    // final prune, so growth slack would be held that long
     let fwd = &r.edit;
+    let mut esp: Vec<(u8, i32)> = Vec::with_capacity(l.edit.len() + fwd.len());
+    esp.extend_from_slice(&l.edit);
     if !fwd.is_empty() {
         let merge = !l.edit.is_empty() && fwd[fwd.len() - 1].0 == l.edit[l.edit.len() - 1].0;
         let mut i = fwd.len() as isize - 1;

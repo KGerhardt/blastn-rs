@@ -575,7 +575,13 @@ impl TbReplay {
         }
         h.score = score;
         (h.q_off, h.s_off, h.q_end, h.s_end) = (a.q_start, a.s_start, a.q_stop, a.s_stop);
-        h.edit = Some(a.edit);
+        // kept with the HSP until the final prune: no growth slack (DP
+        // tracebacks and runs s_ReduceGaps merged leave some)
+        let mut edit = a.edit;
+        if edit.capacity() > edit.len() {
+            edit.shrink_to_fit();
+        }
+        h.edit = Some(edit);
         // greedy: no identities here (Blast_HSPTest only for DP); they count
         // against the unmasked query
         if p.greedy.is_none() {
