@@ -121,6 +121,17 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
                 w.iter().map(|&(a, b)| b - a + WINDOW_GAP).sum::<usize>()
             }).sum::<usize>()
         };
+        // each list cut to -max_hsps as soon as it is traced (what `apply`
+        // does before the hit-list heap; the cut depends on the list
+        // alone), so the dropped HSPs' edit scripts are freed while the
+        // rest of the piece is still traced. The digest observers see
+        // every traced HSP: then the lists stay whole until `apply`.
+        let keep_all = tp.tries;
+        let done = |h: &mut Vec<TbHsp>| {
+            if !keep_all {
+                trim_for_max_hsps(h, o);
+            }
+        };
         // groups `gs` (consecutive) traced as one: a subject that ends one
         // group and starts the next is decoded once (the union of its
         // lists' windows); the results in list order
@@ -182,7 +193,7 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
                 .flat_map(|(g, m)| g.lists.iter().map(move |(si, _, _, l)| (m[*si], &l[..])))
                 .map(|(k, l)| (whole_of[k].map_or_else(|| ar.subj(aidx[k]), crate::seq::packed::Subj::whole), l))
                 .collect();
-            let r = traceback::traceback_waves(eng, &tp, q, setup.nomask.as_deref(), &refs);
+            let r = traceback::traceback_waves(eng, &tp, q, setup.nomask.as_deref(), &refs, &done);
             if check {
                 // the same groups traced on whole subjects must agree
                 let whole: Vec<Vec<u8>> = oids.iter().map(|&oid| tgt.blastna_search(oid as usize)).collect();
@@ -190,7 +201,7 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
                     .flat_map(|(g, m)| g.lists.iter().map(move |(si, _, _, l)| (m[*si], &l[..])))
                     .map(|(k, l)| (crate::seq::packed::Subj::whole(&whole[k]), l))
                     .collect();
-                let r2 = traceback::traceback_waves(eng, &tp, q, setup.nomask.as_deref(), &wrefs);
+                let r2 = traceback::traceback_waves(eng, &tp, q, setup.nomask.as_deref(), &wrefs, &done);
                 assert!(r.iter().zip(&r2).all(|(a, b)| a.0 == b.0), "BLAST_RS_WINDOW_CHECK: windowed traceback differs");
                 // and every window byte equals the whole subject's, within
                 // the bound

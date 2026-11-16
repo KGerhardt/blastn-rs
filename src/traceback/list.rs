@@ -426,18 +426,32 @@ pub static TB_WAVE_COUNTS: [std::sync::atomic::AtomicU64; 4] = [const { std::syn
 /// one SIMD register runs in lanes (`gapped_simd::run_tb`), a smaller one
 /// (and greedy traceback) on the scalar code; all identical, so the choice
 /// (by the CPU's lane count only) never changes the output.
-pub fn traceback_waves(eng: &mut Engine, p: &TbParams, q: &Query, nomask: Option<&[u8]>, jobs: &[(Subj, &[Hsp])])
-                       -> Vec<(Vec<TbHsp>, Vec<TbTry>)> {
+///
+/// Each list is finished as soon as its last alignment is recorded, and
+/// `done` applied to its HSPs then (e.g. the `-max_hsps` trim): a list's
+/// replay state and the HSPs `done` drops are freed while the other lists
+/// are still in waves, not when the whole call ends.
+pub fn traceback_waves(eng: &mut Engine, p: &TbParams, q: &Query, nomask: Option<&[u8]>, jobs: &[(Subj, &[Hsp])],
+                       done: &dyn Fn(&mut Vec<TbHsp>)) -> Vec<(Vec<TbHsp>, Vec<TbTry>)> {
     use std::sync::atomic::Ordering::Relaxed;
     let gp = GappedParams::new(&p.m, p.gap_open, p.gap_extend, p.x_dropoff, 0, 0);
     let lanes = if p.greedy.is_some() { 1 } else { crate::extend::gapped::lanes::lane_count(&gp) };
-    let mut reps: Vec<TbReplay> =
-        jobs.iter().map(|(sb, list)| TbReplay::new(p, q, sb.s_len, list, plan(q, *sb, list, &p.m))).collect();
+    let mut reps: Vec<Option<TbReplay>> =
+        jobs.iter().map(|(sb, list)| Some(TbReplay::new(p, q, sb.s_len, list, plan(q, *sb, list, &p.m)))).collect();
+    let mut out: Vec<Option<(Vec<TbHsp>, Vec<TbTry>)>> = (0..jobs.len()).map(|_| None).collect();
+    // a list with nothing left to align: finished now, its state freed
+    let finish = |k: usize, reps: &mut [Option<TbReplay>], out: &mut [Option<(Vec<TbHsp>, Vec<TbTry>)>]| {
+        let r = reps[k].take().expect("a list finished once");
+        let (mut hsps, tries) = r.finish(p, q, nomask, jobs[k].0);
+        done(&mut hsps);
+        out[k] = Some((hsps, tries));
+    };
     // (job, HSP index, plan)
     let mut pending: Vec<(usize, usize, Planned)> = Vec::new();
-    for (k, r) in reps.iter_mut().enumerate() {
-        if let Some((i, pl)) = r.next(p, q) {
-            pending.push((k, i, pl));
+    for k in 0..reps.len() {
+        match reps[k].as_mut().unwrap().next(p, q) {
+            Some((i, pl)) => pending.push((k, i, pl)),
+            None => finish(k, &mut reps, &mut out),
         }
     }
     let mut tasks: Vec<DpTask> = Vec::new();
@@ -485,9 +499,11 @@ pub fn traceback_waves(eng: &mut Engine, p: &TbParams, q: &Query, nomask: Option
         }
         let mut next = Vec::with_capacity(pending.len());
         for ((k, i, pl), a) in pending.drain(..).zip(aligned.drain(..)) {
-            reps[k].record(p, q, nomask, jobs[k].0, i, pl, a);
-            if let Some((i2, pl2)) = reps[k].next(p, q) {
-                next.push((k, i2, pl2));
+            let r = reps[k].as_mut().unwrap();
+            r.record(p, q, nomask, jobs[k].0, i, pl, a);
+            match r.next(p, q) {
+                Some((i2, pl2)) => next.push((k, i2, pl2)),
+                None => finish(k, &mut reps, &mut out),
             }
         }
         pending = next;
@@ -495,7 +511,7 @@ pub fn traceback_waves(eng: &mut Engine, p: &TbParams, q: &Query, nomask: Option
     for (x, v) in TB_WAVE_COUNTS.iter().zip(c) {
         x.fetch_add(v, Relaxed);
     }
-    reps.into_iter().zip(jobs).map(|(r, (sb, _))| r.finish(p, q, nomask, *sb)).collect()
+    out.into_iter().map(|x| x.expect("every list finished")).collect()
 }
 
 /// `Blast_TracebackFromHSPList`'s loop over one list, resumable: `next`
