@@ -608,13 +608,17 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
     let mut writer = Writer::new(o, nq, r.warts_and_all);
     let t = std::time::Instant::now();
     // the seed classes (one table each); inside the run's pool a table
-    // is built in parallel (identical)
+    // is built in parallel (identical). Not inside a part that runs
+    // alongside others: there the build is serial anyway (`join_ok`), and
+    // from a thread outside the pool `install` would queue it on the
+    // pool's injector and block until a busy worker took it (w10 at 16
+    // threads: the caller's part 0, 22 CPU-s, took 1,295 s)
     let classes = seed_classes(r, q, &setup.segments, seed);
     let mut lookups = Vec::with_capacity(classes.len());
     for (forced, segs) in &classes {
         lookups.push(match run.th.pool() {
-            Some(p) => p.install(|| build_lookup(q, o, segs, *forced))?,
-            None => build_lookup(q, o, segs, *forced)?,
+            Some(p) if !crate::seq::sched::in_item() => p.install(|| build_lookup(q, o, segs, *forced))?,
+            _ => build_lookup(q, o, segs, *forced)?,
         });
     }
     timing::add(3, t);

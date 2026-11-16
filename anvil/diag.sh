@@ -46,6 +46,12 @@ for way in $WAYS; do
       np=$(grep -c -E '^timing part [0-9]' "$d/err.txt" || true)
       echo "(per-part lines: $np)"
       grep -E '^timing part [0-9]' "$d/err.txt" | sort -t' ' -k15,15gr 2> /dev/null | head -5 | sed 's/^/slowest: /' || true
+      # memory (parts lines with prelim_mb/heap_mb): the largest preliminary
+      # hit lists, and RSS against the heap in use at the highest RSS
+      if grep -q -m1 'prelim_mb' "$d/err.txt"; then
+        grep -E '^timing part [0-9]' "$d/err.txt" | sort -t' ' -k21,21gr 2> /dev/null | head -5 | sed 's/^/prelim: /' || true
+        grep -E '^timing part [0-9]' "$d/err.txt" | sort -t' ' -k19,19gr 2> /dev/null | head -3 | sed 's/^/rss: /' || true
+      fi
       grep -v -E '^timing ' "$d/err.txt" | tail -5 | sed 's/^/stderr: /'
     elif compgen -G "$d/err.part*" > /dev/null; then
       printf '%-8s %8s %8s %8s %6s %8s %8s  %s\n' part wall_s user_s rss_MB parts units_s tback_s sizing

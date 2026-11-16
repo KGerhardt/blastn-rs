@@ -181,7 +181,12 @@ where
 {
     use std::sync::atomic::Ordering::*;
     let mut stats = CfStats::default();
-    let pool = pool.filter(|_| helpers > 0 && n > 1);
+    // A thread outside the pool, inside an item of a stream with helpers
+    // (the caller's own part): its spawns would go to the injector, which
+    // busy workers look at only when they run out of their own work, and
+    // the scope's end would wait until each was taken. Its nested streams
+    // run serially instead (the pool's workers are on the other items).
+    let pool = pool.filter(|p| helpers > 0 && n > 1 && (p.current_thread_index().is_some() || !in_item()));
     let Some(pool) = pool else {
         // one thread: one piece
         if n > 0 {

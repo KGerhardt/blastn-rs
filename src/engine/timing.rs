@@ -70,17 +70,58 @@ pub(crate) fn rss_kb() -> (u64, u64) {
     (get("VmHWM:"), get("VmRSS:"))
 }
 
+thread_local! {
+    /// The largest preliminary hit lists (bytes) a batch on this thread
+    /// handed to the traceback since the last [`take_prelim_peak`].
+    static PRELIM_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Note a batch's preliminary hit lists before the traceback (`BLAST_RS_TIMING`).
+pub(crate) fn note_prelim<H>(lists: &[Vec<crate::hits::list::List<H>>]) {
+    if !on() {
+        return;
+    }
+    let b: usize = lists
+        .iter()
+        .flatten()
+        .map(|l| std::mem::size_of::<crate::hits::list::List<H>>() + l.hsps.capacity() * std::mem::size_of::<H>())
+        .sum();
+    PRELIM_PEAK.with(|c| c.set(c.get().max(b)));
+}
+
+fn take_prelim_peak() -> usize {
+    PRELIM_PEAK.with(|c| c.replace(0))
+}
+
+/// The heap glibc has handed out and not had back (bytes; 0 elsewhere):
+/// against RSS, what free memory the arenas keep.
+fn heap_in_use() -> u64 {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // SAFETY: mallinfo2 only reads the allocator's counters
+        let m = unsafe { libc::mallinfo2() };
+        (m.uordblks + m.hblkhd) as u64
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        0
+    }
+}
+
 /// Per-part diagnostics of the default mode's parts (`BLAST_RS_TIMING`;
 /// stderr only, for retuning the partition rule): each part's size, when
 /// and on which thread it ran, its wall time and the RSS after it, and the
 /// peak number of parts (each its own lookup table) in flight.
+type PartRec = (f64, f64, bool, u64, usize, u64);
+
 pub(crate) struct PartDiag {
     t0: Instant,
     caller: std::thread::ThreadId,
     in_flight: std::sync::atomic::AtomicUsize,
     peak: std::sync::atomic::AtomicUsize,
-    /// per part: (start s, wall s, run by a helper, VmRSS kB after)
-    rec: std::sync::Mutex<Vec<Option<(f64, f64, bool, u64)>>>,
+    /// per part: (start s, wall s, run by a helper, VmRSS kB after, its
+    /// largest preliminary hit lists, heap in use after; bytes)
+    rec: std::sync::Mutex<Vec<Option<PartRec>>>,
 }
 
 impl PartDiag {
@@ -99,13 +140,15 @@ impl PartDiag {
         let now = self.in_flight.fetch_add(1, Relaxed) + 1;
         self.peak.fetch_max(now, Relaxed);
         let t = Instant::now();
+        take_prelim_peak();
         let x = f();
         let secs = t.elapsed().as_secs_f64();
         self.in_flight.fetch_sub(1, Relaxed);
         let helper = std::thread::current().id() != self.caller;
         let (_, rss) = rss_kb();
+        let rec = ((t - self.t0).as_secs_f64(), secs, helper, rss, take_prelim_peak(), heap_in_use());
         if let Some(r) = self.rec.lock().unwrap_or_else(|e| e.into_inner()).get_mut(k) {
-            *r = Some(((t - self.t0).as_secs_f64(), secs, helper, rss));
+            *r = Some(rec);
         }
         x
     }
@@ -116,10 +159,11 @@ impl PartDiag {
         let rec = self.rec.lock().unwrap_or_else(|e| e.into_inner());
         let mut secs: Vec<f64> = Vec::new();
         for (k, &(first, n, bases, um, split)) in sizes.iter().enumerate() {
-            let Some((start, s, helper, rss)) = rec.get(k).copied().flatten() else { continue };
+            let Some((start, s, helper, rss, prelim, heap)) = rec.get(k).copied().flatten() else { continue };
             secs.push(s);
-            eprintln!("timing part {k} recs {first}+{n} bases {bases} unmasked {um} split {} start {start:.3} secs {s:.3} by {} rss_mb {:.1}",
-                      u8::from(split), if helper { "helper" } else { "caller" }, rss as f64 / 1024.0);
+            eprintln!("timing part {k} recs {first}+{n} bases {bases} unmasked {um} split {} start {start:.3} secs {s:.3} by {} rss_mb {:.1} prelim_mb {:.1} heap_mb {:.1}",
+                      u8::from(split), if helper { "helper" } else { "caller" }, rss as f64 / 1024.0,
+                      prelim as f64 / 1048576.0, heap as f64 / 1048576.0);
         }
         secs.sort_by(f64::total_cmp);
         let q = |f: f64| secs.get(((secs.len() as f64 - 1.0) * f).round() as usize).copied().unwrap_or(0.0);

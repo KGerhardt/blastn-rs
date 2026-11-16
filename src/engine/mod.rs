@@ -400,6 +400,7 @@ fn search_batch(b: &BatchEnv, range: std::ops::Range<usize>, split: bool, obs: &
     let Some((bp, setup)) = batch_bp else {
         return Ok(BatchOut { hits: Some(Vec::new()), extensions });
     };
+    timing::note_prelim(&global);
     let t = std::time::Instant::now();
     let results = tback::traceback_batch(r, run, tgt, &setup, &bp, global, &idx, obs)?;
     timing::add(5, t);
