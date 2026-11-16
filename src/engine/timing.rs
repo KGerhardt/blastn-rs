@@ -98,14 +98,73 @@ fn take_prelim_peak() -> usize {
 fn heap_in_use() -> u64 {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
-        // SAFETY: mallinfo2 only reads the allocator's counters
-        let m = unsafe { libc::mallinfo2() };
-        (m.uordblks + m.hblkhd) as u64
+        // mallinfo2 is glibc 2.33+ (Anvil's is older): looked up at run
+        // time, so the binary never needs the symbol; else malloc_info
+        type MallInfo2 = unsafe extern "C" fn() -> libc::mallinfo2;
+        static MI2: std::sync::OnceLock<Option<MallInfo2>> = std::sync::OnceLock::new();
+        let f = MI2.get_or_init(|| {
+            if std::env::var_os("BLAST_RS_NO_MALLINFO2").is_some() {
+                return None;
+            }
+            // SAFETY: dlsym with a NUL-terminated name; a non-null result is
+            // glibc's mallinfo2, whose signature this is
+            let p = unsafe { libc::dlsym(std::ptr::null_mut(), c"mallinfo2".as_ptr()) };
+            (!p.is_null()).then(|| unsafe { std::mem::transmute::<*mut libc::c_void, MallInfo2>(p) })
+        });
+        match f {
+            Some(f) => {
+                // SAFETY: mallinfo2 only reads the allocator's counters
+                let m = unsafe { f() };
+                (m.uordblks + m.hblkhd) as u64
+            }
+            None => heap_in_use_xml().unwrap_or(0),
+        }
     }
     #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
     {
         0
     }
+}
+
+/// The heap in use from `malloc_info`'s totals (any glibc): the arenas'
+/// current system bytes less their free chunks (fast and rest), plus the
+/// mmapped chunks.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn heap_in_use_xml() -> Option<u64> {
+    let mut buf: *mut libc::c_char = std::ptr::null_mut();
+    let mut len: libc::size_t = 0;
+    // SAFETY: open_memstream fills buf/len, valid after fclose; buf is
+    // freed with free(3) as its contract asks
+    let text = unsafe {
+        let f = libc::open_memstream(&mut buf, &mut len);
+        if f.is_null() {
+            return None;
+        }
+        libc::malloc_info(0, f);
+        libc::fclose(f);
+        if buf.is_null() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(std::slice::from_raw_parts(buf as *const u8, len)).into_owned();
+        libc::free(buf as *mut libc::c_void);
+        s
+    };
+    xml_in_use(&text)
+}
+
+/// [`heap_in_use_xml`]'s arithmetic on `malloc_info` text: the totals
+/// after the last `</heap>`.
+#[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), allow(dead_code))]
+fn xml_in_use(text: &str) -> Option<u64> {
+    let tail = &text[text.rfind("</heap>")?..];
+    let size = |key: &str| -> Option<u64> {
+        let rest = &tail[tail.find(key)? + key.len()..];
+        let v = &rest[rest.find("size=\"")? + 6..];
+        v[..v.find('"')?].parse().ok()
+    };
+    let current = size("<system type=\"current\"")?;
+    let free = size("<total type=\"fast\"")? + size("<total type=\"rest\"")?;
+    Some(current.saturating_sub(free) + size("<total type=\"mmap\"").unwrap_or(0))
 }
 
 /// Per-part diagnostics of the default mode's parts (`BLAST_RS_TIMING`;
