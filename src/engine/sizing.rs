@@ -29,7 +29,10 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// The run's one-time costs (CPU ns): the traceback's decodes of shared
-/// whole subjects, paid by the first part to reach each subject.
+/// whole subjects, paid by the first part to reach each subject. Thread
+/// CPU time, as the parts' measure is CPU time: wall time counted a decode
+/// that waited for a core on a busy node (w05 at 64 partitions: 0.92 s
+/// against 0.58 s), and the fit then took too much off a part.
 #[derive(Default)]
 pub(crate) struct Once {
     ns: AtomicU64,
@@ -38,9 +41,11 @@ pub(crate) struct Once {
 impl Once {
     /// `f`, its time added.
     pub(crate) fn timed<R>(&self, f: impl FnOnce() -> R) -> R {
-        let t = std::time::Instant::now();
+        let t = clock(libc::CLOCK_THREAD_CPUTIME_ID);
         let r = f();
-        self.ns.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+        if let (Some(a), Some(b)) = (t, clock(libc::CLOCK_THREAD_CPUTIME_ID)) {
+            self.ns.fetch_add(((b - a).max(0.0) * 1e9) as u64, Relaxed);
+        }
         r
     }
 
@@ -102,13 +107,18 @@ fn part_bytes() -> f64 {
     std::env::var("BLAST_RS_PART_BYTES").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(512.0 * 1024.0 * 1024.0)
 }
 
-/// The process's CPU seconds (user + system, `/proc/self/stat`), or `None`.
+/// A CPU clock's seconds (`clock_gettime`), or `None`.
+fn clock(id: libc::clockid_t) -> Option<f64> {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `t` is a valid timespec for the call to fill
+    let ok = unsafe { libc::clock_gettime(id, &mut t) } == 0;
+    ok.then_some(t.tv_sec as f64 + t.tv_nsec as f64 * 1e-9)
+}
+
+/// The process's CPU seconds (all threads, user + system; ns resolution,
+/// not `/proc`'s 10 ms ticks), or `None`.
 pub(crate) fn cpu_secs() -> Option<f64> {
-    let s = std::fs::read_to_string("/proc/self/stat").ok()?;
-    let rest = &s[s.rfind(')')? + 1..];
-    let f: Vec<&str> = rest.split_whitespace().collect();
-    let ticks: f64 = f.get(11)?.parse::<f64>().ok()? + f.get(12)?.parse::<f64>().ok()?;
-    Some(ticks / 100.0)
+    clock(libc::CLOCK_PROCESS_CPUTIME_ID)
 }
 
 /// One measured part: its unmasked query bases, CPU seconds (one-time

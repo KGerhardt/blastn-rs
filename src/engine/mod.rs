@@ -487,9 +487,23 @@ fn default_plan(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], recs: &[Q
     // -perf-mode: the default without query splitting
     let gapped = o.gapped_calculation && !r.perf_mode;
     let measure = r.part_rule == crate::cli::frontend::PartRule::Measure && std::env::var_os("BLAST_RS_PARTS").is_none();
-    let size = if measure { Size::Bases(sizing::first_bases()) } else { Size::Count(g) };
+    // an input of at most two first parts is one part: measuring would cut
+    // a second part off, and a part costs a database scan (blastn-short vs
+    // gator: about 145 CPU-s, a quarter of a 20 kb partition's search)
+    let small = measure && {
+        let free: usize = recs.iter().zip(&stored).filter(|(x, _)| x.range.is_some())
+            .map(|(x, m)| query_layer::unmasked_len(x, m)).sum();
+        free <= 2 * sizing::first_bases()
+    };
+    let size = if small {
+        Size::Bases(usize::MAX)
+    } else if measure {
+        Size::Bases(sizing::first_bases())
+    } else {
+        Size::Count(g)
+    };
     let mut cut = plan_parts(recs, &stored, 0, batcher.max_size(), run.chunk, run.overlap, gapped, size)?;
-    let rest = if measure && cut.len() > 1 {
+    let rest = if measure && !small && cut.len() > 1 {
         cut.truncate(1);
         let first = cut[0].0.clone();
         let first_q = first.clone().filter(|&i| recs[i].range.is_some()).map(|i| query_layer::unmasked_len(&recs[i], &stored[i])).sum();
@@ -605,26 +619,36 @@ fn run_plan(b: &BatchEnv, plan: &Plan, out: &OutOptions, obs: &mut impl Observer
         }
         return Ok(());
     }
+    // how far helpers may run ahead of the commit: with a spill directory,
+    // every part (finished parts wait in memory up to a budget, then on
+    // disk: a slow head part never idles the helpers); without one, 4T
+    // parts (their results all held in memory)
+    let window = if out.spill.is_some() { parts.len().max(1) } else { 4 * b.run.threads };
     // BLAST_RS_TIMING: per-part sizes, times, threads, RSS (stderr)
     let diag = timing::on().then(|| timing::PartDiag::new(parts.len()));
     if diag.is_some() {
         let db_bases: usize = b.oids.iter().map(|&x| tgt.len(x)).sum();
         eprintln!("timing parts G {} parts {} split {} threads {} window {} db_bases {} min_unit {} warts {}",
                   plan.target, parts.len(), parts.iter().filter(|p| p.runner == Runner::Batch { split: true } && !plan.warts).count(),
-                  b.run.threads, 4 * b.run.threads, db_bases, prelim::MIN_UNIT_BASES, u8::from(plan.warts));
+                  b.run.threads, window, db_bases, prelim::MIN_UNIT_BASES, u8::from(plan.warts));
     }
     enum Held {
-        Mem(spill::Batches),
+        /// the batches and their estimated bytes
+        Mem(spill::Batches, usize),
         Disk(spill::SpillFile),
     }
     let spilled = (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0));
+    // finished parts held in memory: at most what the 4T window held (4T
+    // parts below the per-part threshold); past it a part spills
+    let held_mem = std::sync::atomic::AtomicUsize::new(0);
+    let budget = out.spill.as_ref().map_or(usize::MAX, |sp| 4 * b.run.threads * sp.bytes.max(1));
     let one = |k: usize| -> Result<Held, String> {
         let go = || {
             let (mut held, mut size, mut file): (spill::Batches, usize, Option<spill::SpillFile>) = (Vec::new(), 0, None);
             run_part(b, &parts[k], &mut (), &mut (-1, -1), &mut |rg, h| {
                 if let (Some(sp), None) = (&out.spill, &file) {
                     size += spill::size_of(&h);
-                    if size >= sp.bytes {
+                    if size >= sp.bytes || held_mem.load(std::sync::atomic::Ordering::Relaxed) + size > budget {
                         let mut f = spill::SpillFile::create(sp)?;
                         for (r0, h0) in held.drain(..) {
                             f.push(r0, &h0)?;
@@ -647,7 +671,10 @@ fn run_plan(b: &BatchEnv, plan: &Plan, out: &OutOptions, obs: &mut impl Observer
                     spilled.1.fetch_add(f.bytes, Relaxed);
                     Held::Disk(f)
                 }
-                None => Held::Mem(held),
+                None => {
+                    held_mem.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+                    Held::Mem(held, size)
+                }
             })
         };
         match &diag {
@@ -658,7 +685,8 @@ fn run_plan(b: &BatchEnv, plan: &Plan, out: &OutOptions, obs: &mut impl Observer
     let step = |ks: std::ops::Range<usize>, x: Option<Result<Held, String>>| {
         if let Some(held) = x {
             match held? {
-                Held::Mem(v) => {
+                Held::Mem(v, size) => {
+                    held_mem.fetch_sub(size, std::sync::atomic::Ordering::Relaxed);
                     for (rg, h) in v {
                         to_sink(rg, h)?;
                     }
@@ -681,8 +709,7 @@ fn run_plan(b: &BatchEnv, plan: &Plan, out: &OutOptions, obs: &mut impl Observer
         None if out.unordered && !plan.warts => {
             crate::seq::sched::caller_first_unordered(b.run.th.pool(), b.run.th.helpers(), parts.len(), one, step)?
         }
-        None => crate::seq::sched::caller_first(b.run.th.pool(), b.run.th.helpers(), parts.len(), 4 * b.run.threads, one,
-                                                step)?,
+        None => crate::seq::sched::caller_first(b.run.th.pool(), b.run.th.helpers(), parts.len(), window, one, step)?,
     };
     crate::seq::sched::record(&st);
     if let Some(d) = &diag {
