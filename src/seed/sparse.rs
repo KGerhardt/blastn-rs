@@ -47,9 +47,14 @@ fn cpuid_l2() -> Option<usize> {
     #[cfg(target_arch = "x86_64")]
     {
         use core::arch::x86_64::__cpuid;
-        let max_ext = __cpuid(0x8000_0000).eax;
+        // `__cpuid` is safe on recent Rust but unsafe on older toolchains
+        // (Anvil's); the block keeps both compiling.
+        // SAFETY: CPUID is always available on x86_64.
+        #[allow(unused_unsafe)]
+        let max_ext = unsafe { __cpuid(0x8000_0000) }.eax;
         if max_ext >= 0x8000_0006 {
-            let kb = (__cpuid(0x8000_0006).ecx >> 16) as usize;
+            #[allow(unused_unsafe)]
+            let kb = (unsafe { __cpuid(0x8000_0006) }.ecx >> 16) as usize;
             if kb > 0 {
                 return Some(kb << 10);
             }

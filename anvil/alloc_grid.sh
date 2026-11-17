@@ -29,6 +29,13 @@ case $CMD in
 build)
   [[ -f $CARGO_HOME/config.toml ]] || { echo "run setup_blastrs.sh first (vendored crates, cargo config)" >&2; exit 1; }
   JOBS=${SLURM_CPUS_PER_TASK:-8}
+  # the toolchain setup_blastrs.sh installed (never the system cargo: older)
+  RUST_VERSION=$(sed -n 's/^RUST_VERSION=//p' "$BT_HOME/setup_blastrs.sh")
+  export PATH="$CARGO_HOME/bin:$PATH" RUSTUP_TOOLCHAIN=$RUST_VERSION
+  command -v cc > /dev/null && command -v c++ > /dev/null || module load gcc
+  unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
+  echo "toolchain: $(rustc --version)"
+  [[ $(rustc --version) == "rustc $RUST_VERSION "* ]] || { echo "ERROR: rustc is not $RUST_VERSION (run setup_blastrs.sh)" >&2; exit 1; }
   for v in mallopt jemalloc; do
     echo "[$(date)] cargo build --features tantan,$v -> $BT_ROOT/build-$v  (blast-rs $(cut -c1-60 "$BT_SRC/BLAST_RS_COMMIT" 2> /dev/null || git -C "$BT_SRC" log -1 --format=%h))"
     ( cd "$BT_SRC" && CARGO_TARGET_DIR="$BT_ROOT/build-$v" cargo build --release --offline --locked \
