@@ -261,6 +261,29 @@ timing; prove_equal differences are wart effects, listed). -pa 64 only
 (user, 2026-11-14).
 Results: `<root>/maskeraide_runs/metrics/<MA_RUN>.{time,report,prove_equal.txt}`.
 
+## Thread-stall diagnostic (`stall_diag.sh`, `stall_sample.py`)
+
+Why threads mode idles at T=64 (w07: CPU flat, 62% busy). One job runs the
+same bt run as base / gdb snapshots / glibc tunables / jemalloc / mimalloc /
+base again, with a per-thread state sampler (run, futex, D, other + wait
+channel). Rows in `results/stall_diag.tsv`, not runs.tsv.
+
+    bash stall_diag.sh alloc          # login node, once (conda: jemalloc, mimalloc)
+    bash stall_diag.sh submit w07 64  # ~25 core-hours
+    bash stall_diag.sh report         # after it finishes
+
+## Allocator comparison (`alloc_grid.sh`)
+
+The thread stall (job 22277497: glibc arena growth/trim on the mmap lock)
+tested as builds: plain glibc, `--features mallopt` (no trim, 32 MiB mmap
+threshold, 256 MiB top pad) and `--features jemalloc`, same commit. Timing
+only; each variant runs into `alloc/<variant>/{runs,results}`.
+
+    bash setup_blastrs.sh            # pinned commit, plain build
+    bash alloc_grid.sh build         # mallopt + jemalloc builds
+    bash alloc_grid.sh submit --dry  # then without --dry
+    bash alloc_grid.sh report
+
 ## Files
 
 | file | |

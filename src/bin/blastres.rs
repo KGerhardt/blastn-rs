@@ -74,6 +74,7 @@ fn to(opt: &std::collections::HashMap<String, String>) -> Option<Format> {
 }
 
 fn main() {
+    blast_rs::alloc::startup();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first() else { die(USAGE) };
     let (pos, opt) = parse(&args[1..]);

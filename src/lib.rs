@@ -6,6 +6,7 @@
 //! [`rmblastn::call`], [`rmblastn::Libraries`], [`rmblastn::version`],
 //! [`makeblastdb::run`].
 
+pub mod alloc;
 pub mod cli;
 pub mod db;
 #[cfg(feature = "devtools")]

@@ -48,6 +48,7 @@ pub fn report() {
     eprintln!("timing commit wait {:8.3} s (caller parked on a helper's head item)", cf[6] as f64 / 1e9);
     let (hwm, _) = rss_kb();
     eprintln!("timing peak rss {:8.1} MB (VmHWM)", hwm as f64 / 1024.0);
+    eprintln!("timing allocator {}", crate::alloc::name());
 }
 
 /// Whether `BLAST_RS_TIMING` is set (read once).

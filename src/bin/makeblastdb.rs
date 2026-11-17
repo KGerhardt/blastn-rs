@@ -9,6 +9,7 @@ use blast_rs::makeblastdb::{self, BuildTime};
 use std::{env, process::exit};
 
 fn main() {
+    blast_rs::alloc::startup();
     let args: Vec<String> = env::args().skip(1).collect();
     if args.iter().any(|a| a == "-version") {
         println!("makeblastdb: 2.17.0+\n Package: blast 2.17.0 (blast_rs {})", env!("CARGO_PKG_VERSION"));

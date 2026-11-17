@@ -41,6 +41,7 @@ fn write_masks(r: &Resolved, path: &str) -> Result<(), String> {
 }
 
 fn main() {
+    blast_rs::alloc::startup();
     let given: Vec<String> = env::args().skip(1).collect();
     // `-outfmt parquet|arrow|sqlite [columns]` or a database `-out`
     // extension: a result database instead of text (blast_rs::output::store)

@@ -27,7 +27,7 @@ else
   # the source tree: the git clone of blast-rs, at the pinned commit
   # (setup_blastrs.sh); its bench/datasets builds the datasets
   export BT_SRC=$BT_ROOT/blast-rs
-  export BT_BRS_BIN=$BT_ROOT/build/release
+  export BT_BRS_BIN=${BT_BRS_BIN:-$BT_ROOT/build/release}   # alloc_grid.sh: another build
   export BT_STOCK_BIN=$BT_ROOT/ncbi-blast-2.17.0+/bin
   # stock RMBlast 2.17.1, RepeatMasker's matrices, and the MaskerAide-run inputs
   # (the tetrimmer_work root; read only)
@@ -46,8 +46,9 @@ else
   export BT_PAR_MAX=${BT_PAR_MAX:-0}       # 0 = every partition process at once
   export BT_NICE=${BT_NICE:-}
 fi
-export BT_RUNS=$BT_ROOT/runs
-export BT_RES=$BT_ROOT/results
+# alloc_grid.sh runs its builds into their own runs/results (never the grid's)
+export BT_RUNS=${BT_RUNS:-$BT_ROOT/runs}
+export BT_RES=${BT_RES:-$BT_ROOT/results}
 export BT_WORK=$BT_ROOT/work
 export BT_LOGS=$BT_ROOT/logs
 export TMPDIR=$BT_ROOT/tmp TMP=$BT_ROOT/tmp TEMP=$BT_ROOT/tmp

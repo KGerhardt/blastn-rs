@@ -135,7 +135,7 @@ for j in "${SORTED[@]}"; do
     tail -1 "$BT_LOGS/bt_${wid}_${way}${n}.local.log" | cut -c1-160
   else
     h=${lim%.*}; m=$(awk -v l="$lim" 'BEGIN{printf "%d", (l - int(l)) * 60}')
-    sbatch --job-name="bt_${wid}_${way}${n}" --cpus-per-task="$cpus" --time="$(printf '%d:%02d:00' "$h" "$m")" \
+    sbatch --job-name="${BT_JOB_PREFIX:-bt}_${wid}_${way}${n}" --cpus-per-task="$cpus" --time="$(printf '%d:%02d:00' "$h" "$m")" \
       --export=ALL,BT_HOME="$BT_HOME",BT_REF_T="$ref" "$BT_HOME/run_task.sbatch" "$wid" "$way" "$n"
   fi
 done

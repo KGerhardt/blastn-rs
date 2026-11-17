@@ -26,6 +26,10 @@ ultra = []
 # the gate checkers (tests/blastn/*_gate.py run them): not part of a normal
 # build; `cargo build --release --features devtools` for the gates
 devtools = []
+# the binaries' allocator (src/alloc.rs): glibc malloc tuned for many threads,
+# or jemalloc; off by default while measured, neither changes a result
+mallopt = []
+jemalloc = ["dep:tikv-jemallocator"]
 
 [[bin]]
 name = "blastres"
@@ -84,6 +88,8 @@ arrow-select = { version = "60", optional = true }
 arrow-ipc = { version = "60", optional = true, features = ["zstd"] }
 parquet = { version = "60", optional = true, default-features = false, features = ["arrow", "zstd"] }
 serde_json = { version = "1", optional = true }
+# feature "jemalloc"
+tikv-jemallocator = { version = "0.6", optional = true }
 
 [build-dependencies]
 cc = "1"
