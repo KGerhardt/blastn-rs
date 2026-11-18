@@ -435,7 +435,9 @@ pub fn stored_masks(rec: &QueryRecord, o: &LayerOptions) -> Result<Vec<(u32, u32
 /// 2. BLAST's own maskers re-run on the chunk interval (DUST with a fresh
 ///    `CRandom`, and WindowMasker), unioned with (1) when DUST found
 ///    something; the other `-mask-algo` maskers keep their whole-query
-///    masks (1);
+///    masks (1). Not under a `-mask-combine` vote: a lone re-run masker
+///    would bring back what the vote rejected, so every masker keeps its
+///    whole-query vote (1);
 /// 3. restricted to the chunk's Seq-loc and shifted (`BlastSeqLoc_
 ///    RestrictToInterval`), then `BlastSeqLocCombine`.
 ///
@@ -473,9 +475,10 @@ pub fn chunk_masks(rec: &QueryRecord, stored: &[(u32, u32)], part: &ChunkPart, o
             })
             .collect()
     };
-    // 2. BLAST's maskers on the chunk interval
+    // 2. BLAST's maskers on the chunk interval (not under a vote)
     let mut list = restricted;
-    if o.masking.algos.contains(&Algo::Dust) {
+    let rerun = o.masking.min_votes <= 1;
+    if rerun && o.masking.algos.contains(&Algo::Dust) {
         let d = dust_query(&o.masking.dust, &rec.residues, cf..ct + 1, minus);
         if !d.is_empty() {
             let mut all: Vec<Range<u32>> = list.iter().map(|&(a, b)| a..b + 1).collect();
@@ -483,7 +486,7 @@ pub fn chunk_masks(rec: &QueryRecord, stored: &[(u32, u32)], part: &ChunkPart, o
             list = merge_abutting(all).into_iter().map(|r| (r.start, r.end - 1)).collect();
         }
     }
-    if o.masking.algos.contains(&Algo::WindowMasker) {
+    if rerun && o.masking.algos.contains(&Algo::WindowMasker) {
         let wm = o.masking.winmask.as_ref().ok_or("windowmasker needs a counts file")?;
         let w = wm.mask_query_blast(&rec.residues, cf..ct + 1, minus && warts);
         if warts {
@@ -652,6 +655,45 @@ mod tests {
             let x = chunk_contexts(&c, &[1500, 50, 1500], Strand::Both, 100);
             let i = c[k + 1].parts.iter().position(|p| p.query == 1).unwrap();
             assert_eq!(x[k + 1][2 * i], Some((2, 0)));
+        }
+    }
+
+    #[test]
+    fn chunks_keep_the_whole_query_vote() {
+        use crate::query::mask::Algo;
+        // random-looking sequence with two tandem stretches, one cut by the
+        // chunk boundary
+        let mut x: u32 = 12345;
+        let mut seq: Vec<u8> = (0..1200)
+            .map(|_| {
+                x = x.wrapping_mul(1103515245).wrapping_add(12345);
+                b"ACGT"[(x >> 16) as usize & 3]
+            })
+            .collect();
+        for i in 300..420 {
+            seq[i] = b"CA"[i & 1];
+        }
+        for i in 560..700 {
+            seq[i] = b"TTG"[i % 3];
+        }
+        let rec = QueryRecord { n: 1, title: b"q".to_vec(), residues: seq, lcase: vec![], range: Some(0..1200) };
+        let o = LayerOptions {
+            masking: MaskConfig { algos: vec![Algo::Dust, Algo::Sdust], min_votes: 2, ..Default::default() },
+            lcase_masking: false,
+            strand: Strand::Both,
+            soft_masking: true,
+        };
+        let stored = stored_masks(&rec, &o).unwrap();
+        assert!(!stored.is_empty());
+        for part in [ChunkPart { query: 0, from: 350, to: 640 }, ChunkPart { query: 0, from: 0, to: 599 }] {
+            let want: Vec<(u32, u32)> = stored
+                .iter()
+                .filter_map(|&(a, b)| {
+                    let (l, r) = (a.max(part.from as u32), b.min(part.to as u32));
+                    (l <= r).then(|| (l - part.from as u32, r - part.from as u32))
+                })
+                .collect();
+            assert_eq!(chunk_masks(&rec, &stored, &part, &o).unwrap(), want);
         }
     }
 

@@ -1008,6 +1008,10 @@ fn window_masker(a: &args::Args) -> Result<Option<std::sync::Arc<crate::query::m
 ///   lists it, which then turns it on (with `-dust no` that is a conflict).
 /// - `sdust` takes level and window from a numeric `-dust`, else 20 64.
 /// - Each algorithm's own options require it in the list.
+/// - `-mask-combine union|all|min:N` (default union) counts the final list
+///   (with the implied `windowmasker`, without a dropped `dust`); N above
+///   its length is an error, and so is a vote with `-warts-and-all`'s
+///   WindowMasker replacement, which discards the other maskers.
 fn mask_config(a: &args::Args, o: &CoreOptions, has_winmask: bool) -> Result<crate::query::mask::MaskConfig, String> {
     use crate::query::mask::{self, dust, Algo};
     let mut c = mask::MaskConfig::default();
@@ -1096,6 +1100,14 @@ fn mask_config(a: &args::Args, o: &CoreOptions, has_winmask: bool) -> Result<cra
         c.ultra.window = v;
     }
     c.ultra.validate()?;
+    if let Some(v) = a.get("mask-combine") {
+        c.min_votes = mask::Combine::parse(v)?.min_votes(c.algos.len())?;
+        if c.min_votes > 1 && c.warts_and_all && has(&c, Algo::WindowMasker) {
+            return Err(format!(
+                "-mask-combine {v} conflicts with -warts-and-all's WindowMasker replacement (WindowMasker's masks alone)"
+            ));
+        }
+    }
     if has(&c, Algo::Tantan) && !mask::tantan::AVAILABLE {
         return Err("-mask-algo tantan: this blast-rs was built without the `tantan` feature (GPL-3)".into());
     }

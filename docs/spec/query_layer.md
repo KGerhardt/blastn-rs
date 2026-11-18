@@ -475,6 +475,8 @@ if open: segment [left, e]
      with (1).
   3. Chunk masks are therefore ⊇ the restricted full masks. DUST at a chunk
      edge sees a truncated window and can mask more (source).
+  4. blast-rs's `-mask-combine min:N|all` (N > 1; docs/decisions.md) skips
+     step 2: a chunk keeps the whole-query vote restricted to it.
 - **Per chunk** (`prelim_stage.cpp: CBlastPrelimSearch::Run` →
   `SplitQuery_CreateChunkData` → `BlastSetupPreliminarySearchEx`): its own
   `BLAST_MainSetUp`, so its own buffer, segments, KA per chunk context and

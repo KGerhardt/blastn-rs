@@ -14,8 +14,8 @@ use std::io::Write;
 use std::{env, process::exit};
 
 /// `-mask-out FILE`: one BED line per final mask interval of every query
-/// (the union of the `-mask-algo` maskers and, with `-lcase_masking`, the
-/// lower-case runs), 0-based half-open, full-query coordinates, within
+/// (the `-mask-algo` maskers combined by `-mask-combine`, by default their
+/// union, and, with `-lcase_masking`, the lower-case runs), 0-based half-open, full-query coordinates, within
 /// `-query_loc`. The name column is the defline's first word.
 fn write_masks(r: &Resolved, path: &str) -> Result<(), String> {
     let (recs, _rep) = query_layer::read(&r.query, r.query_loc)?;

@@ -17,11 +17,16 @@ overlap or abut.
 |          | -s --win_size) on each record alone (first 60 records); blast-rs  |
 |          | on the 60-record file at -num_threads 1 and 8                      |
 
+`-mask-combine` cases (masker "combine"): blast-rs with several maskers
+and a combine rule against the per-base vote, computed here, of blast-rs's
+single-masker masks (each gated above, dust by dust.py), plus the
+lower-case runs with -lcase_masking; and option errors (N > M, bad rule).
+
 Needs the blastn built with `--features tantan,ultra` (BLASTN_FX, default
 ~/rmfast-work/build/blast_rs-target-fx/release/blastn) and the reference
 binaries in ~/rmfast-work/tools/maskers (TOOLS).
 """
-import argparse, importlib.util, os, re, subprocess, sys, tempfile
+import argparse, importlib.util, os, re, subprocess, sys, tempfile, uuid
 from concurrent.futures import ThreadPoolExecutor
 
 HOME = os.path.expanduser("~")
@@ -58,6 +63,31 @@ for lab, ours, ref in [
     PARAMS.append(("ultra", lab, ours, ref))
     # the same at 8 threads: windows and records in parallel, same masks
     PARAMS.append(("ultra", lab + " t8", ours + ["-num_threads", "8"], ref))
+
+# (maskers, rule, extra args); rule None = no -mask-combine (the union)
+COMBINE = [
+    ("dust,sdust,longdust", None, []),
+    ("dust,sdust,longdust", "union", []),
+    ("dust,sdust,longdust", "min:1", []),
+    ("dust,sdust,longdust", "min:2", []),
+    ("dust,sdust,longdust", "all", []),
+    ("sdust,longdust", "min:2", []),
+    ("dust,sdust,longdust", "min:2", ["-lcase_masking"]),
+    ("dust,sdust,longdust", "min:2", ["-strand", "minus"]),
+    ("dust,sdust,longdust,tantan,ultra", "min:2", []),
+    ("dust,sdust,longdust,tantan,ultra", "min:3", []),
+    ("sdust,tantan,ultra", "all", []),
+]
+for algos, rule, extra in COMBINE:
+    PARAMS.append(("combine", f"{algos} {rule or '-'}{' ' + ' '.join(extra) if extra else ''}",
+                   (algos, rule, extra), None))
+# (args, expected stderr text): refused before any search
+COMBINE_ERRORS = [
+    (["-mask-algo", "dust,sdust", "-mask-combine", "min:3"], "needs at least 3 maskers"),
+    (["-mask-algo", "dust,sdust", "-mask-combine", "min:0"], "-mask-combine takes"),
+    (["-mask-algo", "dust", "-mask-combine", "majority"], "-mask-combine takes"),
+    (["-mask-algo", "none", "-mask-combine", "min:1"], "needs at least 1 maskers"),
+]
 
 
 def merge(iv):
@@ -136,7 +166,8 @@ def run_ref(masker, ref, path, scratch):
 
 
 def run_ours(masker, ours, path, subj, scratch):
-    out = os.path.join(scratch, f"ours_{os.getpid()}_{abs(hash((masker, path, tuple(ours))))}.bed")
+    # a fresh name per run: concurrent cases may make the same run
+    out = os.path.join(scratch, f"ours_{os.getpid()}_{uuid.uuid4().hex}.bed")
     # hits to a scratch -out: with stdout, the run's kept result database
     # is `<query>.vs.<subject>.parquet` in the working directory, shared by
     # concurrent cases of one query
@@ -149,12 +180,106 @@ def run_ours(masker, ours, path, subj, scratch):
     if not os.path.exists(out) or p.returncode not in (0, 1) or "error" in p.stderr.lower():
         return None, p.stderr[-300:]
     text = open(out).read()
-    open(out, "w").close()
+    os.remove(out)
     return parse_bed(text), None
+
+
+def vote(sets, n):
+    """The bases at least n of the interval lists cover (each list merged
+    first: one vote per list), merged."""
+    ev = []
+    for s in sets:
+        for a, b in merge(s):
+            if a < b:
+                ev += [(a, 1), (b, -1)]
+    ev.sort()
+    out, depth, start, i = [], 0, None, 0
+    while i < len(ev):
+        pos = ev[i][0]
+        while i < len(ev) and ev[i][0] == pos:
+            depth += ev[i][1]
+            i += 1
+        if start is None and depth >= n:
+            start = pos
+        elif start is not None and depth < n:
+            out.append((start, pos))
+            start = None
+    return out
+
+
+def lower_runs(path):
+    """Each record's lower-case runs, half-open."""
+    runs, name, seq = {}, None, []
+
+    def flush():
+        if name is not None:
+            s, v, i = "".join(seq), [], 0
+            while i < len(s):
+                if s[i].islower():
+                    j = i
+                    while j < len(s) and s[j].islower():
+                        j += 1
+                    v.append((i, j))
+                    i = j
+                else:
+                    i += 1
+            runs[name] = v
+
+    for line in open(path):
+        if line.startswith(">"):
+            flush()
+            name, seq = line[1:].split()[0], []
+        else:
+            seq.append(line.strip())
+    flush()
+    return runs
+
+
+def run_combine(case, path, subj, scratch):
+    algos, rule, extra = case
+    names = algos.split(",")
+    if "ultra" in names:
+        path, _ = split_records(path, scratch)
+    w, e = run_ours(algos, (["-mask-combine", rule] if rule else []) + extra, path, subj, scratch)
+    if w is None:
+        return f"OURS-ERR {e}", 0
+    singles = []
+    single_extra = [x for x in extra if x != "-lcase_masking"]
+    for m in names:
+        o, e = run_ours(m, single_extra, path, subj, scratch)
+        if o is None:
+            return f"SINGLE-ERR {m} {e}", 0
+        singles.append(o)
+    n = {None: 1, "union": 1, "all": len(names)}.get(rule) or int(rule.split(":")[1])
+    recs = set().union(*singles, w)
+    lc = lower_runs(path) if "-lcase_masking" in extra else {}
+    want = {}
+    for q in recs | set(lc):
+        v = merge(vote([s.get(q, []) for s in singles], n) + lc.get(q, []))
+        if v:
+            want[q] = v
+    if want != w:
+        diffs = [q for q in sorted(set(want) | set(w)) if want.get(q) != w.get(q)]
+        det = "; ".join(f"{q}: vote={want.get(q, [])[:4]} ours={w.get(q, [])[:4]}" for q in diffs[:3])
+        return f"FAIL {len(diffs)} records differ: {det}", 0
+    return "PASS", sum(b - a for v in w.values() for a, b in v)
+
+
+def run_error(args, expect, path, subj):
+    p = subprocess.run([OURS, "-outfmt", "6", "-query", path, "-subject", subj, "-out", "/dev/null"] + args,
+                       capture_output=True, text=True)
+    if p.returncode == 0 or expect not in p.stderr:
+        return f"FAIL exit {p.returncode}, stderr {p.stderr[-200:]!r}"
+    return "PASS"
 
 
 def run_case(c, fx, scratch):
     masker, label, ours, ref, name, path = c
+    if masker == "combine":
+        status, nb = run_combine(ours, path, fx["subj"], scratch)
+        return c, status, nb
+    if masker == "combine-error":
+        return c, run_error(ours, ref, path, fx["subj"]), 0
     o, e = run_ref(masker, ref, path, scratch)
     if o is None:
         return c, f"REF-ERR {e}", 0
@@ -191,6 +316,7 @@ def main():
     for _, p in files:
         split_records(p, scratch)
     cases = [(m, lab, ours, ref, n, p) for (m, lab, ours, ref) in PARAMS for (n, p) in files]
+    cases += [("combine-error", " ".join(a), a, x, "syn", fx["syn"]) for a, x in COMBINE_ERRORS]
     if a.filter:
         rx = re.compile(a.filter)
         cases = [c for c in cases if rx.search(f"{c[0]} {c[1]} {c[4]}")]

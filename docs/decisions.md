@@ -338,6 +338,52 @@ docs/plans/output_db.md (research, then Progress):
   with most read aligners). Database formats are on by default; off-by-
   default features are only for licensing (tantan).
 
+## Combining query maskers: `-mask-combine` (agent proposal, 2026-11-18; user to confirm)
+
+`-mask-combine RULE` sets how the `-mask-algo` maskers' masks become one
+query mask (src/query/mask/mod.rs `Combine`, `vote`):
+
+- **`union`** (the default; omitting the option is byte-identical to the
+  union of before): every base any listed masker masks.
+- **`min:N`** (1 <= N <= M, M the listed maskers): every base at least N
+  of them mask. `min:1` is the union; `min:M` is the intersection.
+- **`all`**: shorthand for `min:M`, so the rule needn't change with the list.
+
+Why one option with a rule rather than `-mask-min-votes N`: the vote count
+has no meaning without the union as its N = 1 case, and a rule keyword
+leaves room for other combinations later (e.g. weighted votes) without a
+second option; `all` spares retyping M when the list changes.
+
+How a vote counts:
+
+- **Per base, once per masker:** each masker's own ranges are merged first
+  (a masker whose ranges overlap or abut votes once), then the bases with
+  >= N votes form the mask, merged where it overlaps or abuts (as the
+  union is). Ranges of different maskers that only touch share no base.
+- **Coordinates:** every masker reports full-query plus-strand coordinates
+  over the searched `-query_loc` range, so the vote is the same on either
+  strand; `dust` under `-strand minus` runs on the reverse complement as
+  before, its masks still in plus-strand coordinates.
+- **M is the final list:** `windowmasker` implied by a counts file counts;
+  `dust` dropped by `-dust no` (or blastn-short's default) does not.
+  `min:N` with N > M is an error from the front end (also `-mask-algo none
+  -mask-combine min:1`); `all` of no maskers masks nothing.
+- **Lower case (`-lcase_masking`) is not a voter;** it is unioned after the
+  vote. It is the user's own explicit mask, not a detector's opinion: as a
+  voter it would count as one detector agreeing everywhere it marks (and
+  under `all` it would unmask everything not lower case), and BLAST keeps it
+  as a separate mask source too.
+- **Query splitting (chunks):** by default a chunk re-runs BLAST's own
+  maskers (DUST, WindowMasker) on its interval and unions them in
+  (docs/spec/query_layer.md §5). Under a vote (N > 1) a chunk keeps the
+  whole-query vote restricted to it, with no re-run: a lone re-run masker
+  would bring back masks the vote rejected. The chunk masks then equal the
+  whole-query masks, as for every other masker.
+- **`-warts-and-all` with WindowMasker** replaces every mask with
+  WindowMasker's (BLAST's defect); a vote there is refused, since nothing is
+  left to vote on.
+- **`-mask-out`** writes the combined result (plus lower case).
+
 ## Open topics
 
 Each entry: what's open, where it shows up, what decides it.
@@ -381,7 +427,7 @@ Expected result:
   - It is deterministic.
 - **`longdust`:** an additional algorithm, for long low-complexity regions.
 - **`tantan`:** through FFI, behind an optional Cargo feature that is off by default. tantan is GPL-3, and linking it brings a distributed binary under the GPL.
-- **Composition:** each masker yields per-sequence interval lists, combined by union with the lower-case masks, so `-mask-algo dust,longdust` stacks them, with per-algorithm parameter options.
+- **Composition:** each masker yields per-sequence interval lists, combined by union with the lower-case masks, so `-mask-algo dust,longdust` stacks them, with per-algorithm parameter options. `-mask-combine min:N|all` (2026-11-18, below) instead keeps the bases at least N maskers agree on; union stays the default.
 - **Implementation route for `dust`** (user, 2026-11-09): use SDUST as the core and bridge the gaps to NCBI's output:
   - replace N with NCBI's `CRandom` draws (`c1` before `c2`) before SDUST runs;
   - apply NCBI's linker merge afterwards;
