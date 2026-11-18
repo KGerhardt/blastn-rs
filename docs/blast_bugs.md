@@ -227,22 +227,38 @@ to do with the sequences. For a query region with many homologs (paralogs,
 repeat copies), the reported set should be the best ones, not the ones that
 happened to be stored on the same path.
 **blast-rs:** every stored HSP that overlaps the new one is tested, in both
-directions, with BLAST's own dominance test.
+directions, with BLAST's own dominance test (`-culling-algo exact`, the
+default; `-culling-algo blast` restores BLAST's tree, see 2.3).
 
 ### 2.3 Culling's envelopment shortcut skips the dominance test
 
 When an HSP covers a tree node's whole range, BLAST charges it against every
 HSP in that subtree without testing whether it actually dominates them. On
 the test data, 7 of about 3,100 such markdowns hit HSPs it doesn't dominate,
-and 5 of those dominate it instead.
+and 5 of those dominate it instead (none of them changed the output there).
 
-**Why it makes no biological sense:** covering a region is not the same as
-being the better alignment there. A long, weak alignment (a low-identity
-match running through a repeat-rich region, say) can envelop a short,
-high-scoring one (a conserved exon or domain), which is the more informative
-evidence for that part of the query. Penalising it on envelopment alone
-discards better local evidence in favour of worse.
-**blast-rs:** the dominance test for each HSP.
+**The case for BLAST's rule, and it is a real one:** a long alignment is
+evidence in its own right. A short perfect match to a conserved domain can
+mislead against a full-length alignment that is only 50% identical but
+shows the two sequences are homologous end to end. Letting the enveloping
+alignment win expresses that preference.
+
+**Why we still correct it:** BLAST doesn't apply that preference as a rule.
+The markdown fires only when the long HSP happens to cover a whole tree
+node, so whether length beats score depends on how the tree was split, not
+on the alignments. Culling's own dominance test already weighs score against
+length (it is what BLAST uses everywhere else), and covering a region is not
+the same as being the better alignment there: a long, weak match running
+through a repeat-rich region can envelop a short, high-scoring conserved exon.
+So blast-rs applies the dominance test to every HSP.
+
+This is the most debatable entry in this list, so BLAST's behaviour is one
+option away: **`-culling-algo blast`** (with `-culling_limit`) culls with
+BLAST's tree, envelopment markdown included, without turning on any other
+`-warts-and-all` behaviour. The tree and the markdown are one algorithm in
+BLAST, so this also brings back 2.2.
+**blast-rs:** the dominance test for each HSP (`-culling-algo exact`, the
+default).
 
 ### 2.4 `-subject_besthit` decides on preliminary alignments
 

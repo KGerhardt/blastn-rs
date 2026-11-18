@@ -91,6 +91,11 @@ pub struct CoreOptions {
     pub best_hit: Option<BestHit>,
     /// culling filter's max_hits (set only for a positive limit)
     pub culling: Option<i32>,
+    /// `-culling-algo blast` (or `-warts-and-all`): BLAST's culling tree, with
+    /// its tree-shape dependence and envelopment markdown (docs/blast_bugs.md
+    /// 2.2, 2.3); otherwise the exact dominance test. blast-rs only: not
+    /// part of BLAST's option dump.
+    pub culling_blast: bool,
     /// subject best-hit filter's max_range_diff
     pub subject_besthit: Option<u32>,
     // QuerySetUpOptions

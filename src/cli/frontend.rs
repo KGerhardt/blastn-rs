@@ -286,6 +286,7 @@ pub fn task_defaults(task: Task) -> CoreOptions {
         max_hsps_per_subject: 0,
         best_hit: None,
         culling: None,
+        culling_blast: false,
         subject_besthit: None,
         strand_option: 3,
         mask_at_hash: true,
@@ -743,6 +744,22 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
     if let Some(c) = a.int("culling_limit").filter(|&c| c > 0) {
         o.culling = Some(c);
         o.culling_limit = c;
+    }
+    // -culling-algo exact|blast: BLAST's culling alone, without the other
+    // warts (docs/blast_bugs.md 2.3: the most debatable shortcut)
+    o.culling_blast = a.flag("warts-and-all");
+    if let Some(v) = a.get("culling-algo") {
+        if o.culling.is_none() {
+            return Err(refuse(Class::Input, "-culling-algo needs -culling_limit"));
+        }
+        o.culling_blast = match v {
+            "blast" => true,
+            "exact" if a.flag("warts-and-all") => {
+                return Err(refuse(Class::Input, "-culling-algo exact contradicts -warts-and-all (stock BLAST culls with its tree)"));
+            }
+            "exact" => false,
+            _ => return Err(refuse(Class::Input, &format!("-culling-algo: expected exact or blast, got {v:?}"))),
+        };
     }
     if let Some(v) = a.real("best_hit_overhang") {
         let b = o.best_hit.get_or_insert(BestHit { overhang: v, score_edge: BEST_HIT_SCORE_EDGE_DEFAULT });
@@ -1213,6 +1230,26 @@ mod tests {
             rm.iter().copied().filter(|a| !["-min_raw_gapped_score", "27"].contains(a)).collect();
         x.extend(["-xdrop_ungap", "20"]);
         assert_eq!(resolve_program(Program::Rmblastn, &x).unwrap_err().class, Class::Arg);
+    }
+
+    #[test]
+    fn culling_algo() {
+        let q = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"); // any readable file
+        let run = |extra: &[&str]| {
+            let mut v = vec!["-db", "x", "-query", q, "-outfmt", "6"];
+            v.extend_from_slice(extra);
+            resolve_program(Program::Blastn, &v)
+        };
+        let blast = |extra: &[&str]| run(extra).unwrap().core.culling_blast;
+        assert!(!blast(&["-culling_limit", "2"]));
+        assert!(!blast(&["-culling_limit", "2", "-culling-algo", "exact"]));
+        assert!(blast(&["-culling_limit", "2", "-culling-algo", "blast"]));
+        assert!(blast(&["-culling_limit", "2", "-warts-and-all"]));
+        assert!(blast(&["-culling_limit", "2", "-warts-and-all", "-culling-algo", "blast"]));
+        for bad in [&["-culling-algo", "blast"][..], &["-culling_limit", "2", "-culling-algo", "tree"],
+                    &["-culling_limit", "2", "-warts-and-all", "-culling-algo", "exact"]] {
+            assert!(run(bad).unwrap_err().msg.contains("-culling-algo"), "{bad:?}");
+        }
     }
 
     #[test]

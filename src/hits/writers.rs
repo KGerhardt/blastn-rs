@@ -25,7 +25,7 @@ impl Writer {
                 Writer::BestHit(hspfilter::BestHit::new(num_queries, 0.0, b.score_edge, phl, warts))
             }
             (Some(_), _) => Writer::collector(num_queries, phl),
-            (None, Some(m)) => Writer::Culling(hspfilter::Culling::new(2 * num_queries, if m > 1 { m + 3 } else { m }, warts)),
+            (None, Some(m)) => Writer::Culling(hspfilter::Culling::new(2 * num_queries, if m > 1 { m + 3 } else { m }, warts || o.culling_blast)),
             (None, None) => Writer::collector(num_queries, phl),
         }
     }
@@ -78,7 +78,7 @@ pub(crate) fn tback_pipe(o: &CoreOptions, warts: bool, lists: Vec<Vec<List<TbHsp
         let phl = prelim_hitlist_size(o.hitlist_size, o.gapped_calculation);
         hspfilter::BestHit::new(nq, b.overhang, b.score_edge, phl, warts).pipe(lists, qlen)
     } else if let Some(m) = o.culling {
-        hspfilter::Culling::new(2 * nq, m, warts).pipe(lists, qlen)
+        hspfilter::Culling::new(2 * nq, m, warts || o.culling_blast).pipe(lists, qlen)
     } else {
         lists
     }
