@@ -338,7 +338,7 @@ docs/plans/output_db.md (research, then Progress):
   with most read aligners). Database formats are on by default; off-by-
   default features are only for licensing (tantan).
 
-## Combining query maskers: `-mask-combine` (agent proposal, 2026-11-18; user to confirm)
+## Combining query maskers: `-mask-combine` (2026-11-18; confirmed by the user: lowercase after the vote, M = final masker list, no chunk re-mask under a vote, vote + warts + WindowMasker refused)
 
 `-mask-combine RULE` sets how the `-mask-algo` maskers' masks become one
 query mask (src/query/mask/mod.rs `Combine`, `vote`):
