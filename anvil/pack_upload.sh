@@ -37,33 +37,47 @@ trap 'rm -rf "$STAGE"' EXIT
 B=$HERE; T=$HERE
 mkdir -p "$B/cache" "$B/logs"
 touch "$B/logs/.keep"
-rm -f "$B"/blast_rs_src.tar.gz "$B"/maskeraide_src_?.tar.gz "$B/MANIFEST.txt"
+rm -f "$B/MANIFEST.txt"
+# a tarball already built from the same commit is kept as is (same bytes, same
+# sha256: nothing new to upload); only a changed commit rebuilds it
+same_commit() { # TARBALL STAMP_FILE REPO REF
+  [[ -f $1 ]] && [[ $(tar xzOf "$1" "./$2" 2> /dev/null | cut -d' ' -f1) == $(git -C "$3" rev-parse "$4^{commit}") ]]
+}
 
 echo "[$(date)] blast-rs $BLAST_RS_REF"
 git -C "$BLAST_RS" rev-parse --verify -q "$BLAST_RS_REF^{commit}" > /dev/null
+if same_commit "$B/blast_rs_src.tar.gz" BLAST_RS_COMMIT "$BLAST_RS" "$BLAST_RS_REF"; then
+  echo "  unchanged, kept: $(tar xzOf "$B/blast_rs_src.tar.gz" ./BLAST_RS_COMMIT | cut -c1-90)"
+else
+rm -f "$B/blast_rs_src.tar.gz"
 mkdir -p "$STAGE/brs"
 git -C "$BLAST_RS" archive "$BLAST_RS_REF" | tar x -C "$STAGE/brs"
 git -C "$BLAST_RS" log -1 --format='%H %cI %s' "$BLAST_RS_REF" > "$STAGE/brs/BLAST_RS_COMMIT"
 ( cd "$STAGE/brs" && nice cargo vendor --locked vendor-crates > /dev/null )
 tar czf "$B/blast_rs_src.tar.gz" -C "$STAGE/brs" .
 echo "  $(cut -c1-90 "$STAGE/brs/BLAST_RS_COMMIT")"
+fi
 
 echo "[$(date)] stock BLAST, pinned 16S"
 [[ $(md5sum < "$STOCK_TGZ" | cut -d' ' -f1) == bdec166721de3b55f90a3badc83538e8 ]] || { echo "stock tarball md5 mismatch" >&2; exit 1; }
 [[ $(md5sum < "$TGZ16S" | cut -d' ' -f1) == 13447ce4e702ca82d7148c65f4cd6fdf ]] || { echo "16S tarball md5 mismatch" >&2; exit 1; }
-cp "$STOCK_TGZ" "$B/"
-cp "$TGZ16S" "$B/cache/"
+cmp -s "$STOCK_TGZ" "$B/$(basename "$STOCK_TGZ")" || cp "$STOCK_TGZ" "$B/"      # same file: left untouched
+cmp -s "$TGZ16S" "$B/cache/$(basename "$TGZ16S")" || cp "$TGZ16S" "$B/cache/"
 
 echo "[$(date)] gator genome, EDTA library, stock RepeatMasker .out (reference)"
 mkdir -p "$B/inputs" "$B/maskeraide_runs/rm_edta_lib"
-cp "$GENOME_GZ" "$B/inputs/GATOR_GENOME.fa.mod.gz"
-cp "$TE_LIB" "$B/inputs/"
+cmp -s "$GENOME_GZ" "$B/inputs/GATOR_GENOME.fa.mod.gz" || cp "$GENOME_GZ" "$B/inputs/GATOR_GENOME.fa.mod.gz"
+cmp -s "$TE_LIB" "$B/inputs/$(basename "$TE_LIB")" || cp "$TE_LIB" "$B/inputs/"
 [[ -f $B/maskeraide_runs/rm_edta_lib/GATOR_GENOME.fa.mod.out.gz ]] \
   || gzip -c "$RM_REF_OUT" > "$B/maskeraide_runs/rm_edta_lib/GATOR_GENOME.fa.mod.out.gz"
 
 for build in A B; do
   ref=MA_${build}_REF; ref=${!ref}
   echo "[$(date)] MaskerAide $build = $ref"
+  if same_commit "$T/maskeraide_src_$build.tar.gz" MASKERAIDE_COMMIT "$MASKERAIDE" "$ref"; then
+    echo "  unchanged, kept"; continue
+  fi
+  rm -f "$T/maskeraide_src_$build.tar.gz"
   rm -rf "$STAGE/ma"; mkdir -p "$STAGE/ma"
   git -C "$MASKERAIDE" archive "$ref" | tar x -C "$STAGE/ma"
   git -C "$MASKERAIDE" log -1 --format='%H %cI %s' "$ref" > "$STAGE/ma/MASKERAIDE_COMMIT"
