@@ -114,7 +114,8 @@ Crashes are not "warts": they have no output to reproduce. They stay
 departures (refused up front or handled; plan.md, "Deliberate
 departures").
 
-Register of warts (add each one as it is found):
+Register of warts (add each one as it is found; each also gets an entry, with
+why it is wrong, in [blast_bugs.md](blast_bugs.md)):
 
 | Wart | Default (corrected) | `-warts-and-all` | Where |
 |---|---|---|---|
