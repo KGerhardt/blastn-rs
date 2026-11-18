@@ -16,5 +16,5 @@ w08	l01	-	6 std	full	0.1	1	massive: 1M E. coli reads vs a 4.6 Mb db (query-side 
 w08i	l01	-	6 std	id	0.1	1	identity of w08 at full size (stock T=1 ~5 min)	-max_target_seqs 5 -max_hsps 5
 w09	l18	-	6 std	full	2.4	1	rmblastn threaded: 36 Mb of gator in 60 kb slices vs the EDTA library, RepeatMasker parameters (stock = RMBlast 2.17.1)	-
 w09i	l18	q/gator_slices.36M.fa@100	6 std	id	0.4	1	identity slice of w09 (6 Mb)	-
-w10	l06	-	6 std	full	13	1	long queries: 10k HiFi reads (~22 kb) vs their own genome, megablast (many HSPs per read; the traceback-memory case)	-max_target_seqs 5 -max_hsps 5
+w11	l06	q/gator_hifi.10k.nosat.fa	6 std	full	13	1	w10 minus its one centromeric satellite read (9,999 HiFi reads vs their own genome, megablast); the satellite case is docs/plans/heavy_query_split.md	-max_target_seqs 5 -max_hsps 5
 w10i	l06	q/gator_hifi.10k.fa@100	6 std	id	0.15	6	identity slice of w10 (first 100 reads)	-max_target_seqs 5 -max_hsps 5

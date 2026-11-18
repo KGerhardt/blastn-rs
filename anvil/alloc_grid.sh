@@ -20,7 +20,7 @@
 #   ALLOC_VARIANTS=mimalloc bash alloc_grid.sh build && ALLOC_VARIANTS=mimalloc bash alloc_grid.sh submit
 #       adds only mimalloc to an earlier round
 #
-# Defaults: ALLOC_ONLY=w01,w02,w07,w08,w09,w10 (the workloads with finished
+# Defaults: ALLOC_ONLY=w01,w02,w07,w08,w09,w11 (the workloads with finished
 # threads runs), ALLOC_WAYS=bt, T 16 32 64. ALLOC_WAYS=bt,bp adds the disk
 # partitions (one-thread processes: the allocator's single-thread cost).
 set -euo pipefail
@@ -68,7 +68,7 @@ submit)
   for v in "${SEL[@]}"; do
     echo "== $v"
     BT_BRS_BIN=$(bin_of "$v") BT_RUNS=$BT_ROOT/alloc/$v/runs BT_RES=$BT_ROOT/alloc/$v/results BT_JOB_PREFIX="$(prefix_of "$v")" \
-      bash "$BT_HOME/submit_grid.sh" "${DRY[@]}" --only "${ALLOC_ONLY:-w01,w02,w07,w08,w09,w10}" --ways "${ALLOC_WAYS:-bt}"
+      bash "$BT_HOME/submit_grid.sh" "${DRY[@]}" --only "${ALLOC_ONLY:-w01,w02,w07,w08,w09,w11}" --ways "${ALLOC_WAYS:-bt}"
   done
   exit 0 ;;
 report)

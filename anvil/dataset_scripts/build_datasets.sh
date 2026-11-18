@@ -257,6 +257,15 @@ if [[ $TIER == large ]]; then
   have athal_illumina && sample athal_illumina "$(src_file athal_illumina)" $K_ATH_IL
   have gator_rnaseq   && sample gator_rnaseq   "$(src_file gator_rnaseq)"   $K_GRNA
   have gator_hifi     && sample gator_hifi     "$(src_file gator_hifi)"     $K_GHIFI
+  # w11: the 10k sample without the reads in exclude_reads.tsv (a centromeric
+  # satellite read whose prelim alone is ~300 s: a different problem from the
+  # general case; docs/plans/heavy_query_split.md)
+  if [[ -e q/gator_hifi.10k.fa && ! -e q/gator_hifi.10k.nosat.fa ]]; then
+    awk -F'\t' 'NR == FNR { if ($1 !~ /^#/ && $1 != "") x[$1] = 1; next }
+      /^>/ { split($0, h, /[ \t]/); keep = !(substr(h[1], 2) in x) } keep' \
+      "$HERE/exclude_reads.tsv" q/gator_hifi.10k.fa > q/gator_hifi.10k.nosat.fa.tmp \
+      && mv q/gator_hifi.10k.nosat.fa.tmp q/gator_hifi.10k.nosat.fa
+  fi
   have chicken_rna    && sample chicken_rna    fa/chicken_rna.fa            $K_CHRNA
   have edta_gator     && sample edta           fa/edta.fa                   $K_EDTA
   if have gator_genome; then
