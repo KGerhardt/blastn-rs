@@ -12,7 +12,7 @@ members = ["python"]
 # database result files (docs/plans/output_db.md): Parquet and Arrow IPC
 # (arrow-rs) beside SQLite, the `blastres` tool and `blast_rs::results`;
 # on by default (easy install), `--no-default-features` drops them
-default = ["store"]
+default = ["store", "jemalloc"]
 store = ["dep:arrow-array", "dep:arrow-schema", "dep:arrow-select", "dep:arrow-ipc", "dep:parquet", "dep:serde_json"]
 # kernel counters, off in production builds: the ungapped kernel's block
 # paths (ubench prints them) and the gapped lane engine's vector steps,
@@ -26,8 +26,11 @@ ultra = []
 # the gate checkers (tests/blastn/*_gate.py run them): not part of a normal
 # build; `cargo build --release --features devtools` for the gates
 devtools = []
-# the binaries' allocator (src/alloc.rs): glibc malloc tuned for many threads,
-# or jemalloc; off by default while measured, neither changes a result
+# the binaries' allocator (src/alloc.rs), neither changes a result: jemalloc
+# (default; Anvil alloc grid 2026-11-17: no mmap-lock stall, 1.1x faster and
+# far less RAM than glibc), or glibc malloc tuned for many threads (mallopt,
+# with --no-default-features). Only the binaries install it; a library user
+# keeps its own allocator.
 mallopt = []
 jemalloc = ["dep:tikv-jemallocator"]
 

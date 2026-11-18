@@ -8,6 +8,8 @@
 use blast_rs::makeblastdb::{self, BuildTime};
 use std::{env, process::exit};
 
+blast_rs::binary_allocator!();
+
 fn main() {
     blast_rs::alloc::startup();
     let args: Vec<String> = env::args().skip(1).collect();

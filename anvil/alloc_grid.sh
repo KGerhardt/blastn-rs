@@ -2,7 +2,8 @@
 # Allocator comparison (src/alloc.rs): the same blast-rs commit built three
 # ways, run on the grid's workloads, timing only (no identity gates: only the
 # allocator differs).
-#   plain     $BT_ROOT/build            (setup_blastrs.sh; glibc malloc, defaults)
+#   plain     $BT_ROOT/build            (setup_blastrs.sh; glibc malloc, defaults --
+#             NOTE since jemalloc became the default this build IS jemalloc)
 #   mallopt   $BT_ROOT/build-mallopt    (--features mallopt: glibc, no trim,
 #                                        32 MiB mmap threshold, 256 MiB top pad)
 #   jemalloc  $BT_ROOT/build-jemalloc   (--features jemalloc)

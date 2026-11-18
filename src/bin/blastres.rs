@@ -73,6 +73,8 @@ fn to(opt: &std::collections::HashMap<String, String>) -> Option<Format> {
     opt.get("to").map(|t| Format::from_name(t).unwrap_or_else(|| die(format!("-to {t}: parquet, arrow or sqlite"))))
 }
 
+blast_rs::binary_allocator!();
+
 fn main() {
     blast_rs::alloc::startup();
     let args: Vec<String> = std::env::args().skip(1).collect();

@@ -19,6 +19,8 @@ fn fail(msg: impl std::fmt::Display) -> ! {
     exit(1);
 }
 
+blast_rs::binary_allocator!();
+
 fn main() {
     blast_rs::alloc::startup();
     blast_rs::seq::pool::pin_global();

@@ -1,5 +1,7 @@
-//! The memory allocator of the binaries (build features, both off by default
-//! while they are measured; neither changes a result).
+//! The memory allocator of the binaries (build features; neither changes a
+//! result). jemalloc is the default: the Anvil allocator grid (2026-11-17,
+//! w01/w02/w07-w10, T 16-64) had it 1.10x faster than plain glibc on the
+//! geometric mean, with peak RSS often half or less (w01 T64 9.7 vs 24.5 GB).
 //!
 //! glibc's malloc stalls threaded runs on kernels without per-VMA page-fault
 //! locks (Anvil, EL8 4.18): growing an arena's heap (`mprotect`), trimming it
@@ -11,14 +13,21 @@
 //! - feature `mallopt`: [`startup`] sets glibc malloc to never trim, a fixed
 //!   32 MiB mmap threshold and a 256 MiB top pad (glibc on Linux only;
 //!   `BLAST_RS_MALLOPT=0` leaves glibc's defaults).
-//! - feature `jemalloc`: jemalloc is the global allocator (it keeps its
-//!   mappings and returns memory with madvise; runtime settings through
-//!   `_RJEM_MALLOC_CONF`). A library user of blast_rs gets it only by
-//!   enabling the feature.
+//! - feature `jemalloc` (default): jemalloc is the global allocator of the
+//!   binaries ([`binary_allocator!`] in each `src/bin`; it keeps its mappings
+//!   and returns memory with madvise; runtime settings through
+//!   `_RJEM_MALLOC_CONF`). The library never installs an allocator, so a
+//!   library user keeps its own.
 
-#[cfg(feature = "jemalloc")]
-#[global_allocator]
-static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+/// The binaries' global allocator: one invocation at the top of each binary.
+#[macro_export]
+macro_rules! binary_allocator {
+    () => {
+        #[cfg(feature = "jemalloc")]
+        #[global_allocator]
+        static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+    };
+}
 
 /// The allocator settings, first thing in a binary's `main` (before any
 /// thread starts).

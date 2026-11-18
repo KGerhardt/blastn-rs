@@ -40,6 +40,8 @@ fn write_masks(r: &Resolved, path: &str) -> Result<(), String> {
     out.flush().map_err(|e| e.to_string())
 }
 
+blast_rs::binary_allocator!();
+
 fn main() {
     blast_rs::alloc::startup();
     let given: Vec<String> = env::args().skip(1).collect();
