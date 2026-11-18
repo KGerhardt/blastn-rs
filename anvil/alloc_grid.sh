@@ -1,20 +1,24 @@
 #!/bin/bash
-# Allocator comparison (src/alloc.rs): the same blast-rs commit built three
+# Allocator comparison (src/alloc.rs): the same blast-rs commit built four
 # ways, run on the grid's workloads, timing only (no identity gates: only the
 # allocator differs).
-#   plain     $BT_ROOT/build            (setup_blastrs.sh; glibc malloc, defaults --
-#             NOTE since jemalloc became the default this build IS jemalloc)
-#   mallopt   $BT_ROOT/build-mallopt    (--features mallopt: glibc, no trim,
-#                                        32 MiB mmap threshold, 256 MiB top pad)
-#   jemalloc  $BT_ROOT/build-jemalloc   (--features jemalloc)
+#   plain     $BT_ROOT/build-plain      (--no-default-features --features store,tantan: glibc defaults)
+#   mallopt   $BT_ROOT/build-mallopt    (... + mallopt: glibc, no trim, 32 MiB mmap
+#                                        threshold, 256 MiB top pad)
+#   jemalloc  $BT_ROOT/build            (setup_blastrs.sh: the default build)
+#   mimalloc  $BT_ROOT/build-mimalloc   (--features tantan,mimalloc)
 # Each variant runs into its own alloc/<variant>/{runs,results} (bt_env.sh
-# BT_RUNS/BT_RES), so the grid's runs/ and results/ are never touched, with
-# job names a<variant initial>_<wid>_<way><N>.
+# BT_RUNS/BT_RES), so the grid's runs/ and results/ are never touched; job
+# names ap_/ao_/aj_/ai_<wid>_<way><N>. Results of earlier rounds stay, and
+# report shows every variant that has any.
 #
-#   bash setup_blastrs.sh                 first: the pinned commit, plain build
-#   bash alloc_grid.sh build              the mallopt and jemalloc builds (login node, ~5 min each)
-#   bash alloc_grid.sh submit [--dry]     every variant (env: ALLOC_ONLY, ALLOC_WAYS, T_LIST, P_LIST)
-#   bash alloc_grid.sh report             wall/CPU/RSS per run, variants side by side
+#   bash setup_blastrs.sh                 first: the pinned commit, default (jemalloc) build
+#   bash alloc_grid.sh build              the other builds (login node, ~5 min each)
+#   bash alloc_grid.sh submit [--dry]     the variants in ALLOC_VARIANTS (default: all four)
+#   bash alloc_grid.sh report             wall/CPU/RSS per run, variants side by side (x = vs plain)
+#
+#   ALLOC_VARIANTS=mimalloc bash alloc_grid.sh build && ALLOC_VARIANTS=mimalloc bash alloc_grid.sh submit
+#       adds only mimalloc to an earlier round
 #
 # Defaults: ALLOC_ONLY=w01,w02,w07,w08,w09,w10 (the workloads with finished
 # threads runs), ALLOC_WAYS=bt, T 16 32 64. ALLOC_WAYS=bt,bp adds the disk
@@ -22,9 +26,15 @@
 set -euo pipefail
 BT_HOME=${BT_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 source "$BT_HOME/bt_env.sh"
-VARIANTS=(plain mallopt jemalloc)
+VARIANTS=(plain mallopt jemalloc mimalloc)
+read -r -a SEL <<< "${ALLOC_VARIANTS:-${VARIANTS[*]}}"; SEL=("${SEL[@]//,/ }")
+read -r -a SEL <<< "${SEL[*]}"
+feats_of() { case $1 in plain) echo "--no-default-features --features store,tantan" ;;
+  mallopt) echo "--no-default-features --features store,tantan,mallopt" ;;
+  mimalloc) echo "--features tantan,mimalloc" ;; esac; }
+prefix_of() { case $1 in plain) echo ap ;; mallopt) echo ao ;; jemalloc) echo aj ;; mimalloc) echo ai ;; esac; }
 CMD=${1:?usage: bash alloc_grid.sh build | submit [--dry] | report}
-bin_of() { [[ $1 == plain ]] && echo "$BT_ROOT/build/release" || echo "$BT_ROOT/build-$1/release"; }
+bin_of() { [[ $1 == jemalloc ]] && echo "$BT_ROOT/build/release" || echo "$BT_ROOT/build-$1/release"; }
 
 case $CMD in
 build)
@@ -37,12 +47,14 @@ build)
   unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
   echo "toolchain: $(rustc --version)"
   [[ $(rustc --version) == "rustc $RUST_VERSION "* ]] || { echo "ERROR: rustc is not $RUST_VERSION (run setup_blastrs.sh)" >&2; exit 1; }
-  for v in mallopt jemalloc; do
-    echo "[$(date)] cargo build --features tantan,$v -> $BT_ROOT/build-$v  (blast-rs $(cut -c1-60 "$BT_SRC/BLAST_RS_COMMIT" 2> /dev/null || git -C "$BT_SRC" log -1 --format=%h))"
+  for v in "${SEL[@]}"; do
+    [[ $v == jemalloc ]] && continue    # setup_blastrs.sh's build
+    echo "[$(date)] cargo build $(feats_of "$v") -> $BT_ROOT/build-$v  (blast-rs $(cut -c1-60 "$BT_SRC/BLAST_RS_COMMIT" 2> /dev/null || git -C "$BT_SRC" log -1 --format=%h))"
+    # shellcheck disable=SC2046
     ( cd "$BT_SRC" && CARGO_TARGET_DIR="$BT_ROOT/build-$v" cargo build --release --offline --locked \
-        --features "tantan,$v" -j "$JOBS" --bin blastn --bin rmblastn --bin makeblastdb --bin blastres )
+        $(feats_of "$v") -j "$JOBS" --bin blastn --bin rmblastn --bin makeblastdb --bin blastres )
   done
-  for v in "${VARIANTS[@]}"; do
+  for v in "${SEL[@]}"; do
     b=$(bin_of "$v")/blastn
     bt_need "$b" || exit 1
     echo "$v: $b ($(BLAST_RS_TIMING=1 "$b" -version 2>&1 | head -1))"
@@ -50,12 +62,12 @@ build)
   exit 0 ;;
 submit)
   DRY=(); [[ ${2:-} == --dry ]] && DRY=(--dry)
-  for v in "${VARIANTS[@]}"; do
+  for v in "${SEL[@]}"; do
     bt_need "$(bin_of "$v")/blastn" || { echo "variant $v not built (bash alloc_grid.sh build)" >&2; exit 1; }
   done
-  for v in "${VARIANTS[@]}"; do
+  for v in "${SEL[@]}"; do
     echo "== $v"
-    BT_BRS_BIN=$(bin_of "$v") BT_RUNS=$BT_ROOT/alloc/$v/runs BT_RES=$BT_ROOT/alloc/$v/results BT_JOB_PREFIX="a${v:0:1}" \
+    BT_BRS_BIN=$(bin_of "$v") BT_RUNS=$BT_ROOT/alloc/$v/runs BT_RES=$BT_ROOT/alloc/$v/results BT_JOB_PREFIX="$(prefix_of "$v")" \
       bash "$BT_HOME/submit_grid.sh" "${DRY[@]}" --only "${ALLOC_ONLY:-w01,w02,w07,w08,w09,w10}" --ways "${ALLOC_WAYS:-bt}"
   done
   exit 0 ;;

@@ -33,6 +33,8 @@ devtools = []
 # keeps its own allocator.
 mallopt = []
 jemalloc = ["dep:tikv-jemallocator"]
+# mimalloc instead (wins over jemalloc when both are on)
+mimalloc = ["dep:mimalloc"]
 
 [[bin]]
 name = "blastres"
@@ -93,6 +95,8 @@ parquet = { version = "60", optional = true, default-features = false, features 
 serde_json = { version = "1", optional = true }
 # feature "jemalloc"
 tikv-jemallocator = { version = "0.6", optional = true }
+# feature "mimalloc"
+mimalloc = { version = "0.1", optional = true, default-features = false }
 
 [build-dependencies]
 cc = "1"

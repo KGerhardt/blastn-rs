@@ -18,12 +18,17 @@
 //!   and returns memory with madvise; runtime settings through
 //!   `_RJEM_MALLOC_CONF`). The library never installs an allocator, so a
 //!   library user keeps its own.
+//! - feature `mimalloc`: mimalloc instead (takes precedence when both are
+//!   on: `--features mimalloc` alone suffices; under measurement).
 
 /// The binaries' global allocator: one invocation at the top of each binary.
 #[macro_export]
 macro_rules! binary_allocator {
     () => {
-        #[cfg(feature = "jemalloc")]
+        #[cfg(feature = "mimalloc")]
+        #[global_allocator]
+        static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+        #[cfg(all(feature = "jemalloc", not(feature = "mimalloc")))]
         #[global_allocator]
         static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
     };
@@ -32,7 +37,7 @@ macro_rules! binary_allocator {
 /// The allocator settings, first thing in a binary's `main` (before any
 /// thread starts).
 pub fn startup() {
-    #[cfg(all(feature = "mallopt", not(feature = "jemalloc"), target_os = "linux", target_env = "gnu"))]
+    #[cfg(all(feature = "mallopt", not(feature = "jemalloc"), not(feature = "mimalloc"), target_os = "linux", target_env = "gnu"))]
     {
         if std::env::var_os("BLAST_RS_MALLOPT").is_some_and(|v| v == "0") {
             return;
@@ -49,7 +54,9 @@ pub fn startup() {
 
 /// The allocator this binary was built with (for version and timing output).
 pub fn name() -> &'static str {
-    if cfg!(feature = "jemalloc") {
+    if cfg!(feature = "mimalloc") {
+        "mimalloc"
+    } else if cfg!(feature = "jemalloc") {
         "jemalloc"
     } else if cfg!(all(feature = "mallopt", target_os = "linux", target_env = "gnu")) {
         if std::env::var_os("BLAST_RS_MALLOPT").is_some_and(|v| v == "0") { "glibc" } else { "glibc+mallopt" }
