@@ -137,8 +137,15 @@ def run_ref(masker, ref, path, scratch):
 
 def run_ours(masker, ours, path, subj, scratch):
     out = os.path.join(scratch, f"ours_{os.getpid()}_{abs(hash((masker, path, tuple(ours))))}.bed")
+    # hits to a scratch -out: with stdout, the run's kept result database
+    # is `<query>.vs.<subject>.parquet` in the working directory, shared by
+    # concurrent cases of one query
+    hits = out + ".tsv"
     p = subprocess.run([OURS, "-outfmt", "6", "-query", path, "-subject", subj, "-mask-algo", masker,
-                        "-mask-out", out] + ours, capture_output=True, text=True)
+                        "-mask-out", out, "-out", hits] + ours, capture_output=True, text=True)
+    for f in (hits, hits + ".parquet"):
+        if os.path.exists(f):
+            os.remove(f)
     if not os.path.exists(out) or p.returncode not in (0, 1) or "error" in p.stderr.lower():
         return None, p.stderr[-300:]
     text = open(out).read()
