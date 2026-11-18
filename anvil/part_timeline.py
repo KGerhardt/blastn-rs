@@ -50,17 +50,15 @@ def one(path):
     ev = sorted([(p[4], 1) for p in parts] + [(p[4] + p[5], -1) for p in parts])
     nsl = 10
     acc = [0.0] * nsl
-    cur, t0 = 0, 0.0
-    tail = None
-    for t, d in ev:
-        a = t0
-        while a < t:
-            i = min(nsl - 1, int(a / wall * nsl))
-            e = min(t, (i + 1) * wall / nsl)
-            acc[i] += cur * (e - a)
-            a = e
+    for p in parts:   # each part's overlap with each slice (no float stepping)
+        s0, s1 = p[4], p[4] + p[5]
+        for i in range(nsl):
+            lo, hi = i * wall / nsl, (i + 1) * wall / nsl
+            if s1 > lo and s0 < hi:
+                acc[i] += min(s1, hi) - max(s0, lo)
+    cur, tail = 0, None
+    for t, d in ev:   # the last time in flight falls below T for good
         cur += d
-        t0 = t
         if cur < T and tail is None:
             tail = t
         elif cur >= T:
