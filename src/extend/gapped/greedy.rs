@@ -39,6 +39,10 @@ trait SSrc: Copy {
     fn bytes(&self) -> Option<&[u8]> {
         None
     }
+    /// The bases packed, when that is the form.
+    fn packed(&self) -> Option<PackedSide<'_>> {
+        None
+    }
 }
 
 impl SSrc for &[u8] {
@@ -79,6 +83,9 @@ impl SSrc for PackedSide<'_> {
     #[inline(always)]
     unsafe fn word(&self, k: usize) -> u64 {
         crate::seq::packed::bytes8(self.p, self.off + k)
+    }
+    fn packed(&self) -> Option<PackedSide<'_>> {
+        Some(*self)
     }
 }
 
@@ -469,30 +476,41 @@ impl GreedyScratch {
     }
 }
 
-/// [`greedy_rows`] on `tier`'s vector cells when the subject is bytes,
-/// else on the scalar cells.
+/// [`greedy_rows`] on `tier`'s vector cells (bytes or packed subjects),
+/// or on the scalar cells.
 fn run_cells<S: SSrc, R: RowStore>(side: &Side<S>, k: &Kernel, rows: &mut R, max_score: &mut Vec<i32>, tier: Tier)
                                    -> Option<(SideOut, i32)> {
-    if let Some(b) = side.s.bytes()
-        && tier != Tier::Scalar
-    {
-        let bs = Side { q: side.q, s: b, rev: side.rev, uncompressed: side.uncompressed };
-        // SAFETY: `tier` is one this CPU runs (`tiers`)
-        unsafe {
-            match tier {
-                #[cfg(target_arch = "x86_64")]
-                Tier::Sse41 => return greedy_rows_sse41(&bs, k, rows, max_score),
-                #[cfg(target_arch = "x86_64")]
-                Tier::Avx2 => return greedy_rows_avx2(&bs, k, rows, max_score),
-                #[cfg(target_arch = "x86_64")]
-                Tier::Avx512 => return greedy_rows_avx512(&bs, k, rows, max_score),
-                #[cfg(target_arch = "aarch64")]
-                Tier::Neon => return greedy_rows_neon(&bs, k, rows, max_score),
-                Tier::Scalar => {}
-            }
+    if tier != Tier::Scalar {
+        if let Some(b) = side.s.bytes() {
+            let bs = Side { q: side.q, s: b, rev: side.rev, uncompressed: side.uncompressed };
+            return run_tier(&bs, k, rows, max_score, tier);
+        }
+        if let Some(p) = side.s.packed() {
+            let ps = Side { q: side.q, s: p, rev: side.rev, uncompressed: side.uncompressed };
+            return run_tier(&ps, k, rows, max_score, tier);
         }
     }
     greedy_rows::<S, Scalar, R>(side, k, rows, max_score)
+}
+
+/// [`greedy_rows`] on `tier`'s vector cells.
+#[inline(always)]
+fn run_tier<S: VSub, R: RowStore>(side: &Side<S>, k: &Kernel, rows: &mut R, max_score: &mut Vec<i32>, tier: Tier)
+                                  -> Option<(SideOut, i32)> {
+    // SAFETY: `tier` is one this CPU runs (`tiers`)
+    unsafe {
+        match tier {
+            #[cfg(target_arch = "x86_64")]
+            Tier::Sse41 => greedy_rows_sse41(side, k, rows, max_score),
+            #[cfg(target_arch = "x86_64")]
+            Tier::Avx2 => greedy_rows_avx2(side, k, rows, max_score),
+            #[cfg(target_arch = "x86_64")]
+            Tier::Avx512 => greedy_rows_avx512(side, k, rows, max_score),
+            #[cfg(target_arch = "aarch64")]
+            Tier::Neon => greedy_rows_neon(side, k, rows, max_score),
+            Tier::Scalar => greedy_rows::<S, Scalar, R>(side, k, rows, max_score),
+        }
+    }
 }
 
 /// The traceback from the best point back to distance 0
@@ -720,6 +738,25 @@ trait GVec: Copy {
     /// per lane where `m`: the four bytes at `base + idx` (little-endian),
     /// else 0
     unsafe fn gather4(base: *const u8, idx: Self, m: Self) -> Self;
+    /// per lane where `m`: the four packed bases from base `off + idx` of
+    /// `p` as bytes (0..=3, the first in the low byte, as [`GVec::gather4`]
+    /// reads bytes), else 0.
+    /// SAFETY: `((off + idx) >> 2) + 4 <= p.len()` in every lane of `m`
+    #[inline(always)]
+    unsafe fn gather_packed(p: *const u8, off: i32, idx: Self, m: Self) -> Self {
+        unsafe {
+            let (ia, ma) = (idx.arr(), m.arr());
+            let mut o = [0i32; 16];
+            for l in 0..Self::N {
+                if ma[l] != 0 {
+                    let g = (off + ia[l]) as usize;
+                    let w = u16::from_be_bytes([*p.add(g >> 2), *p.add((g >> 2) + 1)]) as u32;
+                    o[l] = expand4(((w << (2 * (g & 3))) >> 8) & 0xFF) as i32;
+                }
+            }
+            Self::load(o.as_ptr(), Self::N)
+        }
+    }
     /// bytewise mask of `self == o`
     unsafe fn eq8(self, o: Self) -> Self;
     /// logical shifts within each lane
@@ -768,6 +805,46 @@ trait GVec: Copy {
     }
 }
 
+/// One packed byte's four bases as four bytes, the first (high bits) in the
+/// low byte.
+#[inline(always)]
+fn expand4(b: u32) -> u32 {
+    ((b >> 6) & 3) | ((b >> 4) & 3) << 8 | ((b >> 2) & 3) << 16 | (b & 3) << 24
+}
+
+/// A subject the vector cells read: bytes or packed bases.
+trait VSub: SSrc {
+    /// per lane where `m`: bases `idx..idx + 4` as bytes, else 0
+    /// SAFETY: those bases exist and `idx < self.kmax()`
+    unsafe fn gather<V: GVec>(&self, idx: V, m: V) -> V;
+    /// positions from which a gather may read whole words: `idx < kmax`
+    fn kmax(&self) -> i32;
+}
+
+impl VSub for &[u8] {
+    #[inline(always)]
+    unsafe fn gather<V: GVec>(&self, idx: V, m: V) -> V {
+        unsafe { V::gather4(self.as_ptr(), idx, m) }
+    }
+    #[inline(always)]
+    fn kmax(&self) -> i32 {
+        i32::MAX
+    }
+}
+
+impl VSub for PackedSide<'_> {
+    #[inline(always)]
+    unsafe fn gather<V: GVec>(&self, idx: V, m: V) -> V {
+        unsafe { V::gather_packed(self.p.as_ptr(), self.off as i32, idx, m) }
+    }
+    /// a gather reads the four bytes from base `off + idx`'s byte: those
+    /// must lie in `p` (packed slices carry no padding)
+    #[inline(always)]
+    fn kmax(&self) -> i32 {
+        (4 * self.p.len() as i64 - 12 - self.off as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32
+    }
+}
+
 /// [`GVec::gather4`] by scalar loads (tiers without a gather).
 #[inline(always)]
 unsafe fn gather4_scalar<V: GVec>(base: *const u8, idx: V, m: V) -> V {
@@ -800,11 +877,11 @@ unsafe fn gather4_scalar<V: GVec>(base: *const u8, idx: V, m: V) -> V {
 /// (`UNC`: the traceback's uncompressed sequences, `side.uncompressed`)
 struct VecCells<V, const UNC: bool>(std::marker::PhantomData<V>);
 
-impl<'a, V: GVec, const UNC: bool> Cells<&'a [u8]> for VecCells<V, UNC> {
+impl<S: VSub, V: GVec, const UNC: bool> Cells<S> for VecCells<V, UNC> {
     #[inline(always)]
-    unsafe fn cells(side: &Side<&'a [u8]>, st: &mut RowSt, prev: *mut i32, cur: *mut i32, from: i32, to: i32,
+    unsafe fn cells(side: &Side<S>, st: &mut RowSt, prev: *mut i32, cur: *mut i32, from: i32, to: i32,
                     xs: i32, origin: i32) {
-        unsafe { cells_vec::<V, UNC>(side, st, prev, cur, from, to, xs, origin) }
+        unsafe { cells_vec::<V, UNC, S>(side, st, prev, cur, from, to, xs, origin) }
     }
 }
 
@@ -812,17 +889,26 @@ impl<'a, V: GVec, const UNC: bool> Cells<&'a [u8]> for VecCells<V, UNC> {
 // it, so the intrinsics inline there)
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn cells_vec<V: GVec, const UNC: bool>(side: &Side<&[u8]>, st: &mut RowSt, prev: *mut i32, cur: *mut i32,
-                                              from: i32, to: i32, xs: i32, origin: i32) {
+unsafe fn cells_vec<V: GVec, const UNC: bool, S: VSub>(side: &Side<S>, st: &mut RowSt, prev: *mut i32,
+                                                       cur: *mut i32, from: i32, to: i32, xs: i32, origin: i32) {
     let nl = V::N as i32;
     let (len1, len2) = (side.len1(), side.len2());
-    let (qp, sp) = (side.q.as_ptr(), side.s.as_ptr());
+    let qp = side.q.as_ptr();
     let rev = side.rev;
+    // the subject positions a whole-word gather may start from (`kmax`),
+    // as bounds on j: forward the gather starts at j, back at len2 - 4 - j
+    let km = side.s.kmax() as i64;
+    let (jhi, jlo) = if rev {
+        (len2 - 3, (len2 as i64 - 4 - km).clamp(-1, i32::MAX as i64) as i32)
+    } else {
+        ((len2 - 3).min(km.min(i32::MAX as i64) as i32), -1)
+    };
     // SAFETY: the tier's features (the caller's target feature)
     unsafe {
         let (lane, one, neg1, inv, xs1) = (V::iota(), V::splat(1), V::splat(-1), V::splat(INVALID), V::splat(xs - 1));
         // a lane is fast when its first four bases lie inside both sequences
-        let (ilim, jlim, qend, send) = (V::splat(len1 - 3), V::splat(len2 - 3), V::splat(len1 - 4), V::splat(len2 - 4));
+        let (ilim, jlim, qend, send) = (V::splat(len1 - 3), V::splat(jhi), V::splat(len1 - 4), V::splat(len2 - 4));
+        let jlov = V::splat(jlo);
         let (bytes1, fc, low, z) = (V::splat(0x0101_0101), V::splat(0xFCFC_FCFCu32 as i32), V::splat(0xFF), V::splat(0));
         let (lane0, lane01) = (lane.eq(z), V::splat(2).gt(lane));
         let mut k0 = from;
@@ -848,7 +934,7 @@ unsafe fn cells_vec<V: GVec, const UNC: bool>(side: &Side<&[u8]>, st: &mut RowSt
             let sum = i0.add(j0);
             let inr = V::splat(n).gt(lane);
             let pass = inr.and(j0.gt(neg1).and(sum.gt(xs1)));
-            let fast = i0.gt(neg1).and(ilim.gt(i0).and(jlim.gt(j0)));
+            let fast = i0.gt(neg1).and(ilim.gt(i0).and(jlim.gt(j0).and(j0.gt(jlov))));
             let slow = fast.andnot(pass);
             if slow.bits() != 0 {
                 sentinels(prev, from, to);
@@ -870,7 +956,7 @@ unsafe fn cells_vec<V: GVec, const UNC: bool>(side: &Side<&[u8]>, st: &mut RowSt
             // (low byte first forward, high byte first back)
             let (qi, si) = if rev { (qend.sub(i0), send.sub(j0)) } else { (i0, j0) };
             let qg = V::gather4(qp, qi, pass);
-            let sg = V::gather4(sp, si, pass);
+            let sg = side.s.gather(si, pass);
             let mut eq = qg.eq8(sg);
             if UNC {
                 // the traceback: a query ambiguity code (>= 4) never matches
@@ -939,12 +1025,12 @@ unsafe fn cells_vec<V: GVec, const UNC: bool>(side: &Side<&[u8]>, st: &mut RowSt
 macro_rules! tier_rows {
     ($name:ident, $feat:literal, $v:ty) => {
         #[target_feature(enable = $feat)]
-        unsafe fn $name<R: RowStore>(side: &Side<&[u8]>, k: &Kernel, rows: &mut R, max_score: &mut Vec<i32>)
-                                     -> Option<(SideOut, i32)> {
+        unsafe fn $name<S: VSub, R: RowStore>(side: &Side<S>, k: &Kernel, rows: &mut R, max_score: &mut Vec<i32>)
+                                              -> Option<(SideOut, i32)> {
             if side.uncompressed {
-                greedy_rows::<&[u8], VecCells<$v, true>, R>(side, k, rows, max_score)
+                greedy_rows::<S, VecCells<$v, true>, R>(side, k, rows, max_score)
             } else {
-                greedy_rows::<&[u8], VecCells<$v, false>, R>(side, k, rows, max_score)
+                greedy_rows::<S, VecCells<$v, false>, R>(side, k, rows, max_score)
             }
         }
     };
@@ -1007,6 +1093,26 @@ mod x86v {
         #[inline(always)]
         unsafe fn gather4(base: *const u8, idx: Self, m: Self) -> Self {
             unsafe { Avx2(_mm256_mask_i32gather_epi32::<1>(_mm256_setzero_si256(), base as *const i32, idx.0, m.0)) }
+        }
+        #[inline(always)]
+        unsafe fn gather_packed(p: *const u8, off: i32, idx: Self, m: Self) -> Self {
+            unsafe {
+                let (b3, ff) = (_mm256_set1_epi32(3), _mm256_set1_epi32(0xFF));
+                let g = _mm256_add_epi32(idx.0, _mm256_set1_epi32(off));
+                let x = _mm256_mask_i32gather_epi32::<1>(_mm256_setzero_si256(), p as *const i32,
+                                                         _mm256_srli_epi32::<2>(g), m.0);
+                // the base's byte and the next, big-endian, shifted to its base
+                let w = _mm256_or_si256(_mm256_slli_epi32::<8>(_mm256_and_si256(x, ff)),
+                                        _mm256_and_si256(_mm256_srli_epi32::<8>(x), ff));
+                let sh = _mm256_slli_epi32::<1>(_mm256_and_si256(g, b3));
+                let b = _mm256_and_si256(_mm256_srli_epi32::<8>(_mm256_sllv_epi32(w, sh)), ff);
+                let r = _mm256_or_si256(
+                    _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi32::<6>(b), b3),
+                                    _mm256_slli_epi32::<8>(_mm256_and_si256(_mm256_srli_epi32::<4>(b), b3))),
+                    _mm256_or_si256(_mm256_slli_epi32::<16>(_mm256_and_si256(_mm256_srli_epi32::<2>(b), b3)),
+                                    _mm256_slli_epi32::<24>(_mm256_and_si256(b, b3))));
+                Avx2(_mm256_and_si256(r, m.0))
+            }
         }
         #[inline(always)] unsafe fn eq8(self, o: Self) -> Self { unsafe { Avx2(_mm256_cmpeq_epi8(self.0, o.0)) } }
         #[inline(always)] unsafe fn shr8(self) -> Self { unsafe { Avx2(_mm256_srli_epi32::<8>(self.0)) } }
@@ -1078,6 +1184,25 @@ mod x86v {
         #[inline(always)]
         unsafe fn gather4(base: *const u8, idx: Self, m: Self) -> Self {
             unsafe { Avx512(_mm512_mask_i32gather_epi32::<1>(_mm512_setzero_si512(), m.k(), idx.0, base as *const i32)) }
+        }
+        #[inline(always)]
+        unsafe fn gather_packed(p: *const u8, off: i32, idx: Self, m: Self) -> Self {
+            unsafe {
+                let (b3, ff) = (_mm512_set1_epi32(3), _mm512_set1_epi32(0xFF));
+                let g = _mm512_add_epi32(idx.0, _mm512_set1_epi32(off));
+                let x = _mm512_mask_i32gather_epi32::<1>(_mm512_setzero_si512(), m.k(), _mm512_srli_epi32::<2>(g),
+                                                         p as *const i32);
+                let w = _mm512_or_si512(_mm512_slli_epi32::<8>(_mm512_and_si512(x, ff)),
+                                        _mm512_and_si512(_mm512_srli_epi32::<8>(x), ff));
+                let sh = _mm512_slli_epi32::<1>(_mm512_and_si512(g, b3));
+                let b = _mm512_and_si512(_mm512_srli_epi32::<8>(_mm512_sllv_epi32(w, sh)), ff);
+                let r = _mm512_or_si512(
+                    _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi32::<6>(b), b3),
+                                    _mm512_slli_epi32::<8>(_mm512_and_si512(_mm512_srli_epi32::<4>(b), b3))),
+                    _mm512_or_si512(_mm512_slli_epi32::<16>(_mm512_and_si512(_mm512_srli_epi32::<2>(b), b3)),
+                                    _mm512_slli_epi32::<24>(_mm512_and_si512(b, b3))));
+                Avx512(_mm512_maskz_mov_epi32(m.k(), r))
+            }
         }
         #[inline(always)]
         unsafe fn eq8(self, o: Self) -> Self { unsafe { Avx512(_mm512_movm_epi8(_mm512_cmpeq_epi8_mask(self.0, o.0))) } }
@@ -2104,6 +2229,25 @@ mod tests {
                 }
                 let got = greedy_align(&pk, xdrop, mc, mm, max_dist, false);
                 assert!(same_side(&want, &got), "packed t {t} rev {rev}");
+                // every tier on packed bases, padded and exactly sized (the
+                // gathers' word-read limit), from a nonzero base offset too
+                let exact = &p[..s.len().div_ceil(4)];
+                for tier in tiers() {
+                    for pp in [&p[..], exact] {
+                        let side = Side { q: &q, s: PackedSide { p: pp, off: 0, len: s.len() }, rev, uncompressed: false };
+                        let got = SCRATCH.with_borrow_mut(|sc| sc.run(&side, xdrop, mc, mm, max_dist, false, tier));
+                        assert!(same_side(&want, &got), "packed {tier:?} t {t} rev {rev} exact {}", pp.len() == exact.len());
+                    }
+                    if s.len() > 5 {
+                        let o = (t % 5) + 1;
+                        let sub = Side { q: &q, s: &s[o..], rev, uncompressed: false };
+                        let mut cy = Cyclic::new(2, (2 * max_dist + 6) as usize, INVALID);
+                        let want_o = greedy_align_rows(&sub, xdrop, mc, mm, max_dist, &mut cy, false, max_dist + 2);
+                        let side = Side { q: &q, s: PackedSide { p: exact, off: o, len: s.len() - o }, rev, uncompressed: false };
+                        let got = SCRATCH.with_borrow_mut(|sc| sc.run(&side, xdrop, mc, mm, max_dist, false, tier));
+                        assert!(same_side(&want_o, &got), "packed off {o} {tier:?} t {t} rev {rev}");
+                    }
+                }
                 // the traceback (uncompressed: subject ambiguity codes too)
                 let mut su = s.clone();
                 if t % 3 == 0 && !su.is_empty() {
