@@ -22,15 +22,15 @@ pub(crate) const WHOLE_MIN: usize = 1 << 20;
 pub(crate) const PART_MIN: usize = crate::engine::tback::WHOLE_BELOW;
 /// A partition's decoded bytes (consecutive mid-sized subjects up to this).
 pub(crate) const PART_BYTES: usize = 64 << 20;
-/// The default budget: decoded bytes per working thread, 3/8 of the memory
-/// rule's 2 GB (6 GiB at 8 threads: a 2.8 Gb chromosome fits with room
-/// for the subjects of the other parts in flight; the rest of the rule is
-/// left to the hit lists, tables and windows), never more than half the
-/// machine's physical memory. It is a ceiling, not an allocation: only
-/// subjects the traceback touches are decoded (at most the database's
-/// size). `-subject-memory GB` (else `BLAST_RS_TB_SUBJECT_BYTES`, bytes)
-/// sets the run's total (0: no sharing, every subject in windows).
-pub(crate) const BYTES_PER_THREAD: usize = 768 << 20;
+/// The default budget: decoded bytes per working thread, 1.33 GiB (2/3 of
+/// the memory rule's 2 GB: what HPC schedulers give a thread, with room
+/// left for the hit lists, tables and windows, which still overrun it at
+/// times), never more than half the machine's physical memory. It is a
+/// ceiling, not an allocation: only subjects the traceback touches are
+/// decoded (at most the database's size). `-subject-memory GB` (else
+/// `BLAST_RS_TB_SUBJECT_BYTES`, bytes) sets the run's total (0: no
+/// sharing, every subject in windows).
+pub(crate) const BYTES_PER_THREAD: usize = (4 << 30) / 3;
 
 /// Half the machine's physical memory (None where it can't be read).
 fn half_physical() -> Option<usize> {
