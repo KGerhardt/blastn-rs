@@ -809,6 +809,7 @@ mod disc {
     }
 
     /// The pext mask of a template over a window whose last base is lowest.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     const fn pext_mask(pat: &str) -> u64 {
         let b = pat.as_bytes();
         let l = b.len();
