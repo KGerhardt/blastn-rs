@@ -115,7 +115,7 @@ impl<'p> Run<'p> {
         let overlap = query_layer::overlap_size()?;
         let threads = th.count();
         Ok(Run { lo, space, user_matrix, matrix, mega, db_total, chunk, overlap, th, threads, scratch: Default::default(),
-                 once: Default::default(), subjects: super::subjcache::SubjCache::new(tgt, threads) })
+                 once: Default::default(), subjects: super::subjcache::SubjCache::new(tgt, threads, r.subject_memory) })
     }
 
     /// Scratch buffers from the run's stack (or new ones).

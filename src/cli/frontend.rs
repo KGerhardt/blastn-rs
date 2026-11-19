@@ -223,6 +223,10 @@ pub struct Resolved {
     /// (`-threads`, else `-num_threads`; never capped, so P depends on the
     /// options alone). Output depends on it; the default mode ignores it
     pub query_parts: usize,
+    /// `-subject-memory` (blast-rs): the traceback's budget of shared
+    /// decoded subjects, bytes (`engine::subjcache`); None: the default
+    /// rule. Output never depends on it
+    pub subject_memory: Option<usize>,
     /// `-part-rule` (blast-rs): how the default mode cuts the queries into
     /// parts. Output never depends on it
     pub part_rule: PartRule,
@@ -979,6 +983,7 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
         warts_and_all: a.flag("warts-and-all"),
         perf_mode: a.flag("perf-mode"),
         query_parts,
+        subject_memory: a.real("subject-memory").map(|gb| (gb * (1u64 << 30) as f64) as usize),
         part_rule: match a.get("part-rule") {
             Some("axis") => PartRule::Axis,
             Some("load") => PartRule::Load,
@@ -1230,6 +1235,21 @@ mod tests {
             rm.iter().copied().filter(|a| !["-min_raw_gapped_score", "27"].contains(a)).collect();
         x.extend(["-xdrop_ungap", "20"]);
         assert_eq!(resolve_program(Program::Rmblastn, &x).unwrap_err().class, Class::Arg);
+    }
+
+    #[test]
+    fn subject_memory() {
+        let q = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"); // any readable file
+        let run = |extra: &[&str]| {
+            let mut v = vec!["-db", "x", "-query", q, "-outfmt", "6"];
+            v.extend_from_slice(extra);
+            resolve_program(Program::Blastn, &v)
+        };
+        assert_eq!(run(&[]).unwrap().subject_memory, None);
+        assert_eq!(run(&["-subject-memory", "12"]).unwrap().subject_memory, Some(12 << 30));
+        assert_eq!(run(&["-subject-memory", "0.5"]).unwrap().subject_memory, Some(1 << 29));
+        assert_eq!(run(&["-subject-memory", "0"]).unwrap().subject_memory, Some(0));
+        assert!(run(&["-subject-memory", "-1"]).is_err());
     }
 
     #[test]

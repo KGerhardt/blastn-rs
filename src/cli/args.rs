@@ -229,6 +229,8 @@ pub const OPTIONS: &[Desc] = &[
     key("mask-combine", T::Str),
     // culling algorithm: exact (default) or blast (BLAST's tree)
     key("culling-algo", T::Str),
+    // the traceback's shared decoded-subject budget, GB (0: none)
+    key("subject-memory", T::Real).c(C::RealRange(0.0, 1e6)),
     key("longdust", T::Str),
     key("tantan-period", T::Int).c(C::IntGe(1)),
     key("tantan-r", T::Real),
@@ -272,7 +274,7 @@ pub fn rmblastn_options() -> &'static [Desc] {
 
 /// blast-rs's own options (accepted as `-name` or `--name`).
 pub const OWN: &[&str] = &[
-    "clean-input", "warts-and-all", "perf-mode", "query-parts", "part-rule", "mask-algo", "mask-combine", "culling-algo", "longdust", "tantan-period", "tantan-r", "tantan-min-prob",
+    "clean-input", "warts-and-all", "perf-mode", "query-parts", "part-rule", "mask-algo", "mask-combine", "culling-algo", "subject-memory", "longdust", "tantan-period", "tantan-r", "tantan-min-prob",
     "ultra-period", "ultra-indel", "ultra-min-score", "ultra-window", "mask-out", "threads",
 ];
 

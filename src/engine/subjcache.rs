@@ -25,13 +25,35 @@ pub(crate) const PART_BYTES: usize = 64 << 20;
 /// The default budget: decoded bytes per working thread, 3/8 of the memory
 /// rule's 2 GB (6 GiB at 8 threads: a 2.8 Gb chromosome fits with room
 /// for the subjects of the other parts in flight; the rest of the rule is
-/// left to the hit lists, tables and windows), capped at [`BYTES_MAX`].
-/// `BLAST_RS_TB_SUBJECT_BYTES` sets the run's total (0: no sharing, every
-/// subject in windows).
+/// left to the hit lists, tables and windows), never more than half the
+/// machine's physical memory. It is a ceiling, not an allocation: only
+/// subjects the traceback touches are decoded (at most the database's
+/// size). `-subject-memory GB` (else `BLAST_RS_TB_SUBJECT_BYTES`, bytes)
+/// sets the run's total (0: no sharing, every subject in windows).
 pub(crate) const BYTES_PER_THREAD: usize = 768 << 20;
-/// The default budget's ceiling whatever the thread count: the largest
-/// chromosomes (lungfish, ~2.8 Gb) fit twice; more threads share them.
-pub(crate) const BYTES_MAX: usize = 6 << 30;
+
+/// Half the machine's physical memory (None where it can't be read).
+fn half_physical() -> Option<usize> {
+    #[cfg(unix)]
+    {
+        // SAFETY: sysconf reads system constants
+        let (pages, size) = unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
+        if pages > 0 && size > 0 {
+            return Some((pages as u128 * size as u128 / 2).min(usize::MAX as u128) as usize);
+        }
+    }
+    None
+}
+
+/// The run's budget: the option, else the environment, else the default rule.
+pub(crate) fn budget(threads: usize, option: Option<usize>) -> usize {
+    option
+        .or_else(|| std::env::var("BLAST_RS_TB_SUBJECT_BYTES").ok().and_then(|v| v.parse().ok()))
+        .unwrap_or_else(|| {
+            let d = BYTES_PER_THREAD.saturating_mul(threads.max(1));
+            half_physical().map_or(d, |h| d.min(h))
+        })
+}
 
 /// How a subject is read in the traceback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,11 +128,8 @@ struct Idle {
 }
 
 impl SubjCache {
-    pub(crate) fn new(tgt: &Target, threads: usize) -> Self {
-        let budget = std::env::var("BLAST_RS_TB_SUBJECT_BYTES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or((BYTES_PER_THREAD * threads.max(1)).min(BYTES_MAX));
+    pub(crate) fn new(tgt: &Target, threads: usize, option: Option<usize>) -> Self {
+        let budget = budget(threads, option);
         let (mut part_of, mut parts) = (Vec::new(), Vec::<Partition>::new());
         if budget > 0 {
             for oid in tgt.oids().iter() {
@@ -241,6 +260,17 @@ impl SubjCache {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn budget_rule() {
+        assert_eq!(budget(8, Some(3 << 30)), 3 << 30);
+        assert_eq!(budget(8, Some(0)), 0);
+        if std::env::var("BLAST_RS_TB_SUBJECT_BYTES").is_err() {
+            let half = half_physical().unwrap_or(usize::MAX);
+            assert_eq!(budget(4, None), (4 * BYTES_PER_THREAD).min(half));
+            assert!(budget(100_000, None) <= half);
+        }
+    }
+
     use super::*;
 
     #[test]
