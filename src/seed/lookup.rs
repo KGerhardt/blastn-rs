@@ -235,11 +235,20 @@ pub struct CompressedQuery<'a> {
     q: &'a Query,
     len: isize,
     per_query: bool,
+    /// `compressed_nuc_seq` precomputed (kernel agenda S7): q_off p's byte
+    /// of bases p..p+4 (codes masked to two bits), for every p whose four
+    /// bases lie in the buffer; [`Self::byte`] reads it when they also lie
+    /// in the frame, where it equals the per-base fold
+    bytes: Vec<u8>,
 }
 
 impl<'a> CompressedQuery<'a> {
     pub fn new(q: &'a Query) -> Self {
-        CompressedQuery { q, len: q.blast_len() as isize, per_query: false }
+        let len = q.blast_len();
+        let bytes = (0..len)
+            .map(|p| if p + 4 <= len { (0..4).fold(0u8, |b, k| b << 2 | (q.buf[p + k + 1] & 3)) } else { 0 })
+            .collect();
+        CompressedQuery { q, len: len as isize, per_query: false, bytes }
     }
 
     /// Each query read in its own frame (the query searched alone).
@@ -267,6 +276,14 @@ impl<'a> CompressedQuery<'a> {
     /// `compressed_nuc_seq[p]`: bases p..p+4, base p in the high bits
     #[inline]
     fn byte(&self, f: (isize, isize), p: isize) -> u8 {
+        if p >= f.0 && p + 4 <= f.0 + f.1 && p + 4 <= self.len {
+            return self.bytes[p as usize];
+        }
+        self.byte_slow(f, p)
+    }
+    /// [`Self::byte`] base by base (the frame's edges; the reference)
+    #[inline]
+    fn byte_slow(&self, f: (isize, isize), p: isize) -> u8 {
         (0..4).fold(0, |b, k| b << 2 | self.base(f, p + k))
     }
 }
@@ -348,6 +365,35 @@ pub fn extend_small(q: &Query, cq: &CompressedQuery, packed: &[u8], s_len: usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The precomputed compressed bytes equal the per-base fold at every
+    /// position (outside the buffer and across frame edges included), in
+    /// the batch's frame and each query's own.
+    #[test]
+    fn compressed_bytes_match_fold() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        for _ in 0..300 {
+            let nq = 1 + next(4) as usize;
+            let seqs: Vec<Vec<u8>> = (0..nq)
+                .map(|_| (0..1 + next(60)).map(|_| if next(15) == 0 { 4 + next(11) as u8 } else { next(4) as u8 }).collect())
+                .collect();
+            let q = Query::from_seqs(&seqs);
+            for cq in [CompressedQuery::new(&q), CompressedQuery::per_query(&q)] {
+                for ctx in 0..q.contexts.len() {
+                    let f = cq.frame(ctx);
+                    for p in -6..q.blast_len() as isize + 6 {
+                        assert_eq!(cq.byte(f, p), cq.byte_slow(f, p), "ctx {ctx} p {p}");
+                    }
+                }
+            }
+        }
+    }
 
     /// The small-table extenders on a setup of several queries with a
     /// per-query compressed query give, at every word match, what they give

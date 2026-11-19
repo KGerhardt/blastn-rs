@@ -240,11 +240,49 @@ pub fn extend_approx(q: &Query, packed: &[u8], s_len: usize, m: &[[i32; 16]; 16]
 /// hit's query's own frame, as the query alone.
 #[allow(clippy::too_many_arguments)]
 pub fn extend_approx_score(q: &Query, packed: &[u8], s_len: usize, table: &[i32; 256], q_off: usize,
-                           s_match_end: usize, s_off: usize, x: i32, (lo, hi): (usize, usize))
+                           s_match_end: usize, s_off: usize, x: i32, frame: (usize, usize))
                            -> (i32, i32, i32, i32) {
-    let xneg = -x;
     let qb = |k: isize| q.buf[(k + 1) as usize] as u32; // q_off k
     let pack = |a: u32, b: u32, c: u32, d: u32| ((a << 6) | (b << 4) | (c << 2) | d) as u8;
+    approx_score_with(|k| pack(qb(k), qb(k + 1), qb(k + 2), qb(k + 3)), packed, s_len, table, q_off, s_match_end,
+                      s_off, x, frame)
+}
+
+/// The query's four-base bytes as [`extend_approx_score`] packs them, one
+/// per buffer index: `b[i] = (buf[i] << 6 | buf[i+1] << 4 | buf[i+2] << 2 |
+/// buf[i+3]) as u8`, codes above 3 spilling into their neighbours' bits as
+/// the shifts make them (BLAST's `compressed_nuc_seq` idea, built once per
+/// setup; kernel agenda S7).
+pub fn approx_query_bytes(q: &Query) -> Vec<u8> {
+    let b = &q.buf;
+    (0..b.len())
+        .map(|i| {
+            if i + 3 < b.len() {
+                ((b[i] as u32) << 6 | (b[i + 1] as u32) << 4 | (b[i + 2] as u32) << 2 | b[i + 3] as u32) as u8
+            } else {
+                0
+            }
+        })
+        .collect()
+}
+
+/// [`extend_approx_score`] reading the precomputed query bytes
+/// ([`approx_query_bytes`]): the same result.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn extend_approx_score_pk(qbytes: &[u8], packed: &[u8], s_len: usize, table: &[i32; 256], q_off: usize,
+                              s_match_end: usize, s_off: usize, x: i32, frame: (usize, usize))
+                              -> (i32, i32, i32, i32) {
+    // the bytes of q_offs k..k+4 start at buffer index k + 1
+    approx_score_with(|k| qbytes[(k + 1) as usize], packed, s_len, table, q_off, s_match_end, s_off, x, frame)
+}
+
+/// The approximate pass, the query byte of q_offs `k..k + 4` from `qbyte(k)`.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn approx_score_with(qbyte: impl Fn(isize) -> u8, packed: &[u8], s_len: usize, table: &[i32; 256], q_off: usize,
+                     s_match_end: usize, s_off: usize, x: i32, (lo, hi): (usize, usize)) -> (i32, i32, i32, i32) {
+    let xneg = -x;
     let len0 = (4 - s_off % 4) % 4;
     let (q_ext, s_ext) = (q_off + len0, s_off + len0);
     // left
@@ -255,7 +293,7 @@ pub fn extend_approx_score(q: &Query, packed: &[u8], s_len: usize, table: &[i32;
     let mut new_q = qp;
     for _ in 0..len {
         let s_byte = packed[(sp - 1) as usize];
-        let q_byte = pack(qb(qp - 4), qb(qp - 3), qb(qp - 2), qb(qp - 1));
+        let q_byte = qbyte(qp - 4);
         sum += table[(q_byte ^ s_byte) as usize];
         if sum > 0 {
             new_q = qp - 4;
@@ -278,7 +316,7 @@ pub fn extend_approx_score(q: &Query, packed: &[u8], s_len: usize, table: &[i32;
     let mut new_q = qp;
     for _ in 0..len {
         let s_byte = packed[sp as usize];
-        let q_byte = pack(qb(qp), qb(qp + 1), qb(qp + 2), qb(qp + 3));
+        let q_byte = qbyte(qp);
         sum += table[(q_byte ^ s_byte) as usize];
         if sum > 0 {
             new_q = qp + 3;
@@ -559,6 +597,8 @@ pub struct QueryKernels {
     /// per block of `1 << BLOCK_SHIFT` q_offs, how many of `starts` lie
     /// at or before the block's first offset
     blocks: Vec<u32>,
+    /// the approximate extension's query bytes ([`approx_query_bytes`])
+    qbytes: Vec<u8>,
 }
 
 impl QueryKernels {
@@ -577,7 +617,7 @@ impl QueryKernels {
                 .map(|b| starts.partition_point(|&x| x as usize <= b << Self::BLOCK_SHIFT) as u32)
                 .collect()
         };
-        QueryKernels { simd, prof, starts, blocks }
+        QueryKernels { simd, prof, starts, blocks, qbytes: approx_query_bytes(q) }
     }
 
     /// The q_off range of query `k`'s frame ([`Query::query_frame`]: its
@@ -956,7 +996,7 @@ impl<'a> WordFinder<'a> {
                     Diags2::Exact(_) => self.kern.frame_of(qi, self.q.blast_len()),
                     _ => (0, self.q.blast_len()),
                 };
-                let r = extend_approx_score(self.q, packed, s_len, &self.table, q_off as usize, s_end as usize,
+                let r = extend_approx_score_pk(&self.kern.qbytes, packed, s_len, &self.table, q_off as usize, s_end as usize,
                                             s_off as usize, x, frame);
                 if r.3 >= self.cut.reduced[ctx] {
                     self.exact_calls += 1;
@@ -1020,6 +1060,52 @@ fn context_at(q: &Query, q_off: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The approximate pass on the precomputed query bytes equals the
+    /// per-step packing, ambiguity codes and sentinels included, over random
+    /// queries, subjects, frames, X-drops and hit positions.
+    #[test]
+    fn approx_query_bytes_match_packing() {
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let table = nucl_score_table(1, -3);
+        for _ in 0..400 {
+            let nq = 1 + next(3) as usize;
+            let seqs: Vec<Vec<u8>> = (0..nq)
+                .map(|_| (0..20 + next(200)).map(|_| if next(20) == 0 { 4 + next(11) as u8 } else { next(4) as u8 }).collect())
+                .collect();
+            let q = Query::from_seqs(&seqs);
+            let qb = approx_query_bytes(&q);
+            let s_len = 64 + next(500) as usize;
+            let mut packed = vec![0u8; s_len.div_ceil(4)];
+            for i in 0..s_len {
+                packed[i / 4] |= (next(4) as u8) << (6 - 2 * (i % 4));
+            }
+            for _ in 0..200 {
+                let ctx = next(q.contexts.len() as u64) as usize;
+                let frame = if next(2) == 0 {
+                    (0, q.blast_len())
+                } else {
+                    let (b, l) = q.query_frame(ctx);
+                    (b as usize, (b + l) as usize)
+                };
+                if frame.1 <= frame.0 + 12 {
+                    continue;
+                }
+                let q_off = frame.0 + 4 + next((frame.1 - frame.0 - 8) as u64) as usize;
+                let s_off = next(s_len as u64 - 8) as usize;
+                let s_end = (s_off + 8).min(s_len);
+                let xd = 1 + next(40) as i32;
+                assert_eq!(extend_approx_score(&q, &packed, s_len, &table, q_off, s_end, s_off, xd, frame),
+                           extend_approx_score_pk(&qb, &packed, s_len, &table, q_off, s_end, s_off, xd, frame));
+            }
+        }
+    }
 
     /// `probe` + `put` leave the diagonal hash as `get` + `insert` do
     /// (same cells taken over, same chains), over random hit streams with
