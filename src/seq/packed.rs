@@ -72,15 +72,24 @@ pub fn paint(runs: &mut Vec<(u32, u32, u8)>, a: u32, b: u32, code: u8) {
     while j < runs.len() && runs[j].0 < b {
         j += 1;
     }
-    let mut put: Vec<(u32, u32, u8)> = Vec::with_capacity(3);
+    // at most three pieces: no heap allocation per call
+    let mut put = [(0u32, 0u32, 0u8); 3];
+    let mut n = 0;
     if i < j && runs[i].0 < a {
-        put.push((runs[i].0, a, runs[i].2));
+        put[n] = (runs[i].0, a, runs[i].2);
+        n += 1;
     }
-    put.push((a, b, code));
+    put[n] = (a, b, code);
+    n += 1;
     if i < j && runs[j - 1].1 > b {
-        put.push((b, runs[j - 1].1, runs[j - 1].2));
+        put[n] = (b, runs[j - 1].1, runs[j - 1].2);
+        n += 1;
     }
-    runs.splice(i..j, put);
+    if i == runs.len() {
+        runs.extend_from_slice(&put[..n]); // the usual case: runs come in order
+    } else {
+        runs.splice(i..j, put[..n].iter().copied());
+    }
 }
 
 /// One subject as the traceback and the ungapped re-evaluation read it:
@@ -163,9 +172,9 @@ pub struct SubjArena {
     /// group's subjects can pass 4 GiB (long queries' windows on a 2 Gb
     /// genome), so the byte offset is a usize
     subj: Vec<(i32, u32, usize)>,
-    /// scratch for the window list and the override runs
+    /// scratch for the window list (the override runs are shared per
+    /// subject: `Target::runs_shared`)
     pub ranges: Vec<(usize, usize)>,
-    pub runs: Vec<(u32, u32, u8)>,
 }
 
 impl SubjArena {

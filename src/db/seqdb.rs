@@ -533,7 +533,14 @@ pub struct SeqDb {
     /// the searched OIDs in order, built once (after the filters) and
     /// shared by every search of this database
     oids: std::sync::OnceLock<Vec<usize>>,
+    /// each subject's override runs (`Target::runs_shared`), built once per
+    /// run and shared by every thread: keyed by (oid, with hard masks)
+    pub(crate) run_cache: RunCache,
 }
+
+/// Subjects' ambiguity (and hard-mask) runs, built on first use; memory is
+/// the size of their ambiguity tables, never of the sequences.
+pub(crate) type RunCache = std::sync::RwLock<std::collections::HashMap<(u32, bool), std::sync::Arc<[(u32, u32, u8)]>>>;
 
 /// Which definition lines an id list keeps.
 struct FilterState {
@@ -627,7 +634,7 @@ impl SeqDb {
             oid_start.push(oid_start.last().unwrap() + v.num_oids as usize);
         }
         let mut db = SeqDb { name, volumes, oid_start, oid_ranges: None, top, filter: None, masks: None,
-                             oids: std::sync::OnceLock::new() };
+                             oids: std::sync::OnceLock::new(), run_cache: Default::default() };
         if has_key(&db.top, &["FIRST_OID", "LAST_OID"]) {
             let ranges = db.node_ranges(&db.top);
             db.oid_ranges = Some(ranges);

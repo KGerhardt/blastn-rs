@@ -80,7 +80,31 @@ impl Target {
     /// intervals as 10 (`-db_hard_mask`, as `DbMasks::apply_hard` writes
     /// them). Empty for `-subject` sets (their bytes are read).
     pub fn subject_runs(&self, oid: usize, runs: &mut Vec<(u32, u32, u8)>) {
-        self.amb_runs(oid, runs);
+        runs.clear();
+        runs.extend_from_slice(&self.runs_shared(oid, true));
+    }
+
+    /// The subject's override runs, built once per run and shared by every
+    /// thread (`SeqDb::run_cache`): [`Target::subject_runs`] with `hard`,
+    /// else [`Target::amb_runs`]. A traceback group or an output list used to
+    /// rebuild them per call, i.e. a genome's whole ambiguity tables per
+    /// group when probes hit every chromosome.
+    pub fn runs_shared(&self, oid: usize, hard: bool) -> std::sync::Arc<[(u32, u32, u8)]> {
+        let Target::Db(db) = self else { return std::sync::Arc::from(&[][..]) };
+        // without hard masks both lists are the ambiguity runs: one entry
+        let hard = hard && db.masks.as_ref().is_some_and(|m| m.hard);
+        let key = (oid as u32, hard);
+        if let Some(r) = db.run_cache.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return r.clone();
+        }
+        let mut v = Vec::new();
+        if hard { self.build_subject_runs(oid, &mut v) } else { self.build_amb_runs(oid, &mut v) }
+        let a: std::sync::Arc<[(u32, u32, u8)]> = v.into();
+        db.run_cache.write().unwrap_or_else(|e| e.into_inner()).entry(key).or_insert(a).clone()
+    }
+
+    fn build_subject_runs(&self, oid: usize, runs: &mut Vec<(u32, u32, u8)>) {
+        self.build_amb_runs(oid, runs);
         let Target::Db(db) = self else { return };
         let n = self.len(oid) as u32;
         if let Some(m) = &db.masks
@@ -102,6 +126,11 @@ impl Target {
     /// order and clipped to the sequence as [`SeqDb::blastna`] writes them,
     /// into `runs` (sorted, disjoint). Empty for `-subject` sets.
     pub fn amb_runs(&self, oid: usize, runs: &mut Vec<(u32, u32, u8)>) {
+        runs.clear();
+        runs.extend_from_slice(&self.runs_shared(oid, false));
+    }
+
+    fn build_amb_runs(&self, oid: usize, runs: &mut Vec<(u32, u32, u8)>) {
         runs.clear();
         let Target::Db(db) = self else { return };
         let (v, i) = db.locate(oid);
@@ -156,8 +185,7 @@ impl Target {
     pub fn decode_windows(&self, oid: usize, ar: &mut crate::seq::packed::SubjArena) {
         let n = self.len(oid);
         let wins = std::mem::take(&mut ar.ranges);
-        let mut runs = std::mem::take(&mut ar.runs);
-        self.subject_runs(oid, &mut runs);
+        let runs = self.runs_shared(oid, true);
         ar.push(n);
         for &(lo, hi) in &wins {
             let (lo, hi) = (lo.min(n + 2), hi.min(n + 2));
@@ -187,7 +215,6 @@ impl Target {
             debug_assert_eq!(ar.buf.len() - base, hi.saturating_sub(lo));
         }
         ar.ranges = wins;
-        ar.runs = runs;
     }
 
     /// [`Target::blastna`] for positions `from..to` only (clamped),
