@@ -1,8 +1,10 @@
 //! The lookup table's storage: sparse chains over the word codes.
 
-/// Prefetch the cache line holding `p` into L1 (no-op off x86_64). Never
-/// dereferences: `p` may point anywhere, so callers may use wrapping
-/// pointer arithmetic for addresses that could fall outside a buffer.
+/// Prefetch the cache line holding `p` into L1: `prefetcht0` on x86_64,
+/// `prfm pldl1keep` on aarch64, nothing elsewhere. Never dereferences
+/// and never faults on either (both are hints), so `p` may point
+/// anywhere and callers may use wrapping pointer arithmetic for addresses
+/// that could fall outside a buffer.
 #[inline(always)]
 pub(crate) fn prefetch<T>(p: *const T) {
     #[cfg(target_arch = "x86_64")]
@@ -10,7 +12,12 @@ pub(crate) fn prefetch<T>(p: *const T) {
     unsafe {
         core::arch::x86_64::_mm_prefetch(p as *const i8, core::arch::x86_64::_MM_HINT_T0)
     };
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: PRFM is a hint: no memory access, no fault on any address
+    unsafe {
+        core::arch::asm!("prfm pldl1keep, [{0}]", in(reg) p, options(nostack, readonly, preserves_flags))
+    };
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let _ = p;
 }
 
