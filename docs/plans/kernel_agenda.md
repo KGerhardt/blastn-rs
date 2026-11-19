@@ -98,7 +98,7 @@ aarch64 or AVX-512 test machine yet.
 | M4 | Greedy prelim time by subject form (packed vs decoded); rows, cells and run-length histogram per extension | G1, G2 | done |
 | M5 | Time in `Tree::contains` / `Tree::add`, and midpoint-list lengths walked | G3 | done |
 | M6 | How often init i+1 (in sorted order) ends up contained by the HSP extension i saves | G4 | done |
-| M7 | Cache misses per extension (no `perf` in WSL: Anvil or a native box) | G1, G2, T6 | open (needs perf: Anvil or a native box) |
+| M7 | Cache misses per extension (no `perf` in WSL: Anvil or a native box) | G1, G2, T6 | not pursued (user 2026-11-19) |
 | M8 | Traceback sub-times: subject window decode, greedy cells, arena fill, `side_retry` restarts, walk and `reduce_gaps`, re-evaluation, `identities_len`, `purge_endpoints`, tree. Histograms of distance D and band width; HSPs traced vs kept; duplicate `(context, q_start, s_start)` starts per list | T1–T8 | done |
 | M9 | `TB_AMB` share (ALIGN_EX DPs evicted to scalar by ambiguous query rows) | T7d | done |
 
@@ -130,10 +130,10 @@ AVX-512-only); FPGA and GPU BLASTs.
 | ID | change | identity | expected gain | license / source | effort | status |
 |---|---|---|---|---|---|---|
 | G1 | **Packed-domain greedy.** Pack each query context once with an ambiguity bit-plane; 2-bit XOR LCE (29+ bases per u64, no lookup tables) and SIMD cells with packed gathers (AVX2 and AVX-512 gathers, scalar-load gathers on NEON). Fallback: decode a growing window around each extension and reuse the byte AVX2 kernel. Closes A1 for prelim. | exact (only the run-length computation changes); gates: `prelim_kernel_matches_generic` and the C greedy oracle | 20–40% of greedy prelim on genome chunks (est.) | ours; count-leading-zeros-via-float trick from WFA2-lib (MIT) | medium–high | done (perf/stage-diag 3fa803c): vector cells on packed bases, every tier; h399 gapped prelim -6 to -12%, identical; decode rule kept (never decoding was slower) |
-| G2 | **Interleaved independent greedy streams.** (a) the left and right sides of one extension; (b) extensions in different chunks or subjects through a greedy branch in the wave scheduler; prefetch each one's subject start. A full one-extension-per-lane design only after (a) and (b) are measured. | trivially exact | 15–35% of greedy prelim (overlaps G1) | ours; batch-sort-by-length idea from bwa-mem2 (MIT) | medium | open (M4) |
+| G2 | **Interleaved independent greedy streams.** (a) the left and right sides of one extension; (b) extensions in different chunks or subjects through a greedy branch in the wave scheduler; prefetch each one's subject start. A full one-extension-per-lane design only after (a) and (b) are measured. | trivially exact | 15–35% of greedy prelim (overlaps G1) | ours; batch-sort-by-length idea from bwa-mem2 (MIT) | medium | not pursued (user 2026-11-19) |
 | G3 | **Containment index:** an exact index (e.g. diagonal buckets) over the HSPs `Tree::contains` can still reach, mirroring BLAST's endpoint-unlinking quirk | exact only if complete over the reachable set; needs a randomized differential test against brute force first | 0 to large (repeat-heavy reads); also helps DP tasks and rmblastn | ours | medium | rejected (user 2026-11-19): building an index costs more than the direct checks it saves (same lesson as S1) |
 | G4 | **Speculative look-ahead** within one chunk: extend init i+1 while i runs, discard it if contained | output exact, but runs extensions BLAST skips | depends on M6 | ours | medium | rejected (user 2026-11-19): speculation approaches have not been worth the trouble; it would also need a two-stream interleaved greedy kernel to gain anything (M6: 23% of speculated extensions contained) |
-| G5 | **i8 DP lanes with per-lane rebasing** (live window about 42 wide for blastn): twice the lanes | exact (same argument as the i16 scheme); not rmblastn (X-drop too large) | 0–40% of DP prelim, only with full waves | ours | high | open (low; not the measured load) |
+| G5 | **i8 DP lanes with per-lane rebasing** (live window about 42 wide for blastn): twice the lanes | exact (same argument as the i16 scheme); not rmblastn (X-drop too large) | 0–40% of DP prelim, only with full waves | ours | high | not pursued (user 2026-11-19) |
 | G6 | **Within-row DP vectorization** (lemma: the row's running best ignores horizontal-gap values) | only partly parallel because of BLAST's no-decay and stale-gap quirks | not worth it | — | — | parked |
 
 Rejected: anti-diagonal kernels (ksw2, libgaba, LOGAN, SeqAn, LAST, IPU).
@@ -154,14 +154,14 @@ seeding, NCBI's own gapped code); ADEPT, LOGAN, WFA-GPU and QUETZAL
 | T1 | **Greedy cell kernel on every architecture** (NEON, SSE4.1, AVX-512) for traceback. Closes A1 for traceback. | exact (same argument and harness as the AVX2 kernel) | ARM 1.3–1.7× on the greedy phase; x86 AVX-512 +10–30% at most (nothing if Anvil is AMD Milan; unchecked) | ours | medium | done (perf/stage-diag; x86 tiers tested except AVX-512, which is compile-only; NEON cargo-checked; h399 identical, time within noise) |
 | T2 | **No restart beyond 1000 edits:** `side_retry` (`greedy.rs:1332`) restarts with a doubled `max_dist`; the spec (`gapped_extension.md` §2.6) says the result doesn't depend on it, so rows should grow on demand | exact per the spec | up to about half the work on long divergent alignments; frequency unknown | ours | low | rejected (M8: 119 retries in 22 M sides) |
 | T3 | **Reuse identical tracebacks within a list:** the result depends only on the planned start and the subject window | exact | equals the duplicate rate (M8) | ours | low | rejected (M8: 84 duplicate starts in 12 M HSPs) |
-| T4 | **SIMD fast paths** in re-evaluation and identity counting (16–32-byte exact-match blocks, scalar elsewhere) | exact | 3–15% of traceback (est.), mostly long near-identical HiFi alignments | ours | low–medium | next (user: try it; likely about 1% once timer inflation is removed) |
+| T4 | **SIMD fast paths** in re-evaluation and identity counting (16–32-byte exact-match blocks, scalar elsewhere) | exact | 3–15% of traceback (est.), mostly long near-identical HiFi alignments | ours | low–medium | rejected (user 2026-11-19; perf/t4): exact but slower as built (h399 traceback +5%); a complication to code that works well enough |
 | T5 | **`purge_endpoints`:** O(n) stable compaction instead of O(n²) shifting | exact | part of T4's 3–15% | ours | low | done (one-pass compaction, tested against the literal loop; identical; time within noise) |
-| T6 | **Smaller greedy traceback arena:** first stop the double write (INVALID fill, then cell write) by filling only the low-edge cells the walk can read; then checkpoint and replay (full rows every p distances, replay segments) | exact | compute cost of up to 2×; pays only if M7/M8 show arena stalls | miniwfa (MIT), ideas | medium | open (only on evidence) |
-| T7a | ALIGN_EX lanes: **two cells' traceback bits per byte** | exact (storage) | < 5%; only if script blocks spill out of L2 on wide RM DPs | ksw2 extz2/extd2 and miniwfa (MIT) | low | open (evidence) |
-| T7b | ALIGN_EX: **earlier block release** at convergence points (free and pre-walk only; no tiling) | exact if used only for memory | memory and cache, not instructions | TALCO (MIT), ideas | medium | open (evidence) |
-| T7c | ALIGN_EX: **i8 lanes with per-lane rebasing** | speculative; not RM (X-drop too large) | 1.3–1.6× per-cell loop, blastn only (speculative) | ours | high | open (low) |
+| T6 | **Smaller greedy traceback arena:** first stop the double write (INVALID fill, then cell write) by filling only the low-edge cells the walk can read; then checkpoint and replay (full rows every p distances, replay segments) | exact | compute cost of up to 2×; pays only if M7/M8 show arena stalls | miniwfa (MIT), ideas | medium | not pursued (user 2026-11-19) |
+| T7a | ALIGN_EX lanes: **two cells' traceback bits per byte** | exact (storage) | < 5%; only if script blocks spill out of L2 on wide RM DPs | ksw2 extz2/extd2 and miniwfa (MIT) | low | not pursued (user 2026-11-19) |
+| T7b | ALIGN_EX: **earlier block release** at convergence points (free and pre-walk only; no tiling) | exact if used only for memory | memory and cache, not instructions | TALCO (MIT), ideas | medium | not pursued (user 2026-11-19) |
+| T7c | ALIGN_EX: **i8 lanes with per-lane rebasing** | speculative; not RM (X-drop too large) | 1.3–1.6× per-cell loop, blastn only (speculative) | ours | high | not pursued (user 2026-11-19) |
 | T7d | ALIGN_EX: **ambiguity rows in lanes** (a 5th row plane filled on demand instead of evicting the DP to scalar) | exact | equals the `TB_AMB` share (M9) | ours | medium | rejected for now (M9: zero ambiguous rows on these loads) |
-| T8 | **Skip tracebacks that can't reach the output** under `-max_hsps`/`-max_target_seqs` | no cheap tight bound; interacts with containment, purge and culling | — | — | — | open on its own branch: proof needed (score-only equality; re-evaluation raise bound); two-pass ceiling about 25% of h399 thread time |
+| T8 | **Skip tracebacks that can't reach the output** under `-max_hsps`/`-max_target_seqs` | no cheap tight bound; interacts with containment, purge and culling | — | — | — | proof in progress on perf/t8-proof (docs/plans/t8_proof.md) |
 
 Rejected: anti-diagonal and striped SIMD (ksw2, libgaba, block-aligner,
 parasail, SSW, Opal, SeqAn3, dozeu). ALIGN_EX's X-drop test uses the running
@@ -175,13 +175,11 @@ only shows that identical-output SIMD rewrites can ship.
 
 ## Suggested order
 
-Revised 2026-11-19 (user decisions).
+Final plan (user, 2026-11-19).
 
-1. Done: A1, A2, T1, G1 and the counters.
-2. **T5** (O(n) purge), then **all of S** (S5, S7, S2, S3, S6), the **G4** test and
-   the **T4** try.
-3. **T8** on `perf/t8-proof`: proofs first. Its ceiling is about 15–20% of h399
-   thread time (the post-traceback part of the earlier 25% was timer-inflated).
-4. Last: the SIMD items, A3 and A4 (A5 is acceptable).
-5. Rejected: S1, S4, G3, T2, T3, T7d. G6 is parked. T6 and T7a–c wait on
-   evidence.
+1. **T8:** proof first (`perf/t8-proof`), then build and measure if the proof holds.
+2. **Close out SIMD:** A4 (measure the Rust row loop against the x86 asm), A3
+   (AVX-512 X-drop tier, or a recorded reason not to have one).
+3. **Measure on Anvil.** Then the kernel work may be done.
+
+Everything else is done, rejected, parked or not pursued (see each row).
