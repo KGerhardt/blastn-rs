@@ -238,17 +238,24 @@ pub struct CompressedQuery<'a> {
     /// `compressed_nuc_seq` precomputed (kernel agenda S7): q_off p's byte
     /// of bases p..p+4 (codes masked to two bits), for every p whose four
     /// bases lie in the buffer; [`Self::byte`] reads it when they also lie
-    /// in the frame, where it equals the per-base fold
-    bytes: Vec<u8>,
+    /// in the frame, where it equals the per-base fold. Built on first use
+    /// (about 1 byte per query position): only the small-table extenders
+    /// read it, so other searches never allocate it
+    bytes: std::sync::OnceLock<Vec<u8>>,
 }
 
 impl<'a> CompressedQuery<'a> {
     pub fn new(q: &'a Query) -> Self {
+        CompressedQuery { q, len: q.blast_len() as isize, per_query: false, bytes: std::sync::OnceLock::new() }
+    }
+
+    /// `compressed_nuc_seq` for every q_off whose four bases lie in the buffer
+    #[cold]
+    fn build_bytes(q: &Query) -> Vec<u8> {
         let len = q.blast_len();
-        let bytes = (0..len)
+        (0..len)
             .map(|p| if p + 4 <= len { (0..4).fold(0u8, |b, k| b << 2 | (q.buf[p + k + 1] & 3)) } else { 0 })
-            .collect();
-        CompressedQuery { q, len: len as isize, per_query: false, bytes }
+            .collect()
     }
 
     /// Each query read in its own frame (the query searched alone).
@@ -277,7 +284,7 @@ impl<'a> CompressedQuery<'a> {
     #[inline]
     fn byte(&self, f: (isize, isize), p: isize) -> u8 {
         if p >= f.0 && p + 4 <= f.0 + f.1 && p + 4 <= self.len {
-            return self.bytes[p as usize];
+            return self.bytes.get_or_init(|| Self::build_bytes(self.q))[p as usize];
         }
         self.byte_slow(f, p)
     }
