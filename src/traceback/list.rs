@@ -159,6 +159,82 @@ pub(crate) fn purge_endpoints(list: &mut Vec<Option<TbHsp>>, purge: bool) -> usi
             .then(b.score.cmp(&a.score)).then(b.q_off.cmp(&a.q_off)).then(b.s_off.cmp(&a.s_off))
     };
     let mut count = list.len();
+    let mut moved: Vec<Option<TbHsp>> = Vec::new();
+    for pass in 0..2 {
+        if pass == 0 {
+            list[..count].sort_by(by(start_cmp));
+        } else {
+            list[..count].sort_by(by(end_cmp));
+        }
+        // one pass over the sorted active part: an HSP sharing the kept
+        // one's start (end) leaves, trimmed or emptied; the kept stay in
+        // order. The literal loop (purge_endpoints_ref) shifts the list
+        // once per removal and puts each leaver at the active part's new
+        // end, so the leavers end up after the kept in reverse order of
+        // leaving, ahead of an earlier pass's: placed so here.
+        moved.clear();
+        let mut w = 0usize;
+        for r in 0..count {
+            let h = list[r].take();
+            let same = match (w.checked_sub(1).and_then(|k| list[k].as_ref()), &h) {
+                (Some(a), Some(b)) => a.context == b.context && if pass == 0 {
+                    a.q_off == b.q_off && a.s_off == b.s_off
+                } else {
+                    a.q_end == b.q_end && a.s_end == b.s_end
+                },
+                _ => false,
+            };
+            if !same {
+                list[w] = h;
+                w += 1;
+                continue;
+            }
+            let mut h = h.unwrap();
+            let keep = list[w - 1].as_ref().unwrap();
+            moved.push(if pass == 0 && !purge && h.q_end > keep.q_end {
+                let (qc, sc) = (keep.q_end, keep.s_end);
+                cut_edit_script(&mut h, qc, sc, true);
+                Some(h)
+            } else if pass == 1 && !purge && h.q_off < keep.q_off {
+                let (qc, sc) = (keep.q_off, keep.s_off);
+                cut_edit_script(&mut h, qc, sc, false);
+                Some(h)
+            } else {
+                None
+            });
+        }
+        for (k, m) in moved.drain(..).rev().enumerate() {
+            list[w + k] = m;
+        }
+        count = w;
+    }
+    if purge {
+        list.retain(|h| h.is_some());
+    }
+    count
+}
+
+/// The literal `Blast_HSPListPurgeHSPsWithCommonEndpoints` loop (O(n^2)
+/// shifts): the reference [`purge_endpoints`] is tested against.
+#[cfg(test)]
+fn purge_endpoints_ref(list: &mut Vec<Option<TbHsp>>, purge: bool) -> usize {
+    fn by<F: Fn(&TbHsp, &TbHsp) -> std::cmp::Ordering>(f: F) -> impl Fn(&Option<TbHsp>, &Option<TbHsp>) -> std::cmp::Ordering {
+        move |a, b| match (a, b) {
+            (Some(a), Some(b)) => f(a, b),
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, _) => std::cmp::Ordering::Greater,
+            (_, None) => std::cmp::Ordering::Less,
+        }
+    }
+    let start_cmp = |a: &TbHsp, b: &TbHsp| {
+        a.context.cmp(&b.context).then(a.q_off.cmp(&b.q_off)).then(a.s_off.cmp(&b.s_off))
+            .then(b.score.cmp(&a.score)).then(b.q_end.cmp(&a.q_end)).then(b.s_end.cmp(&a.s_end))
+    };
+    let end_cmp = |a: &TbHsp, b: &TbHsp| {
+        a.context.cmp(&b.context).then(a.q_end.cmp(&b.q_end)).then(a.s_end.cmp(&b.s_end))
+            .then(b.score.cmp(&a.score)).then(b.q_off.cmp(&a.q_off)).then(b.s_off.cmp(&a.s_off))
+    };
+    let mut count = list.len();
     for pass in 0..2 {
         if pass == 0 {
             list[..count].sort_by(by(start_cmp));
@@ -736,4 +812,65 @@ impl TbReplay {
 /// own with `per_query` ([`Query::query_frame`]), else the setup's.
 fn tree_frame(p: &TbParams, q: &Query, ctx: usize) -> (i32, i32) {
     if p.per_query && !q.contexts.is_empty() { q.query_frame(ctx) } else { (0, q.blast_len() as i32) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The one-pass purge equals the literal loop (the whole list, slots
+    /// past the active part included, and the count), on random lists with
+    /// many shared starts and ends, both modes.
+    #[test]
+    fn purge_endpoints_matches_literal() {
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        for t in 0..20000 {
+            let n = next(40) as usize;
+            let span = 1 + next(12) as i32;
+            let list: Vec<Option<TbHsp>> = (0..n)
+                .map(|_| {
+                    let q_off = next(span as u64) as i32;
+                    let s_off = next(span as u64) as i32;
+                    let len = 1 + next(30) as i32;
+                    // an all-substitution script, sometimes with a gap
+                    let mut edit = vec![(OP_SUB, len)];
+                    let (mut ql, mut sl) = (len, len);
+                    if next(3) == 0 {
+                        let g = 1 + next(3) as i32;
+                        if next(2) == 0 {
+                            edit.push((OP_INS, g));
+                            ql += g;
+                        } else {
+                            edit.push((OP_DEL, g));
+                            sl += g;
+                        }
+                        edit.push((OP_SUB, 2));
+                        ql += 2;
+                        sl += 2;
+                    }
+                    // shared ends: snap some ends to a few values
+                    let (q_end, s_end) = if next(2) == 0 { (span + 30, span + 30) } else { (q_off + ql, s_off + sl) };
+                    let edit = if q_end - q_off == ql && s_end - s_off == sl { edit } else {
+                        vec![(OP_SUB, (q_end - q_off).min(s_end - s_off)),
+                             if q_end - q_off > s_end - s_off { (OP_INS, q_end - q_off - (s_end - s_off)) }
+                             else { (OP_DEL, s_end - s_off - (q_end - q_off)) }]
+                    };
+                    Some(TbHsp { context: next(2) as i32, score: next(20) as i32, q_off, q_end, s_off, s_end, q_gs: q_off,
+                                 s_gs: s_off, num_ident: 0, edit: Some(edit), evalue: 0.0, bit_score: 0.0 })
+                })
+                .collect();
+            for purge in [false, true] {
+                let (mut a, mut b) = (list.clone(), list.clone());
+                let (ca, cb) = (purge_endpoints(&mut a, purge), purge_endpoints_ref(&mut b, purge));
+                assert_eq!(ca, cb, "count t {t} purge {purge}");
+                assert_eq!(a, b, "list t {t} purge {purge}");
+            }
+        }
+    }
 }
