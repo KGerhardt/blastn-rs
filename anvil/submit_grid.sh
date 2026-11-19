@@ -39,6 +39,12 @@
 # local calibration; README "Workload sizes"): 2 x est / (N x E) with E = 0.4
 # for threads and 0.6 for partitions, 2 x est for bw at N >= 16 (the warts-mode
 # batch chain may stay serial) and for T=1; at least 1 h, at most 48 h.
+# A run already measured sets a shorter limit (short limits start sooner under
+# backfill): the newest successful row of the same workload, way and N in
+# results/runs.tsv (for a workload in PARENT, its parent's when it has none of
+# its own) gives 2 x its wall + 15 min, at least 30 min, never above the
+# estimate's limit. Unmeasured runs, and runs that failed or ran out of memory
+# last time, keep the estimate's limit.
 
 set -euo pipefail
 BT_HOME=${BT_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
@@ -68,6 +74,16 @@ if (( ! DRY )); then
 fi
 
 has() { [[ ",$1," == *",$2,"* ]]; }
+# w11 is w10 minus one read (never slower): w10's measured walls stand in
+declare -A PARENT=([w11]=w10)
+# the newest successful wall (s) of (workload, way, N) in runs.tsv, or empty
+measured() {
+  [[ -s $BT_RES/runs.tsv ]] || return 0
+  awk -F'\t' -v w="$1" -v y="$2" -v n="$3" '
+    NR == 1 { for (i = 1; i <= NF; i++) c[$i] = i; next }
+    $c["wid"] == w && $c["way"] == y && $c["n"] == n && $c["exit"] == "0" && $c["wall_s"] ~ /^[0-9.]+$/ { last = $c["wall_s"] }
+    END { if (last != "") print last }' "$BT_RES/runs.tsv"
+}
 # jobs: "priority wid way n cpus limit_h ref_t"
 JOBS=()
 while IFS=$'\t' read -r wid case qovr outfmt kind est mincpu note; do
@@ -98,6 +114,11 @@ while IFS=$'\t' read -r wid case qovr outfmt kind est mincpu note; do
         else if (w == "sp" || w == "bp" || w == "bwp") l = 2 * e / (n * 0.6)
         else l = 2 * e / (n * 0.4)
         if (l < 1) l = 1; if (l > 48) l = 48; printf "%.1f", l }')
+      m=$(measured "$wid" "$way" "$n")
+      [[ -z $m && -n ${PARENT[$wid]:-} ]] && m=$(measured "${PARENT[$wid]}" "$way" "$n")
+      if [[ -n $m ]]; then
+        lim=$(awk -v w="$m" -v f="$lim" 'BEGIN { l = 2 * w / 3600 + 0.25; if (l < 0.5) l = 0.5; if (l > f) l = f; printf "%.2f", l }')
+      fi
       # cores: N, or more where one thread's RSS needs more than 2 GB (mincpu)
       cpus=$n; [[ $mincpu =~ ^[0-9]+$ ]] && (( mincpu > cpus )) && cpus=$mincpu
       JOBS+=("$pr $wid $way $n $cpus $lim $ref")
