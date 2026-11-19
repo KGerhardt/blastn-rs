@@ -410,7 +410,15 @@ fn align_scalar_in(p: &TbParams, q: &Query, sbj: Subj, pl: &Planned) -> Aligned 
     if let Some(g) = &p.greedy {
         let ctx = &q.buf[(cs + 1) as usize..(cs + 1 + clen) as usize];
         let win = &v.buf[off as usize..(off + pl.s_len) as usize];
-        return crate::extend::gapped::greedy::greedy_traceback(ctx, win, g, p.x_dropoff, pl.q_start, pl.s_start);
+        let a = crate::extend::gapped::greedy::greedy_traceback(ctx, win, g, p.x_dropoff, pl.q_start, pl.s_start);
+        if crate::kstats::ON {
+            use crate::kstats::{bump, timed, C};
+            let s = timed(C::TbScoreOnlyNs, || {
+                crate::extend::gapped::greedy::greedy_traceback_score(ctx, win, g, p.x_dropoff, pl.q_start, pl.s_start)
+            });
+            bump(C::TbScoreOnlyDiffers, u64::from(s != (a.score, a.q_start, a.q_stop, a.s_start, a.s_stop)));
+        }
+        return a;
     }
     let coder = q.coder((cs + 1 + pl.h.q_off) as usize);
     let qc = |k: i32| coder.get((cs + 1 + k) as usize);
@@ -532,6 +540,8 @@ pub(crate) struct TbReplay {
     tries: Vec<TbTry>,
     plans: Vec<Option<Planned>>,
     at: usize,
+    /// the list's address (`kstats`: T8 list statistics)
+    key: usize,
 }
 
 impl TbReplay {
@@ -556,6 +566,7 @@ impl TbReplay {
             tries: Vec::new(),
             plans,
             at: 0,
+            key: list.as_ptr() as usize,
         }
     }
 
@@ -648,7 +659,8 @@ impl TbReplay {
         let fails = |n: i32, len: i32| (n as f64) * 100.0 < (len as f64) * p.percent_identity;
         let s_len = sbj.s_len;
         let ctx = |h: &TbHsp| (q.contexts[h.context as usize].start as i32, q.contexts[h.context as usize].len as i32);
-        let TbReplay { mut hsps, tries, .. } = self;
+        let TbReplay { mut hsps, tries, key, .. } = self;
+        let raws: Vec<i32> = if crate::kstats::ON { hsps.iter().flatten().map(|h| h.score).collect() } else { Vec::new() };
         let (base, qlen_all) = tree_frame(p, q, hsps.iter().flatten().next().map_or(0, |h| h.context as usize));
         hsps.retain(|h| h.is_some());
         // HSPs sharing an endpoint with a better one: trimmed to what lies
@@ -703,6 +715,15 @@ impl TbReplay {
             h.evalue = crate::scoring::params::evalue(p.karlin[c].as_ref(), h.score, p.eff_searchsp[c], p.round_down);
         }
         out.retain(|h| !(h.evalue > p.expect));
+        if crate::kstats::ON {
+            // T8: the traced HSPs whose raw score reaches the list's m-th
+            // best final score (m = BLAST_RS_KS_M, default 5)
+            let m: usize = std::env::var("BLAST_RS_KS_M").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+            let t = if out.len() >= m { out[m - 1].score } else { i32::MIN };
+            let needed = raws.iter().filter(|&&r| r >= t).count() as u64;
+            crate::kstats::bump(C::TbNeeded, needed);
+            crate::kstats::list_note(key, raws.len() as u64, needed);
+        }
         for h in out.iter_mut() {
             h.bit_score = crate::scoring::params::bit_score(p.karlin[h.context as usize].as_ref(), h.score);
         }

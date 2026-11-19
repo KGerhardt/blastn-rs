@@ -1470,6 +1470,18 @@ pub fn greedy_traceback(query: &[u8], subject: &[u8], sc: &GreedyScoring, x: i32
     crate::extend::edit::Aligned { score, q_start: q0, q_stop: qf, s_start: s0, s_stop: sf, edit: esp }
 }
 
+/// [`greedy_traceback`] without the traceback (kernel agenda T8
+/// measurements, `kstats`): (score, q_start, q_stop, s_start, s_stop).
+pub fn greedy_traceback_score(query: &[u8], subject: &[u8], sc: &GreedyScoring, x: i32, q_off: i32, s_off: i32)
+                              -> (i32, i32, i32, i32, i32) {
+    let mut max_dist = MAX_DIST0;
+    let right = Side { q: &query[q_off as usize..], s: &subject[s_off as usize..], rev: false, uncompressed: true };
+    let r = side_retry(&right, x, sc, &mut max_dist, false);
+    let left = Side { q: &query[..q_off as usize], s: &subject[..s_off as usize], rev: true, uncompressed: true };
+    let l = side_retry(&left, x, sc, &mut max_dist, false);
+    (wrap_score(sc, &r, &l), q_off - l.len1, q_off + r.len1, s_off - l.len2, s_off + r.len2)
+}
+
 /// `s_UpdateEditScript`
 fn update_edit_script(esp: &mut [(u8, i32)], pos: usize, bf: i32, af: i32) {
     let size = esp.len() as isize;

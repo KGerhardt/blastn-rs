@@ -275,7 +275,8 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
             groups.push(g);
         }
         let mut apply = |g: &Group, traced: Vec<(Vec<TbHsp>, Vec<TbTry>)>| {
-            for ((_, oid, qi, _), (hsps, tries)) in g.lists.iter().zip(traced) {
+            for ((_, oid, qi, l), (hsps, tries)) in g.lists.iter().zip(traced) {
+                crate::kstats::list_id(*oid, *qi as u32, l.as_ptr() as usize);
                 obs.traced(*oid, *qi as u32, &tries, &hsps);
                 if !hsps.is_empty() {
                     let mut hsps = hsps;
@@ -327,6 +328,11 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
         lists.retain(|l| !l.hsps.is_empty());
         lists.sort_by(cmp_lists);
         lists.truncate(o.hitlist_size.max(1) as usize);
+        if crate::kstats::ON {
+            for l in &lists {
+                crate::kstats::list_out(l.oid, qi as u32);
+            }
+        }
         let out: Vec<HitList> = lists
             .into_iter()
             .map(|mut l| {

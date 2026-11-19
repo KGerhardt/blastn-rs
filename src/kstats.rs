@@ -60,6 +60,13 @@ pub enum C {
     TbIdentNs,
     TbPurgeNs,
     TbDecodeNs,
+    // T8 measurements
+    TbScoreOnlyNs,
+    TbScoreOnlyDiffers,
+    TbNeeded,
+    TbListsOut,
+    TbTracedInOutLists,
+    TbNeededInOutLists,
     N,
 }
 
@@ -78,6 +85,9 @@ const NAMES: [&str; C::N as usize] = [
     "M8 tb lists", "M8 tb HSPs in", "M8 tb traced", "M8 tb kept", "M8 tb contained skips",
     "M8 tb duplicate planned starts", "M8 tb align ns", "M8 tb finish ns", "M8 tb reevaluate ns",
     "M8 tb identities ns", "M8 tb purge ns", "M8 tb subject decode ns",
+    "T8 score-only greedy ns (same starts)", "T8 score-only score/box differs from tb",
+       "T8 traced with raw >= list's m-th final", "T8 lists in the output",
+    "T8 traced in output lists", "T8 needed in output lists",
 ];
 
 /// The log2 histograms: (name).
@@ -164,6 +174,42 @@ pub fn timed<X>(c: C, f: impl FnOnce() -> X) -> X {
         let _ = c;
         f()
     }
+}
+
+#[cfg(feature = "kstats")]
+static LISTS: std::sync::Mutex<Option<std::collections::HashMap<usize, (u64, u64)>>> = std::sync::Mutex::new(None);
+#[cfg(feature = "kstats")]
+static LIST_IDS: std::sync::Mutex<Option<std::collections::HashMap<(u32, u32), usize>>> = std::sync::Mutex::new(None);
+
+/// T8: a traced list's (traced, needed), keyed by its HSP slice's address.
+pub fn list_note(key: usize, traced: u64, needed: u64) {
+    #[cfg(feature = "kstats")]
+    LISTS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(key, (traced, needed));
+    #[cfg(not(feature = "kstats"))]
+    let _ = (key, traced, needed);
+}
+
+/// T8: the (subject, query) a list address belongs to.
+pub fn list_id(oid: u32, qi: u32, key: usize) {
+    #[cfg(feature = "kstats")]
+    LIST_IDS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert((oid, qi), key);
+    #[cfg(not(feature = "kstats"))]
+    let _ = (oid, qi, key);
+}
+
+/// T8: a list that reached the output.
+pub fn list_out(oid: u32, qi: u32) {
+    #[cfg(feature = "kstats")]
+    {
+        bump(C::TbListsOut, 1);
+        let key = LIST_IDS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&(oid, qi)).copied());
+        if let Some((t, n)) = key.and_then(|k| LISTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&k).copied())) {
+            bump(C::TbTracedInOutLists, t);
+            bump(C::TbNeededInOutLists, n);
+        }
+    }
+    #[cfg(not(feature = "kstats"))]
+    let _ = (oid, qi);
 }
 
 /// The counters on stderr ("kstats ..." lines; nothing without the feature).
