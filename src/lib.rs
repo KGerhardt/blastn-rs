@@ -14,6 +14,7 @@ pub mod devtools;
 pub mod engine;
 pub mod extend;
 pub mod hits;
+pub mod kstats;
 pub mod output;
 pub mod query;
 pub mod repeatmasker;

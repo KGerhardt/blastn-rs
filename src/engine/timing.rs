@@ -47,6 +47,7 @@ pub fn report() {
         eprintln!("timing {name:13} {:8.3} s {:5.1}%", ns / 1e9, 100.0 * ns / total);
     }
     report_stages();
+    crate::kstats::report();
     let cf = crate::seq::sched::recorded();
     eprintln!("timing scheduled items caller {} (+{} merged) helpers {} (caller {}) waits {} helper jobs {}", cf[0], cf[5],
               cf[1], cf[2], cf[3], cf[4]);

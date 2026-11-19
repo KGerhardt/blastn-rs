@@ -74,6 +74,8 @@ pub(crate) struct Replay {
     tries: Vec<Try>,
     at: usize,
     greedy: bool,
+    /// the last call was `record` (`kstats`, M6)
+    after_ext: bool,
 }
 
 impl Replay {
@@ -81,7 +83,7 @@ impl Replay {
     /// the frame `(base, qlen)` ([`Query::query_frame`]).
     fn with(gp: &GappedParams, (base, qlen): (i32, i32), s_len: usize, order: Option<Vec<u32>>) -> Self {
         Replay { tree: Tree::new(qlen + 1, s_len as i32 + 1), base, order, hsps: Vec::new(), tries: Vec::new(),
-                 at: 0, greedy: gp.greedy.is_some() }
+                 at: 0, greedy: gp.greedy.is_some(), after_ext: false }
     }
 
     /// One subject's replays over its sorted initial HSPs: one over the
@@ -117,7 +119,12 @@ impl Replay {
             let index = self.order.as_ref().map_or(self.at, |o| o[self.at] as usize);
             self.at += 1;
             let st = start_of(q, &inits[index], self.greedy);
-            if !self.tree.contains(&self.hsps, &st.tmp, st.cs - self.base, gp.min_diag_separation) {
+            let contained = self.tree.contains(&self.hsps, &st.tmp, st.cs - self.base, gp.min_diag_separation);
+            if crate::kstats::ON && std::mem::take(&mut self.after_ext) {
+                crate::kstats::bump(crate::kstats::C::AfterExtCandidates, 1);
+                crate::kstats::bump(crate::kstats::C::AfterExtContained, contained as u64);
+            }
+            if !contained {
                 return Some((index, st));
             }
         }
@@ -129,6 +136,7 @@ impl Replay {
     /// `gapped_start` (DP: the start; greedy: the aligner's seed estimate).
     fn record(&mut self, gp: &GappedParams, index: usize, st: &Start, ext: (i32, i32, i32, i32, i32),
               start: (i32, i32)) {
+        self.after_ext = true;
         let ((score, qs, qe, ss, se), (q_off, s_off)) = (ext, start);
         let context = st.context;
         let saved = score >= gp.cutoff[context];
@@ -213,6 +221,7 @@ pub fn run_subject_s<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, q
                         buf.clear();
                         crate::seq::packed::unpack_into(p, 0, n, buf);
                         dec = true;
+                        crate::kstats::bump(crate::kstats::C::GreedyPrelimDecode, 1);
                     }
                 }
             }

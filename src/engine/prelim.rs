@@ -224,6 +224,7 @@ pub(crate) fn run_unit(ctx: &Ctx, wfs: &mut [WordFinder], scratch: &mut Scratch,
     // initial HSPs pass the budget, and at the end
     let budget = wave_bytes();
     let tm = timing::on();
+    let scan_only = scan_only();
     let mut held = 0usize;
     let mut out: Vec<UOut> = Vec::with_capacity(pieces.len());
     let mut group: Vec<(usize, Vec<(ChunkWork, ChunkOut)>)> = Vec::new();
@@ -278,6 +279,11 @@ pub(crate) fn run_unit(ctx: &Ctx, wfs: &mut [WordFinder], scratch: &mut Scratch,
                 let others: u64 = wfs.iter().enumerate().filter(|&(j, _)| j != k).map(|(_, w)| w.exact_calls()).sum();
                 let wf = &mut wfs[k];
                 lookup.scan(q, cq, s, clen, ranges, |qo, so, range| {
+                    if scan_only {
+                        nhit += 1;
+                        crate::kstats::bump(crate::kstats::C::ScanOnlyHits, 1);
+                        return;
+                    }
                     if want {
                         nseeds += 1;
                         sh = mix(mix(mix(sh, oid as u32), qo), so);
@@ -328,6 +334,13 @@ pub(crate) fn run_unit(ctx: &Ctx, wfs: &mut [WordFinder], scratch: &mut Scratch,
     run_dps(ctx, scratch, &mut group);
     out.extend(finalize(ctx, group, metas));
     Ok(out)
+}
+
+/// `BLAST_RS_SCAN_ONLY` (diagnostic, wrong output): the seed scan runs and
+/// every hit is dropped, timing the scan alone (agenda M2).
+fn scan_only() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var_os("BLAST_RS_SCAN_ONLY").is_some())
 }
 
 /// The gapped DPs of every chunk in `group` that holds initial HSPs and has

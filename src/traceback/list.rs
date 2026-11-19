@@ -399,6 +399,10 @@ pub fn traceback_list(p: &TbParams, q: &Query, nomask: Option<&[u8]>, sb: &[u8],
 /// One planned HSP's traceback alignment on the scalar code (`ALIGN_EX`,
 /// or the greedy aligner).
 pub(crate) fn align_scalar(p: &TbParams, q: &Query, sbj: Subj, pl: &Planned) -> Aligned {
+    crate::kstats::timed(crate::kstats::C::TbAlignNs, || align_scalar_in(p, q, sbj, pl))
+}
+
+fn align_scalar_in(p: &TbParams, q: &Query, sbj: Subj, pl: &Planned) -> Aligned {
     let (cs, clen) = (q.contexts[pl.h.context as usize].start as i32, q.contexts[pl.h.context as usize].len as i32);
     let v = sbj.win(pl.win);
     // sb index shift + k + 1 is v.buf[k + off]
@@ -533,6 +537,17 @@ pub(crate) struct TbReplay {
 impl TbReplay {
     fn new(p: &TbParams, q: &Query, s_len: i32, list: &[Hsp], plans: Vec<Option<Planned>>) -> Self {
         let (base, qlen) = tree_frame(p, q, list.first().map_or(0, |h| h.context as usize));
+        if crate::kstats::ON {
+            use crate::kstats::{bump, hist, C, H};
+            bump(C::TbLists, 1);
+            bump(C::TbHspsIn, list.len() as u64);
+            hist(H::TbListLen, list.len() as u64);
+            let mut seen = std::collections::HashSet::new();
+            let dups = plans.iter().flatten()
+                .filter(|pl| !seen.insert((pl.h.context, pl.q_start, pl.s_start, pl.shift, pl.s_len, pl.win)))
+                .count();
+            bump(C::TbDupStarts, dups as u64);
+        }
         TbReplay {
             tree: Tree::new(qlen + 1, s_len + 1),
             base,
@@ -551,6 +566,7 @@ impl TbReplay {
             let h0 = self.hsps[index].take().unwrap();
             let cs = q.contexts[h0.context as usize].start as i32;
             if self.tree.contains(&self.mirror, &h0.coords(), cs - self.base, p.min_diag_separation) {
+                crate::kstats::bump(crate::kstats::C::TbContainedSkip, 1);
                 if p.tries {
                     self.tries.push(TbTry { index: index as i32, done: None });
                 }
@@ -567,6 +583,7 @@ impl TbReplay {
     fn record(&mut self, p: &TbParams, q: &Query, nomask: Option<&[u8]>, sbj: Subj, index: usize, pl: Planned,
               a: Aligned) {
         // s_HSPTest (min_hit_length is always 0 for blastn)
+        crate::kstats::bump(crate::kstats::C::TbTraced, 1);
         let fails = |n: i32, len: i32| (n as f64) * 100.0 < (len as f64) * p.percent_identity;
         let Planned { mut h, q_start, s_start, shift, win, .. } = pl;
         let cs = q.contexts[h.context as usize].start as i32;
@@ -616,12 +633,18 @@ impl TbReplay {
         h.s_end += shift;
         h.s_gs += shift;
         self.mirror[index] = h.coords();
+        crate::kstats::bump(crate::kstats::C::TbKept, 1);
         self.tree.add(&self.mirror, index, cs - self.base);
         self.hsps[index] = Some(h);
     }
 
     /// `s_HSPListPostTracebackUpdate` and the rest of the list's traceback.
     fn finish(self, p: &TbParams, q: &Query, nomask: Option<&[u8]>, sbj: Subj) -> (Vec<TbHsp>, Vec<TbTry>) {
+        crate::kstats::timed(crate::kstats::C::TbFinishNs, || self.finish_in(p, q, nomask, sbj))
+    }
+
+    fn finish_in(self, p: &TbParams, q: &Query, nomask: Option<&[u8]>, sbj: Subj) -> (Vec<TbHsp>, Vec<TbTry>) {
+        use crate::kstats::{timed, C};
         let fails = |n: i32, len: i32| (n as f64) * 100.0 < (len as f64) * p.percent_identity;
         let s_len = sbj.s_len;
         let ctx = |h: &TbHsp| (q.contexts[h.context as usize].start as i32, q.contexts[h.context as usize].len as i32);
@@ -630,7 +653,7 @@ impl TbReplay {
         hsps.retain(|h| h.is_some());
         // HSPs sharing an endpoint with a better one: trimmed to what lies
         // beyond it, then rescored with the true letters
-        let mut extra_start = purge_endpoints(&mut hsps, false);
+        let mut extra_start = timed(C::TbPurgeNs, || purge_endpoints(&mut hsps, false));
         // the low-level greedy algorithm ignores ambiguities: re-evaluate all
         if p.greedy.is_some() {
             extra_start = 0;
@@ -642,13 +665,13 @@ impl TbReplay {
             let qc = |k: i32| coder.get((cs + 1 + k) as usize);
             let v = sbj.view(h.s_off + 1);
             let sub = |k: i32| v.sb(k + 1);
-            let mut delete = reevaluate_with_ambiguities(h, &qc, clen, &sub, s_len, p);
+            let mut delete = timed(C::TbReevalNs, || reevaluate_with_ambiguities(h, &qc, clen, &sub, s_len, p));
             if !delete {
                 // Blast_HSPTestIdentityAndLength, on the unmasked query
-                let (n, len) = match nomask {
+                let (n, len) = timed(C::TbIdentNs, || match nomask {
                     Some(b) => identities_len(h, &|k: i32| b[(cs + 1 + k) as usize], &sub),
                     None => identities_len(h, &qc, &sub),
-                };
+                });
                 h.num_ident = n;
                 delete = fails(n, len);
             }
@@ -657,7 +680,7 @@ impl TbReplay {
             }
         }
         hsps.retain(|h| h.is_some());
-        purge_endpoints(&mut hsps, true);
+        timed(C::TbPurgeNs, || purge_endpoints(&mut hsps, true));
         let mut out: Vec<TbHsp> = hsps.into_iter().flatten().collect();
         out.sort_by(|a, b| crate::extend::gapped::cmp_score(&a.coords(), &b.coords()));
         // drop HSPs contained in a better one

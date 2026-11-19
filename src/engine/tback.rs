@@ -160,10 +160,10 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
             let whole_of: Vec<Option<&[u8]>> = oids.iter().zip(&sh).zip(&held)
                 .map(|((&oid, &k), e)| e.as_ref().map(|e| match k {
                     Kind::Part(p, off) => {
-                        let b = e.bytes(|| run.once.timed(|| run.subjects.decode_part(tgt, p)));
+                        let b = e.bytes(|| run.once.timed(|| crate::kstats::timed(crate::kstats::C::TbDecodeNs, || run.subjects.decode_part(tgt, p))));
                         &b[off..off + tgt.len(oid as usize) + 2]
                     }
-                    _ => e.bytes(|| run.once.timed(|| tgt.blastna_search(oid as usize))),
+                    _ => e.bytes(|| run.once.timed(|| crate::kstats::timed(crate::kstats::C::TbDecodeNs, || tgt.blastna_search(oid as usize)))),
                 }))
                 .collect();
             if check {
@@ -203,7 +203,7 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
             }
             for (oid, w) in wins {
                 let keep = std::mem::replace(&mut ar.ranges, w);
-                tgt.decode_windows(oid as usize, ar);
+                crate::kstats::timed(crate::kstats::C::TbDecodeNs, || tgt.decode_windows(oid as usize, ar));
                 ar.ranges = keep;
             }
             let ar = &*ar;

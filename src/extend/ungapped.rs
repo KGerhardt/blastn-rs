@@ -623,6 +623,8 @@ pub struct WordFinder<'a> {
     kern: &'a QueryKernels,
     /// exact ungapped extensions run so far
     exact_calls: u64,
+    /// the last exact extension: (query, diagonal, result) (`kstats`, M3)
+    last_exact: (u32, i32, (i32, i32, i32, i32)),
 }
 
 impl<'a> WordFinder<'a> {
@@ -649,7 +651,7 @@ impl<'a> WordFinder<'a> {
             }
         };
         WordFinder { q, lookup, wp, matrix, table: nucl_score_table(reward, penalty), cut, diags, offset: wp.window,
-                     kern, exact_calls: 0 }
+                     kern, exact_calls: 0, last_exact: (u32::MAX, 0, (0, 0, 0, 0)) }
     }
 
     /// Whether exact extensions need the subject decoded to bytes (no SIMD
@@ -828,6 +830,8 @@ impl<'a> WordFinder<'a> {
     /// open end.
     #[inline(always)]
     pub fn hit(&mut self, subj: &SubjectView, q_off: u32, s_off: u32, s_range: u32) -> Option<NaExtension> {
+        use crate::kstats::{bump, C};
+        bump(C::Seeds, 1);
         let (packed, s_len) = (subj.packed, subj.len);
         let wp = self.wp;
         let (mut q_off, mut s_off) = (q_off as i32, s_off as i32);
@@ -869,6 +873,7 @@ impl<'a> WordFinder<'a> {
             }
         };
         if s_off_pos < last_hit {
+            bump(C::DiagSkip, 1);
             return None;
         }
         let mut extended = 0;
@@ -881,6 +886,7 @@ impl<'a> WordFinder<'a> {
                 self.type_of_word(packed, &mut q_off, &mut s_off, s_range as i32, true, &mut extended)
             };
             if word_type == 0 {
+                bump(C::WordReject, 1);
                 return None;
             }
             s_end += extended;
@@ -925,10 +931,12 @@ impl<'a> WordFinder<'a> {
                 }
                 if !off_found {
                     hit_ready = false;
+                    bump(C::TwoHitWait, 1);
                 }
             }
         } else if wp.check_masks && wp.word_length != wp.lut_word_length {
             if self.type_of_word(packed, &mut q_off, &mut s_off, s_range as i32, false, &mut extended) == 0 {
+                bump(C::WordReject, 1);
                 return None;
             }
             s_end += extended;
@@ -938,6 +946,7 @@ impl<'a> WordFinder<'a> {
         if hit_ready {
             let ctx = context_at(self.q, q_off as usize);
             let x = self.cut.x_dropoff[ctx];
+            let calls0 = self.exact_calls;
             let (q_start, s_start, length, score) = if wp.exact_extension {
                 self.exact_calls += 1;
                 self.extend_exact_any(subj, q_off as usize, s_off as usize, x)
@@ -956,10 +965,26 @@ impl<'a> WordFinder<'a> {
                     r
                 }
             };
+            if crate::kstats::ON {
+                if self.exact_calls > calls0 {
+                    bump(C::ExactCalls, 1);
+                    let r = (q_start, s_start, length, score);
+                    let here = (qi, key);
+                    if (self.last_exact.0, self.last_exact.1) == here && self.last_exact.2 == r {
+                        bump(C::SameRunRepeat, 1);
+                    }
+                    self.last_exact = (here.0, here.1, r);
+                } else {
+                    bump(C::ApproxReject, 1);
+                }
+            }
             if off_found || score >= self.cut.cutoff[ctx] {
                 s_end_pos = length + s_start + self.offset;
+                bump(C::Saved, 1);
+                bump(C::SavedOffFound, u64::from(off_found && score < self.cut.cutoff[ctx]));
             } else {
                 hit_ready = false;
+                bump(C::UnsavedExact, u64::from(self.exact_calls > calls0));
             }
             ext = Some(NaExtension { q_off, s_off, saved: hit_ready, q_start, s_start, length, score });
         }

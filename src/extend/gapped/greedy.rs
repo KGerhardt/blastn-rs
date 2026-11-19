@@ -173,10 +173,18 @@ impl<S: SSrc> Side<'_, S> {
             };
             let x = (qw ^ sw) | (qw & self.bad());
             if x != 0 {
-                return (if self.rev { x.leading_zeros() } else { x.trailing_zeros() } / 8) as i32;
+                let r = (if self.rev { x.leading_zeros() } else { x.trailing_zeros() } / 8) as i32;
+                if crate::kstats::ON && !self.uncompressed {
+                    crate::kstats::hist(crate::kstats::H::GreedyRun, r as u64);
+                }
+                return r;
             }
         }
-        self.run(i, j)
+        let r = self.run(i, j);
+        if crate::kstats::ON && !self.uncompressed {
+            crate::kstats::hist(crate::kstats::H::GreedyRun, r.max(0) as u64);
+        }
+        r
     }
 
     /// The byte-at-a-time run (BLAST's loop).
@@ -1330,10 +1338,27 @@ pub struct GreedyHit {
 /// One side with BLAST's retry: on non-convergence, double `max_dist` and
 /// run again (§2.1; the result does not depend on it).
 fn side_retry<S: SSrc>(side: &Side<S>, x: i32, sc: &GreedyScoring, max_dist: &mut i32, tb: bool) -> SideOut {
+    use crate::kstats::{bump, hist, C, H};
     loop {
         if let Some(o) = affine_greedy_align(side, x, sc.reward, -sc.penalty, sc.gap_open, sc.gap_extend, *max_dist, tb) {
+            if crate::kstats::ON {
+                let packed = side.s.bytes().is_none();
+                if tb {
+                    bump(C::GreedyTb, 1);
+                    bump(C::GreedyTbCells, o.cells);
+                    hist(H::GreedyDistTb, o.last_d as u64);
+                } else {
+                    bump(if packed { C::GreedyPrelimPacked } else { C::GreedyPrelimBytes }, 1);
+                    bump(C::GreedyPrelimCells, o.cells);
+                    bump(C::GreedyPrelimCellsPacked, if packed { o.cells } else { 0 });
+                    hist(H::GreedyDistPrelim, o.last_d as u64);
+                }
+                bump(C::GreedyRows, o.last_d as u64);
+                hist(H::GreedyBand, o.cells / (o.last_d.max(1) as u64));
+            }
             return o;
         }
+        bump(C::GreedyRetry, 1);
         *max_dist *= 2;
     }
 }
