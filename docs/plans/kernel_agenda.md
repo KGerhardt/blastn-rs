@@ -65,6 +65,13 @@ from `--features kstats`, whose sub-times are inflated by the timers.
   **9,916 output lines for 11.05 M tracebacks.**
 - **M9:** no ambiguous rows on either load.
 
+- **T8 cost probe** (perf/stage-diag, h399, kstats): score-only greedy on the
+  same traceback starts costs 265 thread-s against 369 for the tracebacks
+  (72%). It gave the same score and box on all 11.05 M HSPs; that is
+  evidence, not a proof. 23,434 traced HSPs have raw ≥ their list's 5th-best
+  final score, before any re-evaluation bound. 1,989 of 3,971 lists reach
+  the output, holding 6.91 M of the tracebacks.
+
 ## A. SIMD coverage audit (the promise: every platform)
 
 | ID | where | finding | action | status |
