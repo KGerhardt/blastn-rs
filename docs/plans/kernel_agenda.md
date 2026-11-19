@@ -78,8 +78,8 @@ from `--features kstats`, whose sub-times are inflated by the timers.
 |---|---|---|---|---|
 | A1 | `src/extend/gapped/greedy.rs` `run_cells` (~l.467), `cells_avx2` | Greedy cells: **AVX2 only**, and only on decoded byte subjects. No SSE4.1, AVX-512 or NEON. Genome (packed) subjects run scalar on every architecture. | SSE4.1, AVX-512 and NEON cells plus a packed-subject path. This is the same work as G1 and T1. | done (T1 25db9b5 bytes, G1 3fa803c packed; every tier) |
 | A2 | `src/seed/sparse.rs:7` `prefetch`, `src/seed/scan.rs:899` `disc::prefetch` (a duplicate) | **Prefetch does nothing off x86_64.** aarch64 loses the measured −8 to −21% on large tables. | aarch64 `prfm pldl1keep` through stable `asm!`; one shared `prefetch`. | done (perf/stage-diag ac635c2; aarch64 compile-checked, emits prfm) |
-| A3 | `src/extend/xdrop_simd.rs` `Kernel::available` | Ungapped X-drop kernel: SSE4.1, AVX2 and NEON. **No AVX-512 tier**, while decode, DP lanes and ALIGN_EX lanes all have one. | Add an AVX-512 tier, or record measured evidence that it can't pay off (16-base blocks). | open |
-| A4 | `src/extend/gapped/dp.rs` `align_asm` / `row_asm!` (~l.420–620), `dyn_prog_s` | Single score-only DP row loop in **x86-64 inline assembly**; every other architecture runs the Rust reference loop. Scalar, not SIMD, but tuned for one architecture only. | Measure the reference loop against the asm on x86, then either write an aarch64 equivalent or show that rustc's aarch64 code is on par. | open |
+| A3 | `src/extend/xdrop_simd.rs` `Kernel::available` | Ungapped X-drop kernel: SSE4.1, AVX2 and NEON. **No AVX-512 tier**, while decode, DP lanes and ALIGN_EX lanes all have one. | Add an AVX-512 tier, or record measured evidence that it can't pay off (16-base blocks). | after the other work (user) |
+| A4 | `src/extend/gapped/dp.rs` `align_asm` / `row_asm!` (~l.420–620), `dyn_prog_s` | Single score-only DP row loop in **x86-64 inline assembly**; every other architecture runs the Rust reference loop. Scalar, not SIMD, but tuned for one architecture only. | Measure the reference loop against the asm on x86, then either write an aarch64 equivalent or show that rustc's aarch64 code is on par. | after the other work (user) |
 | A5 | `src/seed/scan.rs` `disc::key` / `body_bmi2` | Discontiguous keys use BMI2 `pext` on x86. NEON has no pext; aarch64 uses the portable shift-and-mask builder. | Acceptable (no NEON instruction exists). Candidate for S6 (NEON multi-stream keys) if dc-megablast on ARM matters. | open (low) |
 | — | `src/seq/packed.rs` decode | AVX-512BW, AVX2, SSE4.1, NEON and table | complete | done |
 | — | `src/extend/gapped/lanes.rs` DP lanes and ALIGN_EX traceback lanes | AVX-512, AVX2, SSE4.1 and NEON (i16 and i32), plus the reference | complete | done |
@@ -110,12 +110,12 @@ w10 at 400 reads with a warm cache for traceback.
 | ID | change | identity | expected gain | license / source | effort | status |
 |---|---|---|---|---|---|---|
 | S1 | **Exact score upper bound before the X-drop kernel.** XOR the packed windows into a match mask; a 256-entry table per 8-base chunk gives total, max prefix and min prefix; stop where a prefix falls below −X. Skip the kernel when left max + right max is below the cutoff. Valid in one-hit mode, and in two-hit mode when `off_found` is false; digest mode (`want`) still runs the kernel. | exact by construction (an unsaved extension leaves only its decision) | ~15–35 cycles vs ~180 per kernel call; kernel cost 2–4× lower on blastn-short (the 98% discarded); coarser for rmblastn matrices | ours (SHD, GateKeeper and DIAMOND prefilter lineage); scalar, NEON and BMI2 | medium | rejected (dead end, perf/s1): exact and it skips 99.9999% of unsaved calls, but costs 39 ns against the SIMD kernel's 31–34 ns (which already stops in its first block); p200 7–10% slower |
-| S2 | **Branch-free probe compaction** for cache-resident tables (reuse `scan_blocked`'s compaction, chosen by in-run timing), plus aarch64 prefetch (= A2) | no change | 10–30% of pure scan time | ours | low | open (low: pure scan is 16% of p200 scan+ungapped, so 2–5% overall) |
-| S3 | **Cross-seed SIMD ungapped** (lanes = seeds, up to 16, results applied in seed order; wasted lanes only) for hits that pass S1 | exact | 2–3× per extension standalone, much less after S1 | MMseqs2 `UngappedAlignment.cpp` (MIT, NEON via SIMDe); DIAMOND `window_ungapped` (GPL-3, ideas only) | high | open (low: the kernel is about 31 ns a call, a quarter of p200 user time; any per-hit pre-check must beat that) |
+| S2 | **Branch-free probe compaction** for cache-resident tables (reuse `scan_blocked`'s compaction, chosen by in-run timing), plus aarch64 prefetch (= A2) | no change | 10–30% of pure scan time | ours | low | to try (user: all of S) |
+| S3 | **Cross-seed SIMD ungapped** (lanes = seeds, up to 16, results applied in seed order; wasted lanes only) for hits that pass S1 | exact | 2–3× per extension standalone, much less after S1 | MMseqs2 `UngappedAlignment.cpp` (MIT, NEON via SIMDe); DIAMOND `window_ungapped` (GPL-3, ideas only) | high | to try (user: all of S) |
 | S4 | **Reuse results within one exact-match run** on the same diagonal (step 1 re-extends 7 bases later with an identical result) | exact | unknown | ours | low–medium | rejected (M3: 863 repeats in 1.8 G kernel calls) |
-| S5 | **Per-query ring arrays** instead of the `ExactDiags` hash (live diagonals < horizon + 2·qlen + word); the query index stored in the chain (no per-seed `query_at`) | exact | 5–15 cycles per seed; more after S1/S2 | ours | medium | open |
-| S6 | **Multi-stream packed code generation** (8 interleaved streams per step) for discontiguous keys on NEON (no pext) | exact (block order restored) | small; dc-megablast on ARM only | packed-seq / simd-minimizers (MIT, Rust; check MSRV vs Anvil) | medium | open (low) |
-| S7 | **Precomputed compressed query** per setup for `extend_approx_score` / `CompressedQuery::byte` (BLAST's own `compressed_nuc_seq`) | exact | −8 to −15% (est.) on word ≥ 11 blastn (paeru, chr21); none on blastn-short or rmblastn | ours / NCBI public domain | low | open |
+| S5 | **Per-query ring arrays** instead of the `ExactDiags` hash (live diagonals < horizon + 2·qlen + word); the query index stored in the chain (no per-seed `query_at`) | exact | 5–15 cycles per seed; more after S1/S2 | ours | medium | to try (user: all of S) |
+| S6 | **Multi-stream packed code generation** (8 interleaved streams per step) for discontiguous keys on NEON (no pext) | exact (block order restored) | small; dc-megablast on ARM only | packed-seq / simd-minimizers (MIT, Rust; check MSRV vs Anvil) | medium | to try (user: all of S) |
+| S7 | **Precomputed compressed query** per setup for `extend_approx_score` / `CompressedQuery::byte` (BLAST's own `compressed_nuc_seq`) | exact | −8 to −15% (est.) on word ≥ 11 blastn (paeru, chr21); none on blastn-short or rmblastn | ours / NCBI public domain | low | to try (user: all of S) |
 
 Rejected: minimizer and sparsified seeding (different seed sets); subject
 indexes (BLAT, SSAHA2, lastz, LAST [GPL], Magic-BLAST, indexed megablast: not
@@ -131,7 +131,7 @@ AVX-512-only); FPGA and GPU BLASTs.
 |---|---|---|---|---|---|---|
 | G1 | **Packed-domain greedy.** Pack each query context once with an ambiguity bit-plane; 2-bit XOR LCE (29+ bases per u64, no lookup tables) and SIMD cells with packed gathers (AVX2 and AVX-512 gathers, scalar-load gathers on NEON). Fallback: decode a growing window around each extension and reuse the byte AVX2 kernel. Closes A1 for prelim. | exact (only the run-length computation changes); gates: `prelim_kernel_matches_generic` and the C greedy oracle | 20–40% of greedy prelim on genome chunks (est.) | ours; count-leading-zeros-via-float trick from WFA2-lib (MIT) | medium–high | done (perf/stage-diag 3fa803c): vector cells on packed bases, every tier; h399 gapped prelim -6 to -12%, identical; decode rule kept (never decoding was slower) |
 | G2 | **Interleaved independent greedy streams.** (a) the left and right sides of one extension; (b) extensions in different chunks or subjects through a greedy branch in the wave scheduler; prefetch each one's subject start. A full one-extension-per-lane design only after (a) and (b) are measured. | trivially exact | 15–35% of greedy prelim (overlaps G1) | ours; batch-sort-by-length idea from bwa-mem2 (MIT) | medium | open (M4) |
-| G3 | **Containment index:** an exact index (e.g. diagonal buckets) over the HSPs `Tree::contains` can still reach, mirroring BLAST's endpoint-unlinking quirk | exact only if complete over the reachable set; needs a randomized differential test against brute force first | 0 to large (repeat-heavy reads); also helps DP tasks and rmblastn | ours | medium | open (low: tree contains about 3% of h399 thread time, timer-inflated) |
+| G3 | **Containment index:** an exact index (e.g. diagonal buckets) over the HSPs `Tree::contains` can still reach, mirroring BLAST's endpoint-unlinking quirk | exact only if complete over the reachable set; needs a randomized differential test against brute force first | 0 to large (repeat-heavy reads); also helps DP tasks and rmblastn | ours | medium | rejected (user 2026-11-19): building an index costs more than the direct checks it saves (same lesson as S1) |
 | G4 | **Speculative look-ahead** within one chunk: extend init i+1 while i runs, discard it if contained | output exact, but runs extensions BLAST skips | depends on M6 | ours | medium | test only (user 2026-11-19); M6: 23% of next candidates are contained after the extension (wasted speculation); expected not to pay |
 | G5 | **i8 DP lanes with per-lane rebasing** (live window about 42 wide for blastn): twice the lanes | exact (same argument as the i16 scheme); not rmblastn (X-drop too large) | 0–40% of DP prelim, only with full waves | ours | high | open (low; not the measured load) |
 | G6 | **Within-row DP vectorization** (lemma: the row's running best ignores horizontal-gap values) | only partly parallel because of BLAST's no-decay and stale-gap quirks | not worth it | — | — | parked |
@@ -154,8 +154,8 @@ seeding, NCBI's own gapped code); ADEPT, LOGAN, WFA-GPU and QUETZAL
 | T1 | **Greedy cell kernel on every architecture** (NEON, SSE4.1, AVX-512) for traceback. Closes A1 for traceback. | exact (same argument and harness as the AVX2 kernel) | ARM 1.3–1.7× on the greedy phase; x86 AVX-512 +10–30% at most (nothing if Anvil is AMD Milan; unchecked) | ours | medium | done (perf/stage-diag; x86 tiers tested except AVX-512, which is compile-only; NEON cargo-checked; h399 identical, time within noise) |
 | T2 | **No restart beyond 1000 edits:** `side_retry` (`greedy.rs:1332`) restarts with a doubled `max_dist`; the spec (`gapped_extension.md` §2.6) says the result doesn't depend on it, so rows should grow on demand | exact per the spec | up to about half the work on long divergent alignments; frequency unknown | ours | low | rejected (M8: 119 retries in 22 M sides) |
 | T3 | **Reuse identical tracebacks within a list:** the result depends only on the planned start and the subject window | exact | equals the duplicate rate (M8) | ours | low | rejected (M8: 84 duplicate starts in 12 M HSPs) |
-| T4 | **SIMD fast paths** in re-evaluation and identity counting (16–32-byte exact-match blocks, scalar elsewhere) | exact | 3–15% of traceback (est.), mostly long near-identical HiFi alignments | ours | low–medium | open (re-evaluation about 9% of traceback, identities 1%; kstats-inflated) |
-| T5 | **`purge_endpoints`:** O(n) stable compaction instead of O(n²) shifting | exact | part of T4's 3–15% | ours | low | open (low: purge 1.5% of traceback) |
+| T4 | **SIMD fast paths** in re-evaluation and identity counting (16–32-byte exact-match blocks, scalar elsewhere) | exact | 3–15% of traceback (est.), mostly long near-identical HiFi alignments | ours | low–medium | to try (user: likely about 1% once timer inflation is removed) |
+| T5 | **`purge_endpoints`:** O(n) stable compaction instead of O(n²) shifting | exact | part of T4's 3–15% | ours | low | next (user 2026-11-19: do it, strictly better algorithmically) |
 | T6 | **Smaller greedy traceback arena:** first stop the double write (INVALID fill, then cell write) by filling only the low-edge cells the walk can read; then checkpoint and replay (full rows every p distances, replay segments) | exact | compute cost of up to 2×; pays only if M7/M8 show arena stalls | miniwfa (MIT), ideas | medium | open (only on evidence) |
 | T7a | ALIGN_EX lanes: **two cells' traceback bits per byte** | exact (storage) | < 5%; only if script blocks spill out of L2 on wide RM DPs | ksw2 extz2/extd2 and miniwfa (MIT) | low | open (evidence) |
 | T7b | ALIGN_EX: **earlier block release** at convergence points (free and pre-walk only; no tiling) | exact if used only for memory | memory and cache, not instructions | TALCO (MIT), ideas | medium | open (evidence) |
@@ -175,15 +175,13 @@ only shows that identical-output SIMD rewrites can ship.
 
 ## Suggested order
 
-Revised after the counters (2026-11-19).
+Revised 2026-11-19 (user decisions).
 
-1. Done: A2 and M1–M9 (M7 needs `perf`).
-2. **T1, then G1 (A1):** greedy cells on every architecture. Traceback cells
-   (80 G) dwarf prelim (13 G), so T1 comes first; G1's packed path is small
-   on x86 but closes the coverage gap.
-3. **S1** for blastn-short and rmblastn-style loads.
-4. **T8 discussion:** on HiFi megablast, traceback volume, not kernel speed,
-   is the cost. An exact skip needs a bound proof. This is a user decision.
-5. T4, then A3 and A4; then G3, S2 and T5 as low priority.
-6. Rejected by the counters: S4, T2, T3, T7d. G4 is test only. G6 stays
-   parked.
+1. Done: A1, A2, T1, G1 and the counters.
+2. **T5** (O(n) purge), then **all of S** (S5, S7, S2, S3, S6), the **G4** test and
+   the **T4** try.
+3. **T8** on `perf/t8-proof`: proofs first. Its ceiling is about 15–20% of h399
+   thread time (the post-traceback part of the earlier 25% was timer-inflated).
+4. Last: the SIMD items, A3 and A4 (A5 is acceptable).
+5. Rejected: S1, S4, G3, T2, T3, T7d. G6 is parked. T6 and T7a–c wait on
+   evidence.
