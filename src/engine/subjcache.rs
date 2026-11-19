@@ -1,0 +1,212 @@
+//! The traceback's shared decoded subjects: each long subject decoded whole
+//! once (1 byte per base, `Target::blastna_search`), mid-sized ones packed
+//! into partitions of consecutive OIDs decoded together, shared by every
+//! traceback group and part of a run that reads them, and freed when no
+//! group in flight holds them. The run's decoded bytes stay within a
+//! budget; a subject that does not fit when a group needs it is read in
+//! that group's own windows instead (never a wait). Which subjects are
+//! shared never changes a result: a shared subject is the whole-subject
+//! reference that `BLAST_RS_WINDOW_CHECK` compares windows against.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+use crate::db::target::Target;
+
+/// Subjects at least this long are shared whole.
+pub(crate) const WHOLE_MIN: usize = 1 << 20;
+/// Subjects from this length up to [`WHOLE_MIN`] are shared in partitions;
+/// shorter ones are decoded whole per group, in the worker's arena (they
+/// cost about what their windows would).
+pub(crate) const PART_MIN: usize = crate::engine::tback::WHOLE_BELOW;
+/// A partition's decoded bytes (consecutive mid-sized subjects up to this).
+pub(crate) const PART_BYTES: usize = 64 << 20;
+/// The default budget: decoded bytes per working thread, 3/8 of the memory
+/// rule's 2 GB (6 GiB at 8 threads: a 2.8 Gb chromosome fits with room
+/// for the subjects of the other parts in flight; the rest of the rule is
+/// left to the hit lists, tables and windows). `BLAST_RS_TB_SUBJECT_BYTES`
+/// sets the run's total (0: no sharing, every subject in windows).
+pub(crate) const BYTES_PER_THREAD: usize = 768 << 20;
+
+/// How a subject is read in the traceback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// in the group's windows (or whole, below [`PART_MIN`]), in the
+    /// worker's arena
+    Win,
+    /// shared whole, if it fits when its group runs
+    Whole,
+    /// shared in partition `p`, at byte offset `off` (its sb, sentinels
+    /// included)
+    Part(u32, usize),
+}
+
+/// A shared decoded subject or partition: its bytes count against the
+/// budget until the last holder drops it.
+pub(crate) struct Entry {
+    buf: OnceLock<Vec<u8>>,
+    bytes: usize,
+    held: Arc<AtomicUsize>,
+}
+
+impl Drop for Entry {
+    fn drop(&mut self) {
+        self.held.fetch_sub(self.bytes, Relaxed);
+    }
+}
+
+impl Entry {
+    /// The decoded bytes (decoded by `f` if no holder has yet).
+    pub(crate) fn bytes(&self, f: impl FnOnce() -> Vec<u8>) -> &[u8] {
+        self.buf.get_or_init(|| {
+            let v = f();
+            COUNTS[2].fetch_add(1, Relaxed);
+            COUNTS[3].fetch_add(v.len() as u64, Relaxed);
+            v
+        })
+    }
+}
+
+/// Counters (`BLAST_RS_TIMING`): requests, fallbacks to windows (budget
+/// full), decodes, decoded bytes, peak bytes held.
+pub(crate) static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// A partition: its subjects (OID, byte offset) and decoded length.
+struct Partition {
+    subjects: Vec<(u32, usize)>,
+    bytes: usize,
+}
+
+pub(crate) struct SubjCache {
+    budget: usize,
+    held: Arc<AtomicUsize>,
+    /// key: OID (whole) or `1 << 32 | partition`
+    map: Mutex<(HashMap<u64, Weak<Entry>>, usize)>,
+    /// per mid-sized subject (OID ascending): (OID, partition, offset)
+    part_of: Vec<(u32, u32, usize)>,
+    parts: Vec<Partition>,
+}
+
+impl SubjCache {
+    pub(crate) fn new(tgt: &Target, threads: usize) -> Self {
+        let budget = std::env::var("BLAST_RS_TB_SUBJECT_BYTES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(BYTES_PER_THREAD * threads.max(1));
+        let (mut part_of, mut parts) = (Vec::new(), Vec::<Partition>::new());
+        if budget > 0 {
+            for oid in tgt.oids().iter() {
+                let n = tgt.len(*oid);
+                if !(PART_MIN..WHOLE_MIN).contains(&n) {
+                    continue;
+                }
+                if parts.last().is_none_or(|p| p.bytes + n + 2 > PART_BYTES) {
+                    parts.push(Partition { subjects: Vec::new(), bytes: 0 });
+                }
+                let (pi, p) = (parts.len() - 1, parts.last_mut().unwrap());
+                part_of.push((*oid as u32, pi as u32, p.bytes));
+                p.subjects.push((*oid as u32, p.bytes));
+                p.bytes += n + 2;
+            }
+        }
+        part_of.sort_unstable();
+        SubjCache { budget, held: Default::default(), map: Default::default(), part_of, parts }
+    }
+
+    /// How subject `oid` is read (its length alone decides).
+    pub(crate) fn kind(&self, tgt: &Target, oid: u32) -> Kind {
+        let n = tgt.len(oid as usize);
+        if self.budget == 0 || n < PART_MIN {
+            return Kind::Win;
+        }
+        if n >= WHOLE_MIN {
+            return if n + 2 <= self.budget { Kind::Whole } else { Kind::Win };
+        }
+        match self.part_of.binary_search_by_key(&oid, |x| x.0) {
+            Ok(i) if self.parts[self.part_of[i].1 as usize].bytes <= self.budget => {
+                Kind::Part(self.part_of[i].1, self.part_of[i].2)
+            }
+            _ => Kind::Win,
+        }
+    }
+
+    /// The shared entry for a subject of kind `k` (`Whole` or `Part`): held
+    /// by the caller until dropped. `None` when it is not held by anyone
+    /// and does not fit in the budget now (the caller reads windows).
+    pub(crate) fn get(&self, tgt: &Target, oid: u32, k: Kind) -> Option<Arc<Entry>> {
+        let (key, bytes) = match k {
+            Kind::Win => return None,
+            Kind::Whole => (oid as u64, tgt.len(oid as usize) + 2),
+            Kind::Part(p, _) => (1 << 32 | p as u64, self.parts[p as usize].bytes),
+        };
+        COUNTS[0].fetch_add(1, Relaxed);
+        let mut g = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = g.0.get(&key).and_then(Weak::upgrade) {
+            return Some(e);
+        }
+        // reserve the bytes, or fall back
+        let mut cur = self.held.load(Relaxed);
+        loop {
+            if cur + bytes > self.budget {
+                COUNTS[1].fetch_add(1, Relaxed);
+                return None;
+            }
+            match self.held.compare_exchange(cur, cur + bytes, Relaxed, Relaxed) {
+                Ok(_) => break,
+                Err(c) => cur = c,
+            }
+        }
+        COUNTS[4].fetch_max((cur + bytes) as u64, Relaxed);
+        let e = Arc::new(Entry { buf: OnceLock::new(), bytes, held: self.held.clone() });
+        g.0.insert(key, Arc::downgrade(&e));
+        if g.0.len() >= g.1.max(64) {
+            g.0.retain(|_, w| w.strong_count() > 0);
+            g.1 = 2 * g.0.len();
+        }
+        Some(e)
+    }
+
+    /// Partition `p` decoded: each subject's `blastna_search` at its offset.
+    pub(crate) fn decode_part(&self, tgt: &Target, p: u32) -> Vec<u8> {
+        let part = &self.parts[p as usize];
+        let mut v = Vec::with_capacity(part.bytes);
+        for &(oid, off) in &part.subjects {
+            debug_assert_eq!(v.len(), off);
+            v.extend_from_slice(&tgt.blastna_search(oid as usize));
+        }
+        v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_counts_held_entries_and_frees_on_drop() {
+        let held = Arc::new(AtomicUsize::new(0));
+        let c = SubjCache { budget: 100, held: held.clone(), map: Default::default(), part_of: vec![(5, 0, 0), (6, 0, 50)],
+                            parts: vec![Partition { subjects: vec![(5, 0), (6, 50)], bytes: 60 }] };
+        let tgt = Target::Subjects(Vec::new());
+        let a = c.get(&tgt, 5, Kind::Part(0, 0)).unwrap();
+        // the same partition again: shared, not counted twice
+        let b = c.get(&tgt, 6, Kind::Part(0, 50)).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(held.load(Relaxed), 60);
+        assert_eq!(a.bytes(|| vec![1; 60]).len(), 60);
+        assert_eq!(b.bytes(|| unreachable!()).len(), 60);
+        drop(a);
+        assert_eq!(held.load(Relaxed), 60);
+        // a second partition would pass the budget: none (windows)
+        let c2 = SubjCache { budget: 100, held: held.clone(), map: Default::default(), part_of: vec![],
+                             parts: vec![Partition { subjects: vec![], bytes: 50 }] };
+        assert!(c2.get(&tgt, 9, Kind::Part(0, 0)).is_none());
+        drop(b);
+        assert_eq!(held.load(Relaxed), 0);
+        let x = c2.get(&tgt, 9, Kind::Part(0, 0)).unwrap();
+        assert_eq!(held.load(Relaxed), 50);
+        drop(x);
+        assert_eq!(held.load(Relaxed), 0);
+    }
+}

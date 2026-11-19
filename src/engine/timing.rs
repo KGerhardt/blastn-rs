@@ -46,6 +46,9 @@ pub fn report() {
     eprintln!("timing scheduled items caller {} (+{} merged) helpers {} (caller {}) waits {} helper jobs {}", cf[0], cf[5],
               cf[1], cf[2], cf[3], cf[4]);
     eprintln!("timing commit wait {:8.3} s (caller parked on a helper's head item)", cf[6] as f64 / 1e9);
+    let sc: Vec<u64> = super::subjcache::COUNTS.iter().map(|x| x.load(Relaxed)).collect();
+    eprintln!("timing traceback shared subjects requested {} fallbacks {} decoded {} bytes {:.1} MB peak_held {:.1} MB",
+              sc[0], sc[1], sc[2], sc[3] as f64 / 1e6, sc[4] as f64 / 1e6);
     let (hwm, _) = rss_kb();
     eprintln!("timing peak rss {:8.1} MB (VmHWM)", hwm as f64 / 1024.0);
     eprintln!("timing allocator {}", crate::alloc::name());

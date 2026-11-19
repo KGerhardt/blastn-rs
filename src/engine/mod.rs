@@ -50,6 +50,7 @@ mod setup;
 mod sizing;
 mod target;
 mod tback;
+mod subjcache;
 
 pub use observer::*;
 use setup::*;

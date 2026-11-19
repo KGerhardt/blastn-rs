@@ -92,9 +92,10 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
         // only the groups in flight hold subjects) and its lists
         struct Group {
             oids: Vec<u32>,
-            /// per subject: the run's shared decoded copy (`Run::subjects`),
-            /// or `None`: windows decoded by the group's worker
-            shared: Vec<Option<crate::engine::setup::Shared>>,
+            /// per subject: how it is read (`Run::subjects`: shared whole or
+            /// in a partition, if it fits when the group runs; else windows
+            /// decoded by the group's worker)
+            shared: Vec<Kind>,
             lists: Vec<(usize, u32, usize, Vec<Hsp>)>,
         }
         let ctx_len = |h: &Hsp| q.contexts[h.context as usize].len;
@@ -116,7 +117,7 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
                 per[*si].push(&l[..]);
             }
             let (mut r, mut w) = (Vec::new(), Vec::new());
-            g.oids.iter().zip(&per).zip(&g.shared).filter(|(_, s)| s.is_none()).map(|((&oid, l), _)| {
+            g.oids.iter().zip(&per).zip(&g.shared).filter(|(_, s)| **s == Kind::Win).map(|((&oid, l), _)| {
                 windows(oid, l, &mut r, &mut w);
                 w.iter().map(|&(a, b)| b - a + WINDOW_GAP).sum::<usize>()
             }).sum::<usize>()
@@ -141,21 +142,38 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
             // each group's subjects' arena numbers, then each arena
             // subject's lists
             let mut oids: Vec<u32> = Vec::new();
-            let mut sh: Vec<Option<crate::engine::setup::Shared>> = Vec::new();
+            let mut sh: Vec<Kind> = Vec::new();
             let map: Vec<Vec<usize>> = gs.iter().map(|g| {
                 g.oids.iter().zip(&g.shared).map(|(&oid, s)| {
                     if oids.last() != Some(&oid) {
                         oids.push(oid);
-                        sh.push(s.clone());
+                        sh.push(*s);
                     }
                     oids.len() - 1
                 }).collect()
             }).collect();
             // shared subjects read whole (decoded by the first group to
-            // need them); the others in windows in this worker's arena
-            let whole_of: Vec<Option<&[u8]>> = oids.iter().zip(&sh)
-                .map(|(&oid, s)| s.as_ref().map(|s| s.get_or_init(|| run.once.timed(|| tgt.blastna_search(oid as usize))).as_slice()))
+            // need them), held by this piece until it is traced; the others,
+            // and those that do not fit in the budget now, in windows in
+            // this worker's arena
+            let held: Vec<Option<std::sync::Arc<Entry>>> = oids.iter().zip(&sh).map(|(&oid, &k)| run.subjects.get(tgt, oid, k)).collect();
+            let whole_of: Vec<Option<&[u8]>> = oids.iter().zip(&sh).zip(&held)
+                .map(|((&oid, &k), e)| e.as_ref().map(|e| match k {
+                    Kind::Part(p, off) => {
+                        let b = e.bytes(|| run.once.timed(|| run.subjects.decode_part(tgt, p)));
+                        &b[off..off + tgt.len(oid as usize) + 2]
+                    }
+                    _ => e.bytes(|| run.once.timed(|| tgt.blastna_search(oid as usize))),
+                }))
                 .collect();
+            if check {
+                // a shared subject is the whole subject
+                for (&oid, w) in oids.iter().zip(&whole_of) {
+                    if let Some(w) = w {
+                        assert!(*w == &tgt.blastna_search(oid as usize)[..], "BLAST_RS_WINDOW_CHECK: shared subject differs");
+                    }
+                }
+            }
             let mut aidx: Vec<usize> = Vec::with_capacity(oids.len());
             let mut na = 0;
             for w in &whole_of {
@@ -206,17 +224,22 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
                 // and every window byte equals the whole subject's, within
                 // the bound
                 let mut bytes = 0usize;
-                for (si, w) in whole.iter().enumerate() {
-                    let s = ar.subj(si);
+                for (si, w) in whole.iter().enumerate().filter(|(si, _)| whole_of[*si].is_none()) {
+                    let s = ar.subj(aidx[si]);
                     for k in 0..s.n_wins() {
                         let v = s.win(k);
-                        bytes += v.buf.len();
+                        // (a shared subject that did not fit: windows the
+                        // group sizes did not count)
+                        if sh[si] == Kind::Win {
+                            bytes += v.buf.len();
+                        }
                         assert!(v.buf == &w[v.lo as usize..v.lo as usize + v.buf.len()],
                                 "BLAST_RS_WINDOW_CHECK: decoded window differs");
                     }
                 }
                 assert!(bytes <= gs.iter().map(group_bytes).sum::<usize>(), "BLAST_RS_WINDOW_CHECK: piece bytes exceed its groups'");
             }
+            drop(held);
             r
         };
         // the groups, in BLAST's order
@@ -229,9 +252,13 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
                 let Some((oid, qi, list)) = jobs.next() else { break };
                 if g.oids.last() != Some(&oid) {
                     // a shared subject costs the group no decode: its
-                    // lists group by count alone
-                    let s = if check { None } else { run.subjects.admit(tgt, oid) };
-                    if s.is_none() {
+                    // lists group by count alone. BLAST_RS_WINDOW_CHECK:
+                    // long subjects in windows, so the windows are checked
+                    let mut s = run.subjects.kind(tgt, oid);
+                    if check && s == Kind::Whole {
+                        s = Kind::Win;
+                    }
+                    if s == Kind::Win {
                         bytes += tgt.len(oid as usize) + 2;
                     }
                     g.oids.push(oid);
@@ -308,9 +335,11 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
     Ok(results)
 }
 
+use super::subjcache::{Entry, Kind};
+
 /// Subjects shorter than this are decoded whole (BLAST's
 /// MAX_SUBJECT_OFFSET; decode_ranges.md §2.2).
-const WHOLE_BELOW: usize = 90_000;
+pub(crate) const WHOLE_BELOW: usize = 90_000;
 /// MAX_TOTAL_GAPS (blast_gapalign.c), part of the read margin.
 const MAX_TOTAL_GAPS: usize = 3000;
 /// Window merge gap ([`crate::seq::packed::sb_windows`]).
