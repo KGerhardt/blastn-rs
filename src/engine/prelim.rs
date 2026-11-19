@@ -167,6 +167,15 @@ pub(crate) type Pending = std::collections::HashMap<usize, Vec<(usize, Vec<(Chun
 /// The subjects of `group` finished (whole pieces) or handed on (the
 /// chunks of a cut subject), in order.
 fn finalize(ctx: &Ctx, group: Vec<(usize, Vec<(ChunkWork, ChunkOut)>)>, pieces: Vec<Piece>) -> Vec<UOut> {
+    let t = timing::on().then(std::time::Instant::now);
+    let r = finalize_in(ctx, group, pieces);
+    if let Some(t) = t {
+        timing::stage(3, t);
+    }
+    r
+}
+
+fn finalize_in(ctx: &Ctx, group: Vec<(usize, Vec<(ChunkWork, ChunkOut)>)>, pieces: Vec<Piece>) -> Vec<UOut> {
     let mut out = Vec::with_capacity(group.len());
     let mut run: Vec<(usize, Vec<(ChunkWork, ChunkOut)>)> = Vec::new();
     for (g, m) in group.into_iter().zip(pieces) {
@@ -214,6 +223,7 @@ pub(crate) fn run_unit(ctx: &Ctx, wfs: &mut [WordFinder], scratch: &mut Scratch,
     // gapped DPs of the chunks scanned so far (run_dps) whenever their
     // initial HSPs pass the budget, and at the end
     let budget = wave_bytes();
+    let tm = timing::on();
     let mut held = 0usize;
     let mut out: Vec<UOut> = Vec::with_capacity(pieces.len());
     let mut group: Vec<(usize, Vec<(ChunkWork, ChunkOut)>)> = Vec::new();
@@ -235,6 +245,8 @@ pub(crate) fn run_unit(ctx: &Ctx, wfs: &mut [WordFinder], scratch: &mut Scratch,
                 out.extend(finalize(ctx, done, dm));
                 held = 0;
             }
+            let t_chunk = tm.then(std::time::Instant::now);
+            let mut nhit = 0u64;
             let s = &packed[c.offset as usize / 4..];
             let ranges = masked.then_some(&c.ranges[..]);
             // a hard-masked stretch can be empty (or, with overlapping
@@ -276,6 +288,7 @@ pub(crate) fn run_unit(ctx: &Ctx, wfs: &mut [WordFinder], scratch: &mut Scratch,
                     if unpacked.is_none() && (bytes || others + wf.exact_calls() - c0 >= walk) {
                         unpacked = Some(unpack_padded_cold(s, clen));
                     }
+                    nhit += 1;
                     let hit = match &unpacked {
                         None => wf.hit(&SubjectView::packed(s, clen), qo, so, range),
                         Some(b) => wf.hit(&SubjectView { packed: s, len: clen, decoded: Some((&b[..], PAD)) }, qo, so, range),
@@ -302,6 +315,10 @@ pub(crate) fn run_unit(ctx: &Ctx, wfs: &mut [WordFinder], scratch: &mut Scratch,
             }
             // the gapped stage (DPs and greedy) reads the packed bases
             drop(unpacked);
+            if let Some(t) = t_chunk {
+                timing::stage(0, t);
+                timing::stage_counts(nhit, inits.len() as u64);
+            }
             held += inits.len() * std::mem::size_of::<InitHsp>();
             group.last_mut().unwrap().1.push((ChunkWork { offset: c.offset, overlap, clen, inits, dp: None },
                                               ChunkOut { nseeds, seed_hash: sh, exts: ne, ext_hash: eh, saved,
@@ -319,6 +336,14 @@ pub(crate) fn run_unit(ctx: &Ctx, wfs: &mut [WordFinder], scratch: &mut Scratch,
 /// lane fill, never a result (docs/parallel_proposals/unit_sizing.md §1.2),
 /// so a unit may run them at any chunk boundary.
 fn run_dps(ctx: &Ctx, scratch: &mut Scratch, group: &mut [(usize, Vec<(ChunkWork, ChunkOut)>)]) {
+    let t = timing::on().then(std::time::Instant::now);
+    run_dps_in(ctx, scratch, group);
+    if let Some(t) = t {
+        timing::stage(2, t);
+    }
+}
+
+fn run_dps_in(ctx: &Ctx, scratch: &mut Scratch, group: &mut [(usize, Vec<(ChunkWork, ChunkOut)>)]) {
     let (q, gs) = (&ctx.setup.query, ctx.gs);
     if !ctx.r.core.gapped_calculation {
         return;

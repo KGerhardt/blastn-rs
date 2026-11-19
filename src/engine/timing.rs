@@ -11,7 +11,11 @@ static NS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// Add the time since `t0` to phase `i`; returns now.
 pub(crate) fn add(i: usize, t0: Instant) -> Instant {
     let now = Instant::now();
-    NS[i].fetch_add((now - t0).as_nanos() as u64, Relaxed);
+    let ns = (now - t0).as_nanos() as u64;
+    NS[i].fetch_add(ns, Relaxed);
+    if i == 4 || i == 5 {
+        bump_thread(i, ns);
+    }
     now
 }
 
@@ -42,6 +46,7 @@ pub fn report() {
         let ns = if i == 7 { total } else { NS[i].load(Relaxed) as f64 };
         eprintln!("timing {name:13} {:8.3} s {:5.1}%", ns / 1e9, 100.0 * ns / total);
     }
+    report_stages();
     let cf = crate::seq::sched::recorded();
     eprintln!("timing scheduled items caller {} (+{} merged) helpers {} (caller {}) waits {} helper jobs {}", cf[0], cf[5],
               cf[1], cf[2], cf[3], cf[4]);
@@ -175,7 +180,7 @@ fn xml_in_use(text: &str) -> Option<u64> {
 /// stderr only, for retuning the partition rule): each part's size, when
 /// and on which thread it ran, its wall time and the RSS after it, and the
 /// peak number of parts (each its own lookup table) in flight.
-type PartRec = (f64, f64, bool, u64, usize, u64);
+type PartRec = (f64, f64, bool, u64, usize, u64, [u64; 6]);
 
 pub(crate) struct PartDiag {
     t0: Instant,
@@ -204,12 +209,14 @@ impl PartDiag {
         self.peak.fetch_max(now, Relaxed);
         let t = Instant::now();
         take_prelim_peak();
+        take_thread();
         let x = f();
+        let th = take_thread();
         let secs = t.elapsed().as_secs_f64();
         self.in_flight.fetch_sub(1, Relaxed);
         let helper = std::thread::current().id() != self.caller;
         let (_, rss) = rss_kb();
-        let rec = ((t - self.t0).as_secs_f64(), secs, helper, rss, take_prelim_peak(), heap_in_use());
+        let rec = ((t - self.t0).as_secs_f64(), secs, helper, rss, take_prelim_peak(), heap_in_use(), th);
         if let Some(r) = self.rec.lock().unwrap_or_else(|e| e.into_inner()).get_mut(k) {
             *r = Some(rec);
         }
@@ -222,11 +229,14 @@ impl PartDiag {
         let rec = self.rec.lock().unwrap_or_else(|e| e.into_inner());
         let mut secs: Vec<f64> = Vec::new();
         for (k, &(first, n, bases, um, split)) in sizes.iter().enumerate() {
-            let Some((start, s, helper, rss, prelim, heap)) = rec.get(k).copied().flatten() else { continue };
+            let Some((start, s, helper, rss, prelim, heap, th)) = rec.get(k).copied().flatten() else { continue };
             secs.push(s);
             eprintln!("timing part {k} recs {first}+{n} bases {bases} unmasked {um} split {} start {start:.3} secs {s:.3} by {} rss_mb {:.1} prelim_mb {:.1} heap_mb {:.1}",
                       u8::from(split), if helper { "helper" } else { "caller" }, rss as f64 / 1024.0,
                       prelim as f64 / 1048576.0, heap as f64 / 1048576.0);
+            let f = |i: usize| th[i] as f64 / 1e9;
+            eprintln!("timing part {k} on_thread units {:.3} traceback {:.3} scan_ung {:.3} gapped {:.3} finalize {:.3}",
+                      f(4), f(5), f(0), f(2), f(3));
         }
         secs.sort_by(f64::total_cmp);
         let q = |f: f64| secs.get(((secs.len() as f64 - 1.0) * f).round() as usize).copied().unwrap_or(0.0);
@@ -234,4 +244,53 @@ impl PartDiag {
                   secs.len(), secs.iter().sum::<f64>(), q(0.0), q(0.5), q(1.0), self.peak.load(Relaxed),
                   self.t0.elapsed().as_secs_f64());
     }
+}
+
+static STAGE_NS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Counts: seeds (hit calls), ungapped extensions saved (initial HSPs).
+static STAGE_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+thread_local! {
+    /// This thread's stage ns and phase ns (units, traceback) since the
+    /// last [`take_thread`]: a part's own share when it runs on one thread.
+    static THREAD_NS: std::cell::Cell<[u64; 6]> = const { std::cell::Cell::new([0; 6]) };
+}
+
+fn bump_thread(i: usize, ns: u64) {
+    THREAD_NS.with(|c| {
+        let mut a = c.get();
+        a[i] += ns;
+        c.set(a);
+    });
+}
+
+/// Add the time since `t0` to prelim stage `i`.
+pub(crate) fn stage(i: usize, t0: Instant) {
+    let ns = t0.elapsed().as_nanos() as u64;
+    STAGE_NS[i].fetch_add(ns, Relaxed);
+    bump_thread(i, ns);
+}
+
+/// Seeds (hit calls) and initial HSPs of one chunk.
+pub(crate) fn stage_counts(seeds: u64, inits: u64) {
+    STAGE_COUNTS[0].fetch_add(seeds, Relaxed);
+    STAGE_COUNTS[1].fetch_add(inits, Relaxed);
+}
+
+fn take_thread() -> [u64; 6] {
+    THREAD_NS.with(|c| c.replace([0; 6]))
+}
+
+/// The prelim stage lines.
+fn report_stages() {
+    let ns: Vec<f64> = STAGE_NS.iter().map(|x| x.load(Relaxed) as f64 / 1e9).collect();
+    let tb = NS[5].load(Relaxed) as f64 / 1e9;
+    let all = ns[0] + ns[2] + ns[3] + tb;
+    let row = |name: &str, s: f64| eprintln!("timing stage {name:15} {s:9.3} thread-s {:5.1}%", 100.0 * s / all.max(1e-9));
+    row("scan+ungapped", ns[0]);
+    row("gapped prelim", ns[2]);
+    row("finalize", ns[3]);
+    row("traceback", tb);
+    eprintln!("timing stage counts seeds {} initial_hsps {} ",
+              STAGE_COUNTS[0].load(Relaxed), STAGE_COUNTS[1].load(Relaxed));
 }
