@@ -39,6 +39,10 @@ trait SSrc: Copy {
     fn bytes(&self) -> Option<&[u8]> {
         None
     }
+    /// The bases packed, when that is the form.
+    fn packed(&self) -> Option<PackedSide<'_>> {
+        None
+    }
 }
 
 impl SSrc for &[u8] {
@@ -79,6 +83,9 @@ impl SSrc for PackedSide<'_> {
     #[inline(always)]
     unsafe fn word(&self, k: usize) -> u64 {
         crate::seq::packed::bytes8(self.p, self.off + k)
+    }
+    fn packed(&self) -> Option<PackedSide<'_>> {
+        Some(*self)
     }
 }
 
@@ -173,10 +180,18 @@ impl<S: SSrc> Side<'_, S> {
             };
             let x = (qw ^ sw) | (qw & self.bad());
             if x != 0 {
-                return (if self.rev { x.leading_zeros() } else { x.trailing_zeros() } / 8) as i32;
+                let r = (if self.rev { x.leading_zeros() } else { x.trailing_zeros() } / 8) as i32;
+                if crate::kstats::ON && !self.uncompressed {
+                    crate::kstats::hist(crate::kstats::H::GreedyRun, r as u64);
+                }
+                return r;
             }
         }
-        self.run(i, j)
+        let r = self.run(i, j);
+        if crate::kstats::ON && !self.uncompressed {
+            crate::kstats::hist(crate::kstats::H::GreedyRun, r.max(0) as u64);
+        }
+        r
     }
 
     /// The byte-at-a-time run (BLAST's loop).
@@ -319,9 +334,9 @@ impl<T: Copy> Rows<T> for AllRows<T> {
 fn greedy_align<S: SSrc>(side: &Side<S>, xdrop: i32, match_cost: i32, mismatch_cost: i32, max_dist: i32, tb: bool)
                 -> Option<SideOut> {
     if tb {
-        SCRATCH.with_borrow_mut(|sc| sc.run(side, xdrop, match_cost, mismatch_cost, max_dist, true, true))
+        SCRATCH.with_borrow_mut(|sc| sc.run(side, xdrop, match_cost, mismatch_cost, max_dist, true, best_tier()))
     } else {
-        SCRATCH.with_borrow_mut(|sc| sc.run(side, xdrop, match_cost, mismatch_cost, max_dist, false, true))
+        SCRATCH.with_borrow_mut(|sc| sc.run(side, xdrop, match_cost, mismatch_cost, max_dist, false, best_tier()))
     }
 }
 
@@ -429,16 +444,15 @@ impl GreedyScratch {
     /// on two fresh rows: a wider `max_dist` reallocates them; after the
     /// call, the band it can have written (`origin - (d + 2) ..= origin + d
     /// + 2 + LANES`, `d` the last distance) is reset. A byte subject runs
-    /// on the AVX2 cells when the CPU has it and `simd` is set (identical
-    /// results).
+    /// on `tier`'s cells (identical results).
     #[allow(clippy::too_many_arguments)]
     fn run<S: SSrc>(&mut self, side: &Side<S>, xdrop: i32, match_cost: i32, mismatch_cost: i32, max_dist: i32, tb: bool,
-                    simd: bool) -> Option<SideOut> {
+                    tier: Tier) -> Option<SideOut> {
         let k = Kernel { xdrop, match_cost, mismatch_cost, max_dist };
         let origin = max_dist + 2;
         if tb {
             self.arena.reset((origin + max_dist + 8) as usize);
-            let r = run_cells(side, &k, &mut self.arena, &mut self.max_score, simd);
+            let r = run_cells(side, &k, &mut self.arena, &mut self.max_score, tier);
             return r.map(|(mut out, best_diag)| {
                 traceback_walk(&self.arena, &mut out, best_diag, origin);
                 out
@@ -451,7 +465,7 @@ impl GreedyScratch {
         }
         let w = self.width;
         let mut rows = TwoRows { base: self.two.as_mut_ptr(), width: w };
-        let r = run_cells(side, &k, &mut rows, &mut self.max_score, simd);
+        let r = run_cells(side, &k, &mut rows, &mut self.max_score, tier);
         let last_d = r.as_ref().map_or(max_dist, |(o, _)| o.last_d);
         let band = (last_d + 2) as usize;
         let origin = origin as usize;
@@ -462,21 +476,41 @@ impl GreedyScratch {
     }
 }
 
-/// [`greedy_rows`] on the AVX2 cells when `simd`, the subject is bytes and
-/// the CPU has AVX2, else on the scalar cells.
-fn run_cells<S: SSrc, R: RowStore>(side: &Side<S>, k: &Kernel, rows: &mut R, max_score: &mut Vec<i32>, simd: bool)
+/// [`greedy_rows`] on `tier`'s vector cells (bytes or packed subjects),
+/// or on the scalar cells.
+fn run_cells<S: SSrc, R: RowStore>(side: &Side<S>, k: &Kernel, rows: &mut R, max_score: &mut Vec<i32>, tier: Tier)
                                    -> Option<(SideOut, i32)> {
-    #[cfg(target_arch = "x86_64")]
-    if let Some(b) = side.s.bytes()
-        && simd
-        && std::is_x86_feature_detected!("avx2")
-    {
-        let bs = Side { q: side.q, s: b, rev: side.rev, uncompressed: side.uncompressed };
-        // SAFETY: the CPU has AVX2
-        return unsafe { greedy_rows_avx2(&bs, k, rows, max_score) };
+    if tier != Tier::Scalar {
+        if let Some(b) = side.s.bytes() {
+            let bs = Side { q: side.q, s: b, rev: side.rev, uncompressed: side.uncompressed };
+            return run_tier(&bs, k, rows, max_score, tier);
+        }
+        if let Some(p) = side.s.packed() {
+            let ps = Side { q: side.q, s: p, rev: side.rev, uncompressed: side.uncompressed };
+            return run_tier(&ps, k, rows, max_score, tier);
+        }
     }
-    let _ = simd;
     greedy_rows::<S, Scalar, R>(side, k, rows, max_score)
+}
+
+/// [`greedy_rows`] on `tier`'s vector cells.
+#[inline(always)]
+fn run_tier<S: VSub, R: RowStore>(side: &Side<S>, k: &Kernel, rows: &mut R, max_score: &mut Vec<i32>, tier: Tier)
+                                  -> Option<(SideOut, i32)> {
+    // SAFETY: `tier` is one this CPU runs (`tiers`)
+    unsafe {
+        match tier {
+            #[cfg(target_arch = "x86_64")]
+            Tier::Sse41 => greedy_rows_sse41(side, k, rows, max_score),
+            #[cfg(target_arch = "x86_64")]
+            Tier::Avx2 => greedy_rows_avx2(side, k, rows, max_score),
+            #[cfg(target_arch = "x86_64")]
+            Tier::Avx512 => greedy_rows_avx512(side, k, rows, max_score),
+            #[cfg(target_arch = "aarch64")]
+            Tier::Neon => greedy_rows_neon(side, k, rows, max_score),
+            Tier::Scalar => greedy_rows::<S, Scalar, R>(side, k, rows, max_score),
+        }
+    }
 }
 
 /// The traceback from the best point back to distance 0
@@ -630,151 +664,321 @@ unsafe fn cells_scalar<S: SSrc>(side: &Side<S>, st: &mut RowSt, prev: *const i32
     }
 }
 
-/// Eight diagonals per AVX2 vector, byte subjects (the prelim's decoded
-/// chunks, the traceback's window): the predecessors' max and the X-drop test for all lanes, the
-/// first four bases of every passing lane's run gathered and compared at
-/// once, a scalar run only for lanes whose four bases all match, the bounds,
-/// seed and furthest point from lane masks with BLAST's order (the first
-/// lane wins a tie, as the scalar loop's strict `>` does). A vector with a
-/// passing lane within four bases of a sequence end, or whose run reaches
-/// one, runs on [`cells_scalar`].
-///
-/// Equal to the scalar loop: the cells written are the same, except that a
-/// failing cell on the low edge (which the scalar loop leaves unwritten) and
-/// the lanes past `to` get `INVALID`; neither is read before it is
-/// rewritten (the next row reads `lo - 1 ..= hi + 1` of this one after
-/// overwriting its edges with `INVALID`).
-#[cfg(target_arch = "x86_64")]
-/// (`UNC`: the traceback's uncompressed sequences, `side.uncompressed`)
-struct Avx2<const UNC: bool>;
+/// The cell kernel's tiers, all giving the same result: the scalar loop and
+/// the vector kernel ([`cells_vec`]) on SSE4.1, AVX2, AVX-512 (F + BW) or
+/// NEON, the widest the CPU has chosen once at run time ([`best_tier`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Tier {
+    Scalar,
+    #[cfg(target_arch = "x86_64")]
+    Sse41,
+    #[cfg(target_arch = "x86_64")]
+    Avx2,
+    #[cfg(target_arch = "x86_64")]
+    Avx512,
+    #[cfg(target_arch = "aarch64")]
+    Neon,
+}
 
-#[cfg(target_arch = "x86_64")]
-impl<'a, const UNC: bool> Cells<&'a [u8]> for Avx2<UNC> {
+/// Every tier this CPU can run, scalar first (tests).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn tiers() -> Vec<Tier> {
+    #[allow(unused_mut)]
+    let mut v = vec![Tier::Scalar];
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("sse4.1") {
+            v.push(Tier::Sse41);
+        }
+        if std::is_x86_feature_detected!("avx2") {
+            v.push(Tier::Avx2);
+        }
+        if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw") {
+            v.push(Tier::Avx512);
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    v.push(Tier::Neon);
+    v
+}
+
+/// The widest tier this CPU runs (read once).
+pub(crate) fn best_tier() -> Tier {
+    static T: std::sync::OnceLock<Tier> = std::sync::OnceLock::new();
+    *T.get_or_init(|| *tiers().last().unwrap())
+}
+
+/// One vector of `i32` lanes, a lane per diagonal. A mask has all bits set
+/// in its true lanes and none in the others.
+trait GVec: Copy {
+    const N: usize;
+    unsafe fn splat(x: i32) -> Self;
+    unsafe fn iota() -> Self;
+    /// lanes `0..n` read from `p` (`n <= N`); the others any value. Tiers
+    /// up to [`LANES`] wide read whole vectors (the rows' slack).
+    unsafe fn load(p: *const i32, n: usize) -> Self;
+    /// lanes `0..n` written to `p`; tiers up to [`LANES`] wide write whole
+    /// vectors (the rows' slack).
+    unsafe fn store(self, p: *mut i32, n: usize);
+    unsafe fn add(self, o: Self) -> Self;
+    unsafe fn sub(self, o: Self) -> Self;
+    unsafe fn max(self, o: Self) -> Self;
+    /// mask of `self > o`
+    unsafe fn gt(self, o: Self) -> Self;
+    /// mask of `self == o`
+    unsafe fn eq(self, o: Self) -> Self;
+    unsafe fn and(self, o: Self) -> Self;
+    unsafe fn or(self, o: Self) -> Self;
+    /// `!self & o`
+    unsafe fn andnot(self, o: Self) -> Self;
+    /// per lane `m ? b : a` (`m` a mask)
+    unsafe fn sel(m: Self, a: Self, b: Self) -> Self;
+    /// a mask's lanes as bits, lane 0 lowest
+    unsafe fn bits(self) -> u32;
+    /// per lane where `m`: the four bytes at `base + idx` (little-endian),
+    /// else 0
+    unsafe fn gather4(base: *const u8, idx: Self, m: Self) -> Self;
+    /// per lane where `m`: the four packed bases from base `off + idx` of
+    /// `p` as bytes (0..=3, the first in the low byte, as [`GVec::gather4`]
+    /// reads bytes), else 0.
+    /// SAFETY: `((off + idx) >> 2) + 4 <= p.len()` in every lane of `m`
     #[inline(always)]
-    unsafe fn cells(side: &Side<&'a [u8]>, st: &mut RowSt, prev: *mut i32, cur: *mut i32, from: i32, to: i32,
-                    xs: i32, origin: i32) {
-        unsafe { cells_avx2::<UNC>(side, st, prev, cur, from, to, xs, origin) }
+    unsafe fn gather_packed(p: *const u8, off: i32, idx: Self, m: Self) -> Self {
+        unsafe {
+            let (ia, ma) = (idx.arr(), m.arr());
+            let mut o = [0i32; 16];
+            for l in 0..Self::N {
+                if ma[l] != 0 {
+                    let g = (off + ia[l]) as usize;
+                    let w = u16::from_be_bytes([*p.add(g >> 2), *p.add((g >> 2) + 1)]) as u32;
+                    o[l] = expand4(((w << (2 * (g & 3))) >> 8) & 0xFF) as i32;
+                }
+            }
+            Self::load(o.as_ptr(), Self::N)
+        }
+    }
+    /// bytewise mask of `self == o`
+    unsafe fn eq8(self, o: Self) -> Self;
+    /// logical shifts within each lane
+    unsafe fn shr8(self) -> Self;
+    unsafe fn shr16(self) -> Self;
+    unsafe fn shl8(self) -> Self;
+    unsafe fn shl16(self) -> Self;
+    /// the lanes (the first `N` of the array; the rest undefined but
+    /// initialized memory is not needed: they are never read)
+    #[inline(always)]
+    unsafe fn arr(self) -> [i32; 16] {
+        let mut a = std::mem::MaybeUninit::<[i32; 16]>::uninit();
+        unsafe {
+            // the lanes past N are zeroed only when N < 16 (cheap, rare)
+            if Self::N < 16 {
+                (a.as_mut_ptr() as *mut i32).add(Self::N).write_bytes(0, 16 - Self::N);
+            }
+            self.store_all(a.as_mut_ptr() as *mut i32);
+            a.assume_init()
+        }
+    }
+    /// lane `l`
+    #[inline(always)]
+    unsafe fn lane(self, l: u32) -> i32 {
+        unsafe { self.arr()[l as usize] }
+    }
+    /// all `N` lanes to `p`
+    unsafe fn store_all(self, p: *mut i32);
+    /// the row's first vector with the sentinels: lane 0 of `b` and lanes
+    /// 0, 1 of `c` set to `inv` (`lane0`, `lane01` their masks)
+    #[inline(always)]
+    unsafe fn edge(b: Self, c: Self, inv: Self, lane0: Self, lane01: Self) -> (Self, Self) {
+        unsafe { (Self::sel(lane0, b, inv), Self::sel(lane01, c, inv)) }
+    }
+    /// the maximum and the first lane holding it
+    #[inline(always)]
+    unsafe fn hmax(self) -> (i32, u32) {
+        let a = unsafe { self.arr() };
+        let mut at = 0;
+        for l in 1..Self::N {
+            if a[l] > a[at] {
+                at = l;
+            }
+        }
+        (a[at], at as u32)
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-// (no target_feature: always inlined into greedy_rows_avx2, which has it,
-// so the intrinsics inline there)
+/// One packed byte's four bases as four bytes, the first (high bits) in the
+/// low byte.
+#[inline(always)]
+fn expand4(b: u32) -> u32 {
+    ((b >> 6) & 3) | ((b >> 4) & 3) << 8 | ((b >> 2) & 3) << 16 | (b & 3) << 24
+}
+
+/// A subject the vector cells read: bytes or packed bases.
+trait VSub: SSrc {
+    /// per lane where `m`: bases `idx..idx + 4` as bytes, else 0
+    /// SAFETY: those bases exist and `idx < self.kmax()`
+    unsafe fn gather<V: GVec>(&self, idx: V, m: V) -> V;
+    /// positions from which a gather may read whole words: `idx < kmax`
+    fn kmax(&self) -> i32;
+}
+
+impl VSub for &[u8] {
+    #[inline(always)]
+    unsafe fn gather<V: GVec>(&self, idx: V, m: V) -> V {
+        unsafe { V::gather4(self.as_ptr(), idx, m) }
+    }
+    #[inline(always)]
+    fn kmax(&self) -> i32 {
+        i32::MAX
+    }
+}
+
+impl VSub for PackedSide<'_> {
+    #[inline(always)]
+    unsafe fn gather<V: GVec>(&self, idx: V, m: V) -> V {
+        unsafe { V::gather_packed(self.p.as_ptr(), self.off as i32, idx, m) }
+    }
+    /// a gather reads the four bytes from base `off + idx`'s byte: those
+    /// must lie in `p` (packed slices carry no padding)
+    #[inline(always)]
+    fn kmax(&self) -> i32 {
+        (4 * self.p.len() as i64 - 12 - self.off as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32
+    }
+}
+
+/// [`GVec::gather4`] by scalar loads (tiers without a gather).
+#[inline(always)]
+unsafe fn gather4_scalar<V: GVec>(base: *const u8, idx: V, m: V) -> V {
+    unsafe {
+        let (ia, ma) = (idx.arr(), m.arr());
+        let mut o = [0i32; 16];
+        for l in 0..V::N {
+            if ma[l] != 0 {
+                o[l] = std::ptr::read_unaligned(base.add(ia[l] as usize) as *const i32);
+            }
+        }
+        V::load(o.as_ptr(), V::N)
+    }
+}
+
+/// The vector cells for byte subjects (the prelim's decoded chunks, the
+/// traceback's window), `V::N` diagonals at a time: the predecessors' max
+/// and the X-drop test for all lanes, the first four bases of every passing
+/// lane's run gathered and compared at once, a scalar run only for lanes
+/// whose four bases all match, the bounds, seed and furthest point from
+/// lane masks with BLAST's order (the first lane wins a tie, as the scalar
+/// loop's strict `>` does). A vector with a passing lane within four bases
+/// of a sequence end, or whose run reaches one, runs on [`cells_scalar`].
+///
+/// Equal to the scalar loop: the cells written are the same, except that a
+/// failing cell on the low edge (which the scalar loop leaves unwritten) and
+/// the lanes past `to` may get `INVALID`; neither is read before it is
+/// rewritten (the next row reads `lo - 1 ..= hi + 1` of this one after
+/// overwriting its edges with `INVALID`).
+/// (`UNC`: the traceback's uncompressed sequences, `side.uncompressed`)
+struct VecCells<V, const UNC: bool>(std::marker::PhantomData<V>);
+
+impl<S: VSub, V: GVec, const UNC: bool> Cells<S> for VecCells<V, UNC> {
+    #[inline(always)]
+    unsafe fn cells(side: &Side<S>, st: &mut RowSt, prev: *mut i32, cur: *mut i32, from: i32, to: i32,
+                    xs: i32, origin: i32) {
+        unsafe { cells_vec::<V, UNC, S>(side, st, prev, cur, from, to, xs, origin) }
+    }
+}
+
+// (no target_feature: always inlined into a tier's greedy_rows_*, which has
+// it, so the intrinsics inline there)
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn cells_avx2<const UNC: bool>(side: &Side<&[u8]>, st: &mut RowSt, prev: *mut i32, cur: *mut i32, from: i32, to: i32, xs: i32,
-                     origin: i32) {
-    use std::arch::x86_64::*;
+unsafe fn cells_vec<V: GVec, const UNC: bool, S: VSub>(side: &Side<S>, st: &mut RowSt, prev: *mut i32,
+                                                       cur: *mut i32, from: i32, to: i32, xs: i32, origin: i32) {
+    let nl = V::N as i32;
     let (len1, len2) = (side.len1(), side.len2());
-    let (qp, sp) = (side.q.as_ptr() as *const i32, side.s.as_ptr() as *const i32);
+    let qp = side.q.as_ptr();
     let rev = side.rev;
-    // SAFETY: AVX2 (the caller's target feature)
-    let (lane, one, neg1, inv, xs1, ilim, jlim, qend, send, bytes1, fc, low) = unsafe { (
-        _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7),
-        _mm256_set1_epi32(1),
-        _mm256_set1_epi32(-1),
-        _mm256_set1_epi32(INVALID),
-        _mm256_set1_epi32(xs - 1),
+    // the subject positions a whole-word gather may start from (`kmax`),
+    // as bounds on j: forward the gather starts at j, back at len2 - 4 - j
+    let km = side.s.kmax() as i64;
+    let (jhi, jlo) = if rev {
+        (len2 - 3, (len2 as i64 - 4 - km).clamp(-1, i32::MAX as i64) as i32)
+    } else {
+        ((len2 - 3).min(km.min(i32::MAX as i64) as i32), -1)
+    };
+    // SAFETY: the tier's features (the caller's target feature)
+    unsafe {
+        let (lane, one, neg1, inv, xs1) = (V::iota(), V::splat(1), V::splat(-1), V::splat(INVALID), V::splat(xs - 1));
         // a lane is fast when its first four bases lie inside both sequences
-        _mm256_set1_epi32(len1 - 3),
-        _mm256_set1_epi32(len2 - 3),
-        _mm256_set1_epi32(len1 - 4),
-        _mm256_set1_epi32(len2 - 4),
-        _mm256_set1_epi32(0x0101_0101),
-        _mm256_set1_epi8(0xFCu8 as i8),
-        _mm256_set1_epi32(0xFF),
-    ) };
-    // the first lane holding `v`'s maximum, and the maximum
-    #[inline(always)]
-    unsafe fn hmax(v: __m256i) -> (i32, u32) {
-        unsafe {
-            let m = _mm256_max_epi32(v, _mm256_permute2x128_si256::<1>(v, v));
-            let m = _mm256_max_epi32(m, _mm256_shuffle_epi32::<0b01_00_11_10>(m));
-            let m = _mm256_max_epi32(m, _mm256_shuffle_epi32::<0b10_11_00_01>(m));
-            let at = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v, m))) as u32;
-            (_mm256_cvtsi256_si32(m), at.trailing_zeros())
-        }
-    }
-    // lane `l` of `v`
-    #[inline(always)]
-    unsafe fn pick(v: __m256i, l: u32) -> i32 {
-        unsafe { _mm256_cvtsi256_si32(_mm256_permutevar8x32_epi32(v, _mm256_set1_epi32(l as i32))) }
-    }
-    let mut k0 = from;
-    while k0 <= to {
-        let n = (to - k0 + 1).min(LANES as i32);
-        unsafe {
+        let (ilim, jlim, qend, send) = (V::splat(len1 - 3), V::splat(jhi), V::splat(len1 - 4), V::splat(len2 - 4));
+        let jlov = V::splat(jlo);
+        let (bytes1, fc, low, z) = (V::splat(0x0101_0101), V::splat(0xFCFC_FCFCu32 as i32), V::splat(0xFF), V::splat(0));
+        let (lane0, lane01) = (lane.eq(z), V::splat(2).gt(lane));
+        let mut k0 = from;
+        while k0 <= to {
+            let n = (to - k0 + 1).min(nl);
             let p = prev.add(k0 as usize);
-            let mut a = _mm256_loadu_si256(p.add(1) as *const __m256i);
-            let mut b = _mm256_loadu_si256(p as *const __m256i);
-            let mut c = _mm256_loadu_si256(p.sub(1) as *const __m256i);
+            let mut a = V::load(p.add(1), n as usize);
+            let mut b = V::load(p, n as usize);
+            let mut c = V::load(p.sub(1), n as usize);
             // the sentinels, applied here and stored at the row's end (a
             // load overlapping a scalar store in flight would wait for it)
             if k0 == from {
-                b = _mm256_blend_epi32::<0b0000_0001>(b, inv);
-                c = _mm256_blend_epi32::<0b0000_0011>(c, inv);
+                (b, c) = V::edge(b, c, inv, lane0, lane01);
             }
-            if to - k0 < LANES as i32 {
-                let t = _mm256_set1_epi32(to - k0);
-                let at = _mm256_cmpeq_epi32(lane, t);
-                b = _mm256_blendv_epi8(b, inv, at);
-                a = _mm256_blendv_epi8(a, inv, _mm256_or_si256(at, _mm256_cmpeq_epi32(_mm256_add_epi32(lane, one), t)));
+            if to - k0 < nl {
+                let t = V::splat(to - k0);
+                let at = lane.eq(t);
+                b = V::sel(at, b, inv);
+                a = V::sel(at.or(lane.add(one).eq(t)), a, inv);
             }
-            let j0 = _mm256_max_epi32(_mm256_add_epi32(_mm256_max_epi32(a, b), one), c);
-            let i0 = _mm256_add_epi32(j0, _mm256_add_epi32(_mm256_set1_epi32(k0 - origin), lane));
-            let sum = _mm256_add_epi32(i0, j0);
-            let inr = _mm256_cmpgt_epi32(_mm256_set1_epi32(n), lane);
-            let pass = _mm256_and_si256(inr, _mm256_and_si256(_mm256_cmpgt_epi32(j0, neg1), _mm256_cmpgt_epi32(sum, xs1)));
-            let fast = _mm256_and_si256(_mm256_cmpgt_epi32(i0, neg1),
-                                        _mm256_and_si256(_mm256_cmpgt_epi32(ilim, i0), _mm256_cmpgt_epi32(jlim, j0)));
-            let slow = _mm256_andnot_si256(fast, pass);
-            if _mm256_testz_si256(slow, slow) == 0 {
+            let j0 = a.max(b).add(one).max(c);
+            let i0 = j0.add(V::splat(k0 - origin).add(lane));
+            let sum = i0.add(j0);
+            let inr = V::splat(n).gt(lane);
+            let pass = inr.and(j0.gt(neg1).and(sum.gt(xs1)));
+            let fast = i0.gt(neg1).and(ilim.gt(i0).and(jlim.gt(j0).and(j0.gt(jlov))));
+            let slow = fast.andnot(pass);
+            if slow.bits() != 0 {
                 sentinels(prev, from, to);
                 cells_scalar(side, st, prev, cur, k0, k0 + n - 1, xs, origin);
-                k0 += LANES as i32;
+                k0 += nl;
                 continue;
             }
-            let pm = _mm256_movemask_ps(_mm256_castsi256_ps(pass)) as u32;
+            let pm = pass.bits();
             // the low edge advances over the failing cells it meets
             if st.lo == k0 {
                 st.lo += (!pm & ((1u32 << n) - 1)).trailing_ones() as i32;
             }
             if pm == 0 {
-                _mm256_storeu_si256(cur.add(k0 as usize) as *mut __m256i, inv);
-                k0 += LANES as i32;
+                inv.store(cur.add(k0 as usize), n as usize);
+                k0 += nl;
                 continue;
             }
             // the first four bases of each passing lane's run, in step order
             // (low byte first forward, high byte first back)
-            let (qi, si) = if rev { (_mm256_sub_epi32(qend, i0), _mm256_sub_epi32(send, j0)) } else { (i0, j0) };
-            let z = _mm256_setzero_si256();
-            let qg = _mm256_mask_i32gather_epi32::<1>(z, qp, qi, pass);
-            let sg = _mm256_mask_i32gather_epi32::<1>(z, sp, si, pass);
-            let mut eq = _mm256_cmpeq_epi8(qg, sg);
+            let (qi, si) = if rev { (qend.sub(i0), send.sub(j0)) } else { (i0, j0) };
+            let qg = V::gather4(qp, qi, pass);
+            let sg = side.s.gather(si, pass);
+            let mut eq = qg.eq8(sg);
             if UNC {
                 // the traceback: a query ambiguity code (>= 4) never matches
-                eq = _mm256_and_si256(eq, _mm256_cmpeq_epi8(_mm256_and_si256(qg, fc), z));
+                eq = eq.and(qg.and(fc).eq8(z));
             }
             // prefix AND of the equal bytes in step order, then count them
             let pf = if rev {
-                let e = _mm256_and_si256(eq, _mm256_or_si256(_mm256_srli_epi32::<8>(eq), _mm256_set1_epi32(0xFF00_0000u32 as i32)));
-                _mm256_and_si256(e, _mm256_or_si256(_mm256_srli_epi32::<16>(e), _mm256_set1_epi32(0xFFFF_0000u32 as i32)))
+                let e = eq.and(eq.shr8().or(V::splat(0xFF00_0000u32 as i32)));
+                e.and(e.shr16().or(V::splat(0xFFFF_0000u32 as i32)))
             } else {
-                let e = _mm256_and_si256(eq, _mm256_or_si256(_mm256_slli_epi32::<8>(eq), low));
-                _mm256_and_si256(e, _mm256_or_si256(_mm256_slli_epi32::<16>(e), _mm256_set1_epi32(0xFFFF)))
+                let e = eq.and(eq.shl8().or(low));
+                e.and(e.shl16().or(V::splat(0xFFFF)))
             };
-            let cnt = _mm256_and_si256(pf, bytes1);
-            let cnt = _mm256_add_epi32(cnt, _mm256_srli_epi32::<16>(cnt));
-            let cnt = _mm256_add_epi32(cnt, _mm256_srli_epi32::<8>(cnt));
-            let mut m = _mm256_and_si256(_mm256_and_si256(cnt, low), pass);
-            let long = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(m, _mm256_set1_epi32(4)))) as u32;
+            let cnt = pf.and(bytes1);
+            let cnt = cnt.add(cnt.shr16());
+            let cnt = cnt.add(cnt.shr8());
+            let mut m = cnt.and(low).and(pass);
+            let long = m.eq(V::splat(4)).bits();
             if long != 0 {
                 // runs past four bases: the scalar run; a run reaching a
                 // sequence end moves the bounds, so the vector goes scalar
-                let (mut ia, mut ja, mut ma) = ([0i32; LANES], [0i32; LANES], [0i32; LANES]);
-                _mm256_storeu_si256(ia.as_mut_ptr() as *mut __m256i, i0);
-                _mm256_storeu_si256(ja.as_mut_ptr() as *mut __m256i, j0);
-                _mm256_storeu_si256(ma.as_mut_ptr() as *mut __m256i, m);
+                let (ia, ja, mut ma) = (i0.arr(), j0.arr(), m.arr());
                 let mut ends = false;
                 let mut bits = long;
                 while bits != 0 {
@@ -787,46 +991,289 @@ unsafe fn cells_avx2<const UNC: bool>(side: &Side<&[u8]>, st: &mut RowSt, prev: 
                 if ends {
                     sentinels(prev, from, to);
                     cells_scalar(side, st, prev, cur, k0, k0 + n - 1, xs, origin);
-                    k0 += LANES as i32;
+                    k0 += nl;
                     continue;
                 }
-                m = _mm256_loadu_si256(ma.as_ptr() as *const __m256i);
+                m = V::load(ma.as_ptr(), V::N);
             }
-            let j = _mm256_add_epi32(j0, m);
-            _mm256_storeu_si256(cur.add(k0 as usize) as *mut __m256i, _mm256_blendv_epi8(inv, j, pass));
+            let j = j0.add(m);
+            V::sel(pass, inv, j).store(cur.add(k0 as usize), n as usize);
             st.hi = k0 + 31 - pm.leading_zeros() as i32;
             // the seed: the first lane with the longest run, if it beats the
             // longest so far (failing lanes hold 0, never above it)
-            if _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(m, _mm256_set1_epi32(st.longest)))) != 0 {
-                let (hm, l) = hmax(m);
+            if m.gt(V::splat(st.longest)).bits() != 0 {
+                let (hm, l) = m.hmax();
                 st.longest = hm;
-                st.seed = Seed { start_q: pick(i0, l), start_s: pick(j0, l), match_length: hm };
+                st.seed = Seed { start_q: i0.lane(l), start_s: j0.lane(l), match_length: hm };
             }
             // the furthest point i + j: the first lane holding the maximum
-            let v = _mm256_blendv_epi8(_mm256_set1_epi32(i32::MIN), _mm256_add_epi32(sum, _mm256_add_epi32(m, m)), pass);
-            let (hv, l) = hmax(v);
+            let v = V::sel(pass, V::splat(i32::MIN), sum.add(m.add(m)));
+            let (hv, l) = v.hmax();
             if hv > st.ext {
                 st.ext = hv;
-                st.ext_j = pick(j, l);
+                st.ext_j = j.lane(l);
                 st.ext_k = k0 + l as i32;
             }
+            k0 += nl;
         }
-        k0 += LANES as i32;
+        sentinels(prev, from, to);
     }
-    unsafe { sentinels(prev, from, to) };
 }
 
-/// [`greedy_rows`] on the AVX2 cells.
+/// A tier's `greedy_rows` entry: the vector cells under its target
+/// features (the intrinsics inline here).
+macro_rules! tier_rows {
+    ($name:ident, $feat:literal, $v:ty) => {
+        #[target_feature(enable = $feat)]
+        unsafe fn $name<S: VSub, R: RowStore>(side: &Side<S>, k: &Kernel, rows: &mut R, max_score: &mut Vec<i32>)
+                                              -> Option<(SideOut, i32)> {
+            if side.uncompressed {
+                greedy_rows::<S, VecCells<$v, true>, R>(side, k, rows, max_score)
+            } else {
+                greedy_rows::<S, VecCells<$v, false>, R>(side, k, rows, max_score)
+            }
+        }
+    };
+}
+
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn greedy_rows_avx2<R: RowStore>(side: &Side<&[u8]>, k: &Kernel, rows: &mut R, max_score: &mut Vec<i32>)
-                                        -> Option<(SideOut, i32)> {
-    if side.uncompressed {
-        greedy_rows::<&[u8], Avx2<true>, R>(side, k, rows, max_score)
-    } else {
-        greedy_rows::<&[u8], Avx2<false>, R>(side, k, rows, max_score)
+mod x86v {
+    use super::GVec;
+    use std::arch::x86_64::*;
+
+    #[derive(Clone, Copy)]
+    pub(super) struct Sse41(__m128i);
+    #[derive(Clone, Copy)]
+    pub(super) struct Avx2(__m256i);
+    #[derive(Clone, Copy)]
+    pub(super) struct Avx512(__m512i);
+
+    impl GVec for Sse41 {
+        const N: usize = 4;
+        #[inline(always)] unsafe fn splat(x: i32) -> Self { unsafe { Sse41(_mm_set1_epi32(x)) } }
+        #[inline(always)] unsafe fn iota() -> Self { unsafe { Sse41(_mm_setr_epi32(0, 1, 2, 3)) } }
+        #[inline(always)] unsafe fn load(p: *const i32, _: usize) -> Self { unsafe { Sse41(_mm_loadu_si128(p as *const __m128i)) } }
+        #[inline(always)] unsafe fn store(self, p: *mut i32, _: usize) { unsafe { _mm_storeu_si128(p as *mut __m128i, self.0) } }
+        #[inline(always)] unsafe fn store_all(self, p: *mut i32) { unsafe { _mm_storeu_si128(p as *mut __m128i, self.0) } }
+        #[inline(always)] unsafe fn add(self, o: Self) -> Self { unsafe { Sse41(_mm_add_epi32(self.0, o.0)) } }
+        #[inline(always)] unsafe fn sub(self, o: Self) -> Self { unsafe { Sse41(_mm_sub_epi32(self.0, o.0)) } }
+        #[inline(always)] unsafe fn max(self, o: Self) -> Self { unsafe { Sse41(_mm_max_epi32(self.0, o.0)) } }
+        #[inline(always)] unsafe fn gt(self, o: Self) -> Self { unsafe { Sse41(_mm_cmpgt_epi32(self.0, o.0)) } }
+        #[inline(always)] unsafe fn eq(self, o: Self) -> Self { unsafe { Sse41(_mm_cmpeq_epi32(self.0, o.0)) } }
+        #[inline(always)] unsafe fn and(self, o: Self) -> Self { unsafe { Sse41(_mm_and_si128(self.0, o.0)) } }
+        #[inline(always)] unsafe fn or(self, o: Self) -> Self { unsafe { Sse41(_mm_or_si128(self.0, o.0)) } }
+        #[inline(always)] unsafe fn andnot(self, o: Self) -> Self { unsafe { Sse41(_mm_andnot_si128(self.0, o.0)) } }
+        #[inline(always)] unsafe fn sel(m: Self, a: Self, b: Self) -> Self { unsafe { Sse41(_mm_blendv_epi8(a.0, b.0, m.0)) } }
+        #[inline(always)] unsafe fn bits(self) -> u32 { unsafe { _mm_movemask_ps(_mm_castsi128_ps(self.0)) as u32 } }
+        #[inline(always)] unsafe fn gather4(base: *const u8, idx: Self, m: Self) -> Self { unsafe { super::gather4_scalar(base, idx, m) } }
+        #[inline(always)] unsafe fn eq8(self, o: Self) -> Self { unsafe { Sse41(_mm_cmpeq_epi8(self.0, o.0)) } }
+        #[inline(always)] unsafe fn shr8(self) -> Self { unsafe { Sse41(_mm_srli_epi32::<8>(self.0)) } }
+        #[inline(always)] unsafe fn shr16(self) -> Self { unsafe { Sse41(_mm_srli_epi32::<16>(self.0)) } }
+        #[inline(always)] unsafe fn shl8(self) -> Self { unsafe { Sse41(_mm_slli_epi32::<8>(self.0)) } }
+        #[inline(always)] unsafe fn shl16(self) -> Self { unsafe { Sse41(_mm_slli_epi32::<16>(self.0)) } }
+    }
+
+    impl GVec for Avx2 {
+        const N: usize = 8;
+        #[inline(always)] unsafe fn splat(x: i32) -> Self { unsafe { Avx2(_mm256_set1_epi32(x)) } }
+        #[inline(always)] unsafe fn iota() -> Self { unsafe { Avx2(_mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7)) } }
+        #[inline(always)] unsafe fn load(p: *const i32, _: usize) -> Self { unsafe { Avx2(_mm256_loadu_si256(p as *const __m256i)) } }
+        #[inline(always)] unsafe fn store(self, p: *mut i32, _: usize) { unsafe { _mm256_storeu_si256(p as *mut __m256i, self.0) } }
+        #[inline(always)] unsafe fn store_all(self, p: *mut i32) { unsafe { _mm256_storeu_si256(p as *mut __m256i, self.0) } }
+        #[inline(always)] unsafe fn add(self, o: Self) -> Self { unsafe { Avx2(_mm256_add_epi32(self.0, o.0)) } }
+        #[inline(always)] unsafe fn sub(self, o: Self) -> Self { unsafe { Avx2(_mm256_sub_epi32(self.0, o.0)) } }
+        #[inline(always)] unsafe fn max(self, o: Self) -> Self { unsafe { Avx2(_mm256_max_epi32(self.0, o.0)) } }
+        #[inline(always)] unsafe fn gt(self, o: Self) -> Self { unsafe { Avx2(_mm256_cmpgt_epi32(self.0, o.0)) } }
+        #[inline(always)] unsafe fn eq(self, o: Self) -> Self { unsafe { Avx2(_mm256_cmpeq_epi32(self.0, o.0)) } }
+        #[inline(always)] unsafe fn and(self, o: Self) -> Self { unsafe { Avx2(_mm256_and_si256(self.0, o.0)) } }
+        #[inline(always)] unsafe fn or(self, o: Self) -> Self { unsafe { Avx2(_mm256_or_si256(self.0, o.0)) } }
+        #[inline(always)] unsafe fn andnot(self, o: Self) -> Self { unsafe { Avx2(_mm256_andnot_si256(self.0, o.0)) } }
+        #[inline(always)] unsafe fn sel(m: Self, a: Self, b: Self) -> Self { unsafe { Avx2(_mm256_blendv_epi8(a.0, b.0, m.0)) } }
+        #[inline(always)] unsafe fn bits(self) -> u32 { unsafe { _mm256_movemask_ps(_mm256_castsi256_ps(self.0)) as u32 } }
+        #[inline(always)]
+        unsafe fn gather4(base: *const u8, idx: Self, m: Self) -> Self {
+            unsafe { Avx2(_mm256_mask_i32gather_epi32::<1>(_mm256_setzero_si256(), base as *const i32, idx.0, m.0)) }
+        }
+        #[inline(always)]
+        unsafe fn gather_packed(p: *const u8, off: i32, idx: Self, m: Self) -> Self {
+            unsafe {
+                let (b3, ff) = (_mm256_set1_epi32(3), _mm256_set1_epi32(0xFF));
+                let g = _mm256_add_epi32(idx.0, _mm256_set1_epi32(off));
+                let x = _mm256_mask_i32gather_epi32::<1>(_mm256_setzero_si256(), p as *const i32,
+                                                         _mm256_srli_epi32::<2>(g), m.0);
+                // the base's byte and the next, big-endian, shifted to its base
+                let w = _mm256_or_si256(_mm256_slli_epi32::<8>(_mm256_and_si256(x, ff)),
+                                        _mm256_and_si256(_mm256_srli_epi32::<8>(x), ff));
+                let sh = _mm256_slli_epi32::<1>(_mm256_and_si256(g, b3));
+                let b = _mm256_and_si256(_mm256_srli_epi32::<8>(_mm256_sllv_epi32(w, sh)), ff);
+                let r = _mm256_or_si256(
+                    _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi32::<6>(b), b3),
+                                    _mm256_slli_epi32::<8>(_mm256_and_si256(_mm256_srli_epi32::<4>(b), b3))),
+                    _mm256_or_si256(_mm256_slli_epi32::<16>(_mm256_and_si256(_mm256_srli_epi32::<2>(b), b3)),
+                                    _mm256_slli_epi32::<24>(_mm256_and_si256(b, b3))));
+                Avx2(_mm256_and_si256(r, m.0))
+            }
+        }
+        #[inline(always)] unsafe fn eq8(self, o: Self) -> Self { unsafe { Avx2(_mm256_cmpeq_epi8(self.0, o.0)) } }
+        #[inline(always)] unsafe fn shr8(self) -> Self { unsafe { Avx2(_mm256_srli_epi32::<8>(self.0)) } }
+        #[inline(always)] unsafe fn shr16(self) -> Self { unsafe { Avx2(_mm256_srli_epi32::<16>(self.0)) } }
+        #[inline(always)] unsafe fn shl8(self) -> Self { unsafe { Avx2(_mm256_slli_epi32::<8>(self.0)) } }
+        #[inline(always)] unsafe fn shl16(self) -> Self { unsafe { Avx2(_mm256_slli_epi32::<16>(self.0)) } }
+        #[inline(always)]
+        unsafe fn hmax(self) -> (i32, u32) {
+            unsafe {
+                let v = self.0;
+                let m = _mm256_max_epi32(v, _mm256_permute2x128_si256::<1>(v, v));
+                let m = _mm256_max_epi32(m, _mm256_shuffle_epi32::<0b01_00_11_10>(m));
+                let m = _mm256_max_epi32(m, _mm256_shuffle_epi32::<0b10_11_00_01>(m));
+                let at = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v, m))) as u32;
+                (_mm256_cvtsi256_si32(m), at.trailing_zeros())
+            }
+        }
+        #[inline(always)]
+        unsafe fn lane(self, l: u32) -> i32 {
+            unsafe { _mm256_cvtsi256_si32(_mm256_permutevar8x32_epi32(self.0, _mm256_set1_epi32(l as i32))) }
+        }
+        #[inline(always)]
+        unsafe fn edge(b: Self, c: Self, inv: Self, _: Self, _: Self) -> (Self, Self) {
+            unsafe {
+                (Avx2(_mm256_blend_epi32::<0b0000_0001>(b.0, inv.0)), Avx2(_mm256_blend_epi32::<0b0000_0011>(c.0, inv.0)))
+            }
+        }
+    }
+
+    impl Avx512 {
+        #[inline(always)]
+        unsafe fn k(self) -> __mmask16 {
+            unsafe { _mm512_test_epi32_mask(self.0, self.0) }
+        }
+        #[inline(always)]
+        unsafe fn from_k(k: __mmask16) -> Self {
+            unsafe { Avx512(_mm512_maskz_mov_epi32(k, _mm512_set1_epi32(-1))) }
+        }
+        #[inline(always)]
+        fn first(n: usize) -> __mmask16 {
+            ((1u32 << n) - 1) as __mmask16
+        }
+    }
+
+    impl GVec for Avx512 {
+        const N: usize = 16;
+        #[inline(always)] unsafe fn splat(x: i32) -> Self { unsafe { Avx512(_mm512_set1_epi32(x)) } }
+        #[inline(always)]
+        unsafe fn iota() -> Self {
+            unsafe { Avx512(_mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)) }
+        }
+        // masked to the lanes asked for: no read or write past the rows'
+        // eight-diagonal slack
+        #[inline(always)]
+        unsafe fn load(p: *const i32, n: usize) -> Self { unsafe { Avx512(_mm512_maskz_loadu_epi32(Self::first(n), p)) } }
+        #[inline(always)]
+        unsafe fn store(self, p: *mut i32, n: usize) { unsafe { _mm512_mask_storeu_epi32(p, Self::first(n), self.0) } }
+        #[inline(always)] unsafe fn store_all(self, p: *mut i32) { unsafe { _mm512_storeu_si512(p as *mut __m512i, self.0) } }
+        #[inline(always)] unsafe fn add(self, o: Self) -> Self { unsafe { Avx512(_mm512_add_epi32(self.0, o.0)) } }
+        #[inline(always)] unsafe fn sub(self, o: Self) -> Self { unsafe { Avx512(_mm512_sub_epi32(self.0, o.0)) } }
+        #[inline(always)] unsafe fn max(self, o: Self) -> Self { unsafe { Avx512(_mm512_max_epi32(self.0, o.0)) } }
+        #[inline(always)] unsafe fn gt(self, o: Self) -> Self { unsafe { Self::from_k(_mm512_cmpgt_epi32_mask(self.0, o.0)) } }
+        #[inline(always)] unsafe fn eq(self, o: Self) -> Self { unsafe { Self::from_k(_mm512_cmpeq_epi32_mask(self.0, o.0)) } }
+        #[inline(always)] unsafe fn and(self, o: Self) -> Self { unsafe { Avx512(_mm512_and_si512(self.0, o.0)) } }
+        #[inline(always)] unsafe fn or(self, o: Self) -> Self { unsafe { Avx512(_mm512_or_si512(self.0, o.0)) } }
+        #[inline(always)] unsafe fn andnot(self, o: Self) -> Self { unsafe { Avx512(_mm512_andnot_si512(self.0, o.0)) } }
+        #[inline(always)] unsafe fn sel(m: Self, a: Self, b: Self) -> Self { unsafe { Avx512(_mm512_mask_blend_epi32(m.k(), a.0, b.0)) } }
+        #[inline(always)] unsafe fn bits(self) -> u32 { unsafe { self.k() as u32 } }
+        #[inline(always)]
+        unsafe fn gather4(base: *const u8, idx: Self, m: Self) -> Self {
+            unsafe { Avx512(_mm512_mask_i32gather_epi32::<1>(_mm512_setzero_si512(), m.k(), idx.0, base as *const i32)) }
+        }
+        #[inline(always)]
+        unsafe fn gather_packed(p: *const u8, off: i32, idx: Self, m: Self) -> Self {
+            unsafe {
+                let (b3, ff) = (_mm512_set1_epi32(3), _mm512_set1_epi32(0xFF));
+                let g = _mm512_add_epi32(idx.0, _mm512_set1_epi32(off));
+                let x = _mm512_mask_i32gather_epi32::<1>(_mm512_setzero_si512(), m.k(), _mm512_srli_epi32::<2>(g),
+                                                         p as *const i32);
+                let w = _mm512_or_si512(_mm512_slli_epi32::<8>(_mm512_and_si512(x, ff)),
+                                        _mm512_and_si512(_mm512_srli_epi32::<8>(x), ff));
+                let sh = _mm512_slli_epi32::<1>(_mm512_and_si512(g, b3));
+                let b = _mm512_and_si512(_mm512_srli_epi32::<8>(_mm512_sllv_epi32(w, sh)), ff);
+                let r = _mm512_or_si512(
+                    _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi32::<6>(b), b3),
+                                    _mm512_slli_epi32::<8>(_mm512_and_si512(_mm512_srli_epi32::<4>(b), b3))),
+                    _mm512_or_si512(_mm512_slli_epi32::<16>(_mm512_and_si512(_mm512_srli_epi32::<2>(b), b3)),
+                                    _mm512_slli_epi32::<24>(_mm512_and_si512(b, b3))));
+                Avx512(_mm512_maskz_mov_epi32(m.k(), r))
+            }
+        }
+        #[inline(always)]
+        unsafe fn eq8(self, o: Self) -> Self { unsafe { Avx512(_mm512_movm_epi8(_mm512_cmpeq_epi8_mask(self.0, o.0))) } }
+        #[inline(always)] unsafe fn shr8(self) -> Self { unsafe { Avx512(_mm512_srli_epi32::<8>(self.0)) } }
+        #[inline(always)] unsafe fn shr16(self) -> Self { unsafe { Avx512(_mm512_srli_epi32::<16>(self.0)) } }
+        #[inline(always)] unsafe fn shl8(self) -> Self { unsafe { Avx512(_mm512_slli_epi32::<8>(self.0)) } }
+        #[inline(always)] unsafe fn shl16(self) -> Self { unsafe { Avx512(_mm512_slli_epi32::<16>(self.0)) } }
     }
 }
+
+#[cfg(target_arch = "aarch64")]
+mod neonv {
+    use super::GVec;
+    use std::arch::aarch64::*;
+
+    #[derive(Clone, Copy)]
+    pub(super) struct Neon(int32x4_t);
+
+    #[inline(always)]
+    unsafe fn u(v: int32x4_t) -> uint32x4_t {
+        unsafe { vreinterpretq_u32_s32(v) }
+    }
+    #[inline(always)]
+    unsafe fn s(v: uint32x4_t) -> int32x4_t {
+        unsafe { vreinterpretq_s32_u32(v) }
+    }
+
+    impl GVec for Neon {
+        const N: usize = 4;
+        #[inline(always)] unsafe fn splat(x: i32) -> Self { unsafe { Neon(vdupq_n_s32(x)) } }
+        #[inline(always)] unsafe fn iota() -> Self { unsafe { Neon(vld1q_s32([0i32, 1, 2, 3].as_ptr())) } }
+        #[inline(always)] unsafe fn load(p: *const i32, _: usize) -> Self { unsafe { Neon(vld1q_s32(p)) } }
+        #[inline(always)] unsafe fn store(self, p: *mut i32, _: usize) { unsafe { vst1q_s32(p, self.0) } }
+        #[inline(always)] unsafe fn store_all(self, p: *mut i32) { unsafe { vst1q_s32(p, self.0) } }
+        #[inline(always)] unsafe fn add(self, o: Self) -> Self { unsafe { Neon(vaddq_s32(self.0, o.0)) } }
+        #[inline(always)] unsafe fn sub(self, o: Self) -> Self { unsafe { Neon(vsubq_s32(self.0, o.0)) } }
+        #[inline(always)] unsafe fn max(self, o: Self) -> Self { unsafe { Neon(vmaxq_s32(self.0, o.0)) } }
+        #[inline(always)] unsafe fn gt(self, o: Self) -> Self { unsafe { Neon(s(vcgtq_s32(self.0, o.0))) } }
+        #[inline(always)] unsafe fn eq(self, o: Self) -> Self { unsafe { Neon(s(vceqq_s32(self.0, o.0))) } }
+        #[inline(always)] unsafe fn and(self, o: Self) -> Self { unsafe { Neon(vandq_s32(self.0, o.0)) } }
+        #[inline(always)] unsafe fn or(self, o: Self) -> Self { unsafe { Neon(vorrq_s32(self.0, o.0)) } }
+        // vbic(a, b) = a & !b
+        #[inline(always)] unsafe fn andnot(self, o: Self) -> Self { unsafe { Neon(vbicq_s32(o.0, self.0)) } }
+        #[inline(always)] unsafe fn sel(m: Self, a: Self, b: Self) -> Self { unsafe { Neon(vbslq_s32(u(m.0), b.0, a.0)) } }
+        #[inline(always)]
+        unsafe fn bits(self) -> u32 {
+            unsafe {
+                let top = vshrq_n_u32::<31>(u(self.0));
+                vaddvq_u32(vshlq_u32(top, vld1q_s32([0i32, 1, 2, 3].as_ptr())))
+            }
+        }
+        #[inline(always)] unsafe fn gather4(base: *const u8, idx: Self, m: Self) -> Self { unsafe { super::gather4_scalar(base, idx, m) } }
+        #[inline(always)]
+        unsafe fn eq8(self, o: Self) -> Self {
+            unsafe { Neon(vreinterpretq_s32_u8(vceqq_u8(vreinterpretq_u8_s32(self.0), vreinterpretq_u8_s32(o.0)))) }
+        }
+        #[inline(always)] unsafe fn shr8(self) -> Self { unsafe { Neon(s(vshrq_n_u32::<8>(u(self.0)))) } }
+        #[inline(always)] unsafe fn shr16(self) -> Self { unsafe { Neon(s(vshrq_n_u32::<16>(u(self.0)))) } }
+        #[inline(always)] unsafe fn shl8(self) -> Self { unsafe { Neon(s(vshlq_n_u32::<8>(u(self.0)))) } }
+        #[inline(always)] unsafe fn shl16(self) -> Self { unsafe { Neon(s(vshlq_n_u32::<16>(u(self.0)))) } }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+tier_rows!(greedy_rows_sse41, "sse4.1", x86v::Sse41);
+#[cfg(target_arch = "x86_64")]
+tier_rows!(greedy_rows_avx2, "avx2", x86v::Avx2);
+#[cfg(target_arch = "x86_64")]
+tier_rows!(greedy_rows_avx512, "avx512f,avx512bw", x86v::Avx512);
+#[cfg(target_arch = "aarch64")]
+tier_rows!(greedy_rows_neon, "neon", neonv::Neon);
 
 /// `BLAST_GreedyAlign`'s distance loop (non-affine), the cells of each row
 /// computed by `C` on rows from `R`, read and written unchecked: every
@@ -1330,10 +1777,27 @@ pub struct GreedyHit {
 /// One side with BLAST's retry: on non-convergence, double `max_dist` and
 /// run again (§2.1; the result does not depend on it).
 fn side_retry<S: SSrc>(side: &Side<S>, x: i32, sc: &GreedyScoring, max_dist: &mut i32, tb: bool) -> SideOut {
+    use crate::kstats::{bump, hist, C, H};
     loop {
         if let Some(o) = affine_greedy_align(side, x, sc.reward, -sc.penalty, sc.gap_open, sc.gap_extend, *max_dist, tb) {
+            if crate::kstats::ON {
+                let packed = side.s.bytes().is_none();
+                if tb {
+                    bump(C::GreedyTb, 1);
+                    bump(C::GreedyTbCells, o.cells);
+                    hist(H::GreedyDistTb, o.last_d as u64);
+                } else {
+                    bump(if packed { C::GreedyPrelimPacked } else { C::GreedyPrelimBytes }, 1);
+                    bump(C::GreedyPrelimCells, o.cells);
+                    bump(C::GreedyPrelimCellsPacked, if packed { o.cells } else { 0 });
+                    hist(H::GreedyDistPrelim, o.last_d as u64);
+                }
+                bump(C::GreedyRows, o.last_d as u64);
+                hist(H::GreedyBand, o.cells / (o.last_d.max(1) as u64));
+            }
             return o;
         }
+        bump(C::GreedyRetry, 1);
         *max_dist *= 2;
     }
 }
@@ -1443,6 +1907,18 @@ pub fn greedy_traceback(query: &[u8], subject: &[u8], sc: &GreedyScoring, x: i32
     let sat = |j: i32| subject.get(j as usize).copied().unwrap_or(15);
     reduce_gaps(&mut esp, &qat, &sat, q0, s0, qf, sf);
     crate::extend::edit::Aligned { score, q_start: q0, q_stop: qf, s_start: s0, s_stop: sf, edit: esp }
+}
+
+/// [`greedy_traceback`] without the traceback (kernel agenda T8
+/// measurements, `kstats`): (score, q_start, q_stop, s_start, s_stop).
+pub fn greedy_traceback_score(query: &[u8], subject: &[u8], sc: &GreedyScoring, x: i32, q_off: i32, s_off: i32)
+                              -> (i32, i32, i32, i32, i32) {
+    let mut max_dist = MAX_DIST0;
+    let right = Side { q: &query[q_off as usize..], s: &subject[s_off as usize..], rev: false, uncompressed: true };
+    let r = side_retry(&right, x, sc, &mut max_dist, false);
+    let left = Side { q: &query[..q_off as usize], s: &subject[..s_off as usize], rev: true, uncompressed: true };
+    let l = side_retry(&left, x, sc, &mut max_dist, false);
+    (wrap_score(sc, &r, &l), q_off - l.len1, q_off + r.len1, s_off - l.len2, s_off + r.len2)
 }
 
 /// `s_UpdateEditScript`
@@ -1747,10 +2223,31 @@ mod tests {
                 let want = greedy_align_rows(&bytes, xdrop, mc, mm, max_dist, &mut cy, false, max_dist + 2);
                 let got = greedy_align(&bytes, xdrop, mc, mm, max_dist, false);
                 assert!(same_side(&want, &got), "bytes t {t} rev {rev}");
-                let got = SCRATCH.with_borrow_mut(|sc| sc.run(&bytes, xdrop, mc, mm, max_dist, false, false));
-                assert!(same_side(&want, &got), "bytes scalar t {t} rev {rev}");
+                for tier in tiers() {
+                    let got = SCRATCH.with_borrow_mut(|sc| sc.run(&bytes, xdrop, mc, mm, max_dist, false, tier));
+                    assert!(same_side(&want, &got), "bytes {tier:?} t {t} rev {rev}");
+                }
                 let got = greedy_align(&pk, xdrop, mc, mm, max_dist, false);
                 assert!(same_side(&want, &got), "packed t {t} rev {rev}");
+                // every tier on packed bases, padded and exactly sized (the
+                // gathers' word-read limit), from a nonzero base offset too
+                let exact = &p[..s.len().div_ceil(4)];
+                for tier in tiers() {
+                    for pp in [&p[..], exact] {
+                        let side = Side { q: &q, s: PackedSide { p: pp, off: 0, len: s.len() }, rev, uncompressed: false };
+                        let got = SCRATCH.with_borrow_mut(|sc| sc.run(&side, xdrop, mc, mm, max_dist, false, tier));
+                        assert!(same_side(&want, &got), "packed {tier:?} t {t} rev {rev} exact {}", pp.len() == exact.len());
+                    }
+                    if s.len() > 5 {
+                        let o = (t % 5) + 1;
+                        let sub = Side { q: &q, s: &s[o..], rev, uncompressed: false };
+                        let mut cy = Cyclic::new(2, (2 * max_dist + 6) as usize, INVALID);
+                        let want_o = greedy_align_rows(&sub, xdrop, mc, mm, max_dist, &mut cy, false, max_dist + 2);
+                        let side = Side { q: &q, s: PackedSide { p: exact, off: o, len: s.len() - o }, rev, uncompressed: false };
+                        let got = SCRATCH.with_borrow_mut(|sc| sc.run(&side, xdrop, mc, mm, max_dist, false, tier));
+                        assert!(same_side(&want_o, &got), "packed off {o} {tier:?} t {t} rev {rev}");
+                    }
+                }
                 // the traceback (uncompressed: subject ambiguity codes too)
                 let mut su = s.clone();
                 if t % 3 == 0 && !su.is_empty() {
@@ -1760,9 +2257,9 @@ mod tests {
                 let tbs = Side { q: &q, s: &su[..], rev, uncompressed: true };
                 let mut all = AllRows::new(INVALID);
                 let want = greedy_align_rows(&tbs, xdrop, mc, mm, max_dist, &mut all, true, max_dist + 2);
-                for simd in [false, true] {
-                    let got = SCRATCH.with_borrow_mut(|sc| sc.run(&tbs, xdrop, mc, mm, max_dist, true, simd));
-                    assert!(same_side(&want, &got), "tb t {t} rev {rev} simd {simd}");
+                for tier in tiers() {
+                    let got = SCRATCH.with_borrow_mut(|sc| sc.run(&tbs, xdrop, mc, mm, max_dist, true, tier));
+                    assert!(same_side(&want, &got), "tb t {t} rev {rev} {tier:?}");
                     assert_eq!(want.as_ref().map(|o| o.edit.clone()), got.map(|o| o.edit), "tb edit t {t} rev {rev}");
                 }
             }

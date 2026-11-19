@@ -128,6 +128,14 @@ impl Tree {
 
     /// `BlastIntervalTreeContainsHSP`
     pub(crate) fn contains(&self, hsps: &[Hsp], h: &Hsp, q_start: i32, sep: i32) -> bool {
+        use crate::kstats::{bump, C};
+        let r = crate::kstats::timed(C::TreeContainsNs, || self.contains_in(hsps, h, q_start, sep));
+        bump(C::TreeContains, 1);
+        bump(C::TreeContainsTrue, r as u64);
+        r
+    }
+
+    fn contains_in(&self, hsps: &[Hsp], h: &Hsp, q_start: i32, sep: i32) -> bool {
         let (rs, re) = (q_start + h.q_off, q_start + h.q_end);
         let mut node = 0usize;
         while self.nodes[node].hsp.is_none() {
@@ -154,6 +162,7 @@ impl Tree {
             let n = &self.nodes[node];
             let mut t = n.midptr;
             while t != 0 {
+                crate::kstats::bump(crate::kstats::C::TreeMidpointWalk, 1);
                 let tn = &self.nodes[t as usize];
                 if is_contained(h, q_start, &hsps[tn.hsp.unwrap() as usize], tn.leftptr, sep) {
                     return true;
@@ -254,6 +263,7 @@ impl Tree {
 
     /// `BlastIntervalTreeAddHSP` with `eQueryAndSubject`; `hi` indexes `hsps`.
     pub(crate) fn add(&mut self, hsps: &[Hsp], hi: usize, q_start: i32) {
+        crate::kstats::bump(crate::kstats::C::TreeAdd, 1);
         let h = &hsps[hi];
         if self.has_endpoint(hsps, h, q_start, Dir::Left) || self.has_endpoint(hsps, h, q_start, Dir::Right) {
             return;

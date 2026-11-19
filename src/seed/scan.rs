@@ -809,6 +809,7 @@ mod disc {
     }
 
     /// The pext mask of a template over a window whose last base is lowest.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     const fn pext_mask(pat: &str) -> u64 {
         let b = pat.as_bytes();
         let l = b.len();
@@ -894,17 +895,7 @@ mod disc {
         unsafe { *pv.get_unchecked(k >> 6) >> (k & 63) & 1 }
     }
 
-    /// Prefetch the line holding `p` (a hint, never faults).
-    #[inline(always)]
-    fn prefetch<T>(p: *const T) {
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: prefetch never faults
-        unsafe {
-            std::arch::x86_64::_mm_prefetch(p as *const i8, std::arch::x86_64::_MM_HINT_T0)
-        };
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = p;
-    }
+    use crate::seed::sparse::prefetch;
 
     /// Pipeline stages over the present keys `m` of a block: key (in
     /// `k[i]`) → head index (prefetch the head), then head → chain bounds
