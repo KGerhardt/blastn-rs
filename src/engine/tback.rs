@@ -239,7 +239,13 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
                 }
                 assert!(bytes <= gs.iter().map(group_bytes).sum::<usize>(), "BLAST_RS_WINDOW_CHECK: piece bytes exceed its groups'");
             }
-            drop(held);
+            // a piece's windows can be large (a long subject's lists in
+            // windows, e.g. when it did not fit in the budget): the arena
+            // keeps at most ARENA_KEEP between pieces
+            if sc.wins.buf.capacity() > ARENA_KEEP {
+                sc.wins = Default::default();
+            }
+            run.subjects.release(oids.iter().zip(&sh).zip(held).filter_map(|((&oid, &k), e)| e.map(|e| (SubjCache::key(oid, k), e))));
             r
         };
         // the groups, in BLAST's order
@@ -335,13 +341,15 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
     Ok(results)
 }
 
-use super::subjcache::{Entry, Kind};
+use super::subjcache::{Entry, Kind, SubjCache};
 
 /// Subjects shorter than this are decoded whole (BLAST's
 /// MAX_SUBJECT_OFFSET; decode_ranges.md §2.2).
 pub(crate) const WHOLE_BELOW: usize = 90_000;
 /// MAX_TOTAL_GAPS (blast_gapalign.c), part of the read margin.
 const MAX_TOTAL_GAPS: usize = 3000;
+/// The window arena bytes a worker keeps between traced pieces.
+const ARENA_KEEP: usize = 64 << 20;
 /// Window merge gap ([`crate::seq::packed::sb_windows`]).
 const WINDOW_GAP: usize = 1024;
 

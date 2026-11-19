@@ -86,6 +86,19 @@ pub(crate) struct SubjCache {
     /// per mid-sized subject (OID ascending): (OID, partition, offset)
     part_of: Vec<(u32, u32, usize)>,
     parts: Vec<Partition>,
+    /// entries no piece needs any more, kept (least recently released
+    /// first out) while the budget has room: dropped when an admission
+    /// needs their bytes. `BLAST_RS_TB_SUBJECT_LINGER=0`: none kept (an
+    /// entry is freed with its last holder).
+    idle: Mutex<Idle>,
+    linger: bool,
+}
+
+#[derive(Default)]
+struct Idle {
+    order: std::collections::VecDeque<(u64, u64)>,
+    last: HashMap<u64, (u64, Arc<Entry>)>,
+    seq: u64,
 }
 
 impl SubjCache {
@@ -111,7 +124,8 @@ impl SubjCache {
             }
         }
         part_of.sort_unstable();
-        SubjCache { budget, held: Default::default(), map: Default::default(), part_of, parts }
+        let linger = std::env::var("BLAST_RS_TB_SUBJECT_LINGER").map_or(true, |v| v != "0");
+        SubjCache { budget, held: Default::default(), map: Default::default(), part_of, parts, idle: Default::default(), linger }
     }
 
     /// How subject `oid` is read (its length alone decides).
@@ -137,18 +151,22 @@ impl SubjCache {
     pub(crate) fn get(&self, tgt: &Target, oid: u32, k: Kind) -> Option<Arc<Entry>> {
         let (key, bytes) = match k {
             Kind::Win => return None,
-            Kind::Whole => (oid as u64, tgt.len(oid as usize) + 2),
-            Kind::Part(p, _) => (1 << 32 | p as u64, self.parts[p as usize].bytes),
+            Kind::Whole => (Self::key(oid, k), tgt.len(oid as usize) + 2),
+            Kind::Part(p, _) => (Self::key(oid, k), self.parts[p as usize].bytes),
         };
         COUNTS[0].fetch_add(1, Relaxed);
         let mut g = self.map.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(e) = g.0.get(&key).and_then(Weak::upgrade) {
             return Some(e);
         }
-        // reserve the bytes, or fall back
+        // reserve the bytes (idle entries dropped for room), or fall back
         let mut cur = self.held.load(Relaxed);
         loop {
             if cur + bytes > self.budget {
+                if self.evict_one() {
+                    cur = self.held.load(Relaxed);
+                    continue;
+                }
                 COUNTS[1].fetch_add(1, Relaxed);
                 return None;
             }
@@ -165,6 +183,44 @@ impl SubjCache {
             g.1 = 2 * g.0.len();
         }
         Some(e)
+    }
+
+    /// Entries a piece has finished with: kept idle (if lingering).
+    pub(crate) fn release(&self, es: impl Iterator<Item = (u64, Arc<Entry>)>) {
+        if !self.linger {
+            return;
+        }
+        let mut g = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *g;
+        for (k, e) in es {
+            g.seq += 1;
+            g.last.insert(k, (g.seq, e));
+            g.order.push_back((k, g.seq));
+        }
+        if g.order.len() > 4 * g.last.len() + 64 {
+            let last = &g.last;
+            g.order.retain(|(k, n)| last.get(k).is_some_and(|e| e.0 == *n));
+        }
+    }
+
+    /// Drops the least recently released idle entry; false when none.
+    fn evict_one(&self) -> bool {
+        let mut g = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some((k, n)) = g.order.pop_front() {
+            if g.last.get(&k).is_some_and(|e| e.0 == n) {
+                g.last.remove(&k);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The map key of a subject of kind `k`.
+    pub(crate) fn key(oid: u32, k: Kind) -> u64 {
+        match k {
+            Kind::Part(p, _) => 1 << 32 | p as u64,
+            _ => oid as u64,
+        }
     }
 
     /// Partition `p` decoded: each subject's `blastna_search` at its offset.
@@ -187,7 +243,7 @@ mod tests {
     fn budget_counts_held_entries_and_frees_on_drop() {
         let held = Arc::new(AtomicUsize::new(0));
         let c = SubjCache { budget: 100, held: held.clone(), map: Default::default(), part_of: vec![(5, 0, 0), (6, 0, 50)],
-                            parts: vec![Partition { subjects: vec![(5, 0), (6, 50)], bytes: 60 }] };
+                            parts: vec![Partition { subjects: vec![(5, 0), (6, 50)], bytes: 60 }], idle: Default::default(), linger: false };
         let tgt = Target::Subjects(Vec::new());
         let a = c.get(&tgt, 5, Kind::Part(0, 0)).unwrap();
         // the same partition again: shared, not counted twice
@@ -200,7 +256,7 @@ mod tests {
         assert_eq!(held.load(Relaxed), 60);
         // a second partition would pass the budget: none (windows)
         let c2 = SubjCache { budget: 100, held: held.clone(), map: Default::default(), part_of: vec![],
-                             parts: vec![Partition { subjects: vec![], bytes: 50 }] };
+                             parts: vec![Partition { subjects: vec![], bytes: 50 }], idle: Default::default(), linger: false };
         assert!(c2.get(&tgt, 9, Kind::Part(0, 0)).is_none());
         drop(b);
         assert_eq!(held.load(Relaxed), 0);
@@ -208,5 +264,31 @@ mod tests {
         assert_eq!(held.load(Relaxed), 50);
         drop(x);
         assert_eq!(held.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn idle_entries_linger_until_their_bytes_are_needed() {
+        let held = Arc::new(AtomicUsize::new(0));
+        let c = SubjCache { budget: 100, held: held.clone(), map: Default::default(), part_of: vec![],
+                            parts: vec![Partition { subjects: vec![], bytes: 60 }, Partition { subjects: vec![], bytes: 60 }],
+                            idle: Default::default(), linger: true };
+        let tgt = Target::Subjects(Vec::new());
+        let a = c.get(&tgt, 1, Kind::Part(0, 0)).unwrap();
+        a.bytes(|| vec![7; 60]);
+        let w = Arc::downgrade(&a);
+        c.release(std::iter::once((SubjCache::key(1, Kind::Part(0, 0)), a)));
+        // idle: still decoded, found again
+        assert_eq!(held.load(Relaxed), 60);
+        let a2 = c.get(&tgt, 1, Kind::Part(0, 0)).unwrap();
+        assert!(a2.buf.get().is_some());
+        // held by a piece: not evictable, so the second partition falls back
+        assert!(c.get(&tgt, 2, Kind::Part(1, 0)).is_none());
+        assert_eq!(held.load(Relaxed), 60);
+        c.release(std::iter::once((SubjCache::key(1, Kind::Part(0, 0)), a2)));
+        // idle only: dropped to admit the second
+        let b = c.get(&tgt, 2, Kind::Part(1, 0)).unwrap();
+        assert!(w.upgrade().is_none());
+        assert_eq!(held.load(Relaxed), 60);
+        drop(b);
     }
 }
