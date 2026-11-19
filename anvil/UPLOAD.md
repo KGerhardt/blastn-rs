@@ -30,7 +30,7 @@ each writes a log under `logs/`. Nothing else is typed.
 |---|---|---|---|
 | 1 | `bash 01_download_data.sh` | login node, any time | download + md5-verify every dataset source (~14 GB) |
 | 2 | `bash 02_setup.sh` | login node | check MANIFEST, build blast-rs (pinned) + Python package, stock BLAST, MaskerAide A and B |
-| 3 | `bash 03_build_datasets.sh` | login node (submits) | dataset build job, then the makeblastdb check job after it |
+| 3 | `bash 03_build_datasets.sh` | login node (runs here) | dataset build in the foreground (skips existing outputs); `--sbatch` for a first build from scratch, `--dbcheck` to also submit the makeblastdb check (only after a makeblastdb change) |
 | 4 | `bash 04_submit.sh` | login node (submits) | small tier vs workstation checksums, the grid (dry listing first), maskers, MaskerAide runs |
 | 5 | `bash 05_results.sh` | after the jobs | compare tables into `results/`, masker and MaskerAide summaries |
 
