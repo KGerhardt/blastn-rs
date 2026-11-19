@@ -25,9 +25,13 @@ pub(crate) const PART_BYTES: usize = 64 << 20;
 /// The default budget: decoded bytes per working thread, 3/8 of the memory
 /// rule's 2 GB (6 GiB at 8 threads: a 2.8 Gb chromosome fits with room
 /// for the subjects of the other parts in flight; the rest of the rule is
-/// left to the hit lists, tables and windows). `BLAST_RS_TB_SUBJECT_BYTES`
-/// sets the run's total (0: no sharing, every subject in windows).
+/// left to the hit lists, tables and windows), capped at [`BYTES_MAX`].
+/// `BLAST_RS_TB_SUBJECT_BYTES` sets the run's total (0: no sharing, every
+/// subject in windows).
 pub(crate) const BYTES_PER_THREAD: usize = 768 << 20;
+/// The default budget's ceiling whatever the thread count: the largest
+/// chromosomes (lungfish, ~2.8 Gb) fit twice; more threads share them.
+pub(crate) const BYTES_MAX: usize = 6 << 30;
 
 /// How a subject is read in the traceback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,7 +110,7 @@ impl SubjCache {
         let budget = std::env::var("BLAST_RS_TB_SUBJECT_BYTES")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(BYTES_PER_THREAD * threads.max(1));
+            .unwrap_or((BYTES_PER_THREAD * threads.max(1)).min(BYTES_MAX));
         let (mut part_of, mut parts) = (Vec::new(), Vec::<Partition>::new());
         if budget > 0 {
             for oid in tgt.oids().iter() {
