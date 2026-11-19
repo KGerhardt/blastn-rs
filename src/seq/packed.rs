@@ -38,6 +38,215 @@ pub fn bytes8(p: &[u8], pos: usize) -> u64 {
     u32::from_le_bytes(LUT[(v >> 8) as usize]) as u64 | (u32::from_le_bytes(LUT[(v & 0xff) as usize]) as u64) << 32
 }
 
+/// Appends the four bases of every byte of `src` to `out` (blastna
+/// 0..=3, first base from the high bits): the widest SIMD path the CPU has
+/// (AVX-512BW, AVX2, SSE4.1 on x86-64; NEON on aarch64), 16 packed bytes to
+/// 64 bases per step, else the table. Every path equals [`unpack_lut`].
+pub fn unpack_bytes(src: &[u8], out: &mut Vec<u8>) {
+    if src.len() >= 16 {
+        // SAFETY: each path runs only when its features are present
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw") {
+                return simd::unpack_avx512(src, out);
+            }
+            if std::is_x86_feature_detected!("avx2") {
+                return simd::unpack_avx2(src, out);
+            }
+            if std::is_x86_feature_detected!("sse4.1") && std::is_x86_feature_detected!("ssse3") {
+                return simd::unpack_sse41(src, out);
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is part of the aarch64 baseline
+        unsafe {
+            return simd::unpack_neon(src, out);
+        }
+    }
+    #[allow(unreachable_code)]
+    unpack_lut(src, out)
+}
+
+/// The table path: every byte to its four bases.
+pub fn unpack_lut(src: &[u8], out: &mut Vec<u8>) {
+    out.reserve(4 * src.len());
+    for &b in src {
+        out.extend_from_slice(&LUT[b as usize]);
+    }
+}
+
+/// The SIMD decoders. All use one scheme: each packed byte is copied to its
+/// four output positions; positions 0, 1 read its high nibble and 2, 3 its
+/// low one; a 16-entry shuffle then turns a nibble into its first base
+/// (`>> 2`, even positions) or its second (`& 3`, odd positions). NEON
+/// shifts per byte instead. Each handles whole 16-byte steps and leaves the
+/// rest to the table.
+#[allow(clippy::missing_safety_doc)]
+pub mod simd {
+    use super::unpack_lut;
+
+    /// Output byte `j` of a 64-byte step takes input byte `j / 4`.
+    #[allow(dead_code)]
+    static REP: [u8; 64] = {
+        let mut t = [0u8; 64];
+        let mut j = 0;
+        while j < 64 {
+            t[j] = (j / 4) as u8;
+            j += 1;
+        }
+        t
+    };
+    /// The same, per 128-bit lane: lane `l` takes input bytes `4l..4l + 4`
+    /// of a 16-byte block broadcast to every lane (index within the lane).
+    #[allow(dead_code)]
+    static REP_LANE: [u8; 64] = {
+        let mut t = [0u8; 64];
+        let mut j = 0;
+        while j < 64 {
+            t[j] = ((j / 16) * 4 + (j % 16) / 4) as u8;
+            j += 1;
+        }
+        t
+    };
+    #[allow(dead_code)]
+    static SHR2: [u8; 64] = {
+        let mut t = [0u8; 64];
+        let mut j = 0;
+        while j < 64 {
+            t[j] = ((j % 16) >> 2) as u8;
+            j += 1;
+        }
+        t
+    };
+    #[allow(dead_code)]
+    static AND3: [u8; 64] = {
+        let mut t = [0u8; 64];
+        let mut j = 0;
+        while j < 64 {
+            t[j] = ((j % 16) & 3) as u8;
+            j += 1;
+        }
+        t
+    };
+
+    /// Room for `64 * steps` more bytes; returns (steps, write start).
+    #[inline(always)]
+    fn prepare(src: &[u8], out: &mut Vec<u8>) -> (usize, usize) {
+        out.reserve(4 * src.len());
+        (src.len() / 16, out.len())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,avx512bw")]
+    pub unsafe fn unpack_avx512(src: &[u8], out: &mut Vec<u8>) {
+        use std::arch::x86_64::*;
+        let (steps, base) = prepare(src, out);
+        // SAFETY: `prepare` reserved 64 bytes per step; loads stay in `src`
+        unsafe {
+            let dst = out.as_mut_ptr().add(base);
+            let rep = _mm512_loadu_si512(REP_LANE.as_ptr() as *const _);
+            let shr2 = _mm512_loadu_si512(SHR2.as_ptr() as *const _);
+            let and3 = _mm512_loadu_si512(AND3.as_ptr() as *const _);
+            let nib = _mm512_set1_epi8(0x0F);
+            for i in 0..steps {
+                let x = _mm_loadu_si128(src.as_ptr().add(16 * i) as *const __m128i);
+                let r = _mm512_shuffle_epi8(_mm512_broadcast_i32x4(x), rep);
+                let lo = _mm512_and_si512(r, nib);
+                let hi = _mm512_and_si512(_mm512_srli_epi16(r, 4), nib);
+                let n = _mm512_mask_blend_epi8(0x3333_3333_3333_3333, lo, hi);
+                let b = _mm512_mask_blend_epi8(0xAAAA_AAAA_AAAA_AAAA, _mm512_shuffle_epi8(shr2, n), _mm512_shuffle_epi8(and3, n));
+                _mm512_storeu_si512(dst.add(64 * i) as *mut _, b);
+            }
+            out.set_len(base + 64 * steps);
+        }
+        unpack_lut(&src[16 * steps..], out);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn unpack_avx2(src: &[u8], out: &mut Vec<u8>) {
+        use std::arch::x86_64::*;
+        let (steps, base) = prepare(src, out);
+        // SAFETY: as above
+        unsafe {
+            let dst = out.as_mut_ptr().add(base);
+            let rep = [_mm256_loadu_si256(REP_LANE.as_ptr() as *const __m256i),
+                       _mm256_loadu_si256(REP_LANE.as_ptr().add(32) as *const __m256i)];
+            let shr2 = _mm256_loadu_si256(SHR2.as_ptr() as *const __m256i);
+            let and3 = _mm256_loadu_si256(AND3.as_ptr() as *const __m256i);
+            let high = _mm256_set1_epi32(0x0000_FFFF);
+            let odd = _mm256_set1_epi32(0xFF00_FF00u32 as i32);
+            let nib = _mm256_set1_epi8(0x0F);
+            for i in 0..steps {
+                let v = _mm256_broadcastsi128_si256(_mm_loadu_si128(src.as_ptr().add(16 * i) as *const __m128i));
+                for (h, &rp) in rep.iter().enumerate() {
+                    let r = _mm256_shuffle_epi8(v, rp);
+                    let lo = _mm256_and_si256(r, nib);
+                    let hi = _mm256_and_si256(_mm256_srli_epi16(r, 4), nib);
+                    let n = _mm256_blendv_epi8(lo, hi, high);
+                    let b = _mm256_blendv_epi8(_mm256_shuffle_epi8(shr2, n), _mm256_shuffle_epi8(and3, n), odd);
+                    _mm256_storeu_si256(dst.add(64 * i + 32 * h) as *mut __m256i, b);
+                }
+            }
+            out.set_len(base + 64 * steps);
+        }
+        unpack_lut(&src[16 * steps..], out);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "ssse3,sse4.1")]
+    pub unsafe fn unpack_sse41(src: &[u8], out: &mut Vec<u8>) {
+        use std::arch::x86_64::*;
+        let (steps, base) = prepare(src, out);
+        // SAFETY: as above
+        unsafe {
+            let dst = out.as_mut_ptr().add(base);
+            let rep: [__m128i; 4] = std::array::from_fn(|q| _mm_loadu_si128(REP.as_ptr().add(16 * q) as *const __m128i));
+            let shr2 = _mm_loadu_si128(SHR2.as_ptr() as *const __m128i);
+            let and3 = _mm_loadu_si128(AND3.as_ptr() as *const __m128i);
+            let high = _mm_set1_epi32(0x0000_FFFF);
+            let odd = _mm_set1_epi32(0xFF00_FF00u32 as i32);
+            let nib = _mm_set1_epi8(0x0F);
+            for i in 0..steps {
+                let x = _mm_loadu_si128(src.as_ptr().add(16 * i) as *const __m128i);
+                for (q, &rp) in rep.iter().enumerate() {
+                    let r = _mm_shuffle_epi8(x, rp);
+                    let lo = _mm_and_si128(r, nib);
+                    let hi = _mm_and_si128(_mm_srli_epi16(r, 4), nib);
+                    let n = _mm_blendv_epi8(lo, hi, high);
+                    let b = _mm_blendv_epi8(_mm_shuffle_epi8(shr2, n), _mm_shuffle_epi8(and3, n), odd);
+                    _mm_storeu_si128(dst.add(64 * i + 16 * q) as *mut __m128i, b);
+                }
+            }
+            out.set_len(base + 64 * steps);
+        }
+        unpack_lut(&src[16 * steps..], out);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub unsafe fn unpack_neon(src: &[u8], out: &mut Vec<u8>) {
+        use std::arch::aarch64::*;
+        let (steps, base) = prepare(src, out);
+        // SAFETY: as above
+        unsafe {
+            let dst = out.as_mut_ptr().add(base);
+            let rep: [uint8x16_t; 4] = std::array::from_fn(|q| vld1q_u8(REP.as_ptr().add(16 * q)));
+            // position k of a byte: right shift by 6 - 2k (negative = right)
+            let shifts = vld1q_s8([-6i8, -4, -2, 0, -6, -4, -2, 0, -6, -4, -2, 0, -6, -4, -2, 0].as_ptr());
+            let three = vdupq_n_u8(3);
+            for i in 0..steps {
+                let x = vld1q_u8(src.as_ptr().add(16 * i));
+                for (q, &rp) in rep.iter().enumerate() {
+                    let b = vandq_u8(vshlq_u8(vqtbl1q_u8(x, rp), shifts), three);
+                    vst1q_u8(dst.add(64 * i + 16 * q), b);
+                }
+            }
+            out.set_len(base + 64 * steps);
+        }
+        unpack_lut(&src[16 * steps..], out);
+    }
+}
+
 /// Appends bases `from..to` of a packed sequence to `out` (blastna 0..=3;
 /// whole bytes through a 256-entry table).
 pub fn unpack_into(p: &[u8], from: usize, to: usize, out: &mut Vec<u8>) {
@@ -48,10 +257,7 @@ pub fn unpack_into(p: &[u8], from: usize, to: usize, out: &mut Vec<u8>) {
     }
     let full = to & !3;
     if k < full {
-        out.reserve(full - k);
-        for &b in &p[k / 4..full / 4] {
-            out.extend_from_slice(&LUT[b as usize]);
-        }
+        unpack_bytes(&p[k / 4..full / 4], out);
         k = full;
     }
     while k < to {
@@ -265,6 +471,92 @@ mod tests {
             }
             assert!(runs.windows(2).all(|w| w[0].1 <= w[1].0));
             assert_eq!(got, buf);
+        }
+    }
+}
+
+#[cfg(test)]
+mod unpack_tests {
+    use super::*;
+
+    type Path = (&'static str, fn(&[u8], &mut Vec<u8>));
+
+    /// Every path this CPU can run (the dispatcher included).
+    fn paths() -> Vec<Path> {
+        #[allow(unused_mut)]
+        let mut v: Vec<Path> = vec![("table", unpack_lut), ("dispatch", unpack_bytes)];
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::is_x86_feature_detected!("sse4.1") && std::is_x86_feature_detected!("ssse3") {
+                v.push(("sse4.1", |s, o| unsafe { simd::unpack_sse41(s, o) }));
+            }
+            if std::is_x86_feature_detected!("avx2") {
+                v.push(("avx2", |s, o| unsafe { simd::unpack_avx2(s, o) }));
+            }
+            if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw") {
+                v.push(("avx512", |s, o| unsafe { simd::unpack_avx512(s, o) }));
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        v.push(("neon", |s, o| unsafe { simd::unpack_neon(s, o) }));
+        v
+    }
+
+    #[test]
+    fn every_path_matches_base_at() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let p: Vec<u8> = (0..300).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect();
+        for (name, f) in paths() {
+            for len in [0, 1, 15, 16, 17, 31, 32, 47, 64, 100, 300] {
+                for off in [0, 1, 7] {
+                    if off + len > p.len() {
+                        continue;
+                    }
+                    let src = &p[off..off + len];
+                    let mut out = vec![7u8; 5]; // appends after what is there
+                    f(src, &mut out);
+                    let want: Vec<u8> = (0..4 * len).map(|k| base_at(src, k)).collect();
+                    assert_eq!(&out[..5], &[7; 5], "{name}");
+                    assert_eq!(out[5..], want[..], "{name} len {len} off {off}");
+                }
+            }
+        }
+        // unpack_into's base-level edges
+        let n = 4 * p.len();
+        for from in 0..9 {
+            for to in [from, from + 1, from + 63, from + 65, from + 200, n - 3, n] {
+                let mut out = Vec::new();
+                unpack_into(&p, from, to, &mut out);
+                assert_eq!(out, (from..to).map(|k| base_at(&p, k)).collect::<Vec<_>>(), "{from}..{to}");
+            }
+        }
+    }
+
+    /// `cargo test --release unpack_speed -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn unpack_speed() {
+        let p: Vec<u8> = (0..(64usize << 20)).map(|i| (i.wrapping_mul(2654435761) >> 7) as u8).collect();
+        let mut out = Vec::with_capacity(4 * p.len());
+        for (name, f) in paths() {
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                out.clear();
+                let t = std::time::Instant::now();
+                f(&p, &mut out);
+                best = best.min(t.elapsed().as_secs_f64());
+            }
+            eprintln!("{name:>8}: {:6.2} GB/s of bases", out.len() as f64 / best / 1e9);
+        }
+        // a window-sized call (2 kb of bases), as traceback makes them
+        let w = &p[..512];
+        for (name, f) in paths() {
+            let t = std::time::Instant::now();
+            for _ in 0..200_000 {
+                out.clear();
+                f(w, &mut out);
+            }
+            eprintln!("{name:>8}: {:6.1} ns per 2 kb window", t.elapsed().as_secs_f64() / 200_000.0 * 1e9);
         }
     }
 }
