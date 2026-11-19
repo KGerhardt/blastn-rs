@@ -597,8 +597,11 @@ pub struct QueryKernels {
     /// per block of `1 << BLOCK_SHIFT` q_offs, how many of `starts` lie
     /// at or before the block's first offset
     blocks: Vec<u32>,
-    /// the approximate extension's query bytes ([`approx_query_bytes`])
-    qbytes: Vec<u8>,
+    /// the approximate extension's query bytes ([`approx_query_bytes`]),
+    /// built on first use: searches that never run the approximate pass
+    /// (exact-extension modes) never allocate them (about 1 byte per buffer
+    /// position)
+    qbytes: std::sync::OnceLock<Vec<u8>>,
 }
 
 impl QueryKernels {
@@ -617,7 +620,7 @@ impl QueryKernels {
                 .map(|b| starts.partition_point(|&x| x as usize <= b << Self::BLOCK_SHIFT) as u32)
                 .collect()
         };
-        QueryKernels { simd, prof, starts, blocks, qbytes: approx_query_bytes(q) }
+        QueryKernels { simd, prof, starts, blocks, qbytes: std::sync::OnceLock::new() }
     }
 
     /// The q_off range of query `k`'s frame ([`Query::query_frame`]: its
@@ -996,7 +999,8 @@ impl<'a> WordFinder<'a> {
                     Diags2::Exact(_) => self.kern.frame_of(qi, self.q.blast_len()),
                     _ => (0, self.q.blast_len()),
                 };
-                let r = extend_approx_score_pk(&self.kern.qbytes, packed, s_len, &self.table, q_off as usize, s_end as usize,
+                let qbytes = self.kern.qbytes.get_or_init(|| approx_query_bytes(self.q));
+                let r = extend_approx_score_pk(qbytes, packed, s_len, &self.table, q_off as usize, s_end as usize,
                                             s_off as usize, x, frame);
                 if r.3 >= self.cut.reduced[ctx] {
                     self.exact_calls += 1;
