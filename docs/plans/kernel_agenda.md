@@ -151,7 +151,7 @@ seeding, NCBI's own gapped code); ADEPT, LOGAN, WFA-GPU and QUETZAL
 
 | ID | change | identity | expected gain | license / source | effort | status |
 |---|---|---|---|---|---|---|
-| T1 | **Greedy cell kernel on every architecture** (NEON, SSE4.1, AVX-512) for traceback. Closes A1 for traceback. | exact (same argument and harness as the AVX2 kernel) | ARM 1.3–1.7× on the greedy phase; x86 AVX-512 +10–30% at most (nothing if Anvil is AMD Milan; unchecked) | ours | medium | open, **next** (traceback greedy cells 80 G on h399, 6× prelim; scalar on ARM) |
+| T1 | **Greedy cell kernel on every architecture** (NEON, SSE4.1, AVX-512) for traceback. Closes A1 for traceback. | exact (same argument and harness as the AVX2 kernel) | ARM 1.3–1.7× on the greedy phase; x86 AVX-512 +10–30% at most (nothing if Anvil is AMD Milan; unchecked) | ours | medium | done (perf/stage-diag; x86 tiers tested except AVX-512, which is compile-only; NEON cargo-checked; h399 identical, time within noise) |
 | T2 | **No restart beyond 1000 edits:** `side_retry` (`greedy.rs:1332`) restarts with a doubled `max_dist`; the spec (`gapped_extension.md` §2.6) says the result doesn't depend on it, so rows should grow on demand | exact per the spec | up to about half the work on long divergent alignments; frequency unknown | ours | low | rejected (M8: 119 retries in 22 M sides) |
 | T3 | **Reuse identical tracebacks within a list:** the result depends only on the planned start and the subject window | exact | equals the duplicate rate (M8) | ours | low | rejected (M8: 84 duplicate starts in 12 M HSPs) |
 | T4 | **SIMD fast paths** in re-evaluation and identity counting (16–32-byte exact-match blocks, scalar elsewhere) | exact | 3–15% of traceback (est.), mostly long near-identical HiFi alignments | ours | low–medium | open (re-evaluation about 9% of traceback, identities 1%; kstats-inflated) |
@@ -161,7 +161,7 @@ seeding, NCBI's own gapped code); ADEPT, LOGAN, WFA-GPU and QUETZAL
 | T7b | ALIGN_EX: **earlier block release** at convergence points (free and pre-walk only; no tiling) | exact if used only for memory | memory and cache, not instructions | TALCO (MIT), ideas | medium | open (evidence) |
 | T7c | ALIGN_EX: **i8 lanes with per-lane rebasing** | speculative; not RM (X-drop too large) | 1.3–1.6× per-cell loop, blastn only (speculative) | ours | high | open (low) |
 | T7d | ALIGN_EX: **ambiguity rows in lanes** (a 5th row plane filled on demand instead of evicting the DP to scalar) | exact | equals the `TB_AMB` share (M9) | ours | medium | rejected for now (M9: zero ambiguous rows on these loads) |
-| T8 | **Skip tracebacks that can't reach the output** under `-max_hsps`/`-max_target_seqs` | no cheap tight bound; interacts with containment, purge and culling | — | — | — | **reopened for discussion**: h399 traces 11.05 M HSPs for 9,916 output lines (traceback 67% of thread time) |
+| T8 | **Skip tracebacks that can't reach the output** under `-max_hsps`/`-max_target_seqs` | no cheap tight bound; interacts with containment, purge and culling | — | — | — | open on its own branch: proof needed (score-only equality; re-evaluation raise bound); two-pass ceiling about 25% of h399 thread time |
 
 Rejected: anti-diagonal and striped SIMD (ksw2, libgaba, block-aligner,
 parasail, SSW, Opal, SeqAn3, dozeu). ALIGN_EX's X-drop test uses the running
