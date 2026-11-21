@@ -1,6 +1,6 @@
 # Alignment-bearing output: the `bb` tabular preset and on-demand pairwise (plan, 2026-11-21)
 
-Status: planned, not started. User, 2026-11-21: "Mark these as a plan, we'll hit it later."
+Status: steps 1-3 implemented (2026-11-21, see "Progress"); 4-5 open. User, 2026-11-21: "Mark these as a plan, we'll hit it later", then "work on incorporating the changes".
 The BuckeyeBlast brief already claims both items ("defaults to the tabular output format …
 supports visually inspectable alignments on demand"), so this plan makes that claim true.
 
@@ -72,3 +72,14 @@ plus the query FASTA (and the database, for subject deflines in pairwise output)
 5. Pairwise port, gated against stock `-outfmt 0`.
 
 Merge the output branch (feat/output-final-pass) first.
+
+## Progress
+- **2026-11-21, steps 1-3:**
+  - **Footer:** `cwd`, `query.file` and `database.files` / `database.file`, each `{abs, size, mtime}` (`output::store::file_id`).
+  - **`-outfmt bb`:** in `parse_outfmt`; `blastres view -outfmt bb` too.
+  - **`blastres view`:**
+    - `-query FASTA` (`results::view_with`, `ViewOptions`): qseq/sseq the file does not store are rebuilt from btop + query records. The records are read by the search's own reader (`rmblastn`: RMBlast's), with letters through the blastna encoding as the text writer prints them (U → T; X dropped as NCBI's reader drops it).
+    - Without `-query`, the recorded query file is used only if its size and mtime still match; otherwise it errors.
+    - btop's query letters are checked against the file.
+    - SAM gets SEQ the same way, matched by query id within one run, and is omitted silently when no unchanged query file is available.
+  - **Gate:** `tests/gates/store.sh` checks rebuilt qseq/sseq == the search's text, bb == its column list, and SAM == `alnconvert --query-fasta`: 313 identical, 0 differ. Also checked locally on lowercase/IUPAC/U/X queries (blastn, 1746 rows) and on the wrong/changed/missing query file errors.

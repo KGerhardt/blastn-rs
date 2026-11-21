@@ -9,6 +9,7 @@ use arrow_array::types::{Float64Type, Int32Type, Int64Type, UInt32Type};
 use arrow_array::{Array, RecordBatch};
 use arrow_schema::DataType;
 use std::io::Write;
+use std::sync::Arc;
 
 use super::{Filter, Results};
 use crate::output::tabular::{self, Col, TaxCols};
@@ -84,6 +85,9 @@ struct RunInfo {
     parse_deflines: bool,
     /// an imported run: the columns its text had (the others are null)
     present: Option<Vec<String>>,
+    /// the search's query records, for columns rebuilt from btop
+    /// (qseq, sseq) and SAM's SEQ ([`ViewOptions::query`])
+    query: Option<Arc<QuerySeqs>>,
 }
 
 fn run_info(run: Option<&serde_json::Value>) -> RunInfo {
@@ -96,7 +100,140 @@ fn run_info(run: Option<&serde_json::Value>) -> RunInfo {
         present: r.get("columns_present").and_then(|v| v.as_array()).map(|a| {
             a.iter().filter_map(|x| x.as_str().map(String::from)).collect()
         }),
+        query: None,
     }
+}
+
+/// Options of [`view_with`].
+#[derive(Clone, Debug, Default)]
+pub struct ViewOptions {
+    /// the query FASTA the search read, for `qseq`/`sseq` rebuilt from
+    /// btop when the file does not store them, and SAM's SEQ
+    /// (docs/plans/alignment_output.md §2). `None`: the path the run's
+    /// metadata records, used only when its size and modification time
+    /// still match.
+    pub query: Option<String>,
+}
+
+/// A run's query records as the search prints them (upper-case IUPAC, U
+/// as T), indexed by `query_index`, plus a slot for the first letter
+/// disagreement a printer finds (a printer cannot fail; [`view_with`]
+/// reports it afterwards).
+struct QuerySeqs {
+    residues: Vec<Arc<Vec<u8>>>,
+    /// id → record index; `None` for an id more than one record has
+    ids: std::collections::HashMap<String, Option<usize>>,
+    error: std::sync::Mutex<Option<String>>,
+}
+
+impl QuerySeqs {
+    fn fail(&self, msg: String) {
+        let mut e = self.error.lock().unwrap();
+        if e.is_none() {
+            *e = Some(msg);
+        }
+    }
+
+    fn check(&self) -> Result<(), String> {
+        match self.error.lock().unwrap().take() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// The aligned query and subject strings of one HSP from its btop and
+    /// query start (1-based, plus strand), as the search's text prints
+    /// them: query on its plus strand, gaps as `-`. Checks btop's query
+    /// letters against the record.
+    fn aligned(&self, qi: usize, qstart: u32, btop: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let res = self.residues.get(qi).ok_or_else(|| format!("query record {} is not in the query file", qi + 1))?;
+        let b = btop.as_bytes();
+        let (mut qa, mut sa) = (Vec::with_capacity(b.len()), Vec::with_capacity(b.len()));
+        let mut p = (qstart as usize).checked_sub(1).ok_or("qstart 0")?;
+        let mut i = 0;
+        while i < b.len() {
+            if b[i].is_ascii_digit() {
+                let mut n = 0usize;
+                while i < b.len() && b[i].is_ascii_digit() {
+                    n = n * 10 + (b[i] - b'0') as usize;
+                    i += 1;
+                }
+                let run = res.get(p..p + n).ok_or_else(|| format!("query record {}: the alignment runs past its end", qi + 1))?;
+                qa.extend_from_slice(run);
+                sa.extend_from_slice(run);
+                p += n;
+            } else {
+                let (q, sl) = (b[i], b.get(i + 1).copied().unwrap_or(b'-'));
+                i += 2;
+                if q != b'-' {
+                    let have = *res.get(p).ok_or_else(|| format!("query record {}: the alignment runs past its end", qi + 1))?;
+                    if !have.eq_ignore_ascii_case(&q) {
+                        return Err(format!(
+                            "query record {} position {}: the query file has {} where the alignment has {} \
+                             (not the query file this search read)",
+                            qi + 1, p + 1, have as char, q as char
+                        ));
+                    }
+                    p += 1;
+                }
+                qa.push(q);
+                sa.push(sl);
+            }
+        }
+        Ok((qa, sa))
+    }
+}
+
+/// Reads the query file of `run` (or `given`), as the search's program
+/// read it. With no `given` path, the recorded file must still have the
+/// size and modification time the search saw.
+fn load_queries(run: Option<&serde_json::Value>, given: Option<&str>) -> Result<Arc<QuerySeqs>, String> {
+    let r = run.cloned().unwrap_or_default();
+    let q = r.get("query").cloned().unwrap_or_default();
+    let path = match given {
+        Some(p) => p.to_string(),
+        None => {
+            let f = q.get("file").filter(|f| !f.is_null()).ok_or(
+                "the file does not record the query file (written before blast-rs recorded it, or read from stdin): \
+                 give the query FASTA (-query)",
+            )?;
+            let abs = f.get("abs").and_then(|v| v.as_str()).ok_or("no query path recorded")?.to_string();
+            let now = crate::output::store::file_id(&abs);
+            if now.is_null() {
+                return Err(format!("the search's query file {abs} is not readable: give the query FASTA (-query)"));
+            }
+            if now.get("size") != f.get("size") || now.get("mtime") != f.get("mtime") {
+                return Err(format!(
+                    "the search's query file {abs} has changed since the search (size or modification time): \
+                     give the query FASTA (-query) to use it anyway"
+                ));
+            }
+            abs
+        }
+    };
+    let program = r.get("program").and_then(|v| v.as_str()).unwrap_or("blastn");
+    let recs = if program == "rmblastn" {
+        let text = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
+        crate::query::layer::read_bytes_rmblast(&text, None)
+    } else {
+        crate::query::layer::read(&path, None)?.0
+    };
+    let mut ids = std::collections::HashMap::new();
+    for (k, rec) in recs.iter().enumerate() {
+        ids.entry(rec.id()).and_modify(|v: &mut Option<usize>| *v = None).or_insert(Some(k));
+    }
+    Ok(Arc::new(QuerySeqs {
+        // the letters the search prints (src/output/tabular.rs, Row::new):
+        // each residue through the blastna encoding and back
+        residues: recs
+            .into_iter()
+            .map(|r| {
+                Arc::new(r.residues.iter().map(|&c| crate::seq::alphabet::BLASTNA[crate::query::encode(c) as usize]).collect())
+            })
+            .collect(),
+        ids,
+        error: std::sync::Mutex::new(None),
+    }))
 }
 
 /// The printers of `cols` over batch `b` (`csv`: a "," delimiter).
@@ -218,6 +355,17 @@ fn cells<'a>(b: &'a RecordBatch, cols: &[Col], csv: bool, info: &RunInfo) -> Res
                     o.extend_from_slice(btop_cigar(bt.value(i), st.value(i) == "minus", eqx).as_bytes())
                 })
             }
+            // rebuilt from btop and the query records (docs/plans/alignment_output.md §2)
+            Col::Qseq | Col::Sseq if info.query.is_some() => {
+                let (bt, qs, qi) = (strc("btop").ok_or_else(|| missing(c))?, u32c("qstart").ok_or_else(|| missing(c))?,
+                                    u32c("query_index").ok_or_else(|| missing(c))?);
+                let seqs = info.query.clone().unwrap();
+                let subject = c == Col::Sseq;
+                Box::new(move |i, o: &mut Vec<u8>| match seqs.aligned(qi.value(i) as usize, qs.value(i), bt.value(i)) {
+                    Ok((qa, sa)) => o.extend_from_slice(if subject { &sa } else { &qa }),
+                    Err(e) => seqs.fail(e),
+                })
+            }
             // without -parse_deflines a query's ids are all its first word
             Col::Qacc | Col::Qaccver if !info.parse_deflines && get("qseqid").is_some() => plain("qseqid", c)?,
             Col::Qgi if !info.parse_deflines && get("qseqid").is_some() => Box::new(|_, o: &mut Vec<u8>| o.push(b'0')),
@@ -289,25 +437,56 @@ fn by_run(res: &Results) -> Result<Vec<Run>, String> {
 /// each titled by its id (`# Query: <qseqid>`, not the definition line),
 /// and `# BLAST processed N queries` counts those; the rows are the same.
 pub fn view(res: &Results, outfmt: &str, out: &mut dyn Write) -> Result<(), String> {
+    view_with(res, outfmt, out, &ViewOptions::default())
+}
+
+/// [`view`] with options: the query FASTA for columns rebuilt from btop.
+pub fn view_with(res: &Results, outfmt: &str, out: &mut dyn Write, o: &ViewOptions) -> Result<(), String> {
     let w = |out: &mut dyn Write, b: &[u8]| out.write_all(b).map_err(|e| e.to_string());
     match outfmt.trim() {
-        "sam" | "paf" => return w(out, alignment_text(res, outfmt.trim())?.as_bytes()),
+        "sam" | "paf" => return w(out, alignment_text(res, outfmt.trim(), o)?.as_bytes()),
         _ => {}
     }
+    // the `bb` preset, as the search reads it
+    let expanded;
+    let outfmt = match outfmt.trim().split_once(' ').map_or((outfmt.trim(), ""), |(a, b)| (a, b)) {
+        (crate::cli::frontend::BB_PRESET, rest) => {
+            expanded = format!("6 {} {rest}", crate::cli::frontend::BB_COLUMNS);
+            expanded.trim_end()
+        }
+        _ => outfmt,
+    };
     let l = layout(outfmt)?;
     let csv = l.delim == ",";
     let runs_meta = res.runs();
+    // qseq / sseq the file does not store: rebuilt from btop and the query
+    let rebuild = l.cols.iter().any(|&c| matches!(c, Col::Qseq | Col::Sseq) && !res.has(tabular::name(c)))
+        && res.has("btop");
     // a library session's file: sorted by run by construction, streamed
     if let Some(infos) = session_infos(res)? {
         return view_session(&l, res, &infos, out);
     }
+    let query = |k: usize| -> Result<Option<Arc<QuerySeqs>>, String> {
+        if !rebuild {
+            return Ok(None);
+        }
+        if runs_meta.len() > 1 && o.query.is_some() {
+            return Err("this file holds several runs: qseq/sseq are rebuilt from each run's own query file \
+                        (-query names one file)".into());
+        }
+        load_queries(runs_meta.get(k), o.query.as_deref()).map(Some)
+    };
     // a search's own file: streamed in BLAST's order by its order index
     if let Some(hits) = res.ordered_hits()? {
         let queries = if l.kind == 7 { res.ordered_queries()? } else { None };
-        return view_ordered(&l, &run_info(runs_meta.first()), hits, queries, out);
+        let mut info = run_info(runs_meta.first());
+        info.query = query(0)?;
+        view_ordered(&l, &info, hits, queries, out)?;
+        return info.query.as_ref().map_or(Ok(()), |q| q.check());
     }
     for (k, run) in by_run(res)?.iter().enumerate() {
-        let info = run_info(runs_meta.get(k));
+        let mut info = run_info(runs_meta.get(k));
+        info.query = query(k)?;
         let mut buf: Vec<u8> = Vec::with_capacity(1 << 20);
         if l.kind == 20 {
             let names: Vec<&str> = l.cols.iter().map(|&c| tabular::name(c)).collect();
@@ -344,6 +523,9 @@ pub fn view(res: &Results, outfmt: &str, out: &mut dyn Write) -> Result<(), Stri
                 }
             }
             w(out, &buf)?;
+            if let Some(q) = &info.query {
+                q.check()?;
+            }
             continue;
         }
         // -outfmt 7: every searched query (the queries table), its rows
@@ -389,6 +571,9 @@ pub fn view(res: &Results, outfmt: &str, out: &mut dyn Write) -> Result<(), Stri
         }
         let _ = writeln!(buf, "# BLAST processed {} queries", queries.len());
         w(out, &buf)?;
+        if let Some(q) = &info.query {
+            q.check()?;
+        }
     }
     Ok(())
 }
@@ -555,6 +740,7 @@ fn session_infos(res: &Results) -> Result<Option<Vec<RunInfo>>, String> {
                 program_line: "BLASTN 2.17.0+".into(),
                 parse_deflines: opts.and_then(|o| o.get("parse_deflines")).and_then(|x| x.as_bool()).unwrap_or(false),
                 present: None,
+                query: None,
             });
         }
     }
@@ -645,14 +831,34 @@ pub(crate) fn alignment_columns(res: &Results) -> Result<String, String> {
 /// SAM or PAF: the rows as `-outfmt 6` text with [`alignment_columns`],
 /// converted by `alnfmt` (as `alnconvert --from tabular --fields <those
 /// columns> --to sam|paf` converts the search's text).
-fn alignment_text(res: &Results, to: &str) -> Result<String, String> {
+fn alignment_text(res: &Results, to: &str, o: &ViewOptions) -> Result<String, String> {
     use crate::output::alnfmt::{self, Format, tabular::Spec};
     let spec = alignment_columns(res)?;
     let mut text = Vec::new();
     view(res, &spec, &mut text)?;
     let text = String::from_utf8(text).map_err(|e| e.to_string())?;
     let fmt = Format::Tabular(Spec::parse(&spec).map_err(|e| e.0)?);
-    let (recs, _) = alnfmt::read(&fmt, &text).map_err(|e| e.0)?;
+    let (mut recs, _) = alnfmt::read(&fmt, &text).map_err(|e| e.0)?;
+    // SAM's SEQ from the query records: those -query names, else the
+    // search's own query file when it is still as the search saw it (no
+    // SEQ, `*`, otherwise); one run only (ids are matched within a run)
+    let runs = res.runs();
+    if to == "sam" && runs.len() == 1 {
+        let seqs = match &o.query {
+            Some(p) => Some(load_queries(runs.first(), Some(p))?),
+            None => load_queries(runs.first(), None).ok(),
+        };
+        if let Some(q) = seqs {
+            for r in &mut recs {
+                let k = match q.ids.get(&r.qname) {
+                    Some(Some(k)) => *k,
+                    Some(None) => return Err(format!("query id {} names more than one record in the query file", r.qname)),
+                    None => return Err(format!("query id {} is not in the query file", r.qname)),
+                };
+                r.add_query_sequence(q.residues[k].clone()).map_err(|e| e.0)?;
+            }
+        }
+    }
     let out = if to == "sam" { Format::Sam } else { Format::Paf };
     alnfmt::write(&out, &recs).map_err(|e| e.0)
 }

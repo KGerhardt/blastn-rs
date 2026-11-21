@@ -411,13 +411,28 @@ fn parse_dust(v: &str) -> Result<Option<Dust>, Refusal> {
     }
 }
 
+/// `-outfmt bb`: the alignment-bearing tabular preset (blast-rs).
+pub const BB_PRESET: &str = "bb";
+/// The columns `-outfmt bb` stands for: `std` (so every outfmt 6 reader
+/// reads it), then `qlen slen score btop` (docs/plans/alignment_output.md).
+pub const BB_COLUMNS: &str = "std qlen slen score btop";
+
 /// `CFormattingArgs::ParseFormattingString`, for blastn.
 fn parse_outfmt(v: &str) -> Result<(i32, String, String), Refusal> {
     let v = v.trim_matches(|c: char| c.is_ascii_whitespace());
-    let (choice, mut spec) = match v.split_once(' ') {
+    let (choice, spec) = match v.split_once(' ') {
         Some((c, s)) => (c, s.to_string()),
         None => (v, String::new()),
     };
+    // blast-rs's alignment-bearing preset (docs/plans/alignment_output.md):
+    // tabular `std` first, then what CIGAR, SAM, PAF, qseq/sseq and the
+    // pairwise view are rebuilt from; further columns may follow
+    let (choice, spec) = if choice == BB_PRESET {
+        ("6", format!("{BB_COLUMNS} {spec}").trim_end().to_string())
+    } else {
+        (choice, spec)
+    };
+    let mut spec = spec;
     let mut delim = String::new();
     if spec.starts_with("delim") {
         let first = spec.split(' ').next().unwrap_or("").to_string();

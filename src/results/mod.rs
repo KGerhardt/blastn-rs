@@ -27,7 +27,7 @@ mod view;
 
 pub use analysis::{best_hits, convert, differences, merge, query_coverage, subject_summary, write};
 pub use import::{TextFormat, import};
-pub use view::view;
+pub use view::{ViewOptions, view, view_with};
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float64Type, Int32Type, UInt32Type};

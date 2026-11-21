@@ -123,6 +123,35 @@ pub fn kept_path(r: &Resolved, given: Option<&str>) -> String {
 }
 
 /// The time now, RFC 3339 (UTC, seconds).
+/// An input file's identity, for finding and checking it later
+/// (docs/plans/alignment_output.md §4): its canonical absolute path, size
+/// and modification time (seconds since the epoch). `null` for stdin or a
+/// path that cannot be read.
+pub fn file_id(path: &str) -> Value {
+    if path.is_empty() || path == "-" {
+        return Value::Null;
+    }
+    let p = std::path::Path::new(path);
+    let (Ok(abs), Ok(meta)) = (std::fs::canonicalize(p), std::fs::metadata(p)) else {
+        return Value::Null;
+    };
+    let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
+    json!({"abs": abs.to_string_lossy(), "size": meta.len(), "mtime": mtime})
+}
+
+/// The files that identify a BLAST database `name` (each volume's index and
+/// sequence files, or the alias file): [`file_id`] of each that exists.
+fn db_files(name: &str) -> Value {
+    let mut out = Vec::new();
+    for ext in ["nal", "nin", "nsq", "00.nin", "00.nsq"] {
+        let f = format!("{name}.{ext}");
+        if std::path::Path::new(&f).is_file() {
+            out.push(file_id(&f));
+        }
+    }
+    Value::Array(out)
+}
+
 pub fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
@@ -157,8 +186,12 @@ pub fn run_metadata(program: &str, r: &Resolved, argv: &[String], db_arg: &str, 
         "core": core,
     });
     let target = match &r.target {
-        crate::cli::frontend::Target::Db(name) => json!({"arg": db_arg, "db": name.trim()}),
-        crate::cli::frontend::Target::Subject { path, .. } => json!({"arg": db_arg, "subject": path}),
+        crate::cli::frontend::Target::Db(name) => {
+            json!({"arg": db_arg, "db": name.trim(), "files": db_files(name.trim())})
+        }
+        crate::cli::frontend::Target::Subject { path, .. } => {
+            json!({"arg": db_arg, "subject": path, "file": file_id(path)})
+        }
     };
     let mut m = Map::new();
     m.insert("source".into(), json!("search"));
@@ -170,7 +203,8 @@ pub fn run_metadata(program: &str, r: &Resolved, argv: &[String], db_arg: &str, 
     m.insert("columns".into(), json!(columns));
     m.insert("options".into(), opts);
     m.insert("database".into(), target);
-    m.insert("query".into(), json!({"path": r.query}));
+    m.insert("query".into(), json!({"path": r.query, "file": file_id(&r.query)}));
+    m.insert("cwd".into(), json!(std::env::current_dir().ok().map(|d| d.to_string_lossy().into_owned())));
     m.insert("started".into(), json!(now()));
     m
 }

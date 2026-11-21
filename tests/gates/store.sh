@@ -5,7 +5,9 @@
 # 1. view: `blastn -outfmt "parquet C" -query-table` rendered by `blastres
 #    view -outfmt "K C"` equals `blastn -outfmt "K C"` byte for byte (K = 6,
 #    7, 10, 20; several column lists C; Arrow and SQLite files too), and SAM /
-#    PAF equal `alnconvert` of the direct text; without -query-table (the
+#    PAF equal `alnconvert` of the direct text (SAM with the query FASTA);
+#    qseq/sseq rebuilt from btop and the query file equal the search's, and
+#    `-outfmt bb` equals its column list; without -query-table (the
 #    default) no queries table is written, -outfmt 6 is the same and -outfmt
 #    7 keeps every row (only the comment lines degrade);
 # 2. round trip: Parquet -> Arrow -> SQLite -> Parquet is lossless
@@ -103,10 +105,22 @@ for ci in "${!CASES[@]}"; do
       # SAM / PAF: the alignment converter on the same columns
       ac="6 qseqid sseqid qlen slen qstart qend sstart send sstrand evalue bitscore score qseq sseq"
       nice "$B/blastn" "${args[@]}" -outfmt "$ac" > $T/a.txt
+      # (SAM's SEQ: blastres takes it from the search's recorded query
+      # file, alnconvert from --query-fasta)
+      qf=""; for ((a = 0; a < ${#args[@]}; a++)); do [ "${args[$a]}" = -query ] && qf=${args[$((a+1))]}; done
       for f in sam paf; do
-        "$B/alnconvert" --from tabular --fields "$ac" --to $f < $T/a.txt > $T/a.$f 2>/dev/null
+        qa=(); [ $f = sam ] && [ -n "$qf" ] && qa=(--query-fasta "$qf")
+        "$B/alnconvert" --from tabular --fields "$ac" --to $f "${qa[@]}" < $T/a.txt > $T/a.$f 2>/dev/null
         "$B/blastres" view $T/x.parquet -outfmt $f > $T/v.$f; check "view $f case $ci" $T/a.$f $T/v.$f
       done
+      # qseq / sseq rebuilt from btop and the query file
+      # (docs/plans/alignment_output.md §2): a default store (no qseq,
+      # sseq) viewed with them equals the search's own text
+      nice "$B/blastn" "${args[@]}" -outfmt "6 std qseq sseq" > $T/q.txt
+      nice "$B/blastn" "${args[@]}" -outfmt bb -out $T/bb.txt
+      "$B/blastres" view $T/bb.txt.parquet -outfmt "6 std qseq sseq" > $T/qv.txt; check "rebuilt qseq sseq case $ci" $T/q.txt $T/qv.txt
+      nice "$B/blastn" "${args[@]}" -outfmt "6 std qlen slen score btop" > $T/bb2.txt; check "bb preset case $ci" $T/bb2.txt $T/bb.txt
+      "$B/blastres" view $T/bb.txt.parquet -outfmt bb > $T/bbv.txt; check "view bb case $ci" $T/bb.txt $T/bbv.txt
     fi
   done
 done
