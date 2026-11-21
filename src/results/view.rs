@@ -297,6 +297,15 @@ pub fn view(res: &Results, outfmt: &str, out: &mut dyn Write) -> Result<(), Stri
     let l = layout(outfmt)?;
     let csv = l.delim == ",";
     let runs_meta = res.runs();
+    // a library session's file: sorted by run by construction, streamed
+    if let Some(infos) = session_infos(res)? {
+        return view_session(&l, res, &infos, out);
+    }
+    // a search's own file: streamed in BLAST's order by its order index
+    if let Some(hits) = res.ordered_hits()? {
+        let queries = if l.kind == 7 { res.ordered_queries()? } else { None };
+        return view_ordered(&l, &run_info(runs_meta.first()), hits, queries, out);
+    }
     for (k, run) in by_run(res)?.iter().enumerate() {
         let info = run_info(runs_meta.get(k));
         let mut buf: Vec<u8> = Vec::with_capacity(1 << 20);
@@ -382,6 +391,231 @@ pub fn view(res: &Results, outfmt: &str, out: &mut dyn Write) -> Result<(), Stri
         w(out, &buf)?;
     }
     Ok(())
+}
+
+/// [`view`] of a file with an order index: `hits` (and, for `-outfmt 7`,
+/// `queries`) arrive in query order, one batch at a time, so the text is
+/// written as it is read; nothing is held beyond one query's rows.
+fn view_ordered(l: &Layout, info: &RunInfo, hits: super::BatchIter, queries: Option<super::BatchIter>,
+                out: &mut dyn Write) -> Result<(), String> {
+    let csv = l.delim == ",";
+    let w = |out: &mut dyn Write, b: &[u8]| out.write_all(b).map_err(|e| e.to_string());
+    let mut buf: Vec<u8> = Vec::with_capacity(1 << 20);
+    if l.kind == 20 {
+        let names: Vec<&str> = l.cols.iter().map(|&c| tabular::name(c)).collect();
+        buf.extend_from_slice(names.join(&l.delim).as_bytes());
+        buf.push(b'\n');
+    }
+    let row = |buf: &mut Vec<u8>, printers: &[Cell], i: usize| {
+        for (k, p) in printers.iter().enumerate() {
+            if k > 0 {
+                buf.extend_from_slice(l.delim.as_bytes());
+            }
+            p(i, buf);
+        }
+        buf.push(b'\n');
+    };
+    if l.kind != 7 {
+        for b in hits {
+            let b = b?;
+            let printers = cells(&b, &l.cols, csv, info)?;
+            for i in 0..b.num_rows() {
+                row(&mut buf, &printers, i);
+                if buf.len() > 1 << 20 {
+                    w(out, &buf)?;
+                    buf.clear();
+                }
+            }
+        }
+        return w(out, &buf);
+    }
+    // -outfmt 7: one block per query; its rows are rendered first (the
+    // block's "# N hits found" precedes them)
+    let labels: Vec<&str> = l.cols.iter().map(|&c| tabular::label(c)).collect();
+    let block = |buf: &mut Vec<u8>, title: &str, n: usize, rows: &[u8]| {
+        let _ = writeln!(buf, "# {}", info.program_line);
+        let _ = writeln!(buf, "# Query: {title}");
+        let _ = writeln!(buf, "# Database: {}", info.db_arg);
+        if n > 0 {
+            let _ = writeln!(buf, "# Fields: {}", labels.join(", "));
+        }
+        let _ = writeln!(buf, "# {n} hits found");
+        buf.extend_from_slice(rows);
+    };
+    // the hits as (query index, the row's id when it starts a query's
+    // run: titles blocks without a queries table, row text), in order
+    type HitRow = (u32, Option<String>, Vec<u8>);
+    let mut hit_rows = hits.flat_map(|b| -> Box<dyn Iterator<Item = Result<HitRow, String>>> {
+        let r = b.and_then(|b| {
+            let qi = super::u32s(&b, "query_index").ok_or("no query_index column")?;
+            let ids = query_ids(&b);
+            let printers = cells(&b, &l.cols, csv, info)?;
+            let mut v = Vec::with_capacity(b.num_rows());
+            for i in 0..b.num_rows() {
+                let mut t = Vec::new();
+                row(&mut t, &printers, i);
+                let first = i == 0 || qi.value(i) != qi.value(i - 1);
+                let id = first.then(|| ids.as_ref().map_or(String::new(), |a| a.value(i).to_string()));
+                v.push(Ok((qi.value(i), id, t)));
+            }
+            Ok(v)
+        });
+        match r {
+            Ok(v) => Box::new(v.into_iter()),
+            Err(e) => Box::new(std::iter::once(Err(e))),
+        }
+    }).peekable();
+    let mut processed = 0usize;
+    let mut rows: Vec<u8> = Vec::new();
+    match queries {
+        Some(qs) => {
+            for b in qs {
+                let b = b?;
+                let qi = super::u32s(&b, "query_index").ok_or("no query_index")?;
+                let t = b.column_by_name("query_title").ok_or("no query_title")?.as_string::<i32>();
+                for i in 0..b.num_rows() {
+                    let q = qi.value(i);
+                    let mut n = 0;
+                    rows.clear();
+                    while let Some(Ok((hq, _, _))) = hit_rows.peek() {
+                        if *hq != q {
+                            break;
+                        }
+                        let (_, _, text) = hit_rows.next().unwrap()?;
+                        rows.extend_from_slice(&text);
+                        n += 1;
+                    }
+                    if let Some(Err(_)) = hit_rows.peek() {
+                        return Err(hit_rows.next().unwrap().unwrap_err());
+                    }
+                    block(&mut buf, t.value(i), n, &rows);
+                    processed += 1;
+                    if buf.len() > 1 << 20 {
+                        w(out, &buf)?;
+                        buf.clear();
+                    }
+                }
+            }
+            if hit_rows.next().is_some() {
+                return Err("hits rows are not in the queries table's order".into());
+            }
+        }
+        None => {
+            // no queries table: the queries with hits, titled by id
+            let mut cur: Option<(u32, String)> = None;
+            let mut n = 0;
+            for x in hit_rows {
+                let (q, id, t) = x?;
+                if cur.as_ref().is_none_or(|c| c.0 != q) {
+                    if let Some((_, title)) = cur.take() {
+                        block(&mut buf, &title, n, &rows);
+                        processed += 1;
+                    }
+                    rows.clear();
+                    n = 0;
+                    cur = Some((q, id.unwrap_or_default()));
+                }
+                rows.extend_from_slice(&t);
+                n += 1;
+                if buf.len() > 1 << 20 {
+                    w(out, &buf)?;
+                    buf.clear();
+                }
+            }
+            if let Some((_, title)) = cur {
+                block(&mut buf, &title, n, &rows);
+                processed += 1;
+            }
+        }
+    }
+    let _ = writeln!(buf, "# BLAST processed {processed} queries");
+    w(out, &buf)
+}
+
+/// A session file's per-run text facts (`None`: not a session file), from
+/// its calls table and argument sets.
+fn session_infos(res: &Results) -> Result<Option<Vec<RunInfo>>, String> {
+    let Some(meta) = res.metadata().get(crate::output::store::schema::KEY_SESSION) else { return Ok(None) };
+    let v: serde_json::Value = serde_json::from_str(meta).map_err(|e| format!("session metadata: {e}"))?;
+    let sets = v.get("argsets").and_then(|a| a.as_array()).cloned().unwrap_or_default();
+    let calls = crate::output::store::session::calls_path(res.path());
+    let c = Results::open(&calls)?;
+    let mut infos = Vec::new();
+    for b in c.read(&super::Filter::default())? {
+        let run = super::u32s(&b, "run").ok_or("calls: no run column")?;
+        let set = super::u32s(&b, "argset").ok_or("calls: no argset column")?;
+        let db = b.column_by_name("db").ok_or("calls: no db column")?.as_string::<i32>();
+        for i in 0..b.num_rows() {
+            if run.value(i) as usize != infos.len() {
+                return Err("calls table out of run order".into());
+            }
+            let opts = sets.get(set.value(i) as usize).and_then(|s| s.get("options"));
+            infos.push(RunInfo {
+                db_arg: db.value(i).to_string(),
+                program_line: "BLASTN 2.17.0+".into(),
+                parse_deflines: opts.and_then(|o| o.get("parse_deflines")).and_then(|x| x.as_bool()).unwrap_or(false),
+                present: None,
+            });
+        }
+    }
+    Ok(Some(infos))
+}
+
+/// [`view`] of a session file: rows in file order are already in (run,
+/// query, rank) order; each run's text as [`view_ordered`] makes it
+/// (`-outfmt 6` and `10` row by row; `7` and `20` one run at a time).
+fn view_session(l: &Layout, res: &Results, infos: &[RunInfo], out: &mut dyn Write) -> Result<(), String> {
+    let csv = l.delim == ",";
+    let w = |out: &mut dyn Write, b: &[u8]| out.write_all(b).map_err(|e| e.to_string());
+    let info = |run: u32| infos.get(run as usize).ok_or_else(|| format!("run {run} is not in the calls table"));
+    let mut buf: Vec<u8> = Vec::with_capacity(1 << 20);
+    let mut pending: Vec<RecordBatch> = Vec::new();
+    let mut cur: Option<u32> = None;
+    let per_run = matches!(l.kind, 7 | 20);
+    let flush = |pending: &mut Vec<RecordBatch>, run: Option<u32>, out: &mut dyn Write| -> Result<(), String> {
+        if let Some(r) = run {
+            let it: super::BatchIter = Box::new(std::mem::take(pending).into_iter().map(Ok));
+            view_ordered(l, info(r)?, it, None, out)?;
+        }
+        Ok(())
+    };
+    for b in res.scan(&super::Filter::default())? {
+        let b = b?;
+        let runs = super::u32s(&b, "run").ok_or("no run column")?;
+        let mut start = 0;
+        for i in 1..=b.num_rows() {
+            if i < b.num_rows() && runs.value(i) == runs.value(start) {
+                continue;
+            }
+            let run = runs.value(start);
+            let slice = b.slice(start, i - start);
+            start = i;
+            if per_run {
+                if cur != Some(run) {
+                    flush(&mut pending, cur, out)?;
+                    cur = Some(run);
+                }
+                pending.push(slice);
+                continue;
+            }
+            let printers = cells(&slice, &l.cols, csv, info(run)?)?;
+            for k in 0..slice.num_rows() {
+                for (j, p) in printers.iter().enumerate() {
+                    if j > 0 {
+                        buf.extend_from_slice(l.delim.as_bytes());
+                    }
+                    p(k, &mut buf);
+                }
+                buf.push(b'\n');
+            }
+            if buf.len() > 1 << 20 {
+                w(out, &buf)?;
+                buf.clear();
+            }
+        }
+    }
+    flush(&mut pending, cur, out)?;
+    w(out, &buf)
 }
 
 /// The columns SAM and PAF are made from (those the file has; the

@@ -34,6 +34,7 @@ use arrow_array::types::{Float64Type, Int32Type, UInt32Type};
 use arrow_array::{Array, BooleanArray, RecordBatch};
 use arrow_schema::SchemaRef;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crate::output::store::build::Builders;
@@ -396,6 +397,100 @@ impl Results {
                     }
                 }
             }
+        }
+    }
+
+    /// The `hits` rows in BLAST's order (query by query), read segment by
+    /// segment through the file's order index ([`schema::KEY_ORDER`]):
+    /// one segment in memory at a time, no sort. `None`: the file has no
+    /// index (not written by a search, converted, merged, SQLite).
+    pub fn ordered_hits(&self) -> Result<Option<BatchIter>, String> {
+        self.ordered_table("hits")
+    }
+
+    /// The `queries` table in query order, as [`Self::ordered_hits`]
+    /// (`None` also when the file has no queries table).
+    pub fn ordered_queries(&self) -> Result<Option<BatchIter>, String> {
+        match self.backing {
+            Backing::File(Format::Parquet | Format::Arrow) if self.has_queries() => {
+                Results::open(crate::output::store::companion(&self.path))?.ordered_table("queries")
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// This file's rows in record order by the index's `table` segments.
+    fn ordered_table(&self, table: &str) -> Result<Option<BatchIter>, String> {
+        let Some(idx) = self.meta.get(schema::KEY_ORDER) else { return Ok(None) };
+        if self.runs().len() > 1 {
+            return Ok(None);
+        }
+        let v: serde_json::Value = serde_json::from_str(idx).map_err(|e| format!("{}: order index: {e}", self.path.display()))?;
+        let segs: Vec<[u64; 4]> = serde_json::from_value(v.get(table).cloned().unwrap_or(serde_json::Value::Array(vec![])))
+            .map_err(|e| format!("{}: order index: {e}", self.path.display()))?;
+        let bad = || format!("{}: the order index does not match the file's layout", self.path.display());
+        // each segment as a run of whole units (row groups, record batches)
+        // of the given sizes, in file order
+        let plan = |units: &[u64], size: &dyn Fn(&[u64; 4]) -> u64| -> Result<Vec<(u64, Range<usize>)>, String> {
+            let (mut u, mut plan) = (0usize, Vec::new());
+            for s in &segs {
+                while units.get(u) == Some(&0) {
+                    u += 1;
+                }
+                let (u0, mut n) = (u, 0u64);
+                while n < size(s) {
+                    n += *units.get(u).ok_or_else(bad)?;
+                    u += 1;
+                }
+                if n != size(s) {
+                    return Err(bad());
+                }
+                plan.push((s[0], u0..u));
+            }
+            if units[u..].iter().any(|&x| x > 0) {
+                return Err(bad());
+            }
+            plan.sort_by_key(|p| p.0);
+            Ok(plan)
+        };
+        let path = self.path.clone();
+        match self.backing {
+            Backing::File(Format::Parquet) => {
+                use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
+                let f = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                let md = ArrowReaderMetadata::load(&f, ArrowReaderOptions::default()).map_err(|e| e.to_string())?;
+                let groups: Vec<u64> = md.metadata().row_groups().iter().map(|g| g.num_rows() as u64).collect();
+                let plan = plan(&groups, &|s| s[2])?;
+                Ok(Some(Box::new(plan.into_iter().flat_map(move |(_, gs)| -> BatchIter {
+                    let r = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display())).and_then(|f| {
+                        ParquetRecordBatchReaderBuilder::new_with_metadata(f, md.clone())
+                            .with_row_groups(gs.collect())
+                            .with_batch_size(BATCH)
+                            .build()
+                            .map_err(|e| e.to_string())
+                    });
+                    match r {
+                        Ok(r) => Box::new(r.map(|b| b.map_err(|e| e.to_string()))),
+                        Err(e) => Box::new(std::iter::once(Err(e))),
+                    }
+                }))))
+            }
+            Backing::File(Format::Arrow) => {
+                let n = ipc_reader(&path, None)?.num_batches();
+                // record batches: the index counts them, not their rows
+                let plan = plan(&vec![1; n], &|s| s[3])?;
+                Ok(Some(Box::new(plan.into_iter().flat_map(move |(_, bs)| -> BatchIter {
+                    let r = ipc_reader(&path, None).and_then(|mut r| {
+                        r.set_index(bs.start).map_err(|e| e.to_string())?;
+                        Ok(r)
+                    });
+                    match r {
+                        Ok(r) => Box::new(r.take(bs.len()).map(|b| b.map_err(|e| e.to_string()))),
+                        Err(e) => Box::new(std::iter::once(Err(e))),
+                    }
+                }))))
+            }
+            _ => Ok(None),
         }
     }
 

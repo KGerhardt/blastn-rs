@@ -51,3 +51,32 @@ pub fn resolve_or_exit(program: Program, argv: &[String]) -> Resolved {
         }
     }
 }
+
+// blast-rs's own flags, taken out of a command line before BLAST's front end
+// sees it
+
+/// Takes a flag out of a command line (whether it was there).
+pub fn take_flag(argv: Vec<String>, flag: &str) -> (Vec<String>, bool) {
+    let n = argv.len();
+    let v: Vec<String> = argv.into_iter().filter(|a| a != flag).collect();
+    let had = v.len() != n;
+    (v, had)
+}
+
+/// Takes `-name value` (or `-name=value`) out of a command line.
+pub fn take_opt(argv: Vec<String>, name: &str) -> (Vec<String>, Option<String>) {
+    let mut out = Vec::with_capacity(argv.len());
+    let mut val = None;
+    let eq = format!("{name}=");
+    let mut it = argv.into_iter();
+    while let Some(a) = it.next() {
+        if a == name {
+            val = it.next();
+        } else if let Some(v) = a.strip_prefix(&eq) {
+            val = Some(v.to_string());
+        } else {
+            out.push(a);
+        }
+    }
+    (out, val)
+}

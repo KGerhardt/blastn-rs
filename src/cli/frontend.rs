@@ -156,6 +156,22 @@ pub struct OutFmt {
     pub delim: String,
 }
 
+impl OutFmt {
+    /// The `-outfmt` text this resolves from ("6 std btop", "10 delim=| …"),
+    /// as `blastres view` reads it.
+    pub fn spec(&self) -> String {
+        let mut f = self.kind.to_string();
+        if !self.delim.is_empty() {
+            f.push_str(&format!(" delim={}", self.delim));
+        }
+        for c in &self.columns {
+            f.push(' ');
+            f.push_str(c);
+        }
+        f
+    }
+}
+
 /// `-part-rule`: how the default mode cuts the queries into parts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum PartRule {

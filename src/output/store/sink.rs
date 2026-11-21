@@ -96,6 +96,13 @@ pub trait Sink: Send {
     fn queries(&mut self, b: &RecordBatch) -> Result<(), String>;
     /// Writes the file-level metadata `kv`, closes and renames into place.
     fn finish(self: Box<Self>, kv: &[(String, String)]) -> Result<(), String>;
+    /// Ends a segment of the order index ([`schema::KEY_ORDER`]) in the
+    /// `hits` (or `queries`) table: Parquet closes the row group in
+    /// progress, so the next rows start a new one. Arrow writes every
+    /// batch as its own record batch already; SQLite has no layout to keep.
+    fn end_segment(&mut self, _queries: bool) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// A sink for `path` in `fmt`. `hits` / `queries`: the tables' schemas
@@ -104,7 +111,7 @@ pub trait Sink: Send {
 /// [`Sink::finish`]'s `kv` is the complete set.
 pub fn create(fmt: Format, path: &Path, hits: SchemaRef, queries: Option<SchemaRef>) -> Result<Box<dyn Sink>, String> {
     Ok(match fmt {
-        Format::Parquet => Box::new(ParquetSink::new(path, hits, queries)?),
+        Format::Parquet => Box::new(ParquetSink::new(path, hits, queries, "hits")?),
         Format::Arrow => Box::new(IpcSink::new(path, hits, queries)?),
         Format::Sqlite => Box::new(SqliteSink::new(path, &hits, queries.as_ref())?),
     })
@@ -151,7 +158,7 @@ fn parquet_props(table: &str) -> parquet::file::properties::WriterProperties {
 }
 
 impl ParquetSink {
-    fn new(path: &Path, hits: SchemaRef, queries: Option<SchemaRef>) -> Result<Self, String> {
+    fn new(path: &Path, hits: SchemaRef, queries: Option<SchemaRef>, table: &str) -> Result<Self, String> {
         let open = |p: &Path, s: SchemaRef, table: &str| {
             let props = parquet_props(table);
             // the footer's key/value map holds the metadata (at finish)
@@ -159,11 +166,17 @@ impl ParquetSink {
             parquet::arrow::ArrowWriter::try_new(create_file(&partial(p))?, s, Some(props)).map_err(|e| e.to_string())
         };
         Ok(ParquetSink {
-            hits: open(path, hits, "hits")?,
+            hits: open(path, hits, table)?,
             queries: queries.map(|q| open(&companion(path), q, "queries")).transpose()?,
             path: path.to_path_buf(),
         })
     }
+}
+
+/// A Parquet file holding one table of `schema` named `table` (written
+/// through [`Sink::hits`]): a library session's `calls` companion.
+pub fn parquet_table(path: &Path, schema: SchemaRef, table: &str) -> Result<Box<dyn Sink>, String> {
+    Ok(Box::new(ParquetSink::new(path, schema, None, table)?))
 }
 
 impl Sink for ParquetSink {
@@ -173,6 +186,11 @@ impl Sink for ParquetSink {
 
     fn queries(&mut self, b: &RecordBatch) -> Result<(), String> {
         self.queries.as_mut().ok_or_else(no_queries)?.write(b).map_err(|e| e.to_string())
+    }
+
+    fn end_segment(&mut self, queries: bool) -> Result<(), String> {
+        let w = if queries { self.queries.as_mut().ok_or_else(no_queries)? } else { &mut self.hits };
+        w.flush().map_err(|e| e.to_string())
     }
 
     fn finish(self: Box<Self>, kv: &[(String, String)]) -> Result<(), String> {

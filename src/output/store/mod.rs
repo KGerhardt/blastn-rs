@@ -15,6 +15,7 @@
 
 pub mod build;
 pub mod schema;
+pub mod session;
 pub mod sink;
 pub mod writer;
 
@@ -95,6 +96,30 @@ fn from_argv_inner(argv: &[String]) -> Result<(Vec<String>, Option<StoreSpec>), 
             None => Ok((v, None)),
         },
     }
+}
+
+/// Where a text run keeps its result database (docs/plans/output_spill.md):
+/// `given` (`-store PATH`, or `-out` under `-stream`), else `<out>.parquet`
+/// beside the text, else (text on standard output)
+/// `<query>.vs.<db>.parquet` in the working directory.
+pub fn kept_path(r: &Resolved, given: Option<&str>) -> String {
+    if let Some(p) = given {
+        return p.to_string();
+    }
+    if r.out != "-" {
+        return format!("{}.parquet", r.out);
+    }
+    let stem = |p: &str| {
+        std::path::Path::new(p.trim()).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "stdin".into())
+    };
+    let q = if r.query == "-" || r.query.is_empty() { "stdin".to_string() } else { stem(&r.query) };
+    let db = match &r.target {
+        crate::cli::frontend::Target::Db(name) => {
+            std::path::Path::new(name.trim()).file_name().map_or("db".into(), |s| s.to_string_lossy().into_owned())
+        }
+        crate::cli::frontend::Target::Subject { path, .. } => stem(path),
+    };
+    format!("{q}.vs.{db}.parquet")
 }
 
 /// The time now, RFC 3339 (UTC, seconds).

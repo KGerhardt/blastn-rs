@@ -45,15 +45,24 @@ blast_rs::binary_allocator!();
 fn main() {
     blast_rs::alloc::startup();
     let given: Vec<String> = env::args().skip(1).collect();
+    // -stream (blast-rs): text to stdout during the run; `-out` then names
+    // the run's result database instead of a text file
+    let (given_s, stream) = blast_rs::cli::take_flag(given.clone(), "-stream");
+    let (given_s, stream_out) = if stream { blast_rs::cli::take_opt(given_s, "-out") } else { (given_s, None) };
     // `-outfmt parquet|arrow|sqlite [columns]` or a database `-out`
     // extension: a result database instead of text (blast_rs::output::store)
     #[cfg(feature = "store")]
-    let (argv, store) = blast_rs::output::store::from_argv(&given).unwrap_or_else(|e| {
+    let (argv, store) = blast_rs::output::store::from_argv(&given_s).unwrap_or_else(|e| {
         eprintln!("Command line argument error: {e}");
         exit(1)
     });
+    #[cfg(feature = "store")]
+    if stream && store.is_some() {
+        eprintln!("Command line argument error: -stream writes text (-outfmt 6, 7, 10 or 20) to standard output");
+        exit(1);
+    }
     #[cfg(not(feature = "store"))]
-    let argv = given.clone();
+    let argv = given_s.clone();
     // -store PATH (blast-rs): where text output's result database goes
     let (argv, store_arg) = take_store_flag(argv).unwrap_or_else(|e| {
         eprintln!("Command line argument error: {e}");
@@ -65,6 +74,9 @@ fn main() {
         println!("  -mask_level_algo, -matrix_lambda/_k/_alpha/_beta; -clean-input (repair problem input);");
         println!("  -outfmt \"parquet|arrow|sqlite [columns]\" -out FILE (a result database; -query-table also lists");
         println!("  every searched query); see blastres.");
+        println!("  Text output is rendered at the end of the run from the run's result database, which is");
+        println!("  kept (<out>.parquet; -store FILE). -stream: text to standard output during the run instead,");
+        println!("  -out FILE then names the result database.");
         return;
     }
     if argv.iter().any(|a| a == "-version") {
@@ -98,6 +110,15 @@ fn main() {
         finish(search_store(&res, &spec, &given));
         return;
     }
+    #[cfg(feature = "store")]
+    let kept = blast_rs::output::store::kept_path(&res, store_arg.as_deref().or(stream_out.as_deref()));
+    if stream {
+        #[cfg(feature = "store")]
+        finish(search(&res, Box::new(std::io::stdout()), Some((kept, given.as_slice()))));
+        #[cfg(not(feature = "store"))]
+        finish(search(&res, Box::new(std::io::stdout()), None));
+        return;
+    }
     // -out is opened before the search, as BLAST's argument check does
     let out: Box<dyn Write + Send> = if res.out == "-" {
         Box::new(std::io::stdout())
@@ -111,10 +132,12 @@ fn main() {
         }
     };
     #[cfg(feature = "store")]
-    let kept = Some((store_path(&res, store_arg.as_deref()), given.as_slice()));
+    finish(search_final(&res, out, &kept, &given));
     #[cfg(not(feature = "store"))]
-    let kept: Option<(String, &[String])> = store_arg.map(|_| (String::new(), given.as_slice())).filter(|_| false);
-    finish(search(&res, out, kept));
+    {
+        let _ = store_arg;
+        finish(search(&res, out, None));
+    }
 }
 
 /// Takes `-store PATH` out of a command line.
@@ -165,10 +188,35 @@ fn search_store(res: &Resolved, spec: &blast_rs::output::store::StoreSpec, argv:
     use blast_rs::output::store;
     let db_arg = db_arg(res);
     let meta = store::run_metadata("blastn", res, argv, &db_arg, &spec.columns);
-    let mut sw = store::StoreWriter::new(res, spec, meta).unwrap_or_else(|e| {
+    let sw = store::StoreWriter::new(res, spec, meta).unwrap_or_else(|e| {
         eprintln!("Command line argument error: Argument \"out\". File is not accessible:  `{}' ({e})", spec.path);
         exit(1);
     });
+    run_into_store(res, sw)
+}
+
+/// The default text output (docs/plans/output_spill.md): the search
+/// writes the run's result database (`kept`, Parquet) in completion
+/// order; the text (`-outfmt 6/7/10/20`) is rendered from it into `out`
+/// once the search ends, in BLAST's order by the file's order index.
+#[cfg(feature = "store")]
+fn search_final(res: &Resolved, mut out: Box<dyn Write + Send>, kept: &str, argv: &[String]) -> Result<(), String> {
+    use blast_rs::output::store;
+    let db_arg = db_arg(res);
+    let spec = store::StoreSpec { format: store::Format::Parquet, path: kept.to_string(),
+                                  columns: res.outfmt.columns.clone(), queries: res.outfmt.kind == 7 };
+    let meta = store::run_metadata("blastn", res, argv, &db_arg, &spec.columns);
+    let sw = store::StoreWriter::new(res, &spec, meta).map_err(|e| format!("{kept}: {e}"))?;
+    run_into_store(res, sw)?;
+    let r = blast_rs::results::Results::open(kept)?;
+    blast_rs::results::view(&r, &res.outfmt.spec(), &mut *out)?;
+    out.flush().map_err(|e| e.to_string())
+}
+
+/// The search, its rows built on the search threads and written by `sw`
+/// in completion order.
+#[cfg(feature = "store")]
+fn run_into_store(res: &Resolved, mut sw: blast_rs::output::store::StoreWriter) -> Result<(), String> {
     // rows built on the search threads, written in completion order (each
     // carries its query index and ranks: blastres puts them back in
     // BLAST's order)
@@ -295,28 +343,6 @@ fn stream(rx: std::sync::mpsc::Receiver<Rendered>, w: &mut dyn Write, head: &[u8
         }
     }
     w.write_all(&foot(processed)).and_then(|_| w.flush()).map_err(io)
-}
-
-/// The run's kept result database for text output (docs/plans/
-/// output_spill.md): `-store PATH`, else `<out>.parquet`, else (stdout)
-/// `<query>.vs.<db>.parquet` in the working directory.
-#[cfg(feature = "store")]
-fn store_path(res: &Resolved, given: Option<&str>) -> String {
-    if let Some(p) = given {
-        return p.to_string();
-    }
-    if res.out != "-" {
-        return format!("{}.parquet", res.out);
-    }
-    let stem = |p: &str| {
-        std::path::Path::new(p.trim()).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "stdin".into())
-    };
-    let q = if res.query == "-" { "stdin".to_string() } else { stem(&res.query) };
-    let db = match &res.target {
-        Target::Db(name) => std::path::Path::new(name.trim()).file_name().map_or("db".into(), |s| s.to_string_lossy().into_owned()),
-        Target::Subject { path, .. } => stem(path),
-    };
-    format!("{q}.vs.{db}.parquet")
 }
 
 /// The search and its tabular output (`-outfmt 6/7/10/20`), drained

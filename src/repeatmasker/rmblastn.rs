@@ -291,8 +291,95 @@ pub fn call_store(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libra
     sw.finish()
 }
 
+/// One call keeping its result database `kept` (Parquet; with the
+/// queries table under `-outfmt 7`), as the rmblastn binary's text output
+/// does (docs/plans/output_spill.md): with `stream`, the text rows also go
+/// to `stream` as the search commits them (query order); without, the
+/// caller renders the text from `kept` afterwards ([`crate::results::view`]
+/// with [`crate::cli::frontend::OutFmt::spec`]). `args`: the call's
+/// command line (its `-out` is not opened here).
+#[cfg(feature = "store")]
+pub fn call_kept(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries, kept: &str,
+                 mut stream: Option<&mut dyn std::io::Write>) -> Result<(), String> {
+    use crate::{engine, cli::frontend, query::layer as query_layer, output::{store, tabular}, seq::pool::Threads};
+    let mut r = frontend::resolve_program(frontend::Program::Rmblastn, args).map_err(|e| e.msg)?;
+    r.matrix_dir = Some(matrix_dir.to_string_lossy().into_owned());
+    let tgt = libs.target(&r)?;
+    let recs = query_layer::read_bytes_rmblast(query, r.query_loc);
+    let db_arg = match &r.target {
+        frontend::Target::Db(n) => n.trim().to_string(),
+        frontend::Target::Subject { path, .. } => format!("User specified sequence set (Input: {path})"),
+    };
+    let th = Threads::process(r.threads)?;
+    let spec = store::StoreSpec { format: store::Format::Parquet, path: kept.to_string(),
+                                  columns: r.outfmt.columns.clone(), queries: r.outfmt.kind == 7 };
+    let meta = store::run_metadata("rmblastn", &r, args, &db_arg, &spec.columns);
+    let mut sw = store::StoreWriter::new(&r, &spec, meta).map_err(|e| format!("{kept}: {e}"))?.with_threads(th.clone());
+    let io = |e: std::io::Error| format!("cannot write output: {e}");
+    let mut tw = stream.is_some().then(|| tabular::TabularWriter::new(&r, &db_arg).with_threads(th.clone()));
+    let mut buf = Vec::new();
+    if let (Some(tw), Some(w)) = (tw.as_ref(), stream.as_mut()) {
+        tw.start(&mut buf);
+        w.write_all(&buf).map_err(io)?;
+    }
+    engine::run_on_in(&r, recs, &tgt, engine::RunOptions::default(), th, &mut (), &mut |t, recs, range, qh| {
+        if let (Some(tw), Some(w)) = (tw.as_mut(), stream.as_mut()) {
+            buf.clear();
+            tw.batch(&mut buf, t, recs, range.clone(), &qh)?;
+            w.write_all(&buf).and_then(|_| w.flush()).map_err(io)?;
+        }
+        sw.batch(t, recs, range, &qh)
+    })?;
+    if let (Some(tw), Some(w)) = (tw.as_ref(), stream.as_mut()) {
+        buf.clear();
+        tw.finish(&mut buf);
+        w.write_all(&buf).and_then(|_| w.flush()).map_err(io)?;
+    }
+    sw.finish()
+}
+
+/// [`call_hits`] for a library session ([`crate::output::store::session`]):
+/// the hits, and the call's rows for the session's store, which the caller
+/// appends ([`Session::append`](crate::output::store::session::Session::append))
+/// when and in the order it chooses (MaskerAide: at its ordered emitter).
+/// The session's columns are the first call's `-outfmt` list; a call with
+/// another list is refused.
+#[cfg(feature = "store")]
+pub fn call_hits_rows(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries,
+                      session: &crate::output::store::session::Session)
+                      -> Result<(RmHits, crate::output::store::session::CallRows), String> {
+    let (h, rows) = call_rows(args, matrix_dir, query, libs, None, Hits, Some(session))?;
+    Ok((h, rows.expect("rows for a session")))
+}
+
+/// [`call_hits_rows`] with helpers from the caller's `pool`, as [`call_in`].
+#[cfg(feature = "store")]
+pub fn call_hits_rows_in(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries, pool: &rayon::ThreadPool,
+                         session: &crate::output::store::session::Session)
+                         -> Result<(RmHits, crate::output::store::session::CallRows), String> {
+    let (h, rows) = call_rows(args, matrix_dir, query, libs, Some(pool), Hits, Some(session))?;
+    Ok((h, rows.expect("rows for a session")))
+}
+
 fn call_with<S: Sink>(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries,
-                      pool: Option<&rayon::ThreadPool>, _sink: S) -> Result<S::Out, String> {
+                      pool: Option<&rayon::ThreadPool>, sink: S) -> Result<S::Out, String> {
+    call_rows(args, matrix_dir, query, libs, pool, sink, None).map(|r| r.0)
+}
+
+/// A call's store rows (a library session's), and the session.
+#[cfg(feature = "store")]
+type RowsOut = crate::output::store::session::CallRows;
+#[cfg(feature = "store")]
+type SessionArg = crate::output::store::session::Session;
+#[cfg(not(feature = "store"))]
+type RowsOut = ();
+#[cfg(not(feature = "store"))]
+type SessionArg = ();
+
+/// One call; with a `session`, its store rows are built too.
+fn call_rows<S: Sink>(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries,
+                      pool: Option<&rayon::ThreadPool>, _sink: S, session: Option<&SessionArg>)
+                      -> Result<(S::Out, Option<RowsOut>), String> {
     use crate::{engine, cli::frontend, query::layer as query_layer, output::tabular, seq::pool::Threads};
     let mut r = frontend::resolve_program(frontend::Program::Rmblastn, args).map_err(|e| e.msg)?;
     r.matrix_dir = Some(matrix_dir.to_string_lossy().into_owned());
@@ -323,11 +410,44 @@ fn call_with<S: Sink>(args: &[String], matrix_dir: &Path, query: &[u8], libs: &L
     if !hits {
         tw.start(&mut out);
     }
+    // a session's rows, built as the batches commit (query order)
+    #[cfg(feature = "store")]
+    let (mut store_rows, mut batches, meta) = match session {
+        Some(s) => {
+            let hs = s.schema_for(&r)?;
+            let rows = crate::output::store::writer::StoreRows::standalone(&r, &r.outfmt.columns, hs, th.clone())?;
+            let (argset, _) = crate::cli::take_opt(args.to_vec(), "-query");
+            let (argset, _) = crate::cli::take_opt(argset, "-out");
+            let mut m = crate::output::store::run_metadata("rmblastn", &r, args, &db_arg, &r.outfmt.columns);
+            let options = m.remove("options").map(|v| v.to_string()).unwrap_or_default();
+            let len: u64 = recs.iter().map(|q| q.residues.len() as u64).sum();
+            (Some(rows), Vec::new(), Some((argset, options, recs.len() as u32, len)))
+        }
+        None => (None, Vec::new(), None),
+    };
+    #[cfg(not(feature = "store"))]
+    let _ = session;
     engine::run_on_in(&r, recs, &tgt, engine::RunOptions::default(), th, &mut (), &mut |t, recs, range, qh| {
+        #[cfg(feature = "store")]
+        if let Some(sr) = store_rows.as_mut() {
+            if let Some(h) = sr.build(t, recs, range.clone(), &qh)?.into_hits() {
+                batches.push(h);
+            }
+        }
         if hits { tw.hits_batch(&mut b, t, recs, range, &qh) } else { tw.batch(&mut out, t, recs, range, &qh) }
     })?;
     if !hits {
         tw.finish(&mut out);
     }
-    Ok(S::finish(out, b.out))
+    #[cfg(feature = "store")]
+    let rows = meta.map(|(argset, options, query_records, query_length)| {
+        drop(store_rows.take());
+        let rows = batches.iter().map(|b| b.num_rows() as u64).sum();
+        crate::output::store::session::CallRows {
+            hits: std::mem::take(&mut batches), rows, db: db_arg.clone(), query_records, query_length, argset, options,
+        }
+    });
+    #[cfg(not(feature = "store"))]
+    let rows = None;
+    Ok((S::finish(out, b.out), rows))
 }

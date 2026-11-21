@@ -164,6 +164,58 @@ pub struct StoreWriter<'a> {
     th: Option<crate::seq::pool::Threads<'a>>,
     /// the serial path's builder (made on its first batch)
     own: Option<StoreRows<'a>>,
+    /// the order index of the hits and queries tables ([`schema::KEY_ORDER`])
+    order: [Order; 2],
+    /// the serial path's records so far (one segment per table: its rows
+    /// are written in record order)
+    serial: Option<Range<usize>>,
+}
+
+/// One table's order index: closed segments `[first record, end record,
+/// rows, batches]` in file order, and the open one.
+#[derive(Default)]
+struct Order {
+    segs: Vec<[u64; 4]>,
+    open: Option<[u64; 4]>,
+}
+
+/// Rows a segment may grow to by taking in the next contiguous batches
+/// (Parquet's row group limit).
+const SEGMENT_ROWS: u64 = 1 << 20;
+
+impl Order {
+    /// A batch of `rows` rows (`batches` record batches) for records
+    /// `range` is about to be written: extends the open segment when it
+    /// ends where `range` starts (and stays within [`SEGMENT_ROWS`]), else
+    /// closes it (true: the caller ends the segment in the sink first).
+    fn add(&mut self, range: &Range<usize>, rows: u64, batches: u64) -> bool {
+        let (a, b) = (range.start as u64, range.end as u64);
+        match self.open.as_mut() {
+            Some(o) if o[1] == a && (rows == 0 || o[2] + rows <= SEGMENT_ROWS) => {
+                o[1] = b;
+                o[2] += rows;
+                o[3] += batches;
+                false
+            }
+            // rows-less batches elsewhere leave no trace: nothing to read
+            _ if rows == 0 => false,
+            Some(_) => {
+                self.segs.push(self.open.take().unwrap());
+                self.open = Some([a, b, rows, batches]);
+                true
+            }
+            None => {
+                self.open = Some([a, b, rows, batches]);
+                false
+            }
+        }
+    }
+
+    fn done(mut self) -> Vec<[u64; 4]> {
+        self.segs.extend(self.open.take());
+        self.segs.retain(|s| s[2] > 0);
+        self.segs
+    }
 }
 
 /// Builds a result file's rows from the engine's batches, on whichever
@@ -187,6 +239,8 @@ pub struct StoreRows<'a> {
 
 /// Rows built by [`StoreRows::build`], ready for [`StoreWriter::append`].
 pub struct StoreBatch {
+    /// the query records the batch covers
+    range: Range<usize>,
     hits: Option<arrow_array::RecordBatch>,
     queries: Option<arrow_array::RecordBatch>,
     rows: u64,
@@ -196,6 +250,84 @@ pub struct StoreBatch {
 /// Rows per written batch (Parquet row groups hold up to 1 Mi).
 const FLUSH_ROWS: usize = 1 << 16;
 
+/// What a column list stores and computes for a search.
+struct Layout {
+    names: Vec<String>,
+    kinds: Vec<H>,
+    cols: Vec<Col>,
+    want: Want,
+}
+
+fn layout(r: &Resolved, columns: &[String]) -> Layout {
+    let rmblast = r.program == crate::cli::frontend::Program::Rmblastn
+        || r.task == crate::cli::frontend::Task::Rmblastn;
+    let names = stored_columns(columns, rmblast);
+    let kinds: Vec<H> = names.iter().map(|n| H_NAMES.iter().find(|h| h.0 == n.as_str()).unwrap().1).collect();
+    let cols = equivalent_cols(&names);
+    let (need_seq, need_letters, _) = tabular::col_flags(&cols);
+    let has = |h: H| kinds.contains(&h);
+    let want = Want {
+        btop: has(H::Btop),
+        qseq: has(H::Qseq),
+        sseq: has(H::Sseq),
+        cigar: has(H::Cigar),
+        eqx: has(H::CigarEqx),
+        stats: has(H::Kdiv) || has(H::Transitions),
+        qcovs: has(H::Qcovs),
+        qcovus: has(H::Qcovus),
+        names: kinds.iter().any(|k| {
+            matches!(k, H::Ssciname | H::Scomname | H::Sblastname | H::Sskingdom | H::Sscinames | H::Scomnames
+                        | H::Sblastnames | H::Sskingdoms)
+        }),
+        render: need_letters,
+        letter_ident: need_seq || !r.warts_and_all,
+    };
+    Layout { names, kinds, cols, want }
+}
+
+/// The stored hits columns of a search's `-outfmt` column list (empty:
+/// `std`), as a library session fixes them for all its calls.
+pub fn stored_names(r: &Resolved, columns: &[String]) -> Vec<String> {
+    layout(r, columns).names
+}
+
+impl<'a> StoreRows<'a> {
+    /// A row builder outside a [`StoreWriter`] (a library session's call,
+    /// [`super::session`]): the rows of `r`'s search under `columns`, in
+    /// the batches of `hs` (whose columns must be `stored_names(r,
+    /// columns)`), built on `th`.
+    pub fn standalone(r: &'a Resolved, columns: &[String], hs: SchemaRef, th: crate::seq::pool::Threads<'a>)
+                      -> Result<Self, String> {
+        let Layout { names, kinds, cols, want } = layout(r, columns);
+        let have: Vec<&str> = hs.fields().iter().map(|f| f.name().as_str()).collect();
+        if have != names.iter().map(|s| s.as_str()).collect::<Vec<_>>() {
+            return Err(format!("this call's columns ({}) differ from the session's ({})", names.join(" "), have.join(" ")));
+        }
+        Ok(StoreRows {
+            r,
+            kinds,
+            cols,
+            want,
+            hb: Builders::new(hs)?,
+            qb: None,
+            subjects: HashMap::new(),
+            names: HashMap::new(),
+            taxdb: if want.names { crate::db::seqdb::TaxDb::open() } else { None },
+            qids: None,
+            processed: 0,
+            rows: 0,
+            th: Some(th),
+        })
+    }
+}
+
+impl StoreBatch {
+    /// The batch's hits rows (`None`: none).
+    pub fn into_hits(self) -> Option<arrow_array::RecordBatch> {
+        self.hits
+    }
+}
+
 impl<'a> StoreWriter<'a> {
     /// Opens `spec.path` (as `<path>.partial`) at once, as BLAST checks
     /// `-out` before searching. `run`: the run's metadata object (see
@@ -203,30 +335,8 @@ impl<'a> StoreWriter<'a> {
     /// summary and the finish time.
     pub fn new(r: &'a Resolved, spec: &StoreSpec, run: serde_json::Map<String, serde_json::Value>)
                -> Result<Self, String> {
-        let rmblast = r.program == crate::cli::frontend::Program::Rmblastn
-            || r.task == crate::cli::frontend::Task::Rmblastn;
-        let names = stored_columns(&spec.columns, rmblast);
+        let Layout { names, kinds, cols, want } = layout(r, &spec.columns);
         let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
-        let kinds: Vec<H> = refs.iter().map(|n| H_NAMES.iter().find(|h| h.0 == *n).unwrap().1).collect();
-        let cols = equivalent_cols(&names);
-        let (need_seq, need_letters, _) = tabular::col_flags(&cols);
-        let has = |h: H| kinds.contains(&h);
-        let want = Want {
-            btop: has(H::Btop),
-            qseq: has(H::Qseq),
-            sseq: has(H::Sseq),
-            cigar: has(H::Cigar),
-            eqx: has(H::CigarEqx),
-            stats: has(H::Kdiv) || has(H::Transitions),
-            qcovs: has(H::Qcovs),
-            qcovus: has(H::Qcovus),
-            names: kinds.iter().any(|k| {
-                matches!(k, H::Ssciname | H::Scomname | H::Sblastname | H::Sskingdom | H::Sscinames | H::Scomnames
-                            | H::Sblastnames | H::Sskingdoms)
-            }),
-            render: need_letters,
-            letter_ident: need_seq || !r.warts_and_all,
-        };
         let mut start = HashMap::new();
         start.insert(schema::KEY_SCHEMA.to_string(), schema::SCHEMA_VERSION.to_string());
         start.insert(schema::KEY_RUNS.to_string(), serde_json::Value::Array(vec![run.clone().into()]).to_string());
@@ -249,6 +359,8 @@ impl<'a> StoreWriter<'a> {
             rows: 0,
             th: None,
             own: None,
+            order: Default::default(),
+            serial: None,
         })
     }
 
@@ -280,8 +392,15 @@ impl<'a> StoreWriter<'a> {
             self.describe(tgt, recs);
         }
         let sink = self.sink.as_mut().unwrap();
+        let n = |x: &Option<arrow_array::RecordBatch>| x.as_ref().map_or(0, |b| b.num_rows() as u64);
+        if self.order[0].add(&b.range, n(&b.hits), b.hits.is_some() as u64) {
+            sink.end_segment(false)?;
+        }
         if let Some(h) = &b.hits {
             sink.hits(h)?;
+        }
+        if self.qs.is_some() && self.order[1].add(&b.range, n(&b.queries), b.queries.is_some() as u64) {
+            sink.end_segment(true)?;
         }
         if let Some(q) = &b.queries {
             sink.queries(q)?;
@@ -304,9 +423,11 @@ impl<'a> StoreWriter<'a> {
         let Some(own) = self.own.as_mut() else { return Ok(()) };
         let sink = self.sink.as_mut().unwrap();
         if own.hb.rows > 0 && (all || own.hb.rows >= FLUSH_ROWS) {
+            self.order[0].segs.push([0, 0, own.hb.rows as u64, 1]);
             sink.hits(&own.hb.take()?)?;
         }
         if let Some(qb) = own.qb.as_mut().filter(|q| q.rows > 0 && (all || q.rows >= FLUSH_ROWS)) {
+            self.order[1].segs.push([0, 0, qb.rows as u64, 1]);
             sink.queries(&qb.take()?)?;
         }
         Ok(())
@@ -328,6 +449,10 @@ impl<'a> StoreWriter<'a> {
             });
             self.own = Some(own);
         }
+        self.serial = Some(match self.serial.take() {
+            Some(s) => s.start.min(range.start)..s.end.max(range.end),
+            None => range.clone(),
+        });
         let own = self.own.as_mut().unwrap();
         let (p0, r0) = (own.processed, own.rows);
         own.add(tgt, recs, range, hits)?;
@@ -349,13 +474,13 @@ impl<'a> StoreRows<'a> {
     pub fn build(&mut self, tgt: &Target, recs: &[QueryRecord], range: Range<usize>, hits: &[QueryHits])
                  -> Result<StoreBatch, String> {
         let (p0, r0) = (self.processed, self.rows);
-        self.add(tgt, recs, range, hits)?;
+        self.add(tgt, recs, range.clone(), hits)?;
         let hits = if self.hb.rows > 0 { Some(self.hb.take()?) } else { None };
         let queries = match self.qb.as_mut() {
             Some(q) if q.rows > 0 => Some(q.take()?),
             _ => None,
         };
-        Ok(StoreBatch { hits, queries, rows: self.rows - r0, processed: self.processed - p0 })
+        Ok(StoreBatch { range, hits, queries, rows: self.rows - r0, processed: self.processed - p0 })
     }
 
     /// One batch's rows into the builders.
@@ -518,6 +643,17 @@ impl StoreWriter<'_> {
         self.run.insert("queries_searched".into(), self.processed.into());
         self.run.insert("queries_table".into(), self.qs.is_some().into());
         self.kv.push((schema::KEY_SCHEMA.into(), schema::SCHEMA_VERSION.into()));
+        // the order index: the serial path's flushes are one segment per
+        // table (written in record order)
+        let [h, q] = std::mem::take(&mut self.order);
+        let (mut h, mut q) = (h.done(), q.done());
+        if let Some(r) = self.serial.take() {
+            for t in [&mut h, &mut q] {
+                let (rows, batches) = t.iter().fold((0, 0), |a, s| (a.0 + s[2], a.1 + s[3]));
+                *t = if rows > 0 { vec![[r.start as u64, r.end as u64, rows, batches]] } else { Vec::new() };
+            }
+        }
+        self.kv.push((schema::KEY_ORDER.into(), serde_json::json!({"hits": h, "queries": q}).to_string()));
         self.kv.push((schema::KEY_RUNS.into(), serde_json::Value::Array(vec![self.run.clone().into()]).to_string()));
         let kv = std::mem::take(&mut self.kv);
         self.sink.take().unwrap().finish(&kv)

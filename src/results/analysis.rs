@@ -292,7 +292,8 @@ pub fn write(path: &Path, fmt: Option<Format>, hits_schema: SchemaRef,
         None => return Err(format!("{}: say the format (parquet, arrow, sqlite) or use its extension", path.display())),
     };
     let mut kv: Vec<(String, String)> =
-        meta.iter().filter(|(k, _)| k.starts_with("blast_rs.") && *k != schema::KEY_TABLE).map(|(k, v)| (k.clone(), v.clone())).collect();
+        meta.iter().filter(|(k, _)| k.starts_with("blast_rs.") && *k != schema::KEY_TABLE && *k != schema::KEY_ORDER)
+            .map(|(k, v)| (k.clone(), v.clone())).collect();
     kv.sort();
     let start: HashMap<String, String> = kv.iter().cloned().collect();
     let hs = Arc::new(hits_schema.as_ref().clone().with_metadata(start.clone()));
@@ -417,7 +418,8 @@ pub fn differences(a: &Results, b: &Results) -> Result<Vec<String>, String> {
         }
     }
     let kv = |r: &Results| {
-        let mut v: Vec<(String, String)> = r.metadata().iter().filter(|(k, _)| k.starts_with("blast_rs.") && *k != schema::KEY_TABLE)
+        let mut v: Vec<(String, String)> = r.metadata().iter()
+            .filter(|(k, _)| k.starts_with("blast_rs.") && *k != schema::KEY_TABLE && *k != schema::KEY_ORDER)
             .map(|(k, v)| (k.clone(), v.clone())).collect();
         v.sort();
         v

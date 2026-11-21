@@ -93,3 +93,78 @@ part), T = 8, default and warts; plus the e2e/assess identity checks.
 - Single-code-path list for warts vs default (plan, runner, per_query,
   prelim writer/early best-hit, db filters) as function swaps: separate
   section, after this lands.
+
+## Gap found and rework plan (2026-11-20)
+
+**What shipped (f79ba8f) differs from the principle above.** Every text
+output, `-out FILE` and stdout alike, takes the streaming path
+(`src/bin/blastn.rs` `search`): each finished batch is rendered to a
+work-directory file on its search thread, and `stream` copies the files to
+the output in query order during the run. The Parquet store is written
+beside it in completion order and never read back. The "requested output
+produced from the store after the search" final pass was never built.
+
+**Decisions (user, 2026-11-20):**
+- The default text output is the run's final step: the search writes the
+  store; the text is rendered from the store after the search.
+- No `-out`: the final pass renders to stdout at the end (drop-in: `blastn
+  … | awk` keeps working; nothing appears before the search ends).
+- `-stream` (new, opt-in): text streamed to stdout during the run (today's
+  path); the run writes the Parquet store and NO text file.
+- A hard copy (the store) is an artifact of every run; avoiding it should
+  take deliberate effort.
+
+**Plan:**
+1. **Ordered read-back without a global sort.** Today `results::view`
+   sorts (rows are in completion order; `sink.rs` parquet_props). Record,
+   per finished batch, its query range and its location (row group,
+   first row, rows) in a part index in the store's footer metadata (the
+   11-16 decision). Close row groups at batch boundaries, merging
+   contiguous small batches, so the final pass reads groups in query
+   order with one group in memory at a time. The index is store metadata
+   (it persists with the data). Measure group count and file
+   size on many-small-part runs (w08-like) against today's 1 Mi-row groups.
+2. **The store carries everything text needs.** Every `-outfmt 6/7/10`
+   column the user asked for (custom column lists included), plus what
+   `-outfmt 7` needs for queries without hits (their ids and the processed
+   count): the queries table is opt-in today (`-query-table`), so the
+   final pass needs its own minimal record of them.
+3. **One render path.** The final pass and `-stream` render with the same
+   `TabularWriter`; byte identity vs today's streamed output on the e2e
+   gate (89 cases), the warts gates and `blastres view`.
+4. **`-stream`.** Today's per-batch work-dir path, stdout only, plus the
+   store. `-stream` with `-out FILE`: `-out` names the store (user,
+   2026-11-20).
+5. **Measure** (local, T8, nice, w07-like reads and h400 HiFi): wall, peak
+   RSS, peak disk (store + text), and the final pass's own time, before
+   and after.
+6. **Scope (user, 2026-11-20).** The rmblastn binary supports the same
+   options as blastn's text output (store during the run, final pass by
+   default, `-stream`). Library calls (`rmblastn::call*`, MaskerAide) also
+   write at least the Parquet hard copy, even though their callers use the
+   in-memory hits: no run skips its persistent artifact. Granularity
+   (user, 2026-11-20): one store per caller session, opened once by the
+   caller, every call appended with a call id, closed at the session's
+   end (MaskerAide: one Parquet file per run in its working directory;
+   library API change, re-vendor). Kept even at a runtime cost.
+
+## Library session store (user, 2026-11-20)
+
+Research: ~/rmfast-work/research/session_store/{ordered_in_place,write_then_sort,open_ended}.md
+(all three converge). Decisions:
+- A library caller (MaskerAide) keeps ONE session store per run. A call's
+  rows are already complete and in BLAST order when it returns (ordered
+  commit, `engine::run_on_in`), so each call is appended whole and gets its
+  `run` number at append: the file is sorted by (run, query_index,
+  subject_rank, hsp_rank) by construction. No order index, no post-pass;
+  row groups fill by size. MaskerAide appends at its ordered emitter, so
+  the file order is deterministic at any `-pa`.
+- Columns: exactly the calls' `-outfmt` (RepeatMasker's list, qseq and sseq
+  included), fixed per session: the hard copy can feed ProcessRepeats as is.
+  Extra size accepted.
+- Per-call metadata: a `.calls` companion table (one row per call, calls
+  without hits included); the footer keeps only the distinct argument
+  sets. A joint footer can be built at close or by a later compaction
+  command.
+- No crash survival: the finished store is the checkpoint.
+- blastn single runs keep the segment order index.

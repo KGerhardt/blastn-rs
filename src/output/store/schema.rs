@@ -24,6 +24,21 @@ pub const KEY_SCHEMA: &str = "blast_rs.schema_version";
 pub const KEY_TABLE: &str = "blast_rs.table";
 /// A JSON array of run objects, indexed by the `run` column.
 pub const KEY_RUNS: &str = "blast_rs.runs";
+/// A search file's order index (docs/plans/output_spill.md): rows are
+/// written in the order the search's parts finish, each part's rows
+/// together and in BLAST's order. A JSON object, per table (`hits`,
+/// `queries`), of segments in file order, `[first record, end record,
+/// rows, batches]`: the rows of query records `first..end`, closed as
+/// whole Parquet row groups (Arrow: whole record batches), so reading the
+/// segments sorted by first record gives BLAST's order without a sort.
+/// Valid only for the file the search wrote: conversions drop it.
+pub const KEY_ORDER: &str = "blast_rs.order";
+/// A library session's file (docs/plans/output_spill.md, "Library session
+/// store"): a JSON object, `sorted` (the columns the rows are sorted by,
+/// by construction: each call appended whole, `run` numbered at append)
+/// and `argsets` (the calls' distinct argument sets, each with the
+/// resolved options; the `calls` companion table refers to them).
+pub const KEY_SESSION: &str = "blast_rs.session";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ty {
@@ -151,6 +166,21 @@ pub const QUERIES: &[(&str, Ty)] = &[
     ("hsps", U32),
 ];
 
+/// A library session's `calls` table (docs/plans/output_spill.md,
+/// "Library session store"): one row per call, calls without hits
+/// included, in append order (= `run`). `call_key`: the caller's name for
+/// the call; `argset`: index into the footer's argument sets
+/// ([`KEY_SESSION`]); `db`: the call's `-db`; `hits`: its rows.
+pub const CALLS: &[(&str, Ty)] = &[
+    ("run", U32),
+    ("call_key", Str),
+    ("argset", U32),
+    ("db", Str),
+    ("query_records", U32),
+    ("query_length", I64),
+    ("hits", I64),
+];
+
 /// Columns an imported text file shadows with the printed text, for the
 /// rows where printing the parsed number would not give the text back
 /// (`<name>_text`; null elsewhere).
@@ -164,7 +194,7 @@ pub fn ty_of(name: &str) -> Option<Ty> {
             return Some(Str);
         }
     }
-    CORE.iter().chain(OPTIONAL).chain(QUERIES).find(|c| c.0 == name).map(|c| c.1)
+    CORE.iter().chain(OPTIONAL).chain(QUERIES).chain(CALLS).find(|c| c.0 == name).map(|c| c.1)
 }
 
 

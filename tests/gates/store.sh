@@ -12,9 +12,13 @@
 #    (`blastres compare`);
 # 3. import: text (blast-rs's and stock BLAST's) -> `blastres import` ->
 #    view in the same format and columns gives the text back;
-# 4. rmblastn: captured RepeatMasker calls (`-outfmt=parquet …` instead of
+# 4. text output: the default (the search writes its result database,
+#    the text is rendered from it at the end, docs/plans/output_spill.md)
+#    equals -stream (text streamed during the run) byte for byte;
+# 5. rmblastn: captured RepeatMasker calls (`-outfmt=parquet …` instead of
 #    6) viewed back equal RMBlast's captured output; the captured output
-#    imported and viewed back equals itself.
+#    imported and viewed back equals itself; the binary's text output
+#    (final pass, -stream) equals it too.
 #
 # Environment: STOCK (stock BLAST bin dir, default
 # ~/rmfast-work/tools/rmblast-2.17.1/bin), SCRATCH (the dir holding
@@ -50,7 +54,8 @@ COLS=(
 )
 [ "$QUICK" = --quick ] && CASES=("${CASES[@]:0:2}")
 
-cd $W
+# text runs to stdout keep <query>.vs.<db>.parquet in the working directory
+cd $T
 for ci in "${!CASES[@]}"; do
   read -ra args <<< "${CASES[$ci]}"
   for k in "${!COLS[@]}"; do
@@ -59,6 +64,8 @@ for ci in "${!CASES[@]}"; do
     kinds="6"; [ $k = 0 ] || [ $k = 2 ] && kinds="6 7 10 20"
     for K in $kinds; do
       nice "$B/blastn" "${args[@]}" -outfmt "$K $cols" > $T/t.txt
+      nice "$B/blastn" "${args[@]}" -outfmt "$K $cols" -stream -out $T/st.parquet > $T/st.txt
+      check "final pass = stream $K case $ci cols $k" $T/t.txt $T/st.txt
       "$B/blastres" view $T/x.parquet -outfmt "$K $cols" > $T/v.txt; check "view $K case $ci cols $k" $T/t.txt $T/v.txt
       # text -> database -> the same text
       "$B/blastres" import $T/t.txt $T/i.parquet -from "$K $cols" && "$B/blastres" view $T/i.parquet -outfmt "$K $cols" > $T/iv.txt
@@ -121,6 +128,13 @@ if [ -d "$E" ]; then
       case "${args[$i]}" in -outfmt=6*) cols=${args[$i]#-outfmt=6 }; args[$i]="-outfmt=parquet $cols";; esac
     done
     zstd -dcq $E/rmblastn/$c.out.zst > $T/cap.txt
+    # the text output: the final pass and -stream, both = RMBlast's
+    text=()
+    for a in "${args[@]}"; do case "$a" in -outfmt=parquet*) text+=("-outfmt=6 $cols");; *) text+=("$a");; esac; done
+    BLASTMAT=$mat "$B/rmblastn" "${text[@]}" -store $T/rmk.parquet > $T/t.txt
+    check "rmblastn final pass $c" $T/cap.txt $T/t.txt
+    BLASTMAT=$mat "$B/rmblastn" "${text[@]}" -stream -out $T/rms.parquet > $T/t.txt
+    check "rmblastn stream $c" $T/cap.txt $T/t.txt
     BLASTMAT=$mat "$B/rmblastn" "${args[@]}" -out $T/rm.parquet
     "$B/blastres" view $T/rm.parquet -outfmt "6 $cols" > $T/v.txt; check "rmblastn view $c" $T/cap.txt $T/v.txt
     "$B/blastres" import $T/cap.txt $T/ri.arrow -from "6 $cols" && "$B/blastres" view $T/ri.arrow -outfmt "6 $cols" > $T/v.txt

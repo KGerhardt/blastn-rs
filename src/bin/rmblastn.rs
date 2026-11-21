@@ -24,7 +24,13 @@ blast_rs::binary_allocator!();
 fn main() {
     blast_rs::alloc::startup();
     blast_rs::seq::pool::pin_global();
-    let args: Vec<String> = env::args().skip(1).collect();
+    let given: Vec<String> = env::args().skip(1).collect();
+    // blast-rs's own flags (docs/plans/output_spill.md): -stream (text on
+    // standard output during the run; `-out` then names the result
+    // database) and -store PATH (where text output's result database goes)
+    let (args, stream) = blast_rs::cli::take_flag(given, "-stream");
+    let (args, store_arg) = blast_rs::cli::take_opt(args, "-store");
+    let (args, stream_out) = if stream { blast_rs::cli::take_opt(args, "-out") } else { (args, None) };
     if args.iter().any(|a| a == "-version") {
         println!("{}", rmblastn::version());
         return;
@@ -39,9 +45,14 @@ fn main() {
         eprintln!("Command line argument error: {e}");
         exit(1)
     });
+    #[cfg(feature = "store")]
+    if stream && store.is_some() {
+        eprintln!("Command line argument error: -stream writes text (-outfmt 6 or 7) to standard output");
+        exit(1);
+    }
     #[cfg(not(feature = "store"))]
     let front = args.clone();
-    blast_rs::cli::resolve_or_exit(blast_rs::cli::frontend::Program::Rmblastn, &front);
+    let res = blast_rs::cli::resolve_or_exit(blast_rs::cli::frontend::Program::Rmblastn, &front);
     let query = match rmblastn::query_path(&args) {
         Some(path) => std::fs::read(path).unwrap_or_else(|e| fail(format!("cannot read {path}: {e}"))),
         None => {
@@ -57,11 +68,40 @@ fn main() {
         blast_rs::extend::gapped::report_wave_counts();
         return;
     }
-    let rows = rmblastn::call(&args, Path::new(&matrix_dir), &query, &Libraries::default()).unwrap_or_else(|e| fail(e));
-    blast_rs::extend::gapped::report_wave_counts();
-    let res = match rmblastn::out_path(&args) {
-        Some(path) => std::fs::write(path, &rows),
-        None => io::stdout().lock().write_all(&rows),
-    };
-    res.unwrap_or_else(|e| fail(format!("cannot write output: {e}")));
+    // text output: the search writes its result database; the text is
+    // rendered from it at the end (or, with -stream, streamed as well)
+    #[cfg(feature = "store")]
+    {
+        let kept = blast_rs::output::store::kept_path(&res, store_arg.as_deref().or(stream_out.as_deref()));
+        let libs = Libraries::default();
+        if stream {
+            let mut out = io::stdout().lock();
+            rmblastn::call_kept(&args, Path::new(&matrix_dir), &query, &libs, &kept, Some(&mut out))
+                .unwrap_or_else(|e| fail(e));
+            blast_rs::extend::gapped::report_wave_counts();
+            return;
+        }
+        rmblastn::call_kept(&args, Path::new(&matrix_dir), &query, &libs, &kept, None).unwrap_or_else(|e| fail(e));
+        blast_rs::extend::gapped::report_wave_counts();
+        let mut out: Box<dyn Write> = match rmblastn::out_path(&args) {
+            Some(path) => Box::new(io::BufWriter::new(
+                std::fs::File::create(path).unwrap_or_else(|e| fail(format!("cannot write output: {e}"))))),
+            None => Box::new(io::stdout().lock()),
+        };
+        let r = blast_rs::results::Results::open(&kept).unwrap_or_else(|e| fail(e));
+        blast_rs::results::view(&r, &res.outfmt.spec(), &mut *out)
+            .and_then(|_| out.flush().map_err(|e| e.to_string()))
+            .unwrap_or_else(|e| fail(format!("cannot write output: {e}")));
+    }
+    #[cfg(not(feature = "store"))]
+    {
+        let _ = (stream, store_arg, stream_out, res);
+        let rows = rmblastn::call(&args, Path::new(&matrix_dir), &query, &Libraries::default()).unwrap_or_else(|e| fail(e));
+        blast_rs::extend::gapped::report_wave_counts();
+        let res = match rmblastn::out_path(&args) {
+            Some(path) => std::fs::write(path, &rows),
+            None => io::stdout().lock().write_all(&rows),
+        };
+        res.unwrap_or_else(|e| fail(format!("cannot write output: {e}")));
+    }
 }
