@@ -23,6 +23,7 @@
 
 mod analysis;
 pub mod import;
+mod pairwise;
 mod view;
 
 pub use analysis::{best_hits, convert, differences, merge, query_coverage, subject_summary, write};

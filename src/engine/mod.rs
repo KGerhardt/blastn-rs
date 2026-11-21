@@ -53,6 +53,7 @@ mod tback;
 mod subjcache;
 
 pub use observer::*;
+pub(crate) use setup::search_space;
 use setup::*;
 pub use target::DB_ERROR;
 

@@ -6,6 +6,13 @@
 //!       qseq/sseq the file does not store are rebuilt from btop and the
 //!       query FASTA (-query, else the search's own query file when it is
 //!       unchanged), which also gives SAM its SEQ
+//!   blastres view <file> -outfmt 0 [-query <fasta>] [-db <db>] [-num_descriptions N] [-num_alignments N]
+//!       a blastn search's file as BLAST's pairwise report (stock blastn
+//!       -outfmt 0 for the same search, byte for byte), from the stored rows
+//!       and the search's query file and database (recorded; -query / -db
+//!       name them when they moved). Defaults: 500 descriptions and 250
+//!       alignments for a search that kept 500 subjects per query (blastn's
+//!       default), else as many as it kept (-max_target_seqs N's report)
 //!   blastres convert <in> <out> [-to parquet|arrow|sqlite] [-from "<text format>"]
 //!   blastres import  <in> <out> [-to …] [-from "<text format>"]
 //!       between database formats; BLAST text in (`-from "6 std qlen"`, "7",
@@ -27,6 +34,8 @@ use std::process::exit;
 
 const USAGE: &str = "usage:
   blastres view <file> [-outfmt \"6 std\" | \"7 ...\" | \"10 ...\" | \"20 ...\" | bb | sam | paf] [-out <file>] [-from <text format>] [-query <fasta>]
+  blastres view <file> -outfmt 0 [-query <fasta>] [-db <db>] [-num_descriptions N] [-num_alignments N] [-out <file>]
+      (BLAST's pairwise report of a blastn search's file)
   blastres convert <in> <out> [-to parquet|arrow|sqlite] [-from \"6 std ...\" | 7 | 10 | 20 | sam | paf]
   blastres import <in> <out> [-to ...] [-from ...]     (convert from BLAST text; default -from \"6 std\")
   blastres merge <out> <in>... [-to ...]
@@ -96,7 +105,10 @@ fn main() {
                 Some(p) => Box::new(std::io::BufWriter::new(std::fs::File::create(p).unwrap_or_else(|e| die(format!("{p}: {e}"))))),
                 None => Box::new(std::io::BufWriter::new(std::io::stdout().lock())),
             };
-            let vo = results::ViewOptions { query: opt.get("query").cloned() };
+            let num = |k: &str| opt.get(k).map(|v| v.parse::<usize>().unwrap_or_else(|_| die(format!("-{k} {v}: not a count"))));
+            let vo = results::ViewOptions { query: opt.get("query").cloned(), db: opt.get("db").cloned(),
+                                            num_descriptions: num("num_descriptions"),
+                                            num_alignments: num("num_alignments") };
             results::view_with(&r, fmt, &mut out, &vo).unwrap_or_else(|e| die(e));
             out.flush().unwrap_or_else(|e| die(e));
         }

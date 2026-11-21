@@ -45,29 +45,32 @@ blast_rs::binary_allocator!();
 fn main() {
     blast_rs::alloc::startup();
     let given: Vec<String> = env::args().skip(1).collect();
-    // -stream (blast-rs): text to stdout during the run; `-out` then names
-    // the run's result database instead of a text file
-    let (given_s, stream) = blast_rs::cli::take_flag(given.clone(), "-stream");
-    let (given_s, stream_out) = if stream { blast_rs::cli::take_opt(given_s, "-out") } else { (given_s, None) };
-    // `-outfmt parquet|arrow|sqlite [columns]` or a database `-out`
-    // extension: a result database instead of text (blast_rs::output::store)
+    // -stream (blast-rs): text to stdout during the run (`-out` then names
+    // the run's result database); `-outfmt parquet|arrow|sqlite [columns]`
+    // or a database `-out` extension: a result database instead of text;
+    // -store PATH: where text output's result database goes
+    // (blast_rs::output::store::split_search_args)
     #[cfg(feature = "store")]
-    let (argv, store) = blast_rs::output::store::from_argv(&given_s).unwrap_or_else(|e| {
-        eprintln!("Command line argument error: {e}");
-        exit(1)
-    });
+    let blast_rs::output::store::SearchArgs { argv, stream, stream_out, store, store_arg } =
+        blast_rs::output::store::split_search_args(&given).unwrap_or_else(|e| {
+            eprintln!("Command line argument error: {e}");
+            exit(1)
+        });
     #[cfg(feature = "store")]
     if stream && store.is_some() {
         eprintln!("Command line argument error: -stream writes text (-outfmt 6, 7, 10 or 20) to standard output");
         exit(1);
     }
     #[cfg(not(feature = "store"))]
-    let argv = given_s.clone();
-    // -store PATH (blast-rs): where text output's result database goes
-    let (argv, store_arg) = take_store_flag(argv).unwrap_or_else(|e| {
-        eprintln!("Command line argument error: {e}");
-        exit(1)
-    });
+    let (argv, stream, stream_out, store_arg) = {
+        let (given_s, stream) = blast_rs::cli::take_flag(given.clone(), "-stream");
+        let (given_s, stream_out) = if stream { blast_rs::cli::take_opt(given_s, "-out") } else { (given_s, None) };
+        let (argv, store_arg) = take_store_flag(given_s).unwrap_or_else(|e| {
+            eprintln!("Command line argument error: {e}");
+            exit(1)
+        });
+        (argv, stream, stream_out, store_arg)
+    };
     if argv.iter().any(|a| a == "-h" || a == "-help") {
         println!("USAGE\n  blastn [options]: BLAST 2.17 blastn options; see `blastn -help` of NCBI BLAST+ 2.17.");
         println!("  blast-rs adds: -task rmblastn with RMBlast's -matrix, -complexity_adjust, -mask_level,");
@@ -77,6 +80,8 @@ fn main() {
         println!("  Text output is rendered at the end of the run from the run's result database, which is");
         println!("  kept (<out>.parquet; -store FILE). -stream: text to standard output during the run instead,");
         println!("  -out FILE then names the result database.");
+        println!("  -outfmt 0 (BLAST's pairwise report) is a conversion of that database:");
+        println!("  `blastres view <store> -outfmt 0` (blastn itself writes tabular formats only).");
         return;
     }
     if argv.iter().any(|a| a == "-version") {
@@ -141,6 +146,7 @@ fn main() {
 }
 
 /// Takes `-store PATH` out of a command line.
+#[cfg(not(feature = "store"))]
 fn take_store_flag(argv: Vec<String>) -> Result<(Vec<String>, Option<String>), String> {
     let mut out = Vec::with_capacity(argv.len());
     let mut path = None;

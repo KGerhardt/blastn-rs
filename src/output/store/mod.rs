@@ -208,3 +208,42 @@ pub fn run_metadata(program: &str, r: &Resolved, argv: &[String], db_arg: &str, 
     m.insert("started".into(), json!(now()));
     m
 }
+
+/// A search command line split as blastn reads it: `-stream` (and, with
+/// it, `-out`: the result database), a database output (`-outfmt
+/// parquet|…`, `-query-table`), `-store PATH`, and the rest, which the
+/// front end resolves.
+pub struct SearchArgs {
+    pub argv: Vec<String>,
+    pub stream: bool,
+    pub stream_out: Option<String>,
+    pub store: Option<StoreSpec>,
+    pub store_arg: Option<String>,
+}
+
+/// Splits a blastn command line ([`SearchArgs`]); `Err`: BLAST's
+/// "Command line argument error" message.
+pub fn split_search_args(given: &[String]) -> Result<SearchArgs, String> {
+    let (argv, stream) = crate::cli::take_flag(given.to_vec(), "-stream");
+    let (argv, stream_out) = if stream { crate::cli::take_opt(argv, "-out") } else { (argv, None) };
+    let (argv, store) = from_argv(&argv)?;
+    let (argv, store_arg) = take_store_flag(argv)?;
+    Ok(SearchArgs { argv, stream, stream_out, store, store_arg })
+}
+
+/// Takes `-store PATH` (or `-store=PATH`) out of a command line.
+pub fn take_store_flag(argv: Vec<String>) -> Result<(Vec<String>, Option<String>), String> {
+    let mut out = Vec::with_capacity(argv.len());
+    let mut path = None;
+    let mut it = argv.into_iter();
+    while let Some(a) = it.next() {
+        if a == "-store" {
+            path = Some(it.next().ok_or("-store needs a file path")?);
+        } else if let Some(p) = a.strip_prefix("-store=") {
+            path = Some(p.to_string());
+        } else {
+            out.push(a);
+        }
+    }
+    Ok((out, path))
+}

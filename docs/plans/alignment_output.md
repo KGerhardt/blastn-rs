@@ -1,6 +1,6 @@
 # Alignment-bearing output: the `bb` tabular preset and on-demand pairwise (plan, 2026-11-21)
 
-Status: steps 1-3 implemented (2026-11-21, see "Progress"); 4-5 open. User, 2026-11-21: "Mark these as a plan, we'll hit it later", then "work on incorporating the changes".
+Status: steps 1-5 implemented (2026-11-21, see "Progress"); step 4 needed no stored masks. User, 2026-11-21: "Mark these as a plan, we'll hit it later", then "work on incorporating the changes".
 The BuckeyeBlast brief already claims both items ("defaults to the tabular output format …
 supports visually inspectable alignments on demand"), so this plan makes that claim true.
 
@@ -83,3 +83,36 @@ Merge the output branch (feat/output-final-pass) first.
     - btop's query letters are checked against the file.
     - SAM gets SEQ the same way, matched by query id within one run, and is omitted silently when no unchanged query file is available.
   - **Gate:** `tests/gates/store.sh` checks rebuilt qseq/sseq == the search's text, bb == its column list, and SAM == `alnconvert --query-fasta`: 313 identical, 0 differ. Also checked locally on lowercase/IUPAC/U/X queries (blastn, 1746 rows) and on the wrong/changed/missing query file errors.
+- **2026-11-21, steps 4-5 (feat/pairwise): the pairwise report.**
+  - **Route (user):** `blastres view <store> -outfmt 0 [-query Q] [-db D] [-num_descriptions N] [-num_alignments N]`
+    only, like SAM/PAF. `blastn -outfmt 0` stays refused; its message points at the route.
+  - **Port:** `output::pairwise` (formatting: `PrintProlog`/`PrintOneResultSet`/`PrintEpilog`, `CShowBlastDefline`
+    text path incl. the last-hit score-width quirk, `CDisplaySeqalign` pairwise path with
+    `CAlnVec::GetWholeAlnSeqString`'s screen coordinates, `NStr::Wrap` flat-file, `s_WrapOutputLine`,
+    `NStr::HtmlDecode` with its entity table and encoding guess, `CDeflineGenerator`'s title cleanup,
+    `GetScoreString`, `%#8.3g`); `results::pairwise` (the driver).
+  - **Nothing new stored** (step 4 dropped): the view re-resolves the run's recorded command line through
+    the front end (relative paths from the recorded cwd; the recorded query file checked by size and
+    mtime; `-query`/`-db` override), then recomputes with the search's own functions:
+    masks = `query::layer::stored_masks` (DUST etc., lower case with `-lcase_masking`; shown in lower
+    case as stock does); per-query Lambda/K/H (ungapped `kbp_std`, gapped) and effective search space =
+    `scoring::params::derive_batch` on the query laid out alone, first valid context (exact: they depend
+    only on the query, the options and the database totals; split long queries are covered by the gate);
+    subject deflines/lengths and the database's title, size and date from the database (`CSeqDB::GetDate`,
+    latest volume).
+  - **Hit list:** a store keeps `hitlist_size` subjects per query (tabular: `-max_target_seqs`, default
+    500 = stock pairwise's default max(500, 250)). Defaults: 500/250 for a 500 hit list, else N/N
+    (stock `-max_target_seqs N`). A `-num_descriptions`/`-num_alignments` pair whose larger value is not
+    the run's hit list is refused: stock would search with another hit list, which can find other
+    subjects (seen on 16S: 50 of 500 kept != a hit list of 50).
+  - **Refused:** `-subject` (bl2seq layout), `-db_soft_mask`/`-db_hard_mask` (subject masks, "Masked
+    using"), `-matrix` (RMBlast layout), `-html`, `-show_gis`, `-sorthits`/`-sorthsps`, rmblastn runs,
+    imported/merged/multi-run files (no order index), files without btop. `-line_length` is honoured.
+  - **Gate:** `tests/gates/pairwise.sh` (fixtures `tests/gates/pairwise_data.py`): stock `-outfmt 0` vs
+    `blastres view` of the default store: 33 cases (megablast, blastn, dc-megablast incl. -ungapped,
+    blastn-short; plain and -parse_seqids databases; both strands, -strand plus/minus; gaps incl. whole
+    gap lines; long queries the search splits; no-hit queries; ambiguity codes; DUST/-lcase_masking/
+    -dust no/-soft_masking false; long, untitled, entity and comma/space-cleaned titles; -query_loc;
+    -parse_deflines; -max_target_seqs 1/2; -num_descriptions/-num_alignments both ways and 0;
+    -line_length 37/100; athal; NCBI 16S incl. subjects with several definition lines) + 2 refusals: 35 identical,
+    0 differ. store.sh still 313 identical, 0 differ; `cargo test --release --lib` 112 passed.

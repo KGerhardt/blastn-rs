@@ -113,13 +113,19 @@ pub struct ViewOptions {
     /// metadata records, used only when its size and modification time
     /// still match.
     pub query: Option<String>,
+    /// `-outfmt 0`: the database (else the run's own)
+    pub db: Option<String>,
+    /// `-outfmt 0`: `-num_descriptions` / `-num_alignments` (else BLAST's
+    /// defaults for the run's hit-list size)
+    pub num_descriptions: Option<usize>,
+    pub num_alignments: Option<usize>,
 }
 
 /// A run's query records as the search prints them (upper-case IUPAC, U
 /// as T), indexed by `query_index`, plus a slot for the first letter
 /// disagreement a printer finds (a printer cannot fail; [`view_with`]
 /// reports it afterwards).
-struct QuerySeqs {
+pub(crate) struct QuerySeqs {
     residues: Vec<Arc<Vec<u8>>>,
     /// id → record index; `None` for an id more than one record has
     ids: std::collections::HashMap<String, Option<usize>>,
@@ -134,7 +140,7 @@ impl QuerySeqs {
         }
     }
 
-    fn check(&self) -> Result<(), String> {
+    pub(crate) fn check(&self) -> Result<(), String> {
         match self.error.lock().unwrap().take() {
             Some(e) => Err(e),
             None => Ok(()),
@@ -145,7 +151,7 @@ impl QuerySeqs {
     /// query start (1-based, plus strand), as the search's text prints
     /// them: query on its plus strand, gaps as `-`. Checks btop's query
     /// letters against the record.
-    fn aligned(&self, qi: usize, qstart: u32, btop: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
+    pub(crate) fn aligned(&self, qi: usize, qstart: u32, btop: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
         let res = self.residues.get(qi).ok_or_else(|| format!("query record {} is not in the query file", qi + 1))?;
         let b = btop.as_bytes();
         let (mut qa, mut sa) = (Vec::with_capacity(b.len()), Vec::with_capacity(b.len()));
@@ -189,27 +195,9 @@ impl QuerySeqs {
 /// size and modification time the search saw.
 fn load_queries(run: Option<&serde_json::Value>, given: Option<&str>) -> Result<Arc<QuerySeqs>, String> {
     let r = run.cloned().unwrap_or_default();
-    let q = r.get("query").cloned().unwrap_or_default();
     let path = match given {
         Some(p) => p.to_string(),
-        None => {
-            let f = q.get("file").filter(|f| !f.is_null()).ok_or(
-                "the file does not record the query file (written before blast-rs recorded it, or read from stdin): \
-                 give the query FASTA (-query)",
-            )?;
-            let abs = f.get("abs").and_then(|v| v.as_str()).ok_or("no query path recorded")?.to_string();
-            let now = crate::output::store::file_id(&abs);
-            if now.is_null() {
-                return Err(format!("the search's query file {abs} is not readable: give the query FASTA (-query)"));
-            }
-            if now.get("size") != f.get("size") || now.get("mtime") != f.get("mtime") {
-                return Err(format!(
-                    "the search's query file {abs} has changed since the search (size or modification time): \
-                     give the query FASTA (-query) to use it anyway"
-                ));
-            }
-            abs
-        }
+        None => recorded_query(&r)?,
     };
     let program = r.get("program").and_then(|v| v.as_str()).unwrap_or("blastn");
     let recs = if program == "rmblastn" {
@@ -218,22 +206,51 @@ fn load_queries(run: Option<&serde_json::Value>, given: Option<&str>) -> Result<
     } else {
         crate::query::layer::read(&path, None)?.0
     };
-    let mut ids = std::collections::HashMap::new();
-    for (k, rec) in recs.iter().enumerate() {
-        ids.entry(rec.id()).and_modify(|v: &mut Option<usize>| *v = None).or_insert(Some(k));
+    Ok(Arc::new(QuerySeqs::from_records(&recs)))
+}
+
+/// The query file a run recorded (its absolute path), if it still has the
+/// size and modification time the search saw.
+pub(crate) fn recorded_query(run: &serde_json::Value) -> Result<String, String> {
+    let q = run.get("query").cloned().unwrap_or_default();
+    let f = q.get("file").filter(|f| !f.is_null()).ok_or(
+        "the file does not record the query file (written before blast-rs recorded it, or read from stdin): \
+         give the query FASTA (-query)",
+    )?;
+    let abs = f.get("abs").and_then(|v| v.as_str()).ok_or("no query path recorded")?.to_string();
+    let now = crate::output::store::file_id(&abs);
+    if now.is_null() {
+        return Err(format!("the search's query file {abs} is not readable: give the query FASTA (-query)"));
     }
-    Ok(Arc::new(QuerySeqs {
-        // the letters the search prints (src/output/tabular.rs, Row::new):
-        // each residue through the blastna encoding and back
-        residues: recs
-            .into_iter()
-            .map(|r| {
-                Arc::new(r.residues.iter().map(|&c| crate::seq::alphabet::BLASTNA[crate::query::encode(c) as usize]).collect())
-            })
-            .collect(),
-        ids,
-        error: std::sync::Mutex::new(None),
-    }))
+    if now.get("size") != f.get("size") || now.get("mtime") != f.get("mtime") {
+        return Err(format!(
+            "the search's query file {abs} has changed since the search (size or modification time): \
+             give the query FASTA (-query) to use it anyway"
+        ));
+    }
+    Ok(abs)
+}
+
+impl QuerySeqs {
+    /// The records' letters as the search prints them.
+    pub(crate) fn from_records(recs: &[crate::query::layer::QueryRecord]) -> QuerySeqs {
+        let mut ids = std::collections::HashMap::new();
+        for (k, rec) in recs.iter().enumerate() {
+            ids.entry(rec.id()).and_modify(|v: &mut Option<usize>| *v = None).or_insert(Some(k));
+        }
+        QuerySeqs {
+            // the letters the search prints (src/output/tabular.rs, Row::new):
+            // each residue through the blastna encoding and back
+            residues: recs
+                .iter()
+                .map(|r| {
+                    Arc::new(r.residues.iter().map(|&c| crate::seq::alphabet::BLASTNA[crate::query::encode(c) as usize]).collect())
+                })
+                .collect(),
+            ids,
+            error: std::sync::Mutex::new(None),
+        }
+    }
 }
 
 /// The printers of `cols` over batch `b` (`csv`: a "," delimiter).
@@ -445,6 +462,7 @@ pub fn view_with(res: &Results, outfmt: &str, out: &mut dyn Write, o: &ViewOptio
     let w = |out: &mut dyn Write, b: &[u8]| out.write_all(b).map_err(|e| e.to_string());
     match outfmt.trim() {
         "sam" | "paf" => return w(out, alignment_text(res, outfmt.trim(), o)?.as_bytes()),
+        "0" => return super::pairwise::render(res, out, o),
         _ => {}
     }
     // the `bb` preset, as the search reads it

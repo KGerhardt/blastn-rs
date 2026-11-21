@@ -4,6 +4,8 @@
 //! (`alnfmt`: SAM, PAF, CIGAR).
 
 pub mod alnfmt;
+mod html_entities;
+pub mod pairwise;
 pub mod render;
 pub mod rmblast;
 #[cfg(feature = "store")]

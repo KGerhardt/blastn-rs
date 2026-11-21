@@ -953,7 +953,13 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
     let kind = if a.given("outfmt") { fmt } else { 6 };
 
     // outside blast-rs's scope, though BLAST accepts them
-    let late = if !matches!(kind, 6 | 7 | 10 | 20) {
+    let late = if kind == 0 {
+        // the pairwise report is a conversion of the result database
+        // (docs/plans/alignment_output.md §3), not a search output
+        Some("-outfmt 0 (the pairwise report) is written by blastres, not during the search: search with the \
+              default output (its result database is kept, <out>.parquet or -store FILE), then run \
+              `blastres view <store> -outfmt 0`".to_string())
+    } else if !matches!(kind, 6 | 7 | 10 | 20) {
         Some(format!("-outfmt {fmt} is not supported by blast-rs (only 6, 7, 10 and 20)"))
     } else if program == Program::Blastn && (a.given("mask_level") || a.given("mask_level_algo")) {
         // RMBlast's options in the blastn program: accepted until now but

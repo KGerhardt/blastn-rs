@@ -27,6 +27,18 @@ pub(crate) fn build_lookup(q: &crate::query::Query, o: &crate::cli::options::Cor
     })
 }
 
+/// The search space the statistics read: the target's totals and the
+/// `-dbsize` / `-searchsp` options.
+pub(crate) fn search_space(r: &Resolved, totals: &crate::db::seqdb::Totals) -> params::SearchSpace {
+    params::SearchSpace {
+        avg_subject_len: totals.avg_len as i64,
+        dbsize: r.core.db_length,
+        searchsp: r.core.searchsp_eff,
+        warts_and_all: r.warts_and_all,
+        ..params::SearchSpace::new(totals.used_total_length, totals.used_num_seqs)
+    }
+}
+
 /// What every setup of a run shares: the query layer's options, the
 /// target's totals and search space, the scoring matrix (a `-matrix` file's
 /// or reward/penalty's), and the batch and chunk sizes.
@@ -87,13 +99,7 @@ impl<'p> Run<'p> {
         let o = &r.core;
         let lo = LayerOptions::from_resolved(r);
         let totals = tgt.totals();
-        let space = params::SearchSpace {
-            avg_subject_len: totals.avg_len as i64,
-            dbsize: o.db_length,
-            searchsp: o.searchsp_eff,
-            warts_and_all: r.warts_and_all,
-            ..params::SearchSpace::new(totals.used_total_length, totals.used_num_seqs)
-        };
+        let space = search_space(r, &totals);
         let user_matrix = match &o.matrix {
             Some(name) if !name.is_empty() => {
                 let dir = r.matrix_dir.clone().or_else(|| std::env::var("BLASTMAT").ok()).unwrap_or_else(|| ".".into());
