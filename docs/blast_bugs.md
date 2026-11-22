@@ -171,10 +171,11 @@ uninitialised value.
 
 **Why it's wrong:** sequences are masked by an algorithm the user didn't ask
 for, or by uninitialised memory.
-**blast-rs:** a volume without the algorithm is unmasked, in both modes. This
-is the one entry `-warts-and-all` does not reproduce: the stale value depends
-on fetch history and uninitialised memory, so there is no stable behaviour to
-match.
+**blast-rs:** an error naming the volume that lacks the algorithm, in both
+modes (searching that volume unmasked would also silently ignore the option
+for part of the database). This is the one entry `-warts-and-all` does not
+reproduce: the stale value depends on fetch history and uninitialised memory,
+so there is no stable behaviour to match.
 
 ## 2. Computational shortcuts with no biological basis
 

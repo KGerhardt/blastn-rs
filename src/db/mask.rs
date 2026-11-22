@@ -294,8 +294,19 @@ impl DbMasks {
                 format!("{DB_ERROR}Filtering algorithm ID {id} is not supported.")
             });
         }
+        // a volume without the algorithm is an error in both modes: stock
+        // masks its sequences with a stale cached id (another algorithm's
+        // masks, or uninitialised memory; blast_bugs.md 1.14), which has no
+        // stable behaviour to reproduce, and searching it unmasked would
+        // silently ignore the option for part of the database
         for (vi, v) in vols.iter_mut().enumerate() {
             v.1 = remap.vol.get(&vi).and_then(|m| m.get(&id)).copied();
+            if v.1.is_none() {
+                return Err(format!(
+                    "{OPTIONS_ERROR}Masking algorithm ID {id} is missing from volume '{}' of nucleotide '{}' \
+                     BLAST database: rebuild the volume's masks, or search without -db_soft_mask/-db_hard_mask",
+                    db.volumes[vi].path.display(), db.name));
+            }
         }
         Ok(Some(DbMasks { hard: arg.hard, algo: id, vols, oid_start }))
     }
