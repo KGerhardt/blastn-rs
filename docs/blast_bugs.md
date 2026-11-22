@@ -34,6 +34,8 @@ wherever BLAST doesn't overflow.
 
 ### 1.2 DUST loses part of a masked interval
 
+![DUST's back-only merge drops the front of a restart-pass interval](figures/dust_merge.png)
+
 When DUST's restart pass saves an interval that starts before the last saved
 one, BLAST only extends the last interval's end instead of merging the two,
 so the start of the new interval is lost (about 1% of 3 kb queries at the
@@ -64,6 +66,8 @@ at mirrored positions.
 **blast-rs:** the same masks as `-strand plus` and `both` get.
 
 ### 1.5 Masks on a split query's chunks are off by one
+
+![Split-query masks: off by one (A) and -query_loc (B, section 1.6)](figures/split_query_masks.png)
 
 When a long query is split into chunks, BLAST cuts the stored masks to each
 chunk reading the chunk's inclusive end as exclusive and writing it back as
@@ -188,6 +192,8 @@ so there is no stable behaviour to match.
 
 ### 2.1 A query's hits depend on its neighbours in the input file
 
+![Two queries in one batch share a diagonal](figures/query_batching.png)
+
 For speed, BLAST searches queries in batches: it concatenates a batch's
 queries into one long sequence and scans the database once for all of them.
 Its bookkeeping then works in the concatenated coordinates:
@@ -221,6 +227,10 @@ run with that query alone. Batching and threads are scheduling only and
 never change hits.
 
 ### 2.2 Culling depends on how its tree happens to be shaped
+
+![BLAST's culling tree: building, the path-only test, envelopment, and blast-rs's exact test](figures/culling_tree.png)
+
+![The dominance test: overlap, score against length, and the score ratio needed](figures/dominance_test.png)
 
 `-culling_limit` keeps, for each region of the query, only the hits that
 aren't dominated by better ones. BLAST stores HSPs in a tree split at 20 per
