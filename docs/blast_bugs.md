@@ -107,8 +107,15 @@ requested. Under `-db_hard_mask`, the same alignment then reports fewer
 identities when no sequence column is requested.
 
 **Why it's wrong:** "A reporting option should change what's reported, not
-what was done inside the program."
-**blast-rs:** identities always come from the aligned letters.
+what was done inside the program." The score, e-value and extent of the
+alignment were all computed against the masked subject, so the row should
+describe that alignment whichever columns are shown.
+**blast-rs:** the mask applies to every column: masked subject bases are
+never identities, and print as `N` in `sseq`, `btop` and the other letter
+columns (user, 2026-11-22: "the hard mask SHOULD be applied in all cases when
+a user asks for it"; this reverses the 2026-11-11 choice of the real letters).
+The counts then equal stock's own count without sequence columns, so the
+common `-outfmt 6 std` output is unchanged from stock.
 
 ### 1.9 `-taxids` filters nothing when the taxonomy database is missing
 

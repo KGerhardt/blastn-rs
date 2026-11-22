@@ -264,7 +264,12 @@ fn layout(r: &Resolved, columns: &[String]) -> Layout {
     let names = stored_columns(columns, rmblast);
     let kinds: Vec<H> = names.iter().map(|n| H_NAMES.iter().find(|h| h.0 == n.as_str()).unwrap().1).collect();
     let cols = equivalent_cols(&names);
-    let (need_seq, need_letters, _) = tabular::col_flags(&cols);
+    let (_, need_letters, _) = tabular::col_flags(&cols);
+    // stock's identity source follows the columns the user asked for, not
+    // the stored ones (btop is always stored): under -warts-and-all
+    // -db_hard_mask the count is the real letters' only when the request
+    // shows a sequence column (blast_bugs.md 1.8)
+    let need_seq = tabular::col_flags(&tabular::parse_columns(columns)).0;
     let has = |h: H| kinds.contains(&h);
     let want = Want {
         btop: has(H::Btop),
@@ -539,9 +544,11 @@ impl<'a> StoreRows<'a> {
                 }
             }
         }
-        // as the text writer: under -db_hard_mask the identity count
-        // needs the letters
-        let render = want.render || tgt.hard_masked();
+        // as the text writer: default prints hard-masked subject bases as
+        // N (counts as searched); -warts-and-all needs the real letters for
+        // stock's count when a sequence column is shown
+        let mask_hard = !r.warts_and_all && tgt.hard_masked();
+        let render = want.render || (r.warts_and_all && want.letter_ident && tgt.hard_masked());
         let compute = |&(rec, l, lf, ql, lf_cov, _): &Job| -> JobOut {
             let so = tgt.offset(l.oid as usize);
             let views = || l.hsps.iter().map(|h| Cols::new(h, lf, ql, so)).collect::<Vec<Cols>>();
@@ -567,6 +574,9 @@ impl<'a> StoreRows<'a> {
                 let (length, gaps, gapopen) = shape(h);
                 if render {
                     tgt.window_into(l.oid as usize, h.s_off as usize, h.s_end as usize, &runs, &mut win);
+                    if mask_hard {
+                        tgt.hard_mask_window(l.oid as usize, h.s_off as usize, &mut win);
+                    }
                     rd.render(h, &rec.residues, lf, ql, &win, h.s_off);
                 }
                 let nident = if want.letter_ident && render { rd.identities() } else { h.num_ident };

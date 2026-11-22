@@ -156,9 +156,28 @@ pub fn query_letter(c: u8) -> u8 {
     QLETTER[c as usize]
 }
 
-/// Subject blastna code → printed letter on the plus and the minus strand.
-static SLETTER: std::sync::LazyLock<[[u8; 16]; 2]> =
-    std::sync::LazyLock::new(|| [std::array::from_fn(|c| LETTER[c]), std::array::from_fn(|c| complement(LETTER[c]))]);
+/// A subject base hard-masked by `-db_hard_mask`, in a rendered window
+/// (one past blastna's 16 codes; [`crate::db::target::Target::hard_mask_window`]).
+/// It prints as `N` and is never an identity: the search scored these bases
+/// as masked, so the printed alignment and its counts say so too
+/// (blast_bugs.md 1.8). Only default mode writes it; `-warts-and-all`
+/// prints the real bases, as stock does.
+pub const MASKED: u8 = 16;
+
+/// Subject blastna code (or [`MASKED`]) → printed letter on the plus and
+/// the minus strand.
+static SLETTER: std::sync::LazyLock<[[u8; 17]; 2]> = std::sync::LazyLock::new(|| {
+    let at = |c: usize, minus: bool| -> u8 {
+        if c == MASKED as usize {
+            b'N'
+        } else if minus {
+            complement(LETTER[c])
+        } else {
+            LETTER[c]
+        }
+    };
+    [std::array::from_fn(|c| at(c, false)), std::array::from_fn(|c| at(c, true))]
+});
 
 /// One HSP's aligned letters in printed order (the query on its plus
 /// strand; a minus-strand HSP reversed, its subject complemented), in
@@ -167,6 +186,8 @@ static SLETTER: std::sync::LazyLock<[[u8; 16]; 2]> =
 pub struct Rendered {
     pub qa: Vec<u8>,
     pub sa: Vec<u8>,
+    /// per column: the subject base is [`MASKED`] (empty when no column is)
+    pub masked: Vec<bool>,
     pub minus: bool,
 }
 
@@ -182,6 +203,16 @@ impl Rendered {
         sa.clear();
         qa.resize(n, 0);
         sa.resize(n, 0);
+        let masked = &mut self.masked;
+        masked.clear();
+        let mut mark = |at: usize, c: u8| {
+            if c == MASKED {
+                if masked.is_empty() {
+                    masked.resize(n, false);
+                }
+                masked[at] = true;
+            }
+        };
         let (ql_t, sl_t) = (&*QLETTER, &SLETTER[minus as usize]);
         // context column k prints at k (plus) or n - 1 - k (minus); a
         // minus-strand query letter, complemented twice, is the plus
@@ -195,14 +226,18 @@ impl Rendered {
                 let at = if minus { n - 1 - k } else { k };
                 match op {
                     OP_SUB => {
+                        let c = s[(si - base + 1) as usize];
                         qa[at] = q_at(qi);
-                        sa[at] = sl_t[s[(si - base + 1) as usize] as usize];
+                        sa[at] = sl_t[c as usize];
+                        mark(at, c);
                         qi += 1;
                         si += 1;
                     }
                     OP_DEL => {
+                        let c = s[(si - base + 1) as usize];
                         qa[at] = b'-';
-                        sa[at] = sl_t[s[(si - base + 1) as usize] as usize];
+                        sa[at] = sl_t[c as usize];
+                        mark(at, c);
                         si += 1;
                     }
                     _ => {
@@ -217,15 +252,28 @@ impl Rendered {
         self.minus = minus;
     }
 
-    pub fn identities(&self) -> i32 {
-        self.qa.iter().zip(&self.sa).filter(|(q, s)| q == s && **q != b'-').count() as i32
+    /// Whether column `k` is a hard-masked subject base.
+    #[inline]
+    fn is_masked(&self, k: usize) -> bool {
+        !self.masked.is_empty() && self.masked[k]
     }
 
-    /// The `btop` column.
+    /// Whether column `k` is an identity (equal letters, not a gap, not
+    /// [`MASKED`]).
+    #[inline]
+    fn same(&self, k: usize) -> bool {
+        self.qa[k] == self.sa[k] && self.qa[k] != b'-' && !self.is_masked(k)
+    }
+
+    pub fn identities(&self) -> i32 {
+        (0..self.qa.len()).filter(|&k| self.same(k)).count() as i32
+    }
+
+    /// The `btop` column (a masked column is always a letter pair).
     pub fn btop(&self, out: &mut Vec<u8>) {
         let mut run = 0;
-        for (&q, &s) in self.qa.iter().zip(&self.sa) {
-            if q == s {
+        for (k, (&q, &s)) in self.qa.iter().zip(&self.sa).enumerate() {
+            if q == s && !self.is_masked(k) {
                 run += 1;
             } else {
                 if run > 0 {
@@ -253,7 +301,7 @@ impl Rendered {
                 b'D'
             } else if s == b'-' {
                 b'I'
-            } else if q == s {
+            } else if self.same(i) {
                 b'='
             } else {
                 b'X'
@@ -342,6 +390,43 @@ mod tests {
                 assert_eq!(c.query_at_subject(sp), row.query_at_subject(sp));
                 assert_eq!(c.col_of_subject(sp), row.col_of_subject(sp));
             }
+        }
+    }
+
+    /// Hard-masked subject bases (`MASKED`, default mode under
+    /// `-db_hard_mask`): printed as N, never identities, always a btop
+    /// letter pair and an X in cigar_eqx, even against a query N; on both
+    /// strands.
+    #[test]
+    fn masked_subject_bases() {
+        // query ACGTN, subject A C G T T with positions 1..=4 masked
+        let res = b"ACGTN".to_vec();
+        let s = vec![15, 0, MASKED, MASKED, MASKED, MASKED, 15];
+        for context in [0, 1] {
+            let h = TbHsp {
+                context,
+                q_off: 0,
+                q_end: 5,
+                s_off: 0,
+                s_end: 5,
+                edit: Some(vec![(OP_SUB, 5)].into()),
+                score: 0,
+                q_gs: 0,
+                s_gs: 0,
+                num_ident: 0,
+                evalue: 0.0,
+                bit_score: 0.0,
+            };
+            let mut rd = Rendered::default();
+            rd.render(&h, &res, 0, 5, &s, 0);
+            assert_eq!(rd.sa.iter().filter(|&&c| c == b'N').count(), 4);
+            assert_eq!(rd.identities(), if context == 0 { 1 } else { 0 });
+            let mut b = Vec::new();
+            rd.btop(&mut b);
+            assert_eq!(b.iter().filter(|&&c| c == b'N').count(), 4 + 1, "{}", String::from_utf8_lossy(&b));
+            b.clear();
+            rd.cigar_eqx(&mut b);
+            assert_eq!(b, if context == 0 { b"1=4X".to_vec() } else { b"5X".to_vec() });
         }
     }
 }

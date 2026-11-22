@@ -168,6 +168,24 @@ impl Target {
         buf.push(15);
     }
 
+    /// Default mode under `-db_hard_mask`: a [`Target::window_into`]
+    /// window (same `oid` and `from`) with its hard-masked bases set to
+    /// [`crate::output::render::MASKED`], so the printed alignment and its
+    /// identity counts follow the masks the search aligned against
+    /// (blast_bugs.md 1.8). No-op without hard masks.
+    pub fn hard_mask_window(&self, oid: usize, from: usize, buf: &mut [u8]) {
+        let Target::Db(db) = self else { return };
+        let Some(m) = db.masks.as_ref().filter(|m| m.hard) else { return };
+        let from = from.min(db.seq_len(oid));
+        let to = from + buf.len().saturating_sub(2);
+        for (a, b) in m.masks(oid) {
+            let (a, b) = ((a as usize).max(from), (b as usize).min(to));
+            if a < b {
+                buf[a - from + 1..b - from + 1].fill(crate::output::render::MASKED);
+            }
+        }
+    }
+
     /// Whether the traceback reads hard-masked subjects (`-db_hard_mask`):
     /// its identity count then differs from the printed letters'.
     pub fn hard_masked(&self) -> bool {

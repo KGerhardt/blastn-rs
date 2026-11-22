@@ -1022,13 +1022,17 @@ impl<'a> TabularWriter<'a> {
                             qids, processed, th } = self;
         let th = th.as_ref().unwrap();
         let (r, comments, csv, need_seq, delim) = (*r, *comments, *csv, *need_seq, delim.as_str());
-        // the identity count BLAST prints: the letters' (a sequence column
-        // is shown, or by default), else the traceback's (-warts-and-all).
-        // They differ only under -db_hard_mask (masked bases are
-        // mismatches to the traceback), so the letters are rendered for
+        // identities. Default: as the search aligned them. Under
+        // -db_hard_mask the printed subject shows masked bases as N
+        // (render::MASKED, never an identity), and the letters' count then
+        // equals the traceback's, which saw the masks (blast_bugs.md 1.8).
+        // -warts-and-all reproduces stock: the real letters' count when a
+        // sequence column is shown (need_seq), else the traceback's; they
+        // differ only under -db_hard_mask, so the letters are rendered for
         // the count only then
+        let mask_hard = !r.warts_and_all && tgt.hard_masked();
         let letter_ident = need_seq || !r.warts_and_all;
-        let render = *need_letters || (*ident_cols && letter_ident && tgt.hard_masked());
+        let render = *need_letters || (r.warts_and_all && need_seq && *ident_cols && tgt.hard_masked());
         let check = output_check();
         let qids = qids.as_ref().unwrap();
         let by_record: HashMap<usize, &QueryHits> = hits.iter().map(|h| (h.record, h)).collect();
@@ -1117,13 +1121,19 @@ impl<'a> TabularWriter<'a> {
             if render || check {
                 tgt.window_into(l.oid as usize, h.s_off as usize, h.s_end as usize, &runs, &mut win);
             }
+            // the reference row reads the real letters
+            let row = check.then(|| Row::new(h, &rec.residues, lf, ql, &win, h.s_off, so));
             if render {
+                if mask_hard {
+                    tgt.hard_mask_window(l.oid as usize, h.s_off as usize, &mut win);
+                }
                 rd.render(h, &rec.residues, lf, ql, &win, h.s_off);
             }
-            if check {
-                let row = Row::new(h, &rec.residues, lf, ql, &win, h.s_off, so);
+            if let Some(row) = row {
                 assert_eq!((length, gaps, gapopen), (row.length(), row.gaps(), row.gapopen()), "OUTPUT_CHECK shape");
-                if render {
+                if render && mask_hard {
+                    assert_eq!(h.num_ident, rd.identities(), "OUTPUT_CHECK masked identities");
+                } else if render {
                     assert!(rd.qa == row.qa && rd.sa == row.sa, "OUTPUT_CHECK letters");
                 } else if letter_ident && *ident_cols {
                     assert_eq!(h.num_ident, row.identities(), "OUTPUT_CHECK identities");
@@ -1296,6 +1306,9 @@ impl TabularWriter<'_> {
                 .iter()
                 .map(|h| {
                     tgt.window_into(l.oid as usize, h.s_off as usize, h.s_end as usize, &runs, &mut win);
+                    if !r.warts_and_all {
+                        tgt.hard_mask_window(l.oid as usize, h.s_off as usize, &mut win);
+                    }
                     rd.render(h, &rec.residues, *lf, *ql, &win, h.s_off);
                     hits::hit(h.score, crate::output::render::coords(h, *lf, *ql, so), &rd, letters.as_ref())
                 })
