@@ -158,6 +158,34 @@ pub fn run_drained<X: Send>(r: &Resolved, opts: RunOptions, obs: &mut impl Obser
     res
 }
 
+/// [`run_drained`] on a target already opened and the threads given (the
+/// rmblastn binary: its libraries are opened by the library API): the
+/// query file `r.query`, read in windows. Returns the number of records.
+pub fn run_file_drained<X: Send>(r: &Resolved, tgt: &Target, th: crate::seq::pool::Threads, opts: RunOptions,
+                                 obs: &mut impl Observer, each: &EachHook<X>, sink: &mut SendSink<X>, cap: usize)
+                                 -> Result<usize, String> {
+    let t = std::time::Instant::now();
+    let feed = Feed::open(r)?;
+    timing::add(0, t);
+    let res = run_on_inner(r, feed, tgt, opts, Output::Drain(each, sink, cap.max(1)), th, obs);
+    crate::query::mask::ultra::release();
+    res
+}
+
+/// [`run_with_out`] on a target already opened and the threads given: the
+/// query file `r.query`, read in windows (searched a window at a time,
+/// committed in query order). Returns the number of records.
+#[allow(clippy::too_many_arguments)]
+pub fn run_file_in_out(r: &Resolved, tgt: &Target, opts: RunOptions, out: &OutOptions, th: crate::seq::pool::Threads,
+                       obs: &mut impl Observer, sink: &mut BatchSink) -> Result<usize, String> {
+    let t = std::time::Instant::now();
+    let feed = Feed::open(r)?;
+    timing::add(0, t);
+    let res = run_on_inner::<()>(r, feed, tgt, opts, Output::Sink(out, sink), th, obs);
+    crate::query::mask::ultra::release();
+    res
+}
+
 /// Runs the search. Returns, per kept record, its hit lists in output
 /// order (records without hits get none).
 pub fn run(r: &Resolved, opts: RunOptions, obs: &mut impl Observer) -> Result<Vec<QueryHits>, String> {
@@ -1130,6 +1158,8 @@ struct LazyParts {
     path: String,
     loc: Option<crate::query::Range>,
     parse: bool,
+    /// RMBlast's reader (the rmblastn program)
+    rmblast: bool,
     p: usize,
     records: usize,
     total: u128,
@@ -1141,15 +1171,17 @@ impl LazyParts {
     const EVERY: usize = 4096;
 
     /// The lazy parts of a `-warts-and-all` run, when they apply: drained
-    /// output, blastn's reader on a plain file, BLAST's own batch sizes
-    /// (`$BATCH_SIZE` cuts fixed batches from the whole file).
+    /// output, a file read again from its checkpoints (blastn's reader: a
+    /// plain FASTA/FASTQ file; RMBlast's: any regular file), BLAST's own
+    /// batch sizes (`$BATCH_SIZE` cuts fixed batches from the whole file).
     fn new(r: &Resolved, run: &Run, feed: &Feed, drained: bool) -> Result<Option<LazyParts>, String> {
+        let rmblast = r.program == crate::cli::frontend::Program::Rmblastn;
+        let file = r.query != "-" && std::fs::metadata(&r.query).map(|m| m.is_file()).unwrap_or(false);
         let ok = drained
             && feed.reader.is_some()
-            && r.program != crate::cli::frontend::Program::Rmblastn
             && !Batcher::new(run.mega, run.db_total)?.is_fixed()
-            && crate::query::window::seekable(&r.query);
-        Ok(ok.then(|| LazyParts { path: r.query.clone(), loc: r.query_loc, parse: r.parse_deflines,
+            && if rmblast { file } else { crate::query::window::seekable(&r.query) };
+        Ok(ok.then(|| LazyParts { path: r.query.clone(), loc: r.query_loc, parse: r.parse_deflines, rmblast,
                                   p: r.query_parts.max(1), records: 0, total: 0, checks: Vec::new() }))
     }
 
@@ -1157,7 +1189,11 @@ impl LazyParts {
     /// ids checked here, before any search).
     fn scan(mut self, r: &Resolved) -> Result<LazyParts, String> {
         let mut ids = r.parse_deflines.then(crate::output::tabular::IdState::default);
-        let pre = crate::query::window::prescan(&self.path, ids.as_mut(), Self::EVERY)?;
+        let pre = if self.rmblast {
+            crate::query::window::prescan_rmblast(&self.path, ids.as_mut(), Self::EVERY)?
+        } else {
+            crate::query::window::prescan(&self.path, ids.as_mut(), Self::EVERY)?
+        };
         (self.records, self.total, self.checks) = (pre.records, pre.total, pre.checks);
         Ok(self)
     }
@@ -1192,7 +1228,7 @@ impl LazyParts {
 fn warts_lazy(b: &BatchEnv, lz: &LazyParts, j: usize, obs: &mut impl Observer, dg: &mut (i64, i64), emit: &mut Emit)
               -> Result<(), String> {
     let c = lz.check(j);
-    let mut rd = QueryReader::open_at(&lz.path, c, lz.loc)?;
+    let mut rd = QueryReader::open_at(&lz.path, c, lz.rmblast, lz.loc)?;
     let mut ids = lz.parse.then(|| crate::output::tabular::IdState::resume(c.anon));
     let mut cum = c.cum;
     // the partition's next record (`None`: it has no more)

@@ -300,13 +300,68 @@ pub fn prescan(path: &str, mut ids: Option<&mut crate::output::tabular::IdState>
     Ok(Prescan { records: n, total: cum, checks })
 }
 
+/// [`prescan`] with RMBlast's reader (`read_bytes_rmblast`: a record
+/// starts at each `>` line, and every non-white-space character of its
+/// other lines is a residue). Any regular file can be read again from a
+/// checkpoint (the reader takes the bytes as they are).
+pub fn prescan_rmblast(path: &str, mut ids: Option<&mut crate::output::tabular::IdState>, every: usize)
+                       -> Result<Prescan, String> {
+    use std::io::BufRead;
+    let f = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut rd = std::io::BufReader::with_capacity(1 << 16, f);
+    let (mut off, mut line) = (0u64, Vec::new());
+    let (mut n, mut cum, mut checks) = (0usize, 0u128, Vec::new());
+    // the record being read: its title and residues
+    let mut cur: Option<(Vec<u8>, usize)> = None;
+    let done = |t: Vec<u8>, len: usize, n: &mut usize, cum: &mut u128,
+                ids: &mut Option<&mut crate::output::tabular::IdState>| -> Result<(), String> {
+        *n += 1;
+        *cum += len as u128;
+        if let Some(st) = ids.as_deref_mut() {
+            let rec = QueryRecord { n: *n, title: t, residues: Vec::new(), lcase: Vec::new(), range: None };
+            st.parse(std::slice::from_ref(&rec))?;
+        }
+        Ok(())
+    };
+    loop {
+        line.clear();
+        let got = rd.read_until(b'\n', &mut line).map_err(|e| e.to_string())?;
+        if got == 0 {
+            break;
+        }
+        let at = off;
+        off += got as u64;
+        let l = line.strip_suffix(b"\n").unwrap_or(&line);
+        let l = l.strip_suffix(b"\r").unwrap_or(l);
+        if let Some(t) = l.strip_prefix(b">") {
+            if let Some((t0, len)) = cur.take() {
+                done(t0, len, &mut n, &mut cum, &mut ids)?;
+            }
+            if n % every.max(1) == 0 {
+                let anon = ids.as_deref().map_or(0, |s| s.anon());
+                checks.push(Checkpoint { offset: at, index: n, cum, anon });
+            }
+            cur = Some((t.to_vec(), 0));
+            continue;
+        }
+        if let Some((_, len)) = cur.as_mut() {
+            *len += l.iter().filter(|c| !c.is_ascii_whitespace()).count();
+        }
+    }
+    if let Some((t0, len)) = cur.take() {
+        done(t0, len, &mut n, &mut cum, &mut ids)?;
+    }
+    Ok(Prescan { records: n, total: cum, checks })
+}
+
 impl QueryReader {
-    /// Reads `path` from checkpoint `c` with blastn's reader.
-    pub fn open_at(path: &str, c: &Checkpoint, loc: Option<crate::query::Range>) -> Result<Self, String> {
+    /// Reads `path` from checkpoint `c` (`rmblast`: RMBlast's reader, else
+    /// blastn's).
+    pub fn open_at(path: &str, c: &Checkpoint, rmblast: bool, loc: Option<crate::query::Range>) -> Result<Self, String> {
         use std::io::Seek;
         let mut f = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
         f.seek(std::io::SeekFrom::Start(c.offset)).map_err(|e| format!("{path}: {e}"))?;
-        QueryReader::from_reader(Box::new(f), path, false, loc, c.index)
+        QueryReader::from_reader(Box::new(f), path, rmblast, loc, c.index)
     }
 }
 
@@ -357,7 +412,18 @@ mod tests {
         assert_eq!(pre.total, want.iter().map(|r| r.residues.len() as u128).sum::<u128>());
         assert_eq!(pre.checks.len(), want.len().div_ceil(2));
         for c in &pre.checks {
-            let mut rd = QueryReader::open_at(p, c, None).unwrap();
+            let mut rd = QueryReader::open_at(p, c, false, None).unwrap();
+            let got: Vec<QueryRecord> = std::iter::from_fn(|| rd.next_record().unwrap()).collect();
+            assert_eq!(c.cum, want[..c.index].iter().map(|r| r.residues.len() as u128).sum::<u128>());
+            assert!(got.iter().zip(&want[c.index..]).all(|(a, b)| same(a, b)) && got.len() == want.len() - c.index);
+        }
+        // RMBlast's reader likewise
+        let want = crate::query::layer::read_bytes_rmblast(text, None);
+        let pre = prescan_rmblast(p, None, 2).unwrap();
+        assert_eq!(pre.records, want.len());
+        assert_eq!(pre.total, want.iter().map(|r| r.residues.len() as u128).sum::<u128>());
+        for c in &pre.checks {
+            let mut rd = QueryReader::open_at(p, c, true, None).unwrap();
             let got: Vec<QueryRecord> = std::iter::from_fn(|| rd.next_record().unwrap()).collect();
             assert_eq!(c.cum, want[..c.index].iter().map(|r| r.residues.len() as u128).sum::<u128>());
             assert!(got.iter().zip(&want[c.index..]).all(|(a, b)| same(a, b)) && got.len() == want.len() - c.index);

@@ -53,7 +53,15 @@ fn main() {
     #[cfg(not(feature = "store"))]
     let front = args.clone();
     let res = blast_rs::cli::resolve_or_exit(blast_rs::cli::frontend::Program::Rmblastn, &front);
+    // a query file is read in windows as the search goes (result database
+    // output, text output); standard input, or a file that can't be opened
+    // as one (its error as before), is read whole first
+    let file = rmblastn::query_path(&args).filter(|p| {
+        cfg!(feature = "store")
+            && std::fs::File::open(p).and_then(|f| f.metadata()).map(|m| !m.is_dir()).unwrap_or(false)
+    });
     let query = match rmblastn::query_path(&args) {
+        _ if file.is_some() => Vec::new(),
         Some(path) => std::fs::read(path).unwrap_or_else(|e| fail(format!("cannot read {path}: {e}"))),
         None => {
             let mut t = Vec::new();
@@ -64,7 +72,11 @@ fn main() {
     let matrix_dir = env::var("BLASTMAT").unwrap_or_else(|_| ".".into());
     #[cfg(feature = "store")]
     if store.is_some() {
-        rmblastn::call_store(&args, Path::new(&matrix_dir), &query, &Libraries::default()).unwrap_or_else(|e| fail(e));
+        match file {
+            Some(_) => rmblastn::call_store_file(&args, Path::new(&matrix_dir), &Libraries::default()),
+            None => rmblastn::call_store(&args, Path::new(&matrix_dir), &query, &Libraries::default()),
+        }
+        .unwrap_or_else(|e| fail(e));
         blast_rs::extend::gapped::report_wave_counts();
         return;
     }
@@ -76,12 +88,19 @@ fn main() {
         let libs = Libraries::default();
         if stream {
             let mut out = io::stdout().lock();
-            rmblastn::call_kept(&args, Path::new(&matrix_dir), &query, &libs, &kept, Some(&mut out))
-                .unwrap_or_else(|e| fail(e));
+            match file {
+                Some(_) => rmblastn::call_kept_file_stream(&args, Path::new(&matrix_dir), &libs, &kept, &mut out),
+                None => rmblastn::call_kept(&args, Path::new(&matrix_dir), &query, &libs, &kept, Some(&mut out)),
+            }
+            .unwrap_or_else(|e| fail(e));
             blast_rs::extend::gapped::report_wave_counts();
             return;
         }
-        rmblastn::call_kept(&args, Path::new(&matrix_dir), &query, &libs, &kept, None).unwrap_or_else(|e| fail(e));
+        match file {
+            Some(_) => rmblastn::call_kept_file(&args, Path::new(&matrix_dir), &libs, &kept),
+            None => rmblastn::call_kept(&args, Path::new(&matrix_dir), &query, &libs, &kept, None),
+        }
+        .unwrap_or_else(|e| fail(e));
         blast_rs::extend::gapped::report_wave_counts();
         let mut out: Box<dyn Write> = match rmblastn::out_path(&args) {
             Some(path) => Box::new(io::BufWriter::new(

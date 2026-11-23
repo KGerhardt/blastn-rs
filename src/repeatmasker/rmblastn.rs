@@ -338,6 +338,105 @@ pub fn call_kept(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Librar
     sw.finish()
 }
 
+/// [`call_store`] reading the query from `-query`'s file in windows as the
+/// search goes (the rmblastn binary; RMBlast's reader), rows built on the
+/// search threads and written in completion order (the file's order index
+/// puts them back in query order).
+#[cfg(feature = "store")]
+pub fn call_store_file(args: &[String], matrix_dir: &Path, libs: &Libraries) -> Result<(), String> {
+    use crate::{cli::frontend, output::store};
+    let (argv, spec) = store::from_argv(args)?;
+    let spec = spec.ok_or("call_store_file needs -outfmt parquet|arrow|sqlite or a database -out")?;
+    let mut r = frontend::resolve_program(frontend::Program::Rmblastn, &argv).map_err(|e| e.msg)?;
+    r.matrix_dir = Some(matrix_dir.to_string_lossy().into_owned());
+    let tgt = libs.target(&r)?;
+    let db_arg = db_arg(&r);
+    let meta = store::run_metadata("rmblastn", &r, args, &db_arg, &spec.columns);
+    let sw = store::StoreWriter::new(&r, &spec, meta)?;
+    drain_into(&r, &tgt, sw)
+}
+
+/// [`call_kept`] without `stream`, reading the query from `-query`'s file
+/// in windows as the search goes (the rmblastn binary's text output: the
+/// caller renders the text from `kept`).
+#[cfg(feature = "store")]
+pub fn call_kept_file(args: &[String], matrix_dir: &Path, libs: &Libraries, kept: &str) -> Result<(), String> {
+    use crate::{cli::frontend, output::store};
+    let mut r = frontend::resolve_program(frontend::Program::Rmblastn, args).map_err(|e| e.msg)?;
+    r.matrix_dir = Some(matrix_dir.to_string_lossy().into_owned());
+    let tgt = libs.target(&r)?;
+    let db_arg = db_arg(&r);
+    let spec = store::StoreSpec { format: store::Format::Parquet, path: kept.to_string(),
+                                  columns: r.outfmt.columns.clone(), queries: r.outfmt.kind == 7 };
+    let meta = store::run_metadata("rmblastn", &r, args, &db_arg, &spec.columns);
+    let sw = store::StoreWriter::new(&r, &spec, meta).map_err(|e| format!("{kept}: {e}"))?;
+    drain_into(&r, &tgt, sw)
+}
+
+/// [`call_kept`] with `stream`, reading the query from `-query`'s file in
+/// windows (searched a window at a time, the text rows streamed and the
+/// rows written in query order).
+#[cfg(feature = "store")]
+pub fn call_kept_file_stream(args: &[String], matrix_dir: &Path, libs: &Libraries, kept: &str,
+                             stream: &mut dyn std::io::Write) -> Result<(), String> {
+    use crate::{engine, cli::frontend, output::{store, tabular}, seq::pool::Threads};
+    let mut r = frontend::resolve_program(frontend::Program::Rmblastn, args).map_err(|e| e.msg)?;
+    r.matrix_dir = Some(matrix_dir.to_string_lossy().into_owned());
+    let tgt = libs.target(&r)?;
+    let db_arg = db_arg(&r);
+    let th = Threads::process(r.threads)?;
+    let spec = store::StoreSpec { format: store::Format::Parquet, path: kept.to_string(),
+                                  columns: r.outfmt.columns.clone(), queries: r.outfmt.kind == 7 };
+    let meta = store::run_metadata("rmblastn", &r, args, &db_arg, &spec.columns);
+    let mut sw = store::StoreWriter::new(&r, &spec, meta).map_err(|e| format!("{kept}: {e}"))?.with_threads(th.clone());
+    let io = |e: std::io::Error| format!("cannot write output: {e}");
+    let mut tw = tabular::TabularWriter::new(&r, &db_arg).with_threads(th.clone());
+    let mut buf = Vec::new();
+    tw.start(&mut buf);
+    stream.write_all(&buf).map_err(io)?;
+    engine::run_file_in_out(&r, &tgt, engine::RunOptions::default(), &engine::OutOptions::default(), th, &mut (),
+                            &mut |t, recs, range, qh| {
+        buf.clear();
+        tw.batch(&mut buf, t, recs, range.clone(), &qh)?;
+        stream.write_all(&buf).and_then(|_| stream.flush()).map_err(io)?;
+        sw.batch(t, recs, range, &qh)
+    })?;
+    buf.clear();
+    tw.finish(&mut buf);
+    stream.write_all(&buf).and_then(|_| stream.flush()).map_err(io)?;
+    sw.finish()
+}
+
+/// `-db`'s text in the output (`# Database:`, the store's metadata).
+fn db_arg(r: &Resolved) -> String {
+    match &r.target {
+        crate::cli::frontend::Target::Db(n) => n.trim().to_string(),
+        crate::cli::frontend::Target::Subject { path, .. } => format!("User specified sequence set (Input: {path})"),
+    }
+}
+
+/// The search of `r.query`'s file into `sw`, drained: rows built on the
+/// search threads (one builder per thread at a time), written by the
+/// engine's writer thread in completion order.
+#[cfg(feature = "store")]
+fn drain_into(r: &Resolved, tgt: &Target, mut sw: crate::output::store::StoreWriter) -> Result<(), String> {
+    use crate::{engine, output::store::writer::{StoreBatch, StoreRows}, seq::pool::Threads};
+    let th = Threads::process(r.threads)?;
+    // the search threads and the caller
+    let free: Mutex<Vec<StoreRows>> = Mutex::new((0..r.threads.max(1) + 1).map(|_| sw.rows()).collect::<Result<_, _>>()?);
+    let each = |t: &Target, recs: &crate::query::window::QueryWindow, range: std::ops::Range<usize>,
+                hits: &[engine::QueryHits]| -> Result<StoreBatch, String> {
+        let mut b = free.lock().unwrap_or_else(|e| e.into_inner()).pop().ok_or("no free row builder")?;
+        let out = b.build(t, recs, range, hits);
+        free.lock().unwrap_or_else(|e| e.into_inner()).push(b);
+        out
+    };
+    let cap = 2 * r.threads.max(1);
+    engine::run_file_drained(r, tgt, th, engine::RunOptions::default(), &mut (), &each, &mut |t, b| sw.append(t, b),
+                             cap)?;
+    sw.finish()
+}
+
 /// [`call_hits`] for a library session ([`crate::output::store::session`]):
 /// the hits, and the call's rows for the session's store, which the caller
 /// appends ([`Session::append`](crate::output::store::session::Session::append))
