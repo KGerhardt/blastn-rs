@@ -330,17 +330,19 @@ pub(crate) enum More<J> {
 
 /// Runs jobs that arrive while earlier ones run (the parts of a query file
 /// read in windows), unordered: each job hands its results on itself.
-/// The caller asks `more(block)` for jobs whenever fewer than `low` wait
-/// (`block`: it has nothing else to run, so the source may wait for them),
-/// and runs waiting jobs in arrival order; up to `helpers` helper jobs on
-/// `pool` take waiting jobs too, in that order, and leave when none waits
-/// (the caller spawns them again with the next jobs). No barrier between
-/// arrivals. The first error stops the stream: no job starts after it.
+/// Whichever thread finds fewer than `low` jobs waiting asks `more` for
+/// the next ones (one thread at a time; `more(true)`: it has nothing to
+/// run, so the source may wait for them), and every thread runs waiting
+/// jobs in arrival order: the caller, and up to `helpers` helper jobs on
+/// `pool`, spawned as jobs arrive; a helper that finds nothing waiting
+/// waits for the source if no other thread does, else leaves. No barrier
+/// between arrivals, and no thread busy with a job holds the next ones up.
+/// The first error stops the stream: no job starts after it.
 pub(crate) fn stream<J, M, R>(pool: Option<&rayon::ThreadPool>, helpers: usize, low: usize, mut more: M, run: R)
                               -> Result<CfStats, String>
 where
     J: Send,
-    M: FnMut(bool) -> Result<More<J>, String>,
+    M: FnMut(bool) -> Result<More<J>, String> + Send,
     R: Fn(J) -> Result<(), String> + Sync,
 {
     use std::sync::atomic::Ordering::*;
@@ -361,86 +363,190 @@ where
             }
         }
     };
-    struct Sh<J> {
-        queue: std::sync::Mutex<std::collections::VecDeque<J>>,
-        stop: std::sync::atomic::AtomicBool,
-        err: std::sync::Mutex<Option<String>>,
-        live: std::sync::atomic::AtomicUsize,
-        spec: std::sync::atomic::AtomicU64,
-    }
-    let sh: Sh<J> = Sh { queue: Default::default(), stop: false.into(), err: Default::default(), live: 0.into(),
-                         spec: 0.into() };
-    let (sh, run) = (&sh, &run);
-    let pop = move || if sh.stop.load(Acquire) { None } else { sh.queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front() };
-    let fail = move |e: String| {
-        sh.err.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(e);
-        sh.stop.store(true, Release);
+    let sh = Stream {
+        queue: Default::default(),
+        more: std::sync::Mutex::new(more),
+        ended: false.into(),
+        stop: false.into(),
+        err: Default::default(),
+        live: 0.into(),
+        spec: 0.into(),
+        jobs: 0.into(),
+        run: &run,
+        helpers,
+        low: low.max(1),
     };
-    let one = move |j: J| {
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _g = ItemGuard::enter();
-            run(j)
-        }));
-        match r {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => fail(e),
-            Err(_) => fail("a search thread panicked".into()),
-        }
-    };
-    let helper = move || {
-        while let Some(j) = pop() {
-            sh.spec.fetch_add(1, Relaxed);
-            one(j);
-        }
-        sh.live.fetch_sub(1, AcqRel);
-    };
+    let sh = &sh;
     pool.in_place_scope(|s| {
-        let waiting = || sh.queue.lock().unwrap_or_else(|e| e.into_inner()).len();
-        let spawn_up_to = |stats: &mut CfStats| {
-            let n = waiting();
-            while sh.live.load(Acquire) < helpers.min(n) {
-                sh.live.fetch_add(1, AcqRel);
-                stats.jobs += 1;
-                s.spawn(move |_| helper());
-            }
-        };
-        let mut ended = false;
         loop {
             if sh.stop.load(Acquire) {
                 break;
             }
-            if !ended && waiting() < low {
-                // nothing waiting: the source may block
-                match more(waiting() == 0) {
-                    Ok(More::Jobs(v)) => {
-                        sh.queue.lock().unwrap_or_else(|e| e.into_inner()).extend(v);
-                        spawn_up_to(&mut stats);
-                        continue;
-                    }
-                    Ok(More::Later) => {}
-                    Ok(More::End) => ended = true,
-                    Err(e) => {
-                        fail(e);
-                        break;
-                    }
-                }
+            if sh.waiting() < sh.low && sh.refill(Wait::No) {
+                sh.spawn_up_to(s);
             }
-            match pop() {
+            match sh.pop() {
                 Some(j) => {
                     stats.real += 1;
-                    one(j);
+                    sh.one(j);
                 }
-                None if ended => break,
-                None => {}
+                None if sh.ended.load(Acquire) => break,
+                None => {
+                    if sh.refill(Wait::Lock) {
+                        sh.spawn_up_to(s);
+                    }
+                }
             }
         }
         // the helpers finish their jobs before the scope ends
         sh.stop.store(true, Release);
     });
     stats.spec += sh.spec.load(Relaxed);
+    stats.jobs += sh.jobs.load(Relaxed);
     match sh.err.lock().unwrap_or_else(|e| e.into_inner()).take() {
         Some(e) => Err(e),
         None => Ok(stats),
+    }
+}
+
+/// What a source may wait for in [`Stream::refill`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    /// neither the source's lock nor its jobs
+    No,
+    /// the lock, and the jobs when nothing waits (the caller)
+    Lock,
+    /// the jobs when nothing waits, if no other thread holds the source (a
+    /// helper)
+    IfFree,
+}
+
+/// [`stream`]'s shared state.
+struct Stream<'r, J, M, R> {
+    queue: std::sync::Mutex<std::collections::VecDeque<J>>,
+    more: std::sync::Mutex<M>,
+    ended: std::sync::atomic::AtomicBool,
+    stop: std::sync::atomic::AtomicBool,
+    err: std::sync::Mutex<Option<String>>,
+    live: std::sync::atomic::AtomicUsize,
+    spec: std::sync::atomic::AtomicU64,
+    jobs: std::sync::atomic::AtomicU64,
+    run: &'r R,
+    helpers: usize,
+    low: usize,
+}
+
+impl<'r, J, M, R> Stream<'r, J, M, R>
+where
+    J: Send,
+    M: FnMut(bool) -> Result<More<J>, String> + Send,
+    R: Fn(J) -> Result<(), String> + Sync,
+{
+    fn waiting(&self) -> usize {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    fn pop(&self) -> Option<J> {
+        if self.stop.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
+    }
+
+    fn fail(&self, e: String) {
+        self.err.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(e);
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn one(&self, j: J) {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = ItemGuard::enter();
+            (self.run)(j)
+        }));
+        match r {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => self.fail(e),
+            Err(_) => self.fail("a search thread panicked".into()),
+        }
+    }
+
+    /// Asks the source for jobs until `low` wait (or it has none ready);
+    /// true if any came.
+    fn refill(&self, wait: Wait) -> bool {
+        use std::sync::atomic::Ordering::*;
+        if self.ended.load(Acquire) || self.stop.load(Acquire) {
+            return false;
+        }
+        let mut m = match wait {
+            Wait::Lock => self.more.lock().unwrap_or_else(|e| e.into_inner()),
+            Wait::No | Wait::IfFree => match self.more.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return false,
+            },
+        };
+        let mut added = false;
+        while !self.ended.load(Acquire) && !self.stop.load(Acquire) {
+            let n = self.waiting();
+            if n >= self.low {
+                break;
+            }
+            let block = wait != Wait::No && !added && n == 0;
+            match (*m)(block) {
+                Ok(More::Jobs(v)) => {
+                    self.queue.lock().unwrap_or_else(|e| e.into_inner()).extend(v);
+                    added = true;
+                }
+                Ok(More::Later) => break,
+                Ok(More::End) => self.ended.store(true, Release),
+                Err(e) => self.fail(e),
+            }
+        }
+        added
+    }
+
+    /// Helpers up to `helpers`, at most one per waiting job.
+    fn spawn_up_to<'s>(&'s self, s: &rayon::Scope<'s>)
+    where
+        'r: 's,
+    {
+        use std::sync::atomic::Ordering::*;
+        let n = self.waiting();
+        while self.live.load(Acquire) < self.helpers.min(n) {
+            self.live.fetch_add(1, AcqRel);
+            self.jobs.fetch_add(1, Relaxed);
+            s.spawn(move |s| self.helper(s));
+        }
+    }
+
+    fn helper<'s>(&'s self, s: &rayon::Scope<'s>)
+    where
+        'r: 's,
+    {
+        use std::sync::atomic::Ordering::*;
+        loop {
+            if self.stop.load(Acquire) {
+                break;
+            }
+            if self.waiting() < self.low && self.refill(Wait::No) {
+                self.spawn_up_to(s);
+            }
+            match self.pop() {
+                Some(j) => {
+                    self.spec.fetch_add(1, Relaxed);
+                    self.one(j);
+                }
+                // nothing waiting: wait for the source unless another
+                // thread does
+                None => {
+                    if !self.refill(Wait::IfFree) {
+                        break;
+                    }
+                    self.spawn_up_to(s);
+                }
+            }
+        }
+        self.live.fetch_sub(1, AcqRel);
     }
 }
 

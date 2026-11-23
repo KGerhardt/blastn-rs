@@ -436,10 +436,12 @@ fn run_on_inner<X: Send>(r: &Resolved, mut feed: Feed, tgt: &Target, opts: RunOp
     let win0 = std::sync::Arc::new(win0);
     let want = std::sync::atomic::AtomicUsize::new(0);
     let records = std::thread::scope(|s| -> Result<usize, String> {
-        let windows = spawn_reader(s, feed, first_size, &want);
+        // (a lock: whichever search thread finds parts short takes the next window)
+        let windows = std::sync::Mutex::new(spawn_reader(s, feed, first_size, &want));
         let mut end = records_lazy.unwrap_or(win0.w.end());
         // the next window from the reader and its parts
         let mut next = |cut: &Later, block: bool| -> Result<Next<std::sync::Arc<Win>>, String> {
+            let windows = windows.lock().unwrap_or_else(|e| e.into_inner());
             let w = if block {
                 match windows.recv() {
                     Ok(w) => w?,
@@ -628,7 +630,7 @@ fn run_first(env: &RunEnv, win0: &Win, plan: Plan, later: Option<Later>, out: &O
 fn run_stream<M>(env: &RunEnv, target: usize, warts: bool, first: (std::sync::Arc<Win>, Vec<Part>), more: Option<M>,
                  emit: &DrainEmit) -> Result<(), String>
 where
-    M: FnMut(bool) -> Result<Next<std::sync::Arc<Win>>, String>,
+    M: FnMut(bool) -> Result<Next<std::sync::Arc<Win>>, String> + Send,
 {
     type Job = (std::sync::Arc<Win>, Part, usize);
     let diag = timing::on().then(|| timing::PartDiag::new(0));
