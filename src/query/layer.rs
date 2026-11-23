@@ -174,6 +174,17 @@ pub struct QueryBatch {
     pub segments: Vec<(i64, i64)>,
 }
 
+impl QueryBatch {
+    /// Hand the big buffers (query, unmasked copy, segments) to `keep`.
+    pub fn recycle(self, keep: &mut crate::seq::keep::Keep) {
+        self.query.recycle(keep);
+        if let Some(v) = self.nomask {
+            keep.give(v);
+        }
+        keep.give(self.segments);
+    }
+}
+
 /// One query's masks (docs/spec/query_layer.md §3 steps 1–4): every selected
 /// masker on the searched range, plus lower case with `-lcase_masking`,
 /// merged, restricted to the range and shifted to it.
@@ -194,6 +205,13 @@ pub fn build(recs: &[&QueryRecord], o: &LayerOptions) -> Result<QueryBatch, Stri
 /// [`build`] with each record's [`stored_masks`] already computed (they are
 /// computed once per record and shared with the chunk setups).
 pub fn build_masked(recs: &[&QueryRecord], stored: &[Vec<(u32, u32)>], o: &LayerOptions) -> Result<QueryBatch, String> {
+    build_masked_in(recs, stored, o, &mut crate::seq::keep::Keep::default())
+}
+
+/// [`build_masked`] in buffers from `keep` (the query buffer and its
+/// unmasked copy); [`QueryBatch::recycle`] hands them back.
+pub fn build_masked_in(recs: &[&QueryRecord], stored: &[Vec<(u32, u32)>], o: &LayerOptions,
+                       keep: &mut crate::seq::keep::Keep) -> Result<QueryBatch, String> {
     let seqs: Vec<Vec<u8>> = recs
         .iter()
         .map(|r| match &r.range {
@@ -201,7 +219,7 @@ pub fn build_masked(recs: &[&QueryRecord], stored: &[Vec<(u32, u32)>], o: &Layer
             None => Vec::new(),
         })
         .collect();
-    let mut query = Query::from_seqs_strands(&seqs, o.strand != Strand::Minus, o.strand != Strand::Plus);
+    let mut query = Query::from_seqs_strands_in(&seqs, o.strand != Strand::Minus, o.strand != Strand::Plus, keep);
     // query_masks: the stored masks shifted to the searched range
     let masks: Vec<Vec<(u32, u32)>> = recs
         .iter()
@@ -214,7 +232,9 @@ pub fn build_masked(recs: &[&QueryRecord], stored: &[Vec<(u32, u32)>], o: &Layer
     let segments = lookup_segments(&query, &masks);
     let mut nomask = None;
     if !o.soft_masking && masks.iter().any(|m| !m.is_empty()) {
-        nomask = Some(query.buf.clone());
+        let mut v = keep.take(query.buf.len(), Vec::with_capacity);
+        v.extend_from_slice(&query.buf);
+        nomask = Some(v);
         hard_mask(&mut query, &masks);
     }
     Ok(QueryBatch { records: (0..recs.len()).collect(), query, nomask, masks, segments })
@@ -560,7 +580,8 @@ pub fn revcomp(s: &[u8]) -> Vec<u8> {
 /// each query's masks (plus-strand coordinates, sorted, merged; applied to
 /// both strands). A fully masked context gives the inverted `[e+1, e]`.
 pub fn lookup_segments(q: &Query, masks: &[Vec<(u32, u32)>]) -> Vec<(i64, i64)> {
-    let mut out = Vec::new();
+    // one per context and one more per mask on each strand: sized once
+    let mut out = Vec::with_capacity(q.contexts.len() + 2 * masks.iter().map(|m| m.len()).sum::<usize>());
     for (ci, c) in q.contexts.iter().enumerate() {
         if c.len == 0 {
             continue;

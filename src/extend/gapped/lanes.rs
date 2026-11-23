@@ -217,6 +217,12 @@ pub struct Engine {
     /// of each row's column 0 (cell (a, b) at `rows[a - 1] + b * lanes`)
     tr: Vec<u8>,
     tr_rows: Vec<Vec<i64>>,
+    /// the traceback waves' per-round results and edit scripts
+    /// (`traceback::list::traceback_waves`), reused round after round and
+    /// call after call: 36 bytes per DP of the largest round (freed when
+    /// a call's largest round is under a quarter of their room)
+    pub(crate) tb_out: Vec<(i32, i32, i32)>,
+    pub(crate) tb_edits: Vec<crate::extend::edit::Prelim>,
     /// counters: (vector steps, sweeps, re-centrings, evictions); kept only
     /// with the `kstats` feature (zero otherwise)
     pub counts: (u64, u64, u64, u64),

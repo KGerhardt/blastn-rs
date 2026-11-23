@@ -5,6 +5,7 @@
 
 pub use crate::seq::alphabet::{AMBIGUOUS, BLASTNA_COMPLEMENT, SENTINEL, encode};
 
+#[derive(Clone, Copy, Debug)]
 pub struct Context {
     /// q_off of the context's first base
     pub start: usize,
@@ -48,8 +49,18 @@ impl Query {
     /// two contexts per query, the unused strand's of length 0, which
     /// takes no sentinel and shares its offset with the next context.
     pub fn from_seqs_strands<S: AsRef<[u8]>>(seqs: &[S], plus: bool, minus: bool) -> Self {
-        let mut buf = vec![SENTINEL];
-        let mut contexts = Vec::new();
+        Self::from_seqs_strands_in(seqs, plus, minus, &mut crate::seq::keep::Keep::default())
+    }
+
+    /// [`Self::from_seqs_strands`] in buffers from `keep`, sized exactly
+    /// (no growth reallocations); [`Self::recycle`] hands them back.
+    pub fn from_seqs_strands_in<S: AsRef<[u8]>>(seqs: &[S], plus: bool, minus: bool,
+                                                keep: &mut crate::seq::keep::Keep) -> Self {
+        let strands = usize::from(plus) + usize::from(minus);
+        let need = 1 + seqs.iter().map(|s| s.as_ref().len()).filter(|&n| n > 0).map(|n| strands * (n + 1)).sum::<usize>();
+        let mut buf = keep.take(need, Vec::with_capacity);
+        buf.push(SENTINEL);
+        let mut contexts = keep.take(2 * seqs.len(), Vec::with_capacity);
         for s in seqs {
             let s = s.as_ref();
             for (on, rev) in [(plus, false), (minus, true)] {
@@ -68,6 +79,12 @@ impl Query {
             }
         }
         Query { buf, contexts }
+    }
+
+    /// Hand the buffers to `keep`.
+    pub fn recycle(self, keep: &mut crate::seq::keep::Keep) {
+        keep.give(self.buf);
+        keep.give(self.contexts);
     }
 
     /// The context holding query offset `q_off` (`BSearchContextInfo`).

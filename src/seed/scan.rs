@@ -18,6 +18,7 @@ use crate::query::{AMBIGUOUS, Query};
 pub use crate::query::layer::lookup_segments;
 use crate::seed::{self, CompressedQuery, Extender, LutType, SeedParams};
 use crate::seed::sparse::Chains;
+use crate::seq::keep::Keep;
 
 /// A discontiguous template (`EDiscTemplateType`): window length and the
 /// used positions, left to right.
@@ -335,14 +336,17 @@ fn windows(q: &Query, (l, r): (usize, usize), (from, to): (usize, usize), width:
 /// ascending) by key, then start: a stable LSD radix sort on the key in
 /// passes of at most 12 bits (the counts stay in L1), O(n) where a
 /// comparison sort is O(n log n).
-fn sort_words(words: &mut Vec<u64>, bits: usize) {
+fn sort_words(words: &mut Vec<u64>, bits: usize, keep: &mut Keep) {
     if words.len() < 4096 || !words.is_sorted_by_key(|&w| w as u32) {
         words.sort_unstable();
         return;
     }
     let passes = bits.div_ceil(12).max(1);
     let digit = bits.div_ceil(passes);
-    let mut tmp = crate::seed::sparse::huge_zeroed::<u64>(words.len());
+    // one more than needed: the chains' storage reuses this buffer
+    // (`Chains::new_in`, offsets and heads as u32 pairs)
+    let mut tmp = keep.take(words.len() + 1, crate::seed::sparse::huge_vec::<u64>);
+    tmp.resize(words.len(), 0);
     let mut count = vec![0usize; 1 << digit];
     for pass in 0..passes {
         let shift = 32 + pass * digit;
@@ -362,6 +366,7 @@ fn sort_words(words: &mut Vec<u64>, bits: usize) {
         }
         std::mem::swap(words, &mut tmp);
     }
+    keep.give(tmp);
 }
 
 /// The table's words, `key(window) << 32 | start` for every window
@@ -372,19 +377,20 @@ fn sort_words(words: &mut Vec<u64>, bits: usize) {
 /// either way. A piece emits the windows starting in its range, scanning
 /// from `width - 1` positions before it.
 fn collect_words(q: &Query, segs: &[(i64, i64)], width: usize, min_seg: usize, bits: usize,
-                 key: impl Fn(u64) -> u64 + Sync) -> Vec<u64> {
-    let segs: Vec<(usize, usize)> = segs
+                 key: impl Fn(u64) -> u64 + Sync, keep: &mut Keep) -> Vec<u64> {
+    let mut kept_segs: Vec<(usize, usize)> = Vec::with_capacity(segs.len());
+    kept_segs.extend(segs
         .iter()
         .filter(|&&(l, r)| r >= l && ((r - l + 1) as usize) >= min_seg)
-        .map(|&(l, r)| (l as usize, r as usize))
-        .collect();
+        .map(|&(l, r)| (l as usize, r as usize)));
+    let segs = kept_segs;
     let threads = if crate::seq::pool::join_ok() { rayon::current_num_threads() } else { 1 };
     if threads <= 1 {
-        let mut words = Vec::with_capacity(segs.iter().map(|&(l, r)| r + 1 - l).sum());
+        let mut words = keep.take(segs.iter().map(|&(l, r)| r + 1 - l).sum::<usize>() + 1, crate::seed::sparse::huge_vec::<u64>);
         for &seg in &segs {
             windows(q, seg, seg, width, |st, w| words.push(key(w) << 32 | st as u64));
         }
-        sort_words(&mut words, bits);
+        sort_words(&mut words, bits, keep);
         return words;
     }
     use rayon::prelude::*;
@@ -420,7 +426,8 @@ pub fn seed_choice(q: &Query, word_size: usize, segs: &[(i64, i64)], base: i64) 
     let (approx, max_q_off) = estimate(segs);
     let max_q_off = (max_q_off as i64 - base).max(0) as usize;
     let (table, lut) = seed::choose_lookup(word_size, approx, max_q_off);
-    if table == LutType::SmallNa && small_overflows(&collect_words(q, segs, lut, word_size, 2 * lut, |w| w & ((1u64 << (2 * lut)) - 1))) {
+    if table == LutType::SmallNa && small_overflows(&collect_words(q, segs, lut, word_size, 2 * lut, |w| w & ((1u64 << (2 * lut)) - 1),
+                                                                   &mut Keep::default())) {
         return (LutType::Na, lut);
     }
     (table, lut)
@@ -454,10 +461,17 @@ impl Lookup {
     /// given (chosen by the caller for more than this setup), with no
     /// SmallNa overflow fallback.
     pub fn contiguous_with(q: &Query, word_size: usize, segs: &[(i64, i64)], forced: Option<(LutType, usize)>) -> Self {
+        Self::contiguous_in(q, word_size, segs, forced, &mut Keep::default())
+    }
+
+    /// [`Self::contiguous_with`] in buffers from `keep` (the words, their
+    /// sort buffer, the chains); [`Self::recycle`] hands them back.
+    pub fn contiguous_in(q: &Query, word_size: usize, segs: &[(i64, i64)], forced: Option<(LutType, usize)>,
+                         keep: &mut Keep) -> Self {
         let (approx, max_q_off) = estimate(segs);
         let (mut table, lut) = forced.unwrap_or_else(|| seed::choose_lookup(word_size, approx, max_q_off));
         let mask = (1u64 << (2 * lut)) - 1;
-        let words = collect_words(q, segs, lut, word_size, 2 * lut, |w| w & mask);
+        let words = collect_words(q, segs, lut, word_size, 2 * lut, |w| w & mask, keep);
         if table == LutType::SmallNa && forced.is_none() && small_overflows(&words) {
             table = LutType::Na;
         }
@@ -472,7 +486,8 @@ impl Lookup {
             Extender::Small
         };
         let params = SeedParams { table, extender, word_size, lut, step };
-        let chains = Chains::new(&words, 2 * lut, table == LutType::Mb);
+        let chains = Chains::new_in(&words, 2 * lut, table == LutType::Mb, keep);
+        keep.give(words);
         let plan = Plan {
             table,
             word_size,
@@ -485,11 +500,22 @@ impl Lookup {
             approx,
             max_q_off,
         };
-        let pq = (table != LutType::SmallNa && lut < word_size).then(|| seed::PackedQuery::new(q));
+        let pq = (table != LutType::SmallNa && lut < word_size).then(|| seed::PackedQuery::new_in(q, keep));
         // the packed copy: a quarter byte per base plus a never-match bit
         let qbytes = if pq.is_some() { q.buf.len() * 3 / 8 } else { q.buf.len() };
         let blocked = wants_blocks(chains.footprint(), qbytes);
         Lookup { plan, params, tables: vec![chains], blocked, pq, disc_kernel: (0, false), disc_choice: DiscChoice::new() }
+    }
+
+    /// Hand the table's big buffers (chains, packed query) to `keep` for
+    /// the next table built on this thread.
+    pub fn recycle(self, keep: &mut Keep) {
+        for c in self.tables {
+            c.recycle(keep);
+        }
+        if let Some(pq) = self.pq {
+            pq.recycle(keep);
+        }
     }
 
     /// The discontiguous megablast table (`s_FillDiscMBTable`): one or two
@@ -497,14 +523,22 @@ impl Lookup {
     /// base anywhere in it (don't-care positions included), no segment
     /// length test, chains newest first.
     pub fn discontiguous(q: &Query, word_size: usize, templates: Vec<Template>, segs: &[(i64, i64)]) -> Self {
+        Self::discontiguous_in(q, word_size, templates, segs, &mut Keep::default())
+    }
+
+    /// [`Self::discontiguous`] in buffers from `keep` (as
+    /// [`Self::contiguous_in`]).
+    pub fn discontiguous_in(q: &Query, word_size: usize, templates: Vec<Template>, segs: &[(i64, i64)],
+                            keep: &mut Keep) -> Self {
         let (approx, max_q_off) = estimate(segs);
         let len = templates[0].length;
         let mut tables = Vec::new();
         for t in &templates {
             let runs = t.runs();
             let words = collect_words(q, segs, len, 0, 2 * word_size,
-                                      |w| runs.iter().fold(0u64, |c, &(m, sh)| c | (w & m) >> sh));
-            tables.push(Chains::new(&words, 2 * word_size, true));
+                                      |w| runs.iter().fold(0u64, |c, &(m, sh)| c | (w & m) >> sh), keep);
+            tables.push(Chains::new_in(&words, 2 * word_size, true, keep));
+            keep.give(words);
         }
         let params = SeedParams { table: LutType::Mb, extender: Extender::Direct, word_size: len, lut: len, step: 1 };
         let plan = Plan {
@@ -707,13 +741,13 @@ impl Lookup {
             }
             // the query bytes of every chain entry
             for &(_, a, b) in &chains[..m] {
-                for &qo in &t.offs[a as usize..b as usize] {
+                for &qo in &t.offs()[a as usize..b as usize] {
                     pf_q(qo as usize);
                 }
             }
             // extensions and hits, in scan order
             for &(ps, a, b) in &chains[..m] {
-                for &qo in &t.offs[a as usize..b as usize] {
+                for &qo in &t.offs()[a as usize..b as usize] {
                     if let Some((qw, sw)) = ext(qo as usize, ps as usize) {
                         emit(qw as u32, sw as u32, s_range as u32);
                     }
@@ -1315,13 +1349,14 @@ mod tests {
         for lut in [4usize, 8, 11, 12] {
             let mask = (1u64 << (2 * lut)) - 1;
             let want = reference(lut, 28, &|st| (st..st + lut).fold(0u64, |c, k| c << 2 | q.at(k) as u64) & mask);
-            assert_eq!(collect_words(&q, &segs, lut, 28, 2 * lut, |w| w & mask), want, "lut {lut}");
+            assert_eq!(collect_words(&q, &segs, lut, 28, 2 * lut, |w| w & mask, &mut Keep::default()), want, "lut {lut}");
         }
         for &(_, w, kind, pat) in TEMPLATES {
             let t = Template::get(w, pat.len(), kind).unwrap();
             let runs = t.runs();
             let want = reference(t.length, 0, &|st| t.used.iter().fold(0u64, |k, &u| k << 2 | q.at(st + u) as u64));
-            let got = collect_words(&q, &segs, t.length, 0, 2 * w, |a| runs.iter().fold(0u64, |c, &(m, sh)| c | (a & m) >> sh));
+            let got = collect_words(&q, &segs, t.length, 0, 2 * w, |a| runs.iter().fold(0u64, |c, &(m, sh)| c | (a & m) >> sh),
+                                    &mut Keep::default());
             assert_eq!(got, want, "{}", t.name);
         }
     }
