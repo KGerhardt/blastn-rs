@@ -79,9 +79,15 @@ impl RawStream {
     /// without `>`, and its sequence bytes with their line breaks), no
     /// copy made; `None` at the end.
     pub fn next_with<T>(&mut self, f: impl FnOnce(&[u8], &[u8]) -> T) -> Option<Result<T, String>> {
+        self.next_at(|_, id, seq| f(id, seq))
+    }
+
+    /// [`Self::next_with`], also given the record's first byte's offset in
+    /// the input (its `>`; in the decompressed stream for a compressed one).
+    pub fn next_at<T>(&mut self, f: impl FnOnce(u64, &[u8], &[u8]) -> T) -> Option<Result<T, String>> {
         let r = self.r.as_mut()?;
         let rec = r.next()?;
-        Some(rec.map(|x| f(x.id(), &x.raw_seq())).map_err(|e| malformed(&self.what, e)))
+        Some(rec.map(|x| f(x.position().byte(), x.id(), &x.raw_seq())).map_err(|e| malformed(&self.what, e)))
     }
 }
 

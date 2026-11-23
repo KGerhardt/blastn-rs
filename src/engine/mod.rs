@@ -63,7 +63,7 @@ pub use crate::hits::QueryHits;
 use crate::cli::frontend::{Resolved, Strand, Target as CliTarget, Task};
 use crate::cli::options::GREEDY;
 use crate::query::layer::{self as query_layer, LayerOptions, QueryBatch, QueryRecord};
-use crate::query::window::{QueryReader, QueryWindow};
+use crate::query::window::{Checkpoint, QueryReader, QueryWindow};
 use crate::scoring::ka::RpMatrix;
 use crate::query::batch::{Batcher, take_batch};
 use crate::extend::gapped::{self, GappedParams, Hsp, InitHsp};
@@ -219,7 +219,7 @@ pub fn run_on_in_out(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: R
 }
 
 // ---------------------------------------------------------------------------
-// query windows (docs/plans/query_stream.md)
+// query windows
 
 /// A window's least weight ([`crate::query::window::weight`]: residue and
 /// title bytes): 4 MB, or `BLAST_RS_QUERY_WINDOW` (diagnostics: every
@@ -252,8 +252,6 @@ pub(crate) struct Feed {
     first: Option<QueryWindow>,
     reader: Option<QueryReader>,
     ids: Option<crate::output::tabular::IdState>,
-    /// records handed out so far
-    end: usize,
     /// the query file's size (a regular file): about the weight of all its
     /// windows, a hint of how much is left
     size: Option<u64>,
@@ -265,7 +263,7 @@ impl Feed {
         let reader = QueryReader::open(&r.query, r.program == crate::cli::frontend::Program::Rmblastn, r.query_loc)?;
         let size = (r.query != "-").then(|| std::fs::metadata(&r.query).ok()).flatten().filter(|m| m.is_file())
             .map(|m| m.len());
-        let mut f = Feed { first: None, reader: Some(reader), ids: r.parse_deflines.then(Default::default), end: 0, size };
+        let mut f = Feed { first: None, reader: Some(reader), ids: r.parse_deflines.then(Default::default), size };
         f.first = f.read(first_window(r.threads))?;
         Ok(f)
     }
@@ -273,7 +271,7 @@ impl Feed {
     /// Records given: one window.
     fn records(r: &Resolved, recs: Vec<QueryRecord>) -> Feed {
         let w = (!recs.is_empty()).then(|| QueryWindow::new(0, recs));
-        Feed { first: w, reader: None, ids: r.parse_deflines.then(Default::default), end: 0, size: None }
+        Feed { first: w, reader: None, ids: r.parse_deflines.then(Default::default), size: None }
     }
 
     fn read(&mut self, size: usize) -> Result<Option<QueryWindow>, String> {
@@ -296,9 +294,6 @@ impl Feed {
         if let (Some(w), Some(st), None) = (w.as_mut(), self.ids.as_mut(), self.reader.as_ref()) {
             // records given
             w.set_ids(st.parse(w.records())?);
-        }
-        if let Some(w) = &w {
-            self.end = w.end();
         }
         Ok(w)
     }
@@ -382,6 +377,7 @@ fn run_on_inner<X: Send>(r: &Resolved, mut feed: Feed, tgt: &Target, opts: RunOp
     let oids = tgt.oids();
     let first_size = first_window(run.threads);
     let mut w0 = feed.next(first_size)?.unwrap_or_else(|| QueryWindow::new(0, Vec::new()));
+    let mut records_lazy = None;
     let mut env = RunEnv { r, run: &run, tgt, oids: &oids, scoring: &scoring, space: &run.space, lo: &run.lo,
                            chunk: run.chunk, overlap: run.overlap, opts, seed: None };
     // the first window's plan (default mode: the measured parts A and B
@@ -420,6 +416,17 @@ fn run_on_inner<X: Send>(r: &Resolved, mut feed: Feed, tgt: &Target, opts: RunOp
         let win0 = Win { stored: Some(Stored { base: w0.start(), v: stored }), w: w0 };
         let (plan, later) = default_plan(r, &run, tgt, &oids, &win0, eof, scale)?;
         (win0, plan, later)
+    } else if let Some(lazy) = LazyParts::new(r, &run, &feed, matches!(output, Output::Drain(..)))? {
+        // -warts-and-all on a plain file, drained: P parts, each reading
+        // its own records batch by batch
+        let t = std::time::Instant::now();
+        let lazy = lazy.scan(r)?;
+        timing::add(0, t);
+        records_lazy = Some(lazy.records);
+        // nothing left for the reader thread
+        feed = Feed::records(r, Vec::new());
+        let plan = lazy.plan();
+        (Win { w: QueryWindow::new(0, Vec::new()), stored: None }, plan, None)
     } else {
         // -warts-and-all: P parts over the whole file
         feed.rest_into(&mut w0)?;
@@ -430,7 +437,7 @@ fn run_on_inner<X: Send>(r: &Resolved, mut feed: Feed, tgt: &Target, opts: RunOp
     let want = std::sync::atomic::AtomicUsize::new(0);
     let records = std::thread::scope(|s| -> Result<usize, String> {
         let windows = spawn_reader(s, feed, first_size, &want);
-        let mut end = win0.w.end();
+        let mut end = records_lazy.unwrap_or(win0.w.end());
         // the next window from the reader and its parts
         let mut next = |cut: &Later, block: bool| -> Result<Next<std::sync::Arc<Win>>, String> {
             let w = if block {
@@ -456,7 +463,7 @@ fn run_on_inner<X: Send>(r: &Resolved, mut feed: Feed, tgt: &Target, opts: RunOp
                 drop(win0);
                 if let Some(cut) = later {
                     while let Next::Parts(win, parts) = next(&cut, true)? {
-                        let plan = Plan { target: parts.len(), parts, warts: false, rest: None };
+                        let plan = Plan { target: parts.len(), parts, warts: false, rest: None, lazy: None };
                         run_plan(&env.on(&win), &plan, out, obs, sink, None)?;
                     }
                 }
@@ -480,14 +487,15 @@ fn run_on_inner<X: Send>(r: &Resolved, mut feed: Feed, tgt: &Target, opts: RunOp
                 let searched = (|| -> Result<(), String> {
                     let out = OutOptions { unordered: true, spill: None };
                     let mut no_sink = |_: &Target, _: &QueryWindow, _, _| Err("drained output: no caller sink".into());
-                    let streamed = !digests(obs) && prelim::chaos_seed().is_none();
+                    // -warts-and-all: its P parts in one plan
+                    let streamed = !digests(obs) && prelim::chaos_seed().is_none() && !plan.warts;
                     if !streamed {
                         // in order, a window at a time
                         let later = run_first(&env, &win0, plan, later, &out, obs, &mut no_sink, Some(&emit), &want)?;
                         drop(win0);
                         if let Some(cut) = later {
                             while let Next::Parts(win, parts) = next(&cut, true)? {
-                                let plan = Plan { target: parts.len(), parts, warts: false, rest: None };
+                                let plan = Plan { target: parts.len(), parts, warts: false, rest: None, lazy: None };
                                 run_plan(&env.on(&win), &plan, &out, obs, &mut no_sink, Some(&emit))?;
                             }
                         }
@@ -497,7 +505,7 @@ fn run_on_inner<X: Send>(r: &Resolved, mut feed: Feed, tgt: &Target, opts: RunOp
                     // window through one stream, no barrier between windows
                     let (first, later) = match plan.rest.is_some() {
                         true => {
-                            let one = Plan { parts: plan.parts.clone(), target: plan.target, warts: false, rest: None };
+                            let one = Plan { parts: plan.parts.clone(), target: plan.target, warts: false, rest: None, lazy: None };
                             let rest = plan.rest.as_ref().unwrap();
                             let b = env.on(&win0);
                             match run_measured(&b, &one, rest, &out, obs, &mut no_sink, Some(&emit))? {
@@ -601,12 +609,12 @@ fn run_first(env: &RunEnv, win0: &Win, plan: Plan, later: Option<Later>, out: &O
         run_plan(&b, &plan, out, obs, sink, drain)?;
         return Ok(later);
     };
-    let one = Plan { parts: plan.parts.clone(), target: plan.target, warts: false, rest: None };
+    let one = Plan { parts: plan.parts.clone(), target: plan.target, warts: false, rest: None, lazy: None };
     let Some((parts, size)) = run_measured(&b, &one, rest, out, obs, sink, drain)? else { return Ok(None) };
     let later = later.map(|_| Later::Size(raw_size(win0, size)));
     set(&later);
     let n = parts.len();
-    run_plan(&b, &Plan { parts, target: n, warts: false, rest: None }, out, obs, sink, drain)?;
+    run_plan(&b, &Plan { parts, target: n, warts: false, rest: None, lazy: None }, out, obs, sink, drain)?;
     Ok(later)
 }
 
@@ -628,7 +636,7 @@ where
     let mut k = 0usize;
     let mut jobs = |win: std::sync::Arc<Win>, parts: Vec<Part>| -> Vec<Job> {
         if diag.is_some() {
-            let plan = Plan { parts: parts.clone(), target, warts, rest: None };
+            let plan = Plan { parts: parts.clone(), target, warts, rest: None, lazy: None };
             sizes.lock().unwrap_or_else(|e| e.into_inner()).extend(part_sizes(&env.on(&win), &plan));
         }
         parts.into_iter().map(|p| { k += 1; (win.clone(), p, k - 1) }).collect()
@@ -649,7 +657,7 @@ where
     };
     let run = |(win, part, k): Job| -> Result<(), String> {
         let b = env.on(&win);
-        let go = || run_part(&b, &part, &mut (), &mut (-1, -1), &mut |rg, h| emit(&win.w, rg, h));
+        let go = || run_part(&b, &part, None, &mut (), &mut (-1, -1), &mut |w, rg, h| emit(w, rg, h));
         match &diag {
             Some(d) => d.part(k, go),
             None => go(),
@@ -731,7 +739,7 @@ fn run_measured(b: &BatchEnv, first: &Plan, rest: &Rest, out: &OutOptions, obs: 
         return Ok(Some((rest_parts(rest.from, size)?, size)));
     }
     let one = |range: std::ops::Range<usize>, split: bool| Plan {
-        parts: vec![Part { range, runner: Runner::Batch { split } }], target: 1, warts: false, rest: None };
+        parts: vec![Part { range, runner: Runner::Batch { split } }], target: 1, warts: false, rest: None, lazy: None };
     // part B
     let mut cut = plan_parts(b.recs, &um, rest.from, rest.max, b.chunk, b.overlap, rest.gapped,
                              Size::Bases(sizing::second_bases()))?;
@@ -783,6 +791,15 @@ impl<'a> RunEnv<'a> {
     /// The batches of window `win`.
     fn on<'b>(&'b self, win: &'b Win) -> BatchEnv<'b> {
         let RunEnv { r, run, tgt, oids, scoring, space, lo, chunk, overlap, opts, seed } = *self;
+        BatchEnv { r, run, tgt, oids, recs: &win.w, scoring, space, lo, chunk, overlap, opts, stored: win.stored.as_ref(),
+                   seed }
+    }
+}
+
+impl BatchEnv<'_> {
+    /// These batches' environment on window `win`.
+    fn with_window<'b>(&'b self, win: &'b Win) -> BatchEnv<'b> {
+        let BatchEnv { r, run, tgt, oids, scoring, space, lo, chunk, overlap, opts, seed, .. } = *self;
         BatchEnv { r, run, tgt, oids, recs: &win.w, scoring, space, lo, chunk, overlap, opts, stored: win.stored.as_ref(),
                    seed }
     }
@@ -945,6 +962,10 @@ enum Runner {
     /// BLAST's whole-file batch chain over the part ([`warts_chain`]): the
     /// part searched as if it were the whole query file (`-warts-and-all`)
     Chain,
+    /// [`Runner::Chain`] over partition `j` of [`LazyParts`], its records
+    /// read from the query file batch by batch as the chain takes them
+    /// ([`warts_lazy`])
+    Lazy { j: usize },
 }
 
 /// A part: a contiguous run of records and its runner.
@@ -964,6 +985,8 @@ struct Plan {
     /// `-part-rule measure`: `parts` is the first part alone, and the
     /// records after it are cut once it has run ([`sizing`])
     rest: Option<Rest>,
+    /// [`Runner::Lazy`]'s parts: where they read their records
+    lazy: Option<std::sync::Arc<LazyParts>>,
 }
 
 /// What cutting the records after the measured first part needs.
@@ -1032,7 +1055,7 @@ fn default_plan(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], win: &Win
     };
     let later = (!eof).then_some(if measure { Later::Size(0) } else { Later::Count(g) });
     let parts = cut.into_iter().map(|(range, split)| Part { range, runner: Runner::Batch { split } }).collect();
-    Ok((Plan { parts, target: g, warts: false, rest }, later))
+    Ok((Plan { parts, target: g, warts: false, rest, lazy: None }, later))
 }
 
 /// `-warts-and-all`'s plan: P = `r.query_parts` contiguous parts balanced
@@ -1064,7 +1087,7 @@ fn warts_plan(r: &Resolved, run: &Run, recs: &QueryWindow) -> Result<Plan, Strin
             size = batcher.next(0);
         }
     }
-    Ok(Plan { parts, target: r.query_parts, warts: true, rest: None })
+    Ok(Plan { parts, target: r.query_parts, warts: true, rest: None, lazy: None })
 }
 
 /// The lengths BLAST's batch reader adds up (0 for a record `-query_loc`
@@ -1075,20 +1098,164 @@ fn batch_lens(recs: &[QueryRecord]) -> Vec<usize> {
 
 /// One part through its runner: each finished batch's hit lists to `emit`
 /// in order (none under `prelim_only`).
-fn run_part(b: &BatchEnv, part: &Part, obs: &mut impl Observer, dg: &mut (i64, i64), emit: &mut Emit)
-            -> Result<(), String> {
+fn run_part(b: &BatchEnv, part: &Part, lazy: Option<&LazyParts>, obs: &mut impl Observer, dg: &mut (i64, i64),
+            emit: &mut Emit) -> Result<(), String> {
     match part.runner {
         Runner::Batch { split } => {
             if let Some(hits) = search_batch(b, part.range.clone(), split, obs, dg)?.hits {
-                emit(part.range.clone(), hits)?;
+                emit(b.recs, part.range.clone(), hits)?;
             }
             Ok(())
         }
         Runner::Chain => warts_chain(b, part.range.clone(), obs, dg, emit),
+        Runner::Lazy { j } => warts_lazy(b, lazy.expect("the lazy parts"), j, obs, dg, emit),
     }
 }
 
-type Emit<'e> = dyn FnMut(std::ops::Range<usize>, Vec<QueryHits>) -> Result<(), String> + 'e;
+/// A finished batch: its window, records and hit lists.
+type Emit<'e> = dyn FnMut(&QueryWindow, std::ops::Range<usize>, Vec<QueryHits>) -> Result<(), String> + 'e;
+
+/// `-warts-and-all`'s P parts read lazily (docs: the query file is read
+/// once to find the parts, keeping a [`Checkpoint`] every
+/// [`LazyParts::EVERY`] records; each part then reads its own records from
+/// the checkpoint before it, batch by batch as its chain takes them, so a
+/// run holds about one batch per part in flight instead of the file).
+/// Record `i` (residues `l`, `cum` before it) is in partition
+/// `min(p - 1, (2 cum + l) p / (2 total))`, [`crate::query::batch::query_parts`]'s
+/// rule, so a partition's records are found from the totals alone.
+#[derive(Debug)]
+struct LazyParts {
+    path: String,
+    loc: Option<crate::query::Range>,
+    parse: bool,
+    p: usize,
+    records: usize,
+    total: u128,
+    checks: Vec<Checkpoint>,
+}
+
+impl LazyParts {
+    /// Records between checkpoints (a part skips at most this many).
+    const EVERY: usize = 4096;
+
+    /// The lazy parts of a `-warts-and-all` run, when they apply: drained
+    /// output, blastn's reader on a plain file, BLAST's own batch sizes
+    /// (`$BATCH_SIZE` cuts fixed batches from the whole file).
+    fn new(r: &Resolved, run: &Run, feed: &Feed, drained: bool) -> Result<Option<LazyParts>, String> {
+        let ok = drained
+            && feed.reader.is_some()
+            && r.program != crate::cli::frontend::Program::Rmblastn
+            && !Batcher::new(run.mega, run.db_total)?.is_fixed()
+            && crate::query::window::seekable(&r.query);
+        Ok(ok.then(|| LazyParts { path: r.query.clone(), loc: r.query_loc, parse: r.parse_deflines,
+                                  p: r.query_parts.max(1), records: 0, total: 0, checks: Vec::new() }))
+    }
+
+    /// Reads the file once ([`crate::query::window::prescan`]; `-parse_deflines`
+    /// ids checked here, before any search).
+    fn scan(mut self, r: &Resolved) -> Result<LazyParts, String> {
+        let mut ids = r.parse_deflines.then(crate::output::tabular::IdState::default);
+        let pre = crate::query::window::prescan(&self.path, ids.as_mut(), Self::EVERY)?;
+        (self.records, self.total, self.checks) = (pre.records, pre.total, pre.checks);
+        Ok(self)
+    }
+
+    /// Record (`cum` before it, `l` residues)'s partition.
+    fn part_of(&self, cum: u128, l: usize) -> usize {
+        let (p, tot) = (self.p as u128, self.total.max(1));
+        ((2 * cum + l as u128) * p / (2 * tot)).min(p - 1) as usize
+    }
+
+    /// The checkpoint partition `j` reads from: the last one every record
+    /// before which is in an earlier partition (`cum p < total j`).
+    fn check(&self, j: usize) -> &Checkpoint {
+        let (p, tot) = (self.p as u128, self.total.max(1));
+        let k = self.checks.partition_point(|c| c.cum * p < tot * j as u128);
+        &self.checks[k.saturating_sub(1)]
+    }
+
+    /// The parts: one per partition (an empty one reads nothing).
+    fn plan(self) -> Plan {
+        let p = if self.checks.is_empty() { 0 } else { self.p };
+        let parts = (0..p).map(|j| {
+            let at = self.check(j).index;
+            Part { range: at..at, runner: Runner::Lazy { j } }
+        }).collect();
+        Plan { parts, target: self.p, warts: true, rest: None, lazy: Some(std::sync::Arc::new(self)) }
+    }
+}
+
+/// [`warts_chain`] over partition `j` of `lz`: its records read from the
+/// query file as the chain takes them, each batch a window of its own.
+fn warts_lazy(b: &BatchEnv, lz: &LazyParts, j: usize, obs: &mut impl Observer, dg: &mut (i64, i64), emit: &mut Emit)
+              -> Result<(), String> {
+    let c = lz.check(j);
+    let mut rd = QueryReader::open_at(&lz.path, c, lz.loc)?;
+    let mut ids = lz.parse.then(|| crate::output::tabular::IdState::resume(c.anon));
+    let mut cum = c.cum;
+    // the partition's next record (`None`: it has no more)
+    let pull = |rd: &mut QueryReader, cum: &mut u128| -> Result<Option<QueryRecord>, String> {
+        let Some(rec) = rd.next_record()? else { return Ok(None) };
+        let l = rec.residues.len();
+        if lz.part_of(*cum, l) != j {
+            return Ok(None);
+        }
+        *cum += l as u128;
+        Ok(Some(rec))
+    };
+    // the records before the partition
+    let mut peek = loop {
+        let Some(rec) = rd.next_record()? else { return Ok(()) };
+        let l = rec.residues.len();
+        match lz.part_of(cum, l).cmp(&j) {
+            std::cmp::Ordering::Greater => return Ok(()),
+            std::cmp::Ordering::Equal => {
+                cum += l as u128;
+                break Some(rec);
+            }
+            std::cmp::Ordering::Less => {
+                cum += l as u128;
+                if let Some(st) = ids.as_mut() {
+                    // the records without an id numbered on
+                    st.parse(std::slice::from_ref(&rec))?;
+                }
+            }
+        }
+    };
+    let blen = |x: &QueryRecord| if x.range.is_some() { x.residues.len() } else { 0 };
+    let mut batcher = Batcher::new(b.run.mega, b.run.db_total)?;
+    let mut size = batcher.first();
+    while peek.is_some() {
+        // take_batch: records while fewer than the batch size's residues
+        let cap = size as u32 as usize;
+        let (mut recs, mut read) = (Vec::new(), 0usize);
+        while let Some(x) = peek.take() {
+            if read >= cap {
+                peek = Some(x);
+                break;
+            }
+            read += blen(&x);
+            recs.push(x);
+            peek = pull(&mut rd, &mut cum)?;
+        }
+        if recs.is_empty() {
+            return Err("a query batch size that reads nothing (CHUNK_SIZE 1000?)".into());
+        }
+        let mut w = QueryWindow::new(recs[0].n - 1, recs);
+        if let Some(st) = ids.as_mut() {
+            w.set_ids(st.parse(w.records())?);
+        }
+        let win = Win { w, stored: None };
+        let bw = b.with_window(&win);
+        let range = win.w.range();
+        let out = search_batch(&bw, range.clone(), true, obs, dg)?;
+        size = batcher.next(out.extensions);
+        if let Some(hits) = out.hits {
+            emit(&win.w, range, hits)?;
+        }
+    }
+    Ok(())
+}
 
 /// BLAST's whole-file batch chain over records `part`, searched as stock
 /// searches a query file holding just those records: the batch-size mixer
@@ -1108,7 +1275,7 @@ fn warts_chain(b: &BatchEnv, part: std::ops::Range<usize>, obs: &mut impl Observ
         let out = search_batch(b, range.clone(), true, obs, dg)?;
         size = batcher.next(out.extensions);
         if let Some(hits) = out.hits {
-            emit(range, hits)?;
+            emit(b.recs, range, hits)?;
         }
         at += n;
     }
@@ -1128,12 +1295,13 @@ fn warts_chain(b: &BatchEnv, part: std::ops::Range<usize>, obs: &mut impl Observ
 fn run_plan(b: &BatchEnv, plan: &Plan, out: &OutOptions, obs: &mut impl Observer, sink: &mut BatchSink,
             drain: Option<&DrainEmit>) -> Result<(), String> {
     let (tgt, recs, parts) = (b.tgt, b.recs, &plan.parts);
-    let mut to_sink = |range: std::ops::Range<usize>, hits: Vec<QueryHits>| -> Result<(), String> {
+    let lazy = plan.lazy.as_deref();
+    let mut to_sink = |w: &QueryWindow, range: std::ops::Range<usize>, hits: Vec<QueryHits>| -> Result<(), String> {
         if let Some(d) = drain {
-            return d(recs, range, hits);
+            return d(w, range, hits);
         }
         let t = std::time::Instant::now();
-        sink(tgt, recs, range, hits)?;
+        sink(tgt, w, range, hits)?;
         timing::add(6, t);
         Ok(())
     };
@@ -1143,7 +1311,7 @@ fn run_plan(b: &BatchEnv, plan: &Plan, out: &OutOptions, obs: &mut impl Observer
     if digests(obs) {
         let mut dg: (i64, i64) = (-1, -1);
         for part in parts {
-            run_part(b, part, obs, &mut dg, &mut to_sink)?;
+            run_part(b, part, lazy, obs, &mut dg, &mut to_sink)?;
         }
         return Ok(());
     }
@@ -1173,7 +1341,9 @@ fn run_plan(b: &BatchEnv, plan: &Plan, out: &OutOptions, obs: &mut impl Observer
     let one = |k: usize| -> Result<Held, String> {
         let go = || {
             let (mut held, mut size, mut file): (spill::Batches, usize, Option<spill::SpillFile>) = (Vec::new(), 0, None);
-            run_part(b, &parts[k], &mut (), &mut (-1, -1), &mut |rg, h| {
+            // held parts are committed with the plan's window (a lazy
+            // part's batches are drained, never held)
+            run_part(b, &parts[k], lazy, &mut (), &mut (-1, -1), &mut |_, rg, h| {
                 if let (Some(sp), None) = (&out.spill, &file) {
                     size += spill::size_of(&h);
                     if size >= sp.bytes || held_mem.load(std::sync::atomic::Ordering::Relaxed) + size > budget {
@@ -1216,15 +1386,15 @@ fn run_plan(b: &BatchEnv, plan: &Plan, out: &OutOptions, obs: &mut impl Observer
                 Held::Mem(v, size) => {
                     held_mem.fetch_sub(size, std::sync::atomic::Ordering::Relaxed);
                     for (rg, h) in v {
-                        to_sink(rg, h)?;
+                        to_sink(recs, rg, h)?;
                     }
                 }
-                Held::Disk(f) => f.replay(&mut to_sink)?,
+                Held::Disk(f) => f.replay(&mut |rg, h| to_sink(recs, rg, h))?,
             }
             return Ok(());
         }
         for k in ks {
-            let mut go = || run_part(b, &parts[k], &mut (), &mut (-1, -1), &mut to_sink);
+            let mut go = || run_part(b, &parts[k], lazy, &mut (), &mut (-1, -1), &mut to_sink);
             match &diag {
                 Some(d) => d.part(k, go)?,
                 None => go()?,
@@ -1281,7 +1451,7 @@ fn run_plan_drained(b: &BatchEnv, plan: &Plan, emit: &DrainEmit) -> Result<(), S
                   b.run.threads, parts.len(), db_bases, prelim::MIN_UNIT_BASES, u8::from(plan.warts));
     }
     let run = |k: usize| -> Result<(), String> {
-        let go = || run_part(b, &parts[k], &mut (), &mut (-1, -1), &mut |rg, h| emit(b.recs, rg, h));
+        let go = || run_part(b, &parts[k], plan.lazy.as_deref(), &mut (), &mut (-1, -1), &mut |w, rg, h| emit(w, rg, h));
         match &diag {
             Some(d) => d.part(k, go),
             None => go(),

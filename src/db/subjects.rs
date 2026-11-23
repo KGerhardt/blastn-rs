@@ -177,6 +177,12 @@ impl NuclReader {
         Ok(done)
     }
 
+    /// Whether a raw record with this definition line starts a record (else
+    /// it is a gap line merged into the current one).
+    pub fn starts_record(&self, defline: &[u8]) -> bool {
+        self.cur.is_none() || gap_line(defline).is_none()
+    }
+
     /// The end of the input: the last record, if any.
     pub fn finish(&mut self) -> Option<NuclRecord> {
         self.cur.take()

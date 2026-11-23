@@ -218,9 +218,22 @@ impl QueryIds {
 pub struct IdState {
     anon: usize,
     seen: HashMap<u128, usize>,
+    /// ids already checked for duplicates (a reader resuming mid-file)
+    checked: bool,
 }
 
 impl IdState {
+    /// Resumes after `anon` records without an id, the ids already checked
+    /// for duplicates (no hashes kept).
+    pub fn resume(anon: usize) -> IdState {
+        IdState { anon, seen: HashMap::new(), checked: true }
+    }
+
+    /// The records without an id so far.
+    pub fn anon(&self) -> usize {
+        self.anon
+    }
+
     /// The ids of the next records (they follow the ones given before).
     pub fn parse(&mut self, recs: &[QueryRecord]) -> Result<Vec<QueryIds>, String> {
         use std::hash::{Hash, Hasher};
@@ -233,6 +246,11 @@ impl IdState {
             } else {
                 let tok = String::from_utf8_lossy(id).into_owned();
                 let ids = crate::db::defline::parse_fasta_ids(&tok)?;
+                if self.checked {
+                    let best = worst_rank(&ids).map(|b| b.bare_id()).unwrap_or_default();
+                    out.push(QueryIds::parsed(&ids, &best, title));
+                    continue;
+                }
                 let key = ids.iter().map(SeqId::fasta).collect::<Vec<_>>().join("|");
                 let h = |salt: u8| {
                     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -249,16 +267,22 @@ impl IdState {
                 ids
             };
             let best = worst_rank(&ids).map(|b| b.bare_id()).unwrap_or_default();
-            let header = format!("{best} {}", String::from_utf8_lossy(title));
-            out.push(QueryIds {
-                seqid: unknown(seqid_list(&ids)),
-                acc: unknown(acc(&ids, false)),
-                accver: unknown(acc(&ids, true)),
-                gi: find_gi(&ids).to_string(),
-                header: header.trim_matches(|c: char| c.is_ascii_whitespace()).to_string(),
-            });
+            out.push(QueryIds::parsed(&ids, &best, title));
         }
         Ok(out)
+    }
+}
+
+impl QueryIds {
+    fn parsed(ids: &[SeqId], best: &str, title: &[u8]) -> QueryIds {
+        let header = format!("{best} {}", String::from_utf8_lossy(title));
+        QueryIds {
+            seqid: unknown(seqid_list(ids)),
+            acc: unknown(acc(ids, false)),
+            accver: unknown(acc(ids, true)),
+            gi: find_gi(ids).to_string(),
+            header: header.trim_matches(|c: char| c.is_ascii_whitespace()).to_string(),
+        }
     }
 }
 

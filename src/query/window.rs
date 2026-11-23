@@ -224,6 +224,92 @@ impl QueryReader {
     }
 }
 
+/// A place to start reading a query file again: record `index`'s first
+/// byte, the residues of the records before it, and (`-parse_deflines`)
+/// the records without an id before it.
+#[derive(Clone, Copy, Debug)]
+pub struct Checkpoint {
+    pub offset: u64,
+    pub index: usize,
+    pub cum: u128,
+    pub anon: usize,
+}
+
+/// What [`prescan`] finds: the records, their residues, and a checkpoint
+/// every `every` records (the first at record 0).
+pub struct Prescan {
+    pub records: usize,
+    pub total: u128,
+    pub checks: Vec<Checkpoint>,
+}
+
+/// Whether `path` can be read again from a checkpoint: a regular,
+/// uncompressed FASTA/FASTQ file (offsets of a compressed file are into
+/// its decompressed stream; standard input reads once).
+pub fn seekable(path: &str) -> bool {
+    use std::io::Read;
+    if path == "-" || !std::fs::metadata(path).map(|m| m.is_file()).unwrap_or(false) {
+        return false;
+    }
+    let mut b = [0u8; 1];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut b)).is_ok() && matches!(b[0], b'>' | b'@')
+}
+
+/// Reads a [`seekable`] query file once with blastn's reader (the records,
+/// their errors, and `-parse_deflines`' checks of every id: `ids`),
+/// keeping only a [`Checkpoint`] every `every` records (32 bytes each).
+pub fn prescan(path: &str, mut ids: Option<&mut crate::output::tabular::IdState>, every: usize)
+               -> Result<Prescan, String> {
+    let mut raw = fasta::RawStream::open(path)?;
+    let mut nucl = subjects::NuclReader::default();
+    // records done and their residues
+    let (mut acc, mut started) = ((0usize, 0u128), 0usize);
+    let mut checks = Vec::new();
+    let done = |r: subjects::NuclRecord, acc: &mut (usize, u128),
+                ids: &mut Option<&mut crate::output::tabular::IdState>| -> Result<(), String> {
+        acc.0 += 1;
+        acc.1 += r.residues.len() as u128;
+        if let Some(st) = ids.as_deref_mut() {
+            let rec = QueryRecord { n: acc.0, title: r.defline, residues: Vec::new(), lcase: Vec::new(), range: None };
+            st.parse(std::slice::from_ref(&rec))?;
+        }
+        Ok(())
+    };
+    loop {
+        let got = raw.next_at(|at, id, seq| {
+            let starts = nucl.starts_record(id);
+            (at, starts, nucl.push_parts(id, fasta::lines(seq), 0, None))
+        });
+        let Some(got) = got else { break };
+        let (at, starts, out) = got?;
+        if let Some(r) = out? {
+            done(r, &mut acc, &mut ids)?;
+        }
+        if starts {
+            if started % every.max(1) == 0 {
+                let anon = ids.as_deref().map_or(0, |s| s.anon());
+                checks.push(Checkpoint { offset: at, index: started, cum: acc.1, anon });
+            }
+            started += 1;
+        }
+    }
+    if let Some(r) = nucl.finish() {
+        done(r, &mut acc, &mut ids)?;
+    }
+    let (n, cum) = acc;
+    Ok(Prescan { records: n, total: cum, checks })
+}
+
+impl QueryReader {
+    /// Reads `path` from checkpoint `c` with blastn's reader.
+    pub fn open_at(path: &str, c: &Checkpoint, loc: Option<crate::query::Range>) -> Result<Self, String> {
+        use std::io::Seek;
+        let mut f = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+        f.seek(std::io::SeekFrom::Start(c.offset)).map_err(|e| format!("{path}: {e}"))?;
+        QueryReader::from_reader(Box::new(f), path, false, loc, c.index)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,6 +344,25 @@ mod tests {
                 }
             }
         }
+        // reading again from every checkpoint gives the same records
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!("window_test.{}.fa", std::process::id()));
+        std::fs::write(&path, text).unwrap();
+        let p = path.to_str().unwrap();
+        assert!(seekable(p));
+        let want = crate::query::layer::read_bytes(text, None).unwrap().0;
+        let pre = prescan(p, None, 2).unwrap();
+        assert_eq!(pre.records, want.len());
+        assert_eq!(pre.total, want.iter().map(|r| r.residues.len() as u128).sum::<u128>());
+        assert_eq!(pre.checks.len(), want.len().div_ceil(2));
+        for c in &pre.checks {
+            let mut rd = QueryReader::open_at(p, c, None).unwrap();
+            let got: Vec<QueryRecord> = std::iter::from_fn(|| rd.next_record().unwrap()).collect();
+            assert_eq!(c.cum, want[..c.index].iter().map(|r| r.residues.len() as u128).sum::<u128>());
+            assert!(got.iter().zip(&want[c.index..]).all(|(a, b)| same(a, b)) && got.len() == want.len() - c.index);
+        }
+        let _ = std::fs::remove_file(&path);
         // a malformed first data line: the whole-file reader's message
         let bad: &[u8] = b">a\n%%%%%\n";
         let want = crate::query::layer::read_bytes(bad, None).unwrap_err();
