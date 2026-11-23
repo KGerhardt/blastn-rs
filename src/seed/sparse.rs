@@ -115,12 +115,6 @@ pub(crate) fn huge_vec<T>(n: usize) -> Vec<T> {
     v
 }
 
-/// [`huge_vec`] of `n` zeroes (or defaults).
-pub(crate) fn huge_zeroed<T: Copy + Default>(n: usize) -> Vec<T> {
-    let mut v = huge_vec(n);
-    v.resize(n, T::default());
-    v
-}
 
 /// Sparse CSR over the word codes: only codes with a non-empty chain have
 /// a head, so building costs the query's words plus one bit per code.
@@ -133,18 +127,20 @@ pub(crate) struct Chains {
     pub(crate) pv: Vec<u64>,
     rank: Vec<u32>,
     heads: Vec<u32>,
-    pub(crate) offs: Vec<u32>,
+    offs: Vec<u32>,
 }
 
 impl Chains {
     /// From sorted `code << 32 | q_off` words over `bits`-bit codes: each
     /// chain's offsets ascending, or descending when `newest_first`.
-    pub(crate) fn new(words: &[u64], bits: usize, newest_first: bool) -> Self {
+    /// The arrays come from `keep` ([`Self::recycle`] hands them back).
+    pub(crate) fn new_in(words: &[u64], bits: usize, newest_first: bool, keep: &mut crate::seq::keep::Keep) -> Self {
         let n = 1usize << bits;
-        let mut pv = huge_zeroed::<u64>(n.div_ceil(64));
-        let mut heads = huge_vec::<u32>(words.len() + 1);
-        let mut offs = huge_vec::<u32>(words.len());
+        let mut pv = keep.take(n.div_ceil(64), huge_vec::<u64>);
+        pv.resize(n.div_ceil(64), 0);
+        let mut offs = keep.take(words.len(), huge_vec::<u32>);
         offs.extend(words.iter().map(|&w| w as u32));
+        let mut heads = keep.take(words.len() + 1, huge_vec::<u32>);
         let mut i = 0;
         while i < words.len() {
             let code = (words[i] >> 32) as usize;
@@ -160,13 +156,24 @@ impl Chains {
             i = j;
         }
         heads.push(words.len() as u32);
-        let mut rank = huge_vec::<u32>(pv.len());
+        let mut rank = keep.take(pv.len(), huge_vec::<u32>);
         let mut c = 0u32;
         for &x in &pv {
             rank.push(c);
             c += x.count_ones();
         }
         Chains { pv, rank, heads, offs }
+    }
+
+    /// The chains' offsets.
+    #[inline(always)]
+    pub(crate) fn offs(&self) -> &[u32] {
+        &self.offs
+    }
+
+    #[inline(always)]
+    fn heads(&self) -> &[u32] {
+        &self.heads
     }
 
     #[inline(always)]
@@ -178,7 +185,7 @@ impl Chains {
     #[inline(always)]
     pub(crate) fn chain(&self, code: usize) -> &[u32] {
         let (a, b) = self.range(self.head_index(code));
-        &self.offs[a..b]
+        &self.offs()[a..b]
     }
 
     /// The head index of a code `present` says is listed: its chain is
@@ -193,7 +200,8 @@ impl Chains {
     /// The chain bounds of head index `i` (`offs[a..b]`).
     #[inline(always)]
     pub(crate) fn range(&self, i: usize) -> (usize, usize) {
-        (self.heads[i] as usize, self.heads[i + 1] as usize)
+        let h = self.heads();
+        (h[i] as usize, h[i + 1] as usize)
     }
 
     /// Prefetch the PV word of `code`.
@@ -213,13 +221,21 @@ impl Chains {
     /// nearly always on the same line).
     #[inline(always)]
     pub(crate) fn pf_head(&self, i: usize) {
-        prefetch(self.heads.as_ptr().wrapping_add(i));
+        prefetch(self.heads().as_ptr().wrapping_add(i));
     }
 
     /// Prefetch chain entry `a`.
     #[inline(always)]
     pub(crate) fn pf_offs(&self, a: usize) {
-        prefetch(self.offs.as_ptr().wrapping_add(a));
+        prefetch(self.offs().as_ptr().wrapping_add(a));
+    }
+
+    /// Hand the arrays to `keep`.
+    pub(crate) fn recycle(self, keep: &mut crate::seq::keep::Keep) {
+        keep.give(self.pv);
+        keep.give(self.rank);
+        keep.give(self.heads);
+        keep.give(self.offs);
     }
 
     /// Bytes the table occupies (PV, rank, heads, offsets): what a scan
@@ -238,6 +254,6 @@ impl Chains {
     /// i = rank[code >> 6] + set bits of pv[code >> 6] below the code).
     #[inline(always)]
     pub(crate) fn parts(&self) -> (&[u64], &[u32], &[u32], &[u32]) {
-        (&self.pv, &self.rank, &self.heads, &self.offs)
+        (&self.pv, &self.rank, self.heads(), self.offs())
     }
 }
