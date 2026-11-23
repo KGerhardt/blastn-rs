@@ -187,13 +187,17 @@ pub fn context_valid_counts(m: &NuclMatrix, counts: &[u64; 16]) -> bool {
 
 /// A query's contexts as the statistics see them.
 pub fn query_contexts(q: &Query) -> Vec<ContextIn> {
-    q.contexts
-        .iter()
-        .map(|c| {
-            let counts = residue_counts(&q.buf[c.start + 1..c.start + 1 + c.len]);
-            ContextIn { counts, len: c.len }
-        })
-        .collect()
+    let mut v = Vec::with_capacity(q.contexts.len());
+    query_contexts_into(q, &mut v);
+    v
+}
+
+/// [`query_contexts`] appended to `v`.
+pub fn query_contexts_into(q: &Query, v: &mut Vec<ContextIn>) {
+    v.extend(q.contexts.iter().map(|c| {
+        let counts = residue_counts(&q.buf[c.start + 1..c.start + 1 + c.len]);
+        ContextIn { counts, len: c.len }
+    }));
 }
 
 pub use crate::seq::cmath::c_int;

@@ -12,7 +12,8 @@ pub(crate) struct GapSetup {
 /// The setup's lookup table; `forced`: a contiguous table's type and `lut`
 /// chosen for the run (the default mode's seed rule), else the setup's own.
 pub(crate) fn build_lookup(q: &crate::query::Query, o: &crate::cli::options::CoreOptions, segs: &[(i64, i64)],
-                           forced: Option<(LutType, usize)>) -> Result<Lookup, String> {
+                           forced: Option<(LutType, usize)>, keep: &mut crate::seq::keep::Keep)
+                           -> Result<Lookup, String> {
     let ws = o.word_size as usize;
     Ok(if o.mb_template_length > 0 {
         let len = o.mb_template_length as usize;
@@ -21,9 +22,9 @@ pub(crate) fn build_lookup(q: &crate::query::Query, o: &crate::cli::options::Cor
             t => vec![Template::get(ws, len, t as u8)],
         };
         let ts: Vec<Template> = ts.into_iter().collect::<Option<_>>().ok_or("no such discontiguous template")?;
-        Lookup::discontiguous(q, ws, ts, segs)
+        Lookup::discontiguous_in(q, ws, ts, segs, keep)
     } else {
-        Lookup::contiguous_with(q, ws, segs, forced)
+        Lookup::contiguous_in(q, ws, segs, forced, keep)
     })
 }
 
@@ -65,6 +66,10 @@ pub(crate) struct Run<'p> {
     /// decoded subjects for the traceback, shared by its groups and the
     /// run's parts while held ([`super::subjcache`])
     pub(crate) subjects: super::subjcache::SubjCache,
+    /// per thread, the big per-setup buffers (lookup words and chains, the
+    /// query kernels' copies) the next setup on that thread reuses
+    /// ([`crate::seq::keep`]); freed with the run
+    pub(crate) keep: crate::seq::keep::Slots,
 }
 
 /// A [`Run`]'s scratch buffers, returned to it on drop.
@@ -120,14 +125,25 @@ impl<'p> Run<'p> {
         let chunk = crate::query::batch::chunk_size(mega)?;
         let overlap = query_layer::overlap_size()?;
         let threads = th.count();
+        let keep = crate::seq::keep::Slots::new(th.pool().map_or(1, |p| p.current_num_threads()));
         Ok(Run { lo, space, user_matrix, matrix, mega, db_total, chunk, overlap, th, threads, scratch: Default::default(),
-                 once: Default::default(), subjects: super::subjcache::SubjCache::new(tgt, threads, r.subject_memory) })
+                 once: Default::default(), subjects: super::subjcache::SubjCache::new(tgt, threads, r.subject_memory), keep })
     }
 
     /// Scratch buffers from the run's stack (or new ones).
     pub(crate) fn scratch(&self) -> ScratchGuard<'_> {
         let s = self.scratch.lock().ok().and_then(|mut v| v.pop()).unwrap_or_default();
         ScratchGuard { run: self, s: Some(s) }
+    }
+
+    /// `f` of `q`'s statistics contexts ([`params::query_contexts`]), in a
+    /// buffer kept for this thread's next setup.
+    pub(crate) fn with_contexts<R>(&self, q: &crate::query::Query, f: impl FnOnce(&[params::ContextIn]) -> R) -> R {
+        let mut v = self.keep.get().take(q.contexts.len(), Vec::with_capacity);
+        params::query_contexts_into(q, &mut v);
+        let r = f(&v);
+        self.keep.get().give(v);
+        r
     }
 
     /// `f` over `items` in order, the calling thread and the pool's helpers.

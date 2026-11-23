@@ -115,11 +115,20 @@ pub(crate) fn huge_vec<T>(n: usize) -> Vec<T> {
     v
 }
 
-/// [`huge_vec`] of `n` zeroes (or defaults).
-pub(crate) fn huge_zeroed<T: Copy + Default>(n: usize) -> Vec<T> {
-    let mut v = huge_vec(n);
-    v.resize(n, T::default());
-    v
+
+/// `v` as twice as many u32s (native order).
+#[inline(always)]
+fn u32s(v: &[u64]) -> &[u32] {
+    // SAFETY: u64 storage is aligned for u32 and every bit pattern is a
+    // valid u32; the length covers exactly the same bytes
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u32, 2 * v.len()) }
+}
+
+/// [`u32s`], mutable.
+#[inline(always)]
+fn u32s_mut(v: &mut [u64]) -> &mut [u32] {
+    // SAFETY: as `u32s`; the borrow is exclusive
+    unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u32, 2 * v.len()) }
 }
 
 /// Sparse CSR over the word codes: only codes with a non-empty chain have
@@ -128,45 +137,74 @@ pub(crate) fn huge_zeroed<T: Copy + Default>(n: usize) -> Vec<T> {
 /// array, exact here; it keeps the probe in cache); `rank[w]` counts the
 /// set bits before word `w` of `pv`, so a present code's head index is
 /// `rank[w]` plus the set bits below it in its word, and its chain is
-/// `offs[heads[i]..heads[i + 1]]`.
+/// `offs[heads[i]..heads[i + 1]]`. `offs` and then `heads` are stored as
+/// u32s in one u64 buffer (`ho`), so the buffer the words' radix sort
+/// used serves as the chains' storage (one buffer of 8 bytes per word
+/// fewer kept per thread, `seq::keep`).
 pub(crate) struct Chains {
     pub(crate) pv: Vec<u64>,
     rank: Vec<u32>,
-    heads: Vec<u32>,
-    pub(crate) offs: Vec<u32>,
+    /// `n_offs` offsets, then `n_heads` heads, as u32s
+    ho: Vec<u64>,
+    n_offs: usize,
+    n_heads: usize,
 }
 
 impl Chains {
     /// From sorted `code << 32 | q_off` words over `bits`-bit codes: each
     /// chain's offsets ascending, or descending when `newest_first`.
-    pub(crate) fn new(words: &[u64], bits: usize, newest_first: bool) -> Self {
+    /// The arrays come from `keep` ([`Self::recycle`] hands them back).
+    pub(crate) fn new_in(words: &[u64], bits: usize, newest_first: bool, keep: &mut crate::seq::keep::Keep) -> Self {
         let n = 1usize << bits;
-        let mut pv = huge_zeroed::<u64>(n.div_ceil(64));
-        let mut heads = huge_vec::<u32>(words.len() + 1);
-        let mut offs = huge_vec::<u32>(words.len());
-        offs.extend(words.iter().map(|&w| w as u32));
-        let mut i = 0;
-        while i < words.len() {
-            let code = (words[i] >> 32) as usize;
-            let mut j = i + 1;
-            while j < words.len() && (words[j] >> 32) as usize == code {
-                j += 1;
+        let mut pv = keep.take(n.div_ceil(64), huge_vec::<u64>);
+        pv.resize(n.div_ceil(64), 0);
+        let nw = words.len();
+        // offsets (nw) and heads (at most nw + 1) as u32s: nw + 1 u64s
+        let mut ho = keep.take(nw + 1, huge_vec::<u64>);
+        ho.resize(nw + 1, 0);
+        let mut nh = 0usize;
+        {
+            let hw = u32s_mut(&mut ho);
+            let (offs, heads) = hw.split_at_mut(nw);
+            for (o, &w) in offs.iter_mut().zip(words) {
+                *o = w as u32;
             }
-            pv[code >> 6] |= 1 << (code & 63);
-            heads.push(i as u32);
-            if newest_first {
-                offs[i..j].reverse();
+            let mut i = 0;
+            while i < nw {
+                let code = (words[i] >> 32) as usize;
+                let mut j = i + 1;
+                while j < nw && (words[j] >> 32) as usize == code {
+                    j += 1;
+                }
+                pv[code >> 6] |= 1 << (code & 63);
+                heads[nh] = i as u32;
+                nh += 1;
+                if newest_first {
+                    offs[i..j].reverse();
+                }
+                i = j;
             }
-            i = j;
+            heads[nh] = nw as u32;
+            nh += 1;
         }
-        heads.push(words.len() as u32);
-        let mut rank = huge_vec::<u32>(pv.len());
+        let mut rank = keep.take(pv.len(), huge_vec::<u32>);
         let mut c = 0u32;
         for &x in &pv {
             rank.push(c);
             c += x.count_ones();
         }
-        Chains { pv, rank, heads, offs }
+        Chains { pv, rank, ho, n_offs: nw, n_heads: nh }
+    }
+
+    /// The chains' offsets.
+    #[inline(always)]
+    pub(crate) fn offs(&self) -> &[u32] {
+        &u32s(&self.ho)[..self.n_offs]
+    }
+
+    #[inline(always)]
+    fn heads(&self) -> &[u32] {
+        &u32s(&self.ho)[self.n_offs..self.n_offs + self.n_heads]
     }
 
     #[inline(always)]
@@ -178,7 +216,7 @@ impl Chains {
     #[inline(always)]
     pub(crate) fn chain(&self, code: usize) -> &[u32] {
         let (a, b) = self.range(self.head_index(code));
-        &self.offs[a..b]
+        &self.offs()[a..b]
     }
 
     /// The head index of a code `present` says is listed: its chain is
@@ -193,7 +231,8 @@ impl Chains {
     /// The chain bounds of head index `i` (`offs[a..b]`).
     #[inline(always)]
     pub(crate) fn range(&self, i: usize) -> (usize, usize) {
-        (self.heads[i] as usize, self.heads[i + 1] as usize)
+        let h = self.heads();
+        (h[i] as usize, h[i + 1] as usize)
     }
 
     /// Prefetch the PV word of `code`.
@@ -213,19 +252,26 @@ impl Chains {
     /// nearly always on the same line).
     #[inline(always)]
     pub(crate) fn pf_head(&self, i: usize) {
-        prefetch(self.heads.as_ptr().wrapping_add(i));
+        prefetch(self.heads().as_ptr().wrapping_add(i));
     }
 
     /// Prefetch chain entry `a`.
     #[inline(always)]
     pub(crate) fn pf_offs(&self, a: usize) {
-        prefetch(self.offs.as_ptr().wrapping_add(a));
+        prefetch(self.offs().as_ptr().wrapping_add(a));
+    }
+
+    /// Hand the arrays to `keep`.
+    pub(crate) fn recycle(self, keep: &mut crate::seq::keep::Keep) {
+        keep.give(self.pv);
+        keep.give(self.rank);
+        keep.give(self.ho);
     }
 
     /// Bytes the table occupies (PV, rank, heads, offsets): what a scan
     /// probe can touch.
     pub(crate) fn footprint(&self) -> usize {
-        8 * self.pv.len() + 4 * (self.rank.len() + self.heads.len() + self.offs.len())
+        8 * self.pv.len() + 4 * (self.rank.len() + self.n_heads + self.n_offs)
     }
 
     /// Any code's chain (empty when not listed).
@@ -238,6 +284,6 @@ impl Chains {
     /// i = rank[code >> 6] + set bits of pv[code >> 6] below the code).
     #[inline(always)]
     pub(crate) fn parts(&self) -> (&[u64], &[u32], &[u32], &[u32]) {
-        (&self.pv, &self.rank, &self.heads, &self.offs)
+        (&self.pv, &self.rank, self.heads(), self.offs())
     }
 }

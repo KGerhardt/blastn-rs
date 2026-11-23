@@ -535,7 +535,8 @@ pub fn traceback_waves(eng: &mut Engine, p: &TbParams, q: &Query, nomask: Option
         out[k] = Some((hsps, tries));
     };
     // (job, HSP index, plan)
-    let mut pending: Vec<(usize, usize, Planned)> = Vec::new();
+    // sized once (at most one entry per list): no growth reallocations
+    let mut pending: Vec<(usize, usize, Planned)> = Vec::with_capacity(jobs.len());
     for k in 0..reps.len() {
         match reps[k].as_mut().unwrap().next(p, q) {
             Some((i, pl)) => pending.push((k, i, pl)),
@@ -544,8 +545,12 @@ pub fn traceback_waves(eng: &mut Engine, p: &TbParams, q: &Query, nomask: Option
     }
     let mut tasks: Vec<DpTask> = Vec::new();
     let mut at: Vec<(usize, bool)> = Vec::new();
-    let mut aligned: Vec<Aligned> = Vec::new();
+    let mut aligned: Vec<Aligned> = Vec::with_capacity(jobs.len());
     let mut c = [0u64; 4];
+    let mut next = Vec::with_capacity(jobs.len());
+    // the rounds' results and edit scripts, in the engine's kept buffers
+    let (mut wout, mut wedits) = (std::mem::take(&mut eng.tb_out), std::mem::take(&mut eng.tb_edits));
+    let mut most = 0usize;
     while !pending.is_empty() {
         c[0] += 1;
         aligned.clear();
@@ -568,10 +573,14 @@ pub fn traceback_waves(eng: &mut Engine, p: &TbParams, q: &Query, nomask: Option
         if lanes > 1 && tasks.len() >= lanes {
             c[1] += 1;
             c[2] += pending.len() as u64;
-            let mut out = vec![(0, 0, 0); tasks.len()];
-            let mut edits = vec![Prelim::default(); tasks.len()];
+            most = most.max(tasks.len());
+            wout.clear();
+            wout.resize(tasks.len(), (0, 0, 0));
+            wedits.clear();
+            wedits.resize(tasks.len(), Prelim::default());
+            let (out, edits) = (&mut wout, &mut wedits);
             // SAFETY: the tasks read the query and the jobs' subjects, alive here
-            crate::extend::gapped::lanes::run_tb(eng, &gp, &tasks, &mut out, &mut edits,
+            crate::extend::gapped::lanes::run_tb(eng, &gp, &tasks, out, edits,
                                        &mut |tk, ed| unsafe { align_ex_task(p, tk, ed.expect("traceback edit")) });
             let res = |k: usize| (out[k].0, out[k].2, out[k].1);
             for ((_, _, pl), &(k, right)) in pending.iter().zip(&at) {
@@ -585,7 +594,6 @@ pub fn traceback_waves(eng: &mut Engine, p: &TbParams, q: &Query, nomask: Option
                 aligned.push(align_scalar(p, q, jobs[*k].0, pl));
             }
         }
-        let mut next = Vec::with_capacity(pending.len());
         for ((k, i, pl), a) in pending.drain(..).zip(aligned.drain(..)) {
             let r = reps[k].as_mut().unwrap();
             r.record(p, q, nomask, jobs[k].0, i, pl, a);
@@ -594,7 +602,12 @@ pub fn traceback_waves(eng: &mut Engine, p: &TbParams, q: &Query, nomask: Option
                 None => finish(k, &mut reps, &mut out),
             }
         }
-        pending = next;
+        std::mem::swap(&mut pending, &mut next);
+    }
+    // kept for the next call unless far larger than this one needed
+    if wout.capacity() <= 4 * most + (1 << 16) {
+        wedits.clear();
+        (eng.tb_out, eng.tb_edits) = (wout, wedits);
     }
     for (x, v) in TB_WAVE_COUNTS.iter().zip(c) {
         x.fetch_add(v, Relaxed);

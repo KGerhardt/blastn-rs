@@ -6,5 +6,6 @@ pub mod cmath;
 pub mod crandom;
 pub mod fasta;
 pub mod packed;
+pub mod keep;
 pub mod pool;
 pub(crate) mod sched;

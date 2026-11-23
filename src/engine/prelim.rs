@@ -655,8 +655,8 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
     let mut lookups = Vec::with_capacity(classes.len());
     for (forced, segs) in &classes {
         lookups.push(match run.th.pool() {
-            Some(p) if !crate::seq::sched::in_item() => p.install(|| build_lookup(q, o, segs, *forced))?,
-            _ => build_lookup(q, o, segs, *forced)?,
+            Some(p) if !crate::seq::sched::in_item() => p.install(|| build_lookup(q, o, segs, *forced, &mut run.keep.get()))?,
+            _ => build_lookup(q, o, segs, *forced, &mut run.keep.get())?,
         });
     }
     timing::add(3, t);
@@ -683,7 +683,7 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
         cutoff: bp.context.cutoff.clone(),
         reduced: bp.context.reduced_cutoff.clone(),
     };
-    let kern = QueryKernels::new(q, &matrix, &cut.x_dropoff);
+    let kern = QueryKernels::new_in(q, &matrix, &cut.x_dropoff, &mut run.keep.get());
     // one word finder per class (a query's diagonal state lives in its
     // class's)
     let new_wf = || -> Vec<WordFinder> {
@@ -789,6 +789,14 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
     crate::seq::sched::record(&stats);
     debug_assert!(pend.is_empty(), "a cut subject missing chunks");
     timing::add(4, t_units);
+    // the tables' and kernels' big buffers to this thread's next setup
+    drop(wf);
+    let mut keep = run.keep.get();
+    for l in lookups {
+        l.recycle(&mut keep);
+    }
+    kern.recycle(&mut keep);
+    drop(keep);
     if opts.prelim_only {
         return Ok(None);
     }

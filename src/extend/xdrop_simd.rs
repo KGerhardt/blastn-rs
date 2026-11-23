@@ -103,6 +103,13 @@ impl SimdQuery {
 
     /// With a given backend (which must be in `Kernel::available()`).
     pub fn new_with(kernel: Kernel, buf: &[u8], qlen: usize, m: &[[i32; 16]; 16], x_dropoffs: &[i32]) -> Option<Self> {
+        Self::new_in(kernel, buf, qlen, m, x_dropoffs, &mut crate::seq::keep::Keep::default())
+    }
+
+    /// [`Self::new_with`] in buffers from `keep` ([`Self::recycle`] hands
+    /// them back).
+    pub fn new_in(kernel: Kernel, buf: &[u8], qlen: usize, m: &[[i32; 16]; 16], x_dropoffs: &[i32],
+                  keep: &mut crate::seq::keep::Keep) -> Option<Self> {
         assert!(Kernel::available().contains(&kernel), "{kernel:?} is not available on this CPU");
         let max_x = x_dropoffs.iter().copied().max().unwrap_or(0);
         if max_x > 30000 || max_x < 0 {
@@ -128,12 +135,13 @@ impl SimdQuery {
             }
         }
         let pair = pair.iter().all(|&v| v != -128).then_some(pair);
-        let mut codes = vec![15u8; QPAD];
+        let mut codes = keep.take(buf.len() + 2 * QPAD, Vec::with_capacity);
+        codes.resize(QPAD, 15);
         codes.extend_from_slice(buf);
         codes.resize(codes.len() + QPAD, 15);
         let self_sum = (0..4).all(|b| m[b][b] > 0).then(|| {
             let mut acc = 0i32;
-            let mut v = Vec::with_capacity(qlen + 1);
+            let mut v = keep.take(qlen + 1, Vec::with_capacity);
             v.push(0);
             for &c in &buf[1..=qlen] {
                 // runs never include ambiguity codes or sentinels
@@ -143,6 +151,14 @@ impl SimdQuery {
             v
         });
         Some(SimdQuery { kernel, codes, tables, pair, qlen, max_x, self_sum })
+    }
+
+    /// Hand the query copies to `keep`.
+    pub fn recycle(self, keep: &mut crate::seq::keep::Keep) {
+        keep.give(self.codes);
+        if let Some(v) = self.self_sum {
+            keep.give(v);
+        }
     }
 
     pub fn max_x(&self) -> i32 {

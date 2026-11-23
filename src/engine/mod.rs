@@ -407,14 +407,14 @@ fn search_batch(b: &BatchEnv, range: std::ops::Range<usize>, split: bool, obs: &
         Some(all) => idx.iter().map(|&i| all[i].clone()).collect(),
         None => run.map(&kept, |x| query_layer::stored_masks(x, lo)).into_iter().collect::<Result<_, _>>()?,
     };
-    let full = query_layer::build_masked(&kept, &stored, lo)?;
+    let full = query_layer::build_masked_in(&kept, &stored, lo, &mut run.keep.get())?;
     // a split batch: the full setup (traceback, statistics), then each
     // chunk's own (prelim_stage.cpp CBlastPrelimSearch::Run)
     let (setups, chunk_sp, full_setup, ctxs): (Vec<QueryBatch>, Vec<i64>, Option<(BatchParams, QueryBatch)>,
                                                Vec<Vec<Option<(i32, i32)>>>) = match &plan {
         None => (vec![full], Vec::new(), None, Vec::new()),
         Some(chunks) => {
-            let bp = params::derive_batch(&scoring, &params::query_contexts(&full.query), &space)?;
+            let bp = run.with_contexts(&full.query, |c| params::derive_batch(&scoring, c, &space))?;
             let sp = if o.searchsp_eff == 0 { bp.stats.eff_searchsp.iter().map(|&x| x as i64).collect() } else { vec![] };
             let s = run
                 .map(chunks, |c| query_layer::build_chunk(&kept, &stored, c, lo))
@@ -439,7 +439,7 @@ fn search_batch(b: &BatchEnv, range: std::ops::Range<usize>, split: bool, obs: &
             .drain(..)
             .enumerate()
             .map(|(ci, setup)| {
-                let bp = params::derive_batch_searchsp(&scoring, &params::query_contexts(&setup.query), &space, &chunk_sp)?;
+                let bp = run.with_contexts(&setup.query, |c| params::derive_batch_searchsp(&scoring, c, &space, &chunk_sp))?;
                 Ok((ci, setup, bp))
             })
             .filter(|j: &Result<(usize, QueryBatch, BatchParams), String>| {
@@ -460,7 +460,7 @@ fn search_batch(b: &BatchEnv, range: std::ops::Range<usize>, split: bool, obs: &
     }
     for (ci, setup) in setups.into_iter().enumerate() {
         let q = &setup.query;
-        let bp = params::derive_batch_searchsp(&scoring, &params::query_contexts(q), &space, &chunk_sp)?;
+        let bp = run.with_contexts(q, |c| params::derive_batch_searchsp(&scoring, c, &space, &chunk_sp))?;
         if plan.is_some() && !bp.context.valid.iter().any(|&v| v) {
             // "search cannot proceed due to errors in all contexts":
             // BLAST skips the chunk
@@ -487,6 +487,7 @@ fn search_batch(b: &BatchEnv, range: std::ops::Range<usize>, split: bool, obs: &
     timing::note_prelim(&global);
     let t = std::time::Instant::now();
     let results = tback::traceback_batch(r, run, tgt, &setup, &bp, global, &idx, obs)?;
+    setup.recycle(&mut run.keep.get());
     timing::add(5, t);
     Ok(BatchOut { hits: Some(results), extensions })
 }

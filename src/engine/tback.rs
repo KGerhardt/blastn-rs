@@ -18,7 +18,7 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
     let nq = global.len();
     let q = &setup.query;
     // traceback in BLAST's order: OID ascending, then query descending
-    let mut jobs: Vec<(u32, usize, Vec<PHsp>)> = Vec::new();
+    let mut jobs: Vec<(u32, usize, Vec<PHsp>)> = Vec::with_capacity(global.iter().map(|h| h.len()).sum());
     for (qi, h) in global.into_iter().enumerate() {
         for l in h {
             jobs.push((l.oid, qi, l.hsps));

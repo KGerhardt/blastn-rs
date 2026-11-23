@@ -148,10 +148,18 @@ pub struct PackedQuery {
 
 impl PackedQuery {
     pub fn new(q: &Query) -> Self {
+        Self::new_in(q, &mut crate::seq::keep::Keep::default())
+    }
+
+    /// [`Self::new`] in buffers from `keep` ([`Self::recycle`] hands them
+    /// back).
+    pub fn new_in(q: &Query, keep: &mut crate::seq::keep::Keep) -> Self {
         let n = q.buf.len();
         // 8 bytes / one word of slack: every read stays in bounds
-        let mut packed = crate::seed::sparse::huge_zeroed::<u8>(n.div_ceil(4) + 8);
-        let mut never = crate::seed::sparse::huge_zeroed::<u64>(n.div_ceil(64) + 1);
+        let mut packed = keep.take(n.div_ceil(4) + 8, crate::seed::sparse::huge_vec::<u8>);
+        packed.resize(n.div_ceil(4) + 8, 0);
+        let mut never = keep.take(n.div_ceil(64) + 1, crate::seed::sparse::huge_vec::<u64>);
+        never.resize(n.div_ceil(64) + 1, 0);
         // branch-free: a never-matching code packs as 0
         for (b, four) in packed.iter_mut().zip(q.buf.chunks(4)) {
             *b = four.iter().enumerate().fold(0u8, |b, (k, &c)| b | (c & (((c < 4) as u8).wrapping_neg() & 3)) << (6 - 2 * k));
@@ -160,6 +168,11 @@ impl PackedQuery {
             *w = word.iter().enumerate().fold(0u64, |w, (k, &c)| w | ((c > 3) as u64) << k);
         }
         PackedQuery { packed, never }
+    }
+
+    pub fn recycle(self, keep: &mut crate::seq::keep::Keep) {
+        keep.give(self.packed);
+        keep.give(self.never);
     }
 
     /// The never-match bits of buffer indexes `start..start + n` (`n <=

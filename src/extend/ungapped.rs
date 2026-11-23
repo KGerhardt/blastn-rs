@@ -254,16 +254,21 @@ pub fn extend_approx_score(q: &Query, packed: &[u8], s_len: usize, table: &[i32;
 /// the shifts make them (BLAST's `compressed_nuc_seq` idea, built once per
 /// setup; kernel agenda S7).
 pub fn approx_query_bytes(q: &Query) -> Vec<u8> {
+    approx_query_bytes_into(q, Vec::new())
+}
+
+/// [`approx_query_bytes`] in `v` (emptied first).
+fn approx_query_bytes_into(q: &Query, mut v: Vec<u8>) -> Vec<u8> {
     let b = &q.buf;
-    (0..b.len())
-        .map(|i| {
-            if i + 3 < b.len() {
-                ((b[i] as u32) << 6 | (b[i + 1] as u32) << 4 | (b[i + 2] as u32) << 2 | b[i + 3] as u32) as u8
-            } else {
-                0
-            }
-        })
-        .collect()
+    v.clear();
+    v.extend((0..b.len()).map(|i| {
+        if i + 3 < b.len() {
+            ((b[i] as u32) << 6 | (b[i + 1] as u32) << 4 | (b[i + 2] as u32) << 2 | b[i + 3] as u32) as u8
+        } else {
+            0
+        }
+    }));
+    v
 }
 
 /// [`extend_approx_score`] reading the precomputed query bytes
@@ -602,13 +607,25 @@ pub struct QueryKernels {
     /// (exact-extension modes) never allocate them (about 1 byte per buffer
     /// position)
     qbytes: std::sync::OnceLock<Vec<u8>>,
+    /// a kept buffer for `qbytes` ([`Self::new_in`])
+    qbytes_buf: std::sync::Mutex<Vec<u8>>,
 }
 
 impl QueryKernels {
     const BLOCK_SHIFT: u32 = 9;
 
     pub fn new(q: &Query, matrix: &[[i32; 16]; 16], x_dropoff: &[i32]) -> Self {
-        let simd = crate::extend::xdrop_simd::SimdQuery::new(&q.buf, q.blast_len(), matrix, x_dropoff);
+        Self::new_in(q, matrix, x_dropoff, &mut crate::seq::keep::Keep::default())
+    }
+
+    /// [`Self::new`] in buffers from `keep` (the SIMD kernel's query copies,
+    /// a buffer for the approximate pass's bytes); [`Self::recycle`] hands
+    /// them back.
+    pub fn new_in(q: &Query, matrix: &[[i32; 16]; 16], x_dropoff: &[i32], keep: &mut crate::seq::keep::Keep) -> Self {
+        use crate::extend::xdrop_simd::{Kernel, SimdQuery};
+        let simd = Kernel::available()
+            .first()
+            .and_then(|&k| SimdQuery::new_in(k, &q.buf, q.blast_len(), matrix, x_dropoff, keep));
         let prof = simd.is_none().then(|| Profile::new(q, matrix));
         // two contexts per query; a query's offsets run up to the next
         // query's first context
@@ -620,7 +637,24 @@ impl QueryKernels {
                 .map(|b| starts.partition_point(|&x| x as usize <= b << Self::BLOCK_SHIFT) as u32)
                 .collect()
         };
-        QueryKernels { simd, prof, starts, blocks, qbytes: std::sync::OnceLock::new() }
+        // a buffer for the bytes (untouched, so no memory, until the
+        // approximate pass first runs)
+        let qbytes_buf = std::sync::Mutex::new(keep.take(q.buf.len(), Vec::with_capacity));
+        QueryKernels { simd, prof, starts, blocks, qbytes: std::sync::OnceLock::new(), qbytes_buf }
+    }
+
+    /// Hand the big buffers to `keep`.
+    pub fn recycle(self, keep: &mut crate::seq::keep::Keep) {
+        if let Some(s) = self.simd {
+            s.recycle(keep);
+        }
+        if let Some(b) = self.qbytes.into_inner() {
+            keep.give(b);
+        }
+        if let Ok(b) = self.qbytes_buf.into_inner() {
+            // taken from `keep` and not used this time
+            keep.put_back(b);
+        }
     }
 
     /// The q_off range of query `k`'s frame ([`Query::query_frame`]: its
@@ -999,7 +1033,10 @@ impl<'a> WordFinder<'a> {
                     Diags2::Exact(_) => self.kern.frame_of(qi, self.q.blast_len()),
                     _ => (0, self.q.blast_len()),
                 };
-                let qbytes = self.kern.qbytes.get_or_init(|| approx_query_bytes(self.q));
+                let qbytes = self.kern.qbytes.get_or_init(|| {
+                    let buf = self.kern.qbytes_buf.lock().map(|mut b| std::mem::take(&mut *b)).unwrap_or_default();
+                    approx_query_bytes_into(self.q, buf)
+                });
                 let r = extend_approx_score_pk(qbytes, packed, s_len, &self.table, q_off as usize, s_end as usize,
                                             s_off as usize, x, frame);
                 if r.3 >= self.cut.reduced[ctx] {
