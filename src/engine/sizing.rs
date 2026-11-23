@@ -18,6 +18,11 @@
 //! out of each part's CPU. Charged to A, those made a part's work look ten
 //! times its real rate (w05: 62.5k RNA-seq reads vs gator, 54 parts where
 //! about 3 do, 2.3x the wall of one).
+//! The output's work (the sink, and a drained run's batch hook and writer
+//! thread) is kept out too: the first batch to reach it pays the whole
+//! input's query ids (`QueryIds::all`), which charged part A 24.6 CPU-s
+//! at 100M reads (Anvil 2026-11-22: a 12.4 s fixed cost per part in the
+//! fit), and the rest scales with hits, not with how parts are cut.
 //!
 //! The other parts are then cut at `min(memory cap, max(floor size, cache
 //! size))` unmasked bases: as large as the cache size, larger when the scan
@@ -29,7 +34,8 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// The run's one-time costs (CPU ns): the traceback's decodes of shared
-/// whole subjects, paid by the first part to reach each subject. Thread
+/// whole subjects, paid by the first part to reach each subject; and the
+/// output's work (see the module notes). Thread
 /// CPU time, as the parts' measure is CPU time: wall time counted a decode
 /// that waited for a core on a busy node (w05 at 64 partitions: 0.92 s
 /// against 0.58 s), and the fit then took too much off a part.

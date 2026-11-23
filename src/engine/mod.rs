@@ -237,13 +237,15 @@ fn run_on_inner<X: Send>(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opt
     match output {
         Output::Sink(out, sink) => dispatch(obs, out, sink, None)?,
         Output::Drain(each, sink, cap) => {
-            let recs = &recs;
+            let (recs, once) = (&recs, &run.once);
             std::thread::scope(|s| -> Result<(), String> {
                 let (tx, rx) = std::sync::mpsc::sync_channel::<X>(cap);
                 let writer = s.spawn(move || -> Result<(), String> {
                     for x in rx {
                         let t = std::time::Instant::now();
-                        sink(tgt, recs, x)?;
+                        // output work, not the parts': out of the sizing
+                        // measure (`sizing::Once`)
+                        once.timed(|| sink(tgt, recs, x))?;
                         timing::add(6, t);
                     }
                     Ok(())
@@ -290,12 +292,12 @@ fn run_measured(b: &BatchEnv, first: &Plan, rest: &Rest, out: &OutOptions, obs: 
             let bytes = &bytes;
             move |range: std::ops::Range<usize>, hits: Vec<QueryHits>| {
                 bytes.fetch_add(spill::size_of(&hits), std::sync::atomic::Ordering::Relaxed);
-                d(range, hits)
+                b.run.once.timed(|| d(range, hits))
             }
         });
         run_plan(b, plan, out, obs, &mut |tgt, recs, range, hits| {
             bytes.fetch_add(spill::size_of(&hits), std::sync::atomic::Ordering::Relaxed);
-            sink(tgt, recs, range, hits)
+            b.run.once.timed(|| sink(tgt, recs, range, hits))
         }, counted.as_ref().map(|c| c as &DrainEmit))?;
         let bytes = bytes.into_inner();
         let cpu = match (cpu0, sizing::cpu_secs()) {
