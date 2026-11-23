@@ -551,6 +551,17 @@ fn run_on_inner<X: Send>(r: &Resolved, mut feed: Feed, tgt: &Target, opts: RunOp
                     if let Some(l) = &later {
                         want.store(window_for(run.threads, l.bases()), std::sync::atomic::Ordering::Relaxed);
                     }
+                    if later.is_none() {
+                        // every record in the first window: its parts are
+                        // all known, so they run as one plan (caller first,
+                        // and a part alone, or the last ones, get the idle
+                        // threads' help inside: the stream runs each part
+                        // on one thread)
+                        let n = first.len();
+                        let rest = Plan { parts: first, target: n.max(plan.target), warts: false, rest: None,
+                                          lazy: None };
+                        return run_plan(&env.on(&win0), &rest, &out, obs, &mut no_sink, Some(&emit));
+                    }
                     run_stream(&env, plan.target, plan.warts, (win0, first), later.as_ref().map(|c| {
                         move |block: bool| next(c, block)
                     }), &emit)
