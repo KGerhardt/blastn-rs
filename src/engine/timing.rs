@@ -8,11 +8,39 @@ pub(crate) const PHASES: [&str; 8] =
     ["read queries", "open target", "setup", "lookup", "units", "traceback", "output", "total"];
 static NS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
-/// Add the time since `t0` to phase `i`; returns now.
+static FLT: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+thread_local! {
+    /// this thread's minor faults at its last [`add`]
+    static LAST_FLT: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+}
+
+/// This thread's minor page faults so far (Linux; 0 elsewhere).
+pub(crate) fn thread_faults() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+        // SAFETY: getrusage writes the struct
+        if unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut u) } == 0 {
+            return u.ru_minflt as u64;
+        }
+    }
+    0
+}
+
+/// Add the time since `t0` to phase `i`; returns now. With timing on, the
+/// thread's minor page faults since its previous `add` go to phase `i`.
 pub(crate) fn add(i: usize, t0: Instant) -> Instant {
     let now = Instant::now();
     let ns = (now - t0).as_nanos() as u64;
     NS[i].fetch_add(ns, Relaxed);
+    if on() {
+        let f = thread_faults();
+        let last = LAST_FLT.with(|c| c.replace(f));
+        if last != u64::MAX {
+            FLT[i].fetch_add(f.saturating_sub(last), Relaxed);
+        }
+    }
     if i == 4 || i == 5 {
         bump_thread(i, ns);
     }
@@ -46,6 +74,8 @@ pub fn report() {
         let ns = if i == 7 { total } else { NS[i].load(Relaxed) as f64 };
         eprintln!("timing {name:13} {:8.3} s {:5.1}%", ns / 1e9, 100.0 * ns / total);
     }
+    let f: Vec<String> = PHASES[..7].iter().zip(&FLT).map(|(n, x)| format!("{n}={}", x.load(Relaxed))).collect();
+    eprintln!("timing minor faults by phase (a thread's since its previous phase) {}", f.join(" "));
     report_stages();
     crate::kstats::report();
     let cf = crate::seq::sched::recorded();
