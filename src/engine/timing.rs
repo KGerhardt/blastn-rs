@@ -55,6 +55,30 @@ pub fn sched_counts() -> [u64; 6] {
     std::array::from_fn(|i| c[i])
 }
 
+/// The run-wide counters a worker process hands its parent
+/// ([`super::procs`]): phase times and faults (the total aside), prelim
+/// stage times and counts, the scheduler's counts, the shared subjects'.
+pub(crate) fn snapshot() -> Vec<u64> {
+    let mut v: Vec<u64> = NS[..7].iter().chain(&FLT).chain(&STAGE_NS).chain(&STAGE_COUNTS)
+        .chain(super::subjcache::COUNTS.iter()).map(|x| x.load(Relaxed)).collect();
+    v.extend(crate::seq::sched::recorded());
+    v
+}
+
+/// Adds a worker's [`snapshot`] to this process's counters (the subjects'
+/// peak held: the sum of the workers' peaks).
+pub(crate) fn absorb(v: &[u64]) {
+    let all = NS[..7].iter().chain(&FLT).chain(&STAGE_NS).chain(&STAGE_COUNTS).chain(super::subjcache::COUNTS.iter());
+    let mut n = 0;
+    for (x, &d) in all.zip(v) {
+        x.fetch_add(d, Relaxed);
+        n += 1;
+    }
+    if let Some(cf) = v.get(n..n + 7) {
+        crate::seq::sched::add_recorded(cf);
+    }
+}
+
 /// Zero the phase times (measurement tools timing one part of a process).
 pub fn reset() {
     for x in &NS {

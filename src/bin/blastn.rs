@@ -81,6 +81,8 @@ fn main() {
         println!("  Text output is rendered at the end of the run from the run's result database, which is");
         println!("  kept (<out>.parquet; -store FILE). -stream: text to standard output during the run instead,");
         println!("  -out FILE then names the result database.");
+        println!("  -procs K|auto: the -num_threads threads shared among K worker processes (auto: one per 8");
+        println!("  threads); output never depends on K.");
         println!("  -outfmt 0 (BLAST's pairwise report) is a conversion of that database:");
         println!("  `blastres view <store> -outfmt 0` (blastn itself writes tabular formats only).");
         return;
@@ -91,6 +93,16 @@ fn main() {
     }
     blast_rs::seq::pool::pin_global();
     let res = cli::resolve_or_exit(Program::Blastn, &argv);
+    // a -procs worker (engine::procs): the search alone, its batches to
+    // the parent process, which did everything else
+    #[cfg(feature = "store")]
+    if engine::procs::is_worker() {
+        if let Err(e) = blast_rs::output::store::drain::worker(res, None) {
+            engine::procs::worker_exit(&e);
+        }
+        return;
+    }
+    engine::procs::binary(&given);
     for w in &res.warnings {
         eprintln!("Warning: [blastn] {w}");
     }
@@ -119,6 +131,7 @@ fn main() {
     #[cfg(feature = "store")]
     let kept = blast_rs::output::store::kept_path(&res, store_arg.as_deref().or(stream_out.as_deref()));
     if stream {
+        engine::procs::note(&res, "-stream renders its text in one process");
         #[cfg(feature = "store")]
         finish(search(&res, Box::new(std::io::stdout()), Some((kept, given.as_slice()))));
         #[cfg(not(feature = "store"))]
@@ -142,6 +155,7 @@ fn main() {
     #[cfg(not(feature = "store"))]
     {
         let _ = store_arg;
+        engine::procs::note(&res, "this build has no result database (feature store) to carry the workers' rows");
         finish(search(&res, out, None));
     }
 }
@@ -199,7 +213,7 @@ fn search_store(res: &Resolved, spec: &blast_rs::output::store::StoreSpec, argv:
         eprintln!("Command line argument error: Argument \"out\". File is not accessible:  `{}' ({e})", spec.path);
         exit(1);
     });
-    run_into_store(res, sw)
+    store::drain::search(res, None, sw, spec)
 }
 
 /// The default text output (docs/plans/output_spill.md): the search
@@ -214,24 +228,10 @@ fn search_final(res: &Resolved, mut out: Box<dyn Write + Send>, kept: &str, argv
                                   columns: res.outfmt.columns.clone(), queries: res.outfmt.kind == 7 };
     let meta = store::run_metadata("blastn", res, argv, &db_arg, &spec.columns);
     let sw = store::StoreWriter::new(res, &spec, meta).map_err(|e| format!("{kept}: {e}"))?;
-    run_into_store(res, sw)?;
+    store::drain::search(res, None, sw, &spec)?;
     let r = blast_rs::results::Results::open(kept)?;
     blast_rs::results::view(&r, &res.outfmt.spec(), &mut *out)?;
     out.flush().map_err(|e| e.to_string())
-}
-
-/// The search, its rows built on the search threads and written by `sw`
-/// in completion order.
-#[cfg(feature = "store")]
-fn run_into_store(res: &Resolved, mut sw: blast_rs::output::store::StoreWriter) -> Result<(), String> {
-    // rows built on the search threads, written in completion order (each
-    // carries its query index and ranks: blastres puts them back in
-    // BLAST's order)
-    let builders = StoreBuilders::new(&sw, res)?;
-    let each = |tgt: &engine::Target, recs: &QueryWindow, range: std::ops::Range<usize>,
-                hits: &[engine::QueryHits]| builders.build(tgt, recs, range, hits);
-    engine::run_drained(res, RunOptions::default(), &mut (), &each, &mut |tgt, b| sw.append(tgt, b), drain_cap(res))?;
-    sw.finish()
 }
 
 /// Row builders for a result file, one per search thread at a time (made

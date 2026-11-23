@@ -43,6 +43,7 @@
 
 pub mod observer;
 mod prelim;
+pub mod procs;
 pub mod spill;
 
 pub mod timing;
@@ -283,6 +284,17 @@ pub(crate) struct Feed {
     /// the query file's size (a regular file): about the weight of all its
     /// windows, a hint of how much is left
     size: Option<u64>,
+    /// a worker process's units of the query file, asked of the parent as
+    /// the reader runs out ([`procs`]); each unit is read by a reader of
+    /// its own, so windows never span units
+    units: Option<procs::Units>,
+    /// the last window size asked for (a unit's size)
+    want: usize,
+    /// what the parent process found for the whole input (a worker): the
+    /// default mode's contiguous table choice (`Some(None)`: no rule)
+    seed: Option<Option<(LutType, usize)>>,
+    /// a worker's `-warts-and-all` partitions
+    lazy: Option<LazyParts>,
 }
 
 impl Feed {
@@ -291,25 +303,68 @@ impl Feed {
         let reader = QueryReader::open(&r.query, r.program == crate::cli::frontend::Program::Rmblastn, r.query_loc)?;
         let size = (r.query != "-").then(|| std::fs::metadata(&r.query).ok()).flatten().filter(|m| m.is_file())
             .map(|m| m.len());
-        let mut f = Feed { first: None, reader: Some(reader), ids: r.parse_deflines.then(Default::default), size };
+        let mut f = Feed { reader: Some(reader), ids: r.parse_deflines.then(Default::default), size,
+                           ..Feed::empty() };
         f.first = f.read(first_window(r.threads))?;
         Ok(f)
+    }
+
+    fn empty() -> Feed {
+        Feed { first: None, reader: None, ids: None, size: None, units: None, want: 0, seed: None, lazy: None }
     }
 
     /// Records given: one window.
     fn records(r: &Resolved, recs: Vec<QueryRecord>) -> Feed {
         let w = (!recs.is_empty()).then(|| QueryWindow::new(0, recs));
-        Feed { first: w, reader: None, ids: r.parse_deflines.then(Default::default), size: None }
+        Feed { first: w, ids: r.parse_deflines.then(Default::default), ..Feed::empty() }
+    }
+
+    /// A worker process's feed ([`procs`]): units of the query file from
+    /// the parent (`size`: about this worker's share of the file), its
+    /// first window read; or, under `-warts-and-all`, its partitions.
+    fn worker(r: &Resolved, units: procs::Units, seed: Option<Option<(LutType, usize)>>, lazy: Option<LazyParts>,
+              size: Option<u64>) -> Result<Feed, String> {
+        if lazy.is_some() {
+            return Ok(Feed { lazy, ..Feed::empty() });
+        }
+        let mut f = Feed { units: Some(units), seed, size, ..Feed::empty() };
+        f.first = f.read(first_window(r.threads))?;
+        Ok(f)
+    }
+
+    /// The next unit from the parent into the reader; false: none left.
+    fn next_unit(&mut self) -> Result<bool, String> {
+        let Some(u) = self.units.as_mut() else { return Ok(false) };
+        match u.next(self.want)? {
+            Some((rd, ids)) => {
+                self.reader = Some(rd);
+                self.ids = ids;
+                Ok(true)
+            }
+            None => {
+                self.reader = None;
+                self.units = None;
+                Ok(false)
+            }
+        }
     }
 
     fn read(&mut self, size: usize) -> Result<Option<QueryWindow>, String> {
-        let Some(rd) = self.reader.as_mut() else { return Ok(None) };
-        let Some(mut w) = rd.window(size)? else { return Ok(None) };
-        if let Some(st) = self.ids.as_mut() {
-            // refuse ids -parse_deflines can't read before searching
-            w.set_ids(st.parse(w.records())?);
+        self.want = size;
+        loop {
+            if let Some(rd) = self.reader.as_mut() {
+                if let Some(mut w) = rd.window(size)? {
+                    if let Some(st) = self.ids.as_mut() {
+                        // refuse ids -parse_deflines can't read before searching
+                        w.set_ids(st.parse(w.records())?);
+                    }
+                    return Ok(Some(w));
+                }
+            }
+            if !self.next_unit()? {
+                return Ok(None);
+            }
         }
-        Ok(Some(w))
     }
 
     /// The next window, at least `size` (the first one as read); `None`
@@ -331,9 +386,15 @@ impl Feed {
         if self.first.is_some() {
             return Ok(false);
         }
-        match self.reader.as_mut() {
-            Some(rd) => rd.at_end(),
-            None => Ok(true),
+        loop {
+            if let Some(rd) = self.reader.as_mut() {
+                if !rd.at_end()? {
+                    return Ok(false);
+                }
+            }
+            if !self.next_unit()? {
+                return Ok(true);
+            }
         }
     }
 
@@ -422,7 +483,9 @@ fn run_on_inner<X: Send>(r: &Resolved, mut feed: Feed, tgt: &Target, opts: RunOp
         let mut stored = masks(&w0)?;
         let rule = o.mb_template_length == 0;
         let mut eof = feed.at_end()?;
-        while !eof && rule && !seed_settled(w0.records(), &stored, lo, ws) {
+        // a worker process: the parent's choice for the whole input
+        let given = feed.seed.take();
+        while given.is_none() && !eof && rule && !seed_settled(w0.records(), &stored, lo, ws) {
             timing::add(2, t);
             let t0 = std::time::Instant::now();
             let more = feed.next(first_size)?.expect("records left");
@@ -431,7 +494,11 @@ fn run_on_inner<X: Send>(r: &Resolved, mut feed: Feed, tgt: &Target, opts: RunOp
             w0.append(more);
             eof = feed.at_end()?;
         }
-        env.seed = if rule { Some(run_seed_rule(w0.records(), &stored, lo, ws)?) } else { None };
+        env.seed = match given {
+            Some(seed) => seed,
+            None if rule => Some(run_seed_rule(w0.records(), &stored, lo, ws)?),
+            None => None,
+        };
         timing::add(2, t);
         // how much input there is per first window's weight (the file
         // size: a hint for the part count's floor)
@@ -444,6 +511,12 @@ fn run_on_inner<X: Send>(r: &Resolved, mut feed: Feed, tgt: &Target, opts: RunOp
         let win0 = Win { stored: Some(Stored { base: w0.start(), v: stored }), w: w0 };
         let (plan, later) = default_plan(r, &run, tgt, &oids, &win0, eof, scale)?;
         (win0, plan, later)
+    } else if let Some(lazy) = feed.lazy.take() {
+        // a worker process's -warts-and-all partitions (the parent read
+        // the file)
+        records_lazy = Some(lazy.records);
+        let plan = lazy.plan();
+        (Win { w: QueryWindow::new(0, Vec::new()), stored: None }, plan, None)
     } else if let Some(lazy) = LazyParts::new(r, &run, &feed, matches!(output, Output::Drain(..)))? {
         // -warts-and-all on a plain file, drained: P parts, each reading
         // its own records batch by batch
@@ -1179,6 +1252,8 @@ struct LazyParts {
     records: usize,
     total: u128,
     checks: Vec<Checkpoint>,
+    /// a worker process's partitions (`None`: all)
+    mine: Option<std::ops::Range<usize>>,
 }
 
 impl LazyParts {
@@ -1197,7 +1272,8 @@ impl LazyParts {
             && !Batcher::new(run.mega, run.db_total)?.is_fixed()
             && if rmblast { file } else { crate::query::window::seekable(&r.query) };
         Ok(ok.then(|| LazyParts { path: r.query.clone(), loc: r.query_loc, parse: r.parse_deflines, rmblast,
-                                  p: r.query_parts.max(1), records: 0, total: 0, checks: Vec::new() }))
+                                  p: r.query_parts.max(1), records: 0, total: 0, checks: Vec::new(),
+                                  mine: None }))
     }
 
     /// Reads the file once ([`crate::query::window::prescan`]; `-parse_deflines`
@@ -1230,7 +1306,7 @@ impl LazyParts {
     /// The parts: one per partition (an empty one reads nothing).
     fn plan(self) -> Plan {
         let p = if self.checks.is_empty() { 0 } else { self.p };
-        let parts = (0..p).map(|j| {
+        let parts = self.mine.clone().unwrap_or(0..p).filter(|&j| j < p).map(|j| {
             let at = self.check(j).index;
             Part { range: at..at, runner: Runner::Lazy { j } }
         }).collect();

@@ -336,6 +336,61 @@ impl StoreBatch {
     pub fn into_hits(self) -> Option<arrow_array::RecordBatch> {
         self.hits
     }
+
+    /// The batch as bytes ([`Self::decode`]; a `-procs` worker's batch on
+    /// its way to the parent): its counts, then each table's rows as an
+    /// Arrow IPC stream.
+    pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), String> {
+        for x in [self.range.start as u64, self.range.end as u64, self.rows, self.processed as u64, self.length] {
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        for b in [&self.hits, &self.queries] {
+            let Some(b) = b else {
+                out.extend_from_slice(&u64::MAX.to_le_bytes());
+                continue;
+            };
+            let at = out.len();
+            out.extend_from_slice(&0u64.to_le_bytes());
+            {
+                let mut w = arrow_ipc::writer::StreamWriter::try_new(&mut *out, &b.schema()).map_err(|e| e.to_string())?;
+                w.write(b).map_err(|e| e.to_string())?;
+                w.finish().map_err(|e| e.to_string())?;
+            }
+            let n = (out.len() - at - 8) as u64;
+            out[at..at + 8].copy_from_slice(&n.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    /// A batch [`Self::encode`] made, its tables in this writer's schemas
+    /// (`hs`, `qs`: [`StoreWriter::schemas`]).
+    pub fn decode(b: &[u8], hs: &SchemaRef, qs: Option<&SchemaRef>) -> Result<StoreBatch, String> {
+        let short = || "a worker's batch: short".to_string();
+        let mut at = 0usize;
+        let u64_at = |at: &mut usize| -> Result<u64, String> {
+            let v = b.get(*at..*at + 8).ok_or_else(short)?;
+            *at += 8;
+            Ok(u64::from_le_bytes(v.try_into().unwrap()))
+        };
+        let (start, end) = (u64_at(&mut at)? as usize, u64_at(&mut at)? as usize);
+        let (rows, processed, length) = (u64_at(&mut at)?, u64_at(&mut at)? as usize, u64_at(&mut at)?);
+        let table = |at: &mut usize, schema: Option<&SchemaRef>| -> Result<Option<arrow_array::RecordBatch>, String> {
+            let n = u64_at(at)?;
+            if n == u64::MAX {
+                return Ok(None);
+            }
+            let bytes = b.get(*at..*at + n as usize).ok_or_else(short)?;
+            *at += n as usize;
+            let schema = schema.ok_or("a worker's batch: a table this file doesn't have")?;
+            let mut rd = arrow_ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None)
+                .map_err(|e| e.to_string())?;
+            let got = rd.next().ok_or_else(short)?.map_err(|e| e.to_string())?;
+            arrow_array::RecordBatch::try_new(schema.clone(), got.columns().to_vec()).map(Some).map_err(|e| e.to_string())
+        };
+        let hits = table(&mut at, Some(hs))?;
+        let queries = table(&mut at, qs)?;
+        Ok(StoreBatch { range: start..end, hits, queries, rows, processed, length })
+    }
 }
 
 impl<'a> StoreWriter<'a> {
@@ -345,6 +400,22 @@ impl<'a> StoreWriter<'a> {
     /// summary and the finish time.
     pub fn new(r: &'a Resolved, spec: &StoreSpec, run: serde_json::Map<String, serde_json::Value>)
                -> Result<Self, String> {
+        Self::make(r, spec, run, true)
+    }
+
+    /// A writer without a file (a `-procs` worker's): row builders only
+    /// ([`Self::rows`]); its batches go to the parent's writer.
+    pub fn detached(r: &'a Resolved, spec: &StoreSpec) -> Result<Self, String> {
+        Self::make(r, spec, Default::default(), false)
+    }
+
+    /// The hits and (`-query-table`) queries tables' schemas.
+    pub fn schemas(&self) -> (SchemaRef, Option<SchemaRef>) {
+        (self.hs.clone(), self.qs.clone())
+    }
+
+    fn make(r: &'a Resolved, spec: &StoreSpec, run: serde_json::Map<String, serde_json::Value>, file: bool)
+            -> Result<Self, String> {
         let Layout { names, kinds, cols, want } = layout(r, &spec.columns);
         let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
         let mut start = HashMap::new();
@@ -353,7 +424,10 @@ impl<'a> StoreWriter<'a> {
         let hs = schema::schema(&refs, start.clone())?;
         let qnames: Vec<&str> = schema::QUERIES.iter().map(|c| c.0).collect();
         let qs: Option<SchemaRef> = if spec.queries { Some(schema::schema(&qnames, start)?) } else { None };
-        let sink = super::sink::create(spec.format, std::path::Path::new(&spec.path), hs.clone(), qs.clone())?;
+        let sink = match file {
+            true => Some(super::sink::create(spec.format, std::path::Path::new(&spec.path), hs.clone(), qs.clone())?),
+            false => None,
+        };
         Ok(StoreWriter {
             r,
             kinds,
@@ -361,7 +435,7 @@ impl<'a> StoreWriter<'a> {
             want,
             hs,
             qs,
-            sink: Some(sink),
+            sink,
             kv: Vec::new(),
             run,
             described: false,

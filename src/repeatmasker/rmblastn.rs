@@ -353,7 +353,7 @@ pub fn call_store_file(args: &[String], matrix_dir: &Path, libs: &Libraries) -> 
     let db_arg = db_arg(&r);
     let meta = store::run_metadata("rmblastn", &r, args, &db_arg, &spec.columns);
     let sw = store::StoreWriter::new(&r, &spec, meta)?;
-    drain_into(&r, &tgt, sw)
+    store::drain::search(&r, Some(&tgt), sw, &spec)
 }
 
 /// [`call_kept`] without `stream`, reading the query from `-query`'s file
@@ -370,7 +370,7 @@ pub fn call_kept_file(args: &[String], matrix_dir: &Path, libs: &Libraries, kept
                                   columns: r.outfmt.columns.clone(), queries: r.outfmt.kind == 7 };
     let meta = store::run_metadata("rmblastn", &r, args, &db_arg, &spec.columns);
     let sw = store::StoreWriter::new(&r, &spec, meta).map_err(|e| format!("{kept}: {e}"))?;
-    drain_into(&r, &tgt, sw)
+    store::drain::search(&r, Some(&tgt), sw, &spec)
 }
 
 /// [`call_kept`] with `stream`, reading the query from `-query`'s file in
@@ -415,26 +415,13 @@ fn db_arg(r: &Resolved) -> String {
     }
 }
 
-/// The search of `r.query`'s file into `sw`, drained: rows built on the
-/// search threads (one builder per thread at a time), written by the
-/// engine's writer thread in completion order.
+/// A `-procs` worker process of the rmblastn program
+/// ([`crate::engine::procs`]): `r` as the program resolved it.
 #[cfg(feature = "store")]
-fn drain_into(r: &Resolved, tgt: &Target, mut sw: crate::output::store::StoreWriter) -> Result<(), String> {
-    use crate::{engine, output::store::writer::{StoreBatch, StoreRows}, seq::pool::Threads};
-    let th = Threads::process(r.threads)?;
-    // the search threads and the caller
-    let free: Mutex<Vec<StoreRows>> = Mutex::new((0..r.threads.max(1) + 1).map(|_| sw.rows()).collect::<Result<_, _>>()?);
-    let each = |t: &Target, recs: &crate::query::window::QueryWindow, range: std::ops::Range<usize>,
-                hits: &[engine::QueryHits]| -> Result<StoreBatch, String> {
-        let mut b = free.lock().unwrap_or_else(|e| e.into_inner()).pop().ok_or("no free row builder")?;
-        let out = b.build(t, recs, range, hits);
-        free.lock().unwrap_or_else(|e| e.into_inner()).push(b);
-        out
-    };
-    let cap = 2 * r.threads.max(1);
-    engine::run_file_drained(r, tgt, th, engine::RunOptions::default(), &mut (), &each, &mut |t, b| sw.append(t, b),
-                             cap)?;
-    sw.finish()
+pub fn procs_worker(mut r: Resolved, matrix_dir: &Path, libs: &Libraries) -> Result<(), String> {
+    r.matrix_dir = Some(matrix_dir.to_string_lossy().into_owned());
+    let tgt = libs.target(&r)?;
+    crate::output::store::drain::worker(r, Some(&tgt))
 }
 
 /// [`call_hits`] for a library session ([`crate::output::store::session`]):

@@ -631,6 +631,13 @@ pub(crate) fn record(s: &CfStats) {
     }
 }
 
+/// Adds counts in [`recorded`]'s order (a worker process's).
+pub(crate) fn add_recorded(v: &[u64]) {
+    for (c, &x) in CF.iter().zip(v) {
+        c.fetch_add(x, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// The run's caller-first counts: real, spec, caller_spec, waits, jobs,
 /// merged, and the caller's parked time (ns).
 pub(crate) fn recorded() -> [u64; 7] {

@@ -25,6 +25,7 @@ fn main() {
     blast_rs::alloc::startup();
     blast_rs::seq::pool::pin_global();
     let given: Vec<String> = env::args().skip(1).collect();
+    let given_all = given.clone();
     // blast-rs's own flags (docs/plans/output_spill.md): -stream (text on
     // standard output during the run; `-out` then names the result
     // database) and -store PATH (where text output's result database goes)
@@ -53,6 +54,16 @@ fn main() {
     #[cfg(not(feature = "store"))]
     let front = args.clone();
     let res = blast_rs::cli::resolve_or_exit(blast_rs::cli::frontend::Program::Rmblastn, &front);
+    // a -procs worker (blast_rs::engine::procs): the search alone, its
+    // batches to the parent process (standard input is the parent's)
+    #[cfg(feature = "store")]
+    if blast_rs::engine::procs::is_worker() {
+        let matrix_dir = env::var("BLASTMAT").unwrap_or_else(|_| ".".into());
+        rmblastn::procs_worker(res, Path::new(&matrix_dir), &Libraries::default())
+            .unwrap_or_else(|e| blast_rs::engine::procs::worker_exit(&e));
+        return;
+    }
+    blast_rs::engine::procs::binary(&given_all);
     // a query file is read in windows as the search goes (result database
     // output, text output); standard input, or a file that can't be opened
     // as one (its error as before), is read whole first
@@ -72,6 +83,9 @@ fn main() {
     let matrix_dir = env::var("BLASTMAT").unwrap_or_else(|_| ".".into());
     #[cfg(feature = "store")]
     if store.is_some() {
+        if file.is_none() {
+            blast_rs::engine::procs::note(&res, "the query is standard input (or not a plain file)");
+        }
         match file {
             Some(_) => rmblastn::call_store_file(&args, Path::new(&matrix_dir), &Libraries::default()),
             None => rmblastn::call_store(&args, Path::new(&matrix_dir), &query, &Libraries::default()),
@@ -86,6 +100,11 @@ fn main() {
     {
         let kept = blast_rs::output::store::kept_path(&res, store_arg.as_deref().or(stream_out.as_deref()));
         let libs = Libraries::default();
+        if file.is_none() {
+            blast_rs::engine::procs::note(&res, "the query is standard input (or not a plain file)");
+        } else if stream {
+            blast_rs::engine::procs::note(&res, "-stream renders its text in one process");
+        }
         if stream {
             let mut out = io::stdout().lock();
             match file {

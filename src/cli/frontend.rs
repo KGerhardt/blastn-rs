@@ -172,6 +172,9 @@ impl OutFmt {
     }
 }
 
+/// `-procs auto`: threads per worker process (8 cores: an AMD CCX, one L3).
+pub const PROCS_AUTO_THREADS: usize = 8;
+
 /// `-part-rule`: how the default mode cuts the queries into parts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum PartRule {
@@ -243,6 +246,10 @@ pub struct Resolved {
     /// decoded subjects, bytes (`engine::subjcache`); None: the default
     /// rule. Output never depends on it
     pub subject_memory: Option<usize>,
+    /// `-procs` (blast-rs): worker processes the run's `threads` are
+    /// shared among (`engine::procs`; 1: this process alone, the
+    /// default). Output never depends on it
+    pub procs: usize,
     /// `-part-rule` (blast-rs): how the default mode cuts the queries into
     /// parts. Output never depends on it
     pub part_rule: PartRule,
@@ -906,6 +913,18 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
         .or_else(|| a.int("threads"))
         .unwrap_or_else(|| a.int("num_threads").unwrap())
         .max(1) as usize;
+    // -procs (blast-rs): worker processes sharing the `threads` threads
+    // (engine::procs); `auto`: one per 8 threads (an AMD CCX); never more
+    // processes than threads
+    let procs = match a.get("procs") {
+        None => 1,
+        Some("auto") => threads.div_ceil(PROCS_AUTO_THREADS),
+        Some(v) => match v.parse::<usize>() {
+            Ok(k) if k >= 1 => k,
+            _ => return Err(refuse(Class::Arg, format!("Argument \"procs\". Illegal value, expected a process count or auto: `{v}'"))),
+        },
+    }
+    .clamp(1, threads);
     let mut mt_mode = a.int("mt_mode").unwrap();
     if a.given("num_threads") {
         if num_threads > cpus {
@@ -1021,6 +1040,7 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
         perf_mode: a.flag("perf-mode"),
         query_parts,
         subject_memory: a.real("subject-memory").map(|gb| (gb * (1u64 << 30) as f64) as usize),
+        procs,
         part_rule: match a.get("part-rule") {
             Some("axis") => PartRule::Axis,
             Some("load") => PartRule::Load,

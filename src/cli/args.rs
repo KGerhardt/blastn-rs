@@ -242,6 +242,9 @@ pub const OPTIONS: &[Desc] = &[
     key("mask-out", T::FileOut),
     // blast-rs's worker count (BLAST's -num_threads is accepted too)
     key("threads", T::Int).c(C::IntGe(1)),
+    // worker processes sharing the thread count (engine::procs): a count,
+    // or `auto` (one per 8 threads)
+    key("procs", T::Str),
 ];
 
 /// RMBlast 2.17.1's `rmblastn` options: blastn's, with task `rmblastn` by
@@ -275,7 +278,7 @@ pub fn rmblastn_options() -> &'static [Desc] {
 /// blast-rs's own options (accepted as `-name` or `--name`).
 pub const OWN: &[&str] = &[
     "clean-input", "warts-and-all", "perf-mode", "query-parts", "part-rule", "mask-algo", "mask-combine", "culling-algo", "subject-memory", "longdust", "tantan-period", "tantan-r", "tantan-min-prob",
-    "ultra-period", "ultra-indel", "ultra-min-score", "ultra-window", "mask-out", "threads",
+    "ultra-period", "ultra-indel", "ultra-min-score", "ultra-window", "mask-out", "threads", "procs",
 ];
 
 /// Database-restricting options blast-rs has not ported.

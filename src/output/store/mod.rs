@@ -14,6 +14,7 @@
 //! [`crate::results`].
 
 pub mod build;
+pub mod drain;
 pub mod schema;
 pub mod session;
 pub mod sink;

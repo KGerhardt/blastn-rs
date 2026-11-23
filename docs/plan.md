@@ -868,6 +868,14 @@ count. BLAST's own threading (OpenMP over subject batches in traceback,
 split-by-database or split-by-query modes, `-mt_mode` heuristics) is not
 reproduced; `-mt_mode` is accepted and ignored.
 
+**Worker processes (2026-11-23).** `-procs K|auto` shares the T threads
+among K worker processes (about 8 threads each by `auto`), each its own
+address space, so the per-process mmap_lock (page faults, allocator
+mmap/munmap) is contended by T/K threads, not T. Units of the query file
+are pulled by the workers from the parent; result rows come back to the
+parent's result-database writer; output never depends on K
+(decisions.md, "Worker processes: `-procs`"; `engine::procs`).
+
 **The plan (2026-11-12): merged from docs/parallel_proposals/ (three
 independent proposals), the user's decisions there (README.md) and the
 DiagHash measurement (hash_measurement.md).** The preliminary design below

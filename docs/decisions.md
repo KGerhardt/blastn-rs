@@ -388,6 +388,69 @@ How a vote counts:
   left to vote on.
 - **`-mask-out`** writes the combined result (plus lower case).
 
+## Worker processes: `-procs` (2026-11-23)
+
+Anvil (2×64-core EPYC, kernel 4.18), one process at 64 threads on 100M
+short reads: 863% CPU, 1106 s system time, 268M minor faults. Every page
+fault and every allocator mmap/munmap/madvise goes through the process's
+one mmap_lock (no per-VMA locks on 4.18). The structural answer: K worker
+processes of about 8 threads (one CCX and its L3), each with its own lock.
+
+- **Option.** `-procs K` (blastn and rmblastn programs; blast-rs option),
+  or `-procs auto` = ⌈T/8⌉ (`frontend::PROCS_AUTO_THREADS`). T stays the
+  run's thread count (`-threads`, else `-num_threads`); worker i gets T/K
+  threads, the remainder one each to the first. K is capped at T. Default
+  1: one process, exactly as before. Output never depends on K.
+- **One engine.** The parent re-executes its own program with the same
+  command line and `BLAST_RS_PROCS_WORKER` set; a worker is the ordinary
+  engine (`run_on_inner`) on its threads. The switch is in the shared
+  drained result-database search (`output::store::drain`), which both
+  programs' text output (rendered from the kept database) and database
+  output already go through; the worker protocol is `engine::procs`.
+- **Work.** Default mode: a worker's query reader asks the parent for the
+  next unit when it runs out: a byte range of the query file cut at record
+  starts (`query::window::Starts`, the prescan's reader), about the window
+  the worker wants (at most an even share of the file), with its first
+  record's run-wide index and `-parse_deflines` count. Workers pull, so
+  load balances dynamically; a worker holds about one window ahead. The
+  one value the default mode takes from the whole input, the contiguous
+  table rule, is computed by the parent as the one-process run computes it
+  (records from the start until the choice is settled, else all) and sent
+  to every worker. `-warts-and-all`: the parent reads the file once (as
+  one process does) and gives each worker a contiguous share of the P
+  partitions by threads; partitions are output-relevant and fixed by the
+  options, so they map onto workers unchanged.
+- **Output.** Workers send result rows, not text: each finished batch's
+  result-database rows (Arrow IPC, tagged with its record range), on a
+  pipe to the parent, which decodes them and appends them to the run's own
+  writer, in completion order as one process's writer thread does; the
+  order index puts them in query order, and text is rendered from the
+  database at the end as before. So every output (text formats, the kept
+  `<out>.parquet`, `-outfmt parquet|arrow|sqlite`, `-query-table`) is the
+  one-process run's. No temp files; no reorder buffer (the database takes
+  any order), memory bounded by the pipes and a channel of 4K decoded
+  batches. `BLAST_RS_TIMING` phase times, faults, stage and scheduler
+  counts are summed over the workers; a `timing procs` line gives K, the
+  threads per worker, units dispatched and each worker's peak RSS.
+- **Shared and split.** The database is memory-mapped by each worker
+  (shared through the page cache, never copied). The decoded-subject
+  budget (`subjcache::budget(T)`) is split among the workers by threads,
+  so the total is unchanged.
+- **One process instead** (a one-line note): standard input or a
+  compressed query (no byte ranges), `-stream` (text rendered during the
+  run), `-warts-and-all` under `$BATCH_SIZE`, a library caller (only the
+  programs start workers), a build without the result database.
+- **Measured** (workstation, 2026-11-23; 1M real E. coli reads megablast,
+  T=8; output identical): K=1 2.73 s wall, 16.5 s user, 1.0 s sys, 426k
+  minor faults, 1.70 GB peak; K=2 2.76 s, 17.4/1.5 s, 560k, 0.83+0.87 GB;
+  K=4 2.69 s, 16.8/1.5 s, 547k, 4×0.44–0.47 GB. No contention to remove at
+  8 threads on WSL2's newer kernel; the target is many-core 4.18 hosts
+  (Anvil measurement pending).
+- **Failures.** A worker that exits non-zero or ends without its summary
+  fails the run with the worker named; the others are killed. Input errors
+  found while cutting units fail the run before those records are
+  searched.
+
 ## Open topics
 
 Each entry: what's open, where it shows up, what decides it.

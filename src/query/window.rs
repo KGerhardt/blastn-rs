@@ -258,100 +258,150 @@ pub fn seekable(path: &str) -> bool {
 /// Reads a [`seekable`] query file once with blastn's reader (the records,
 /// their errors, and `-parse_deflines`' checks of every id: `ids`),
 /// keeping only a [`Checkpoint`] every `every` records (32 bytes each).
-pub fn prescan(path: &str, mut ids: Option<&mut crate::output::tabular::IdState>, every: usize)
+pub fn prescan(path: &str, ids: Option<&mut crate::output::tabular::IdState>, every: usize)
                -> Result<Prescan, String> {
-    let mut raw = fasta::RawStream::open(path)?;
-    let mut nucl = subjects::NuclReader::default();
-    // records done and their residues
-    let (mut acc, mut started) = ((0usize, 0u128), 0usize);
-    let mut checks = Vec::new();
-    let done = |r: subjects::NuclRecord, acc: &mut (usize, u128),
-                ids: &mut Option<&mut crate::output::tabular::IdState>| -> Result<(), String> {
-        acc.0 += 1;
-        acc.1 += r.residues.len() as u128;
-        if let Some(st) = ids.as_deref_mut() {
-            let rec = QueryRecord { n: acc.0, title: r.defline, residues: Vec::new(), lcase: Vec::new(), range: None };
-            st.parse(std::slice::from_ref(&rec))?;
-        }
-        Ok(())
-    };
-    loop {
-        let got = raw.next_at(|at, id, seq| {
-            let starts = nucl.starts_record(id);
-            (at, starts, nucl.push_parts(id, fasta::lines(seq), 0, None))
-        });
-        let Some(got) = got else { break };
-        let (at, starts, out) = got?;
-        if let Some(r) = out? {
-            done(r, &mut acc, &mut ids)?;
-        }
-        if starts {
-            if started % every.max(1) == 0 {
-                let anon = ids.as_deref().map_or(0, |s| s.anon());
-                checks.push(Checkpoint { offset: at, index: started, cum: acc.1, anon });
-            }
-            started += 1;
-        }
-    }
-    if let Some(r) = nucl.finish() {
-        done(r, &mut acc, &mut ids)?;
-    }
-    let (n, cum) = acc;
-    Ok(Prescan { records: n, total: cum, checks })
+    collect(Starts::open(path, false, ids)?, every)
 }
 
 /// [`prescan`] with RMBlast's reader (`read_bytes_rmblast`: a record
 /// starts at each `>` line, and every non-white-space character of its
 /// other lines is a residue). Any regular file can be read again from a
 /// checkpoint (the reader takes the bytes as they are).
-pub fn prescan_rmblast(path: &str, mut ids: Option<&mut crate::output::tabular::IdState>, every: usize)
+pub fn prescan_rmblast(path: &str, ids: Option<&mut crate::output::tabular::IdState>, every: usize)
                        -> Result<Prescan, String> {
-    use std::io::BufRead;
-    let f = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
-    let mut rd = std::io::BufReader::with_capacity(1 << 16, f);
-    let (mut off, mut line) = (0u64, Vec::new());
-    let (mut n, mut cum, mut checks) = (0usize, 0u128, Vec::new());
-    // the record being read: its title and residues
-    let mut cur: Option<(Vec<u8>, usize)> = None;
-    let done = |t: Vec<u8>, len: usize, n: &mut usize, cum: &mut u128,
-                ids: &mut Option<&mut crate::output::tabular::IdState>| -> Result<(), String> {
-        *n += 1;
-        *cum += len as u128;
-        if let Some(st) = ids.as_deref_mut() {
-            let rec = QueryRecord { n: *n, title: t, residues: Vec::new(), lcase: Vec::new(), range: None };
+    collect(Starts::open(path, true, ids)?, every)
+}
+
+fn collect(mut s: Starts, every: usize) -> Result<Prescan, String> {
+    let mut checks = Vec::new();
+    while let Some(c) = s.next_start()? {
+        if c.index % every.max(1) == 0 {
+            checks.push(c);
+        }
+    }
+    let (records, total) = s.done();
+    Ok(Prescan { records, total, checks })
+}
+
+/// A query file's record starts, read once in order (blastn's reader, or
+/// RMBlast's), each as a [`Checkpoint`] to read again from; the records
+/// read with their errors, and `-parse_deflines`' checks of every id
+/// (`ids`). [`prescan`] keeps some; `engine::procs` cuts the file into
+/// units at them as it goes.
+pub struct Starts<'i> {
+    src: StartSrc,
+    ids: Option<&'i mut crate::output::tabular::IdState>,
+    /// records done and their residues
+    done: usize,
+    cum: u128,
+    /// records started
+    started: usize,
+}
+
+enum StartSrc {
+    Ncbi { raw: fasta::RawStream, nucl: subjects::NuclReader, end: bool },
+    /// RMBlast's: the reader, the offset read to, the line buffer, and the
+    /// record being read (its title and residues)
+    Rmblast { rd: Box<dyn std::io::BufRead + Send>, off: u64, line: Vec<u8>, cur: Option<(Vec<u8>, usize)>, end: bool },
+}
+
+impl<'i> Starts<'i> {
+    /// Opens `path` (`rmblast`: RMBlast's reader, else blastn's).
+    pub fn open(path: &str, rmblast: bool, ids: Option<&'i mut crate::output::tabular::IdState>)
+                -> Result<Self, String> {
+        let src = if rmblast {
+            let f = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+            StartSrc::Rmblast { rd: Box::new(std::io::BufReader::with_capacity(1 << 16, f)), off: 0, line: Vec::new(),
+                                cur: None, end: false }
+        } else {
+            StartSrc::Ncbi { raw: fasta::RawStream::open(path)?, nucl: subjects::NuclReader::default(), end: false }
+        };
+        Ok(Starts { src, ids, done: 0, cum: 0, started: 0 })
+    }
+
+    /// The records read and their residues (all of them once
+    /// [`Self::next_start`] gave `None`).
+    pub fn done(&self) -> (usize, u128) {
+        (self.done, self.cum)
+    }
+
+    fn finish(&mut self, title: Vec<u8>, len: usize) -> Result<(), String> {
+        self.done += 1;
+        self.cum += len as u128;
+        if let Some(st) = self.ids.as_deref_mut() {
+            let rec = QueryRecord { n: self.done, title, residues: Vec::new(), lcase: Vec::new(), range: None };
             st.parse(std::slice::from_ref(&rec))?;
         }
         Ok(())
-    };
-    loop {
-        line.clear();
-        let got = rd.read_until(b'\n', &mut line).map_err(|e| e.to_string())?;
-        if got == 0 {
-            break;
-        }
-        let at = off;
-        off += got as u64;
-        let l = line.strip_suffix(b"\n").unwrap_or(&line);
-        let l = l.strip_suffix(b"\r").unwrap_or(l);
-        if let Some(t) = l.strip_prefix(b">") {
-            if let Some((t0, len)) = cur.take() {
-                done(t0, len, &mut n, &mut cum, &mut ids)?;
+    }
+
+    fn check(&mut self, offset: u64) -> Checkpoint {
+        let anon = self.ids.as_deref().map_or(0, |s| s.anon());
+        let c = Checkpoint { offset, index: self.started, cum: self.cum, anon };
+        self.started += 1;
+        c
+    }
+
+    /// The next record's start (the records before it read), or `None`
+    /// at the end (every record read).
+    pub fn next_start(&mut self) -> Result<Option<Checkpoint>, String> {
+        use std::io::BufRead;
+        loop {
+            match &mut self.src {
+                StartSrc::Ncbi { raw, nucl, end } => {
+                    if *end {
+                        return Ok(None);
+                    }
+                    let got = raw.next_at(|at, id, seq| {
+                        let starts = nucl.starts_record(id);
+                        (at, starts, nucl.push_parts(id, fasta::lines(seq), 0, None))
+                    });
+                    let Some(got) = got else {
+                        *end = true;
+                        if let Some(r) = nucl.finish() {
+                            self.finish(r.defline, r.residues.len())?;
+                        }
+                        return Ok(None);
+                    };
+                    let (at, starts, out) = got?;
+                    if let Some(r) = out? {
+                        self.finish(r.defline, r.residues.len())?;
+                    }
+                    if starts {
+                        return Ok(Some(self.check(at)));
+                    }
+                }
+                StartSrc::Rmblast { rd, off, line, cur, end } => {
+                    if *end {
+                        return Ok(None);
+                    }
+                    line.clear();
+                    let got = rd.read_until(b'\n', line).map_err(|e| e.to_string())?;
+                    if got == 0 {
+                        *end = true;
+                        if let Some((t, len)) = cur.take() {
+                            self.finish(t, len)?;
+                        }
+                        return Ok(None);
+                    }
+                    let at = *off;
+                    *off += got as u64;
+                    let l = line.strip_suffix(b"\n").unwrap_or(line);
+                    let l = l.strip_suffix(b"\r").unwrap_or(l);
+                    if let Some(t) = l.strip_prefix(b">") {
+                        let prev = cur.replace((t.to_vec(), 0));
+                        if let Some((t0, len)) = prev {
+                            self.finish(t0, len)?;
+                        }
+                        return Ok(Some(self.check(at)));
+                    }
+                    if let Some((_, len)) = cur.as_mut() {
+                        *len += l.iter().filter(|c| !c.is_ascii_whitespace()).count();
+                    }
+                }
             }
-            if n % every.max(1) == 0 {
-                let anon = ids.as_deref().map_or(0, |s| s.anon());
-                checks.push(Checkpoint { offset: at, index: n, cum, anon });
-            }
-            cur = Some((t.to_vec(), 0));
-            continue;
-        }
-        if let Some((_, len)) = cur.as_mut() {
-            *len += l.iter().filter(|c| !c.is_ascii_whitespace()).count();
         }
     }
-    if let Some((t0, len)) = cur.take() {
-        done(t0, len, &mut n, &mut cum, &mut ids)?;
-    }
-    Ok(Prescan { records: n, total: cum, checks })
 }
 
 impl QueryReader {
@@ -362,6 +412,20 @@ impl QueryReader {
         let mut f = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
         f.seek(std::io::SeekFrom::Start(c.offset)).map_err(|e| format!("{path}: {e}"))?;
         QueryReader::from_reader(Box::new(f), path, rmblast, loc, c.index)
+    }
+
+    /// Reads `len` bytes of `path` from checkpoint `c` (`None`: to the
+    /// end): a unit of a file cut at record starts ([`Starts`]).
+    pub fn open_range(path: &str, c: &Checkpoint, len: Option<u64>, rmblast: bool, loc: Option<crate::query::Range>)
+                      -> Result<Self, String> {
+        use std::io::{Read, Seek};
+        let mut f = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+        f.seek(std::io::SeekFrom::Start(c.offset)).map_err(|e| format!("{path}: {e}"))?;
+        let src: Box<dyn Read + Send> = match len {
+            Some(n) => Box::new(f.take(n)),
+            None => Box::new(f),
+        };
+        QueryReader::from_reader(src, path, rmblast, loc, c.index)
     }
 }
 
