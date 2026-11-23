@@ -17,7 +17,8 @@ use super::{schema, StoreSpec};
 use crate::cli::frontend::Resolved;
 use crate::engine::{QueryHits, Target};
 use crate::output::render::{Cols, Rendered, cigar_m, coords, shape};
-use crate::output::tabular::{self, Col, QueryIds, SubjectInfo, TaxCols};
+use crate::output::tabular::{self, BatchIds, Col, QueryIds, SubjectInfo, TaxCols};
+use crate::query::window::QueryWindow;
 use crate::query::layer::QueryRecord;
 
 /// A hits column (see [`schema::CORE`], [`schema::OPTIONAL`]).
@@ -159,6 +160,10 @@ pub struct StoreWriter<'a> {
     kv: Vec<(String, String)>,
     run: serde_json::Map<String, serde_json::Value>,
     described: bool,
+    /// the query records the batches covered, and their residues (the
+    /// run's query summary; batches tile the records)
+    query_records: u64,
+    query_length: u64,
     processed: usize,
     rows: u64,
     th: Option<crate::seq::pool::Threads<'a>>,
@@ -231,7 +236,6 @@ pub struct StoreRows<'a> {
     subjects: HashMap<u32, SubjectInfo>,
     names: HashMap<u32, TaxCols>,
     taxdb: Option<crate::db::seqdb::TaxDb>,
-    qids: Option<std::sync::Arc<Vec<QueryIds>>>,
     processed: usize,
     rows: u64,
     th: Option<crate::seq::pool::Threads<'a>>,
@@ -245,6 +249,8 @@ pub struct StoreBatch {
     queries: Option<arrow_array::RecordBatch>,
     rows: u64,
     processed: usize,
+    /// the residues of the records `range` covers
+    length: u64,
 }
 
 /// Rows per written batch (Parquet row groups hold up to 1 Mi).
@@ -318,7 +324,6 @@ impl<'a> StoreRows<'a> {
             subjects: HashMap::new(),
             names: HashMap::new(),
             taxdb: if want.names { crate::db::seqdb::TaxDb::open() } else { None },
-            qids: None,
             processed: 0,
             rows: 0,
             th: Some(th),
@@ -360,6 +365,8 @@ impl<'a> StoreWriter<'a> {
             kv: Vec::new(),
             run,
             described: false,
+            query_records: 0,
+            query_length: 0,
             processed: 0,
             rows: 0,
             th: None,
@@ -382,7 +389,6 @@ impl<'a> StoreWriter<'a> {
             subjects: HashMap::new(),
             names: HashMap::new(),
             taxdb: if self.want.names { crate::db::seqdb::TaxDb::open() } else { None },
-            qids: None,
             processed: 0,
             rows: 0,
             th: Some(crate::seq::pool::Threads::process(1)?),
@@ -390,12 +396,13 @@ impl<'a> StoreWriter<'a> {
     }
 
     /// Writes rows built by a [`StoreRows`] (any order: each row carries
-    /// its query index and ranks). `tgt`/`recs`: the run's, for the
-    /// metadata.
-    pub fn append(&mut self, tgt: &Target, recs: &[QueryRecord], b: StoreBatch) -> Result<(), String> {
+    /// its query index and ranks). `tgt`: the run's, for the metadata.
+    pub fn append(&mut self, tgt: &Target, b: StoreBatch) -> Result<(), String> {
         if !self.described {
-            self.describe(tgt, recs);
+            self.describe(tgt);
         }
+        self.query_records += b.range.len() as u64;
+        self.query_length += b.length;
         let sink = self.sink.as_mut().unwrap();
         let n = |x: &Option<arrow_array::RecordBatch>| x.as_ref().map_or(0, |b| b.num_rows() as u64);
         if self.order[0].add(&b.range, n(&b.hits), b.hits.is_some() as u64) {
@@ -438,14 +445,16 @@ impl<'a> StoreWriter<'a> {
         Ok(())
     }
 
-    /// One batch: the records `range` of `recs` (all records of the run)
-    /// and their hit lists, as [`tabular::TabularWriter::batch`] takes them
-    /// (built on this writer's threads, written in this order).
-    pub fn batch(&mut self, tgt: &Target, recs: &[QueryRecord], range: Range<usize>, hits: &[QueryHits])
+    /// One batch: the records `range` of `recs` (a window of the run's
+    /// records) and their hit lists, as [`tabular::TabularWriter::batch`]
+    /// takes them (built on this writer's threads, written in this order).
+    pub fn batch(&mut self, tgt: &Target, recs: &QueryWindow, range: Range<usize>, hits: &[QueryHits])
                  -> Result<(), String> {
         if !self.described {
-            self.describe(tgt, recs);
+            self.describe(tgt);
         }
+        self.query_records += range.len() as u64;
+        self.query_length += length(recs, &range);
         if self.own.is_none() {
             let mut own = self.rows()?;
             own.th = Some(match self.th.clone() {
@@ -468,16 +477,10 @@ impl<'a> StoreWriter<'a> {
 }
 
 impl<'a> StoreRows<'a> {
-    /// Use these query ids (every record's) instead of computing them on
-    /// the first batch: builders on several threads share one copy.
-    pub fn with_ids(mut self, ids: std::sync::Arc<Vec<QueryIds>>) -> Self {
-        self.qids = Some(ids);
-        self
-    }
-
     /// One batch's rows as record batches for [`StoreWriter::append`].
-    pub fn build(&mut self, tgt: &Target, recs: &[QueryRecord], range: Range<usize>, hits: &[QueryHits])
+    pub fn build(&mut self, tgt: &Target, recs: &QueryWindow, range: Range<usize>, hits: &[QueryHits])
                  -> Result<StoreBatch, String> {
+        let length = length(recs, &range);
         let (p0, r0) = (self.processed, self.rows);
         self.add(tgt, recs, range.clone(), hits)?;
         let hits = if self.hb.rows > 0 { Some(self.hb.take()?) } else { None };
@@ -485,21 +488,19 @@ impl<'a> StoreRows<'a> {
             Some(q) if q.rows > 0 => Some(q.take()?),
             _ => None,
         };
-        Ok(StoreBatch { range, hits, queries, rows: self.rows - r0, processed: self.processed - p0 })
+        Ok(StoreBatch { range, hits, queries, rows: self.rows - r0, processed: self.processed - p0, length })
     }
 
     /// One batch's rows into the builders.
-    fn add(&mut self, tgt: &Target, recs: &[QueryRecord], range: Range<usize>, hits: &[QueryHits])
+    fn add(&mut self, tgt: &Target, recs: &QueryWindow, range: Range<usize>, hits: &[QueryHits])
            -> Result<(), String> {
-        if self.qids.is_none() {
-            self.qids = Some(std::sync::Arc::new(QueryIds::all(recs, self.r.parse_deflines)?));
-        }
+        let qids = BatchIds::of(recs, range.clone(), self.r.parse_deflines)?;
         if self.th.is_none() {
             self.th = Some(crate::seq::pool::Threads::process(self.r.threads)?);
         }
         let r = self.r;
         let want = self.want;
-        let qids = self.qids.as_ref().unwrap();
+        let qids = &qids;
         let by_record: HashMap<usize, &QueryHits> = hits.iter().map(|h| (h.record, h)).collect();
         // per hit list: (record, list, lf, ql, lf_cov, subject rank)
         type Job<'j> = (&'j QueryRecord, &'j crate::hits::HitList, usize, usize, usize, u32);
@@ -628,8 +629,8 @@ impl<'a> StoreRows<'a> {
 }
 
 impl StoreWriter<'_> {
-    /// The target and query summary for the run's metadata (first batch).
-    fn describe(&mut self, tgt: &Target, recs: &[QueryRecord]) {
+    /// The target summary for the run's metadata (first batch).
+    fn describe(&mut self, tgt: &Target) {
         self.described = true;
         use serde_json::json;
         let t = tgt.totals();
@@ -637,10 +638,19 @@ impl StoreWriter<'_> {
             d.insert("num_seqs".into(), json!(t.num_seqs));
             d.insert("total_length".into(), json!(t.total_length));
         }
-        let total: u64 = recs.iter().map(|r| r.residues.len() as u64).sum();
+    }
+
+    /// The query summary for the run's metadata, once every batch is in
+    /// (the batches tile the records).
+    fn describe_queries(&mut self) {
+        use serde_json::json;
+        if !self.described {
+            return;
+        }
+        let (n, len) = (self.query_records, self.query_length);
         if let Some(serde_json::Value::Object(q)) = self.run.get_mut("query") {
-            q.insert("records".into(), json!(recs.len()));
-            q.insert("total_length".into(), json!(total));
+            q.insert("records".into(), json!(n));
+            q.insert("total_length".into(), json!(len));
         }
     }
 
@@ -648,6 +658,7 @@ impl StoreWriter<'_> {
     /// moved into place.
     pub fn finish(mut self) -> Result<(), String> {
         self.flush(true)?;
+        self.describe_queries();
         self.run.insert("finished".into(), serde_json::Value::String(super::now()));
         self.run.insert("hits".into(), self.rows.into());
         self.run.insert("queries_searched".into(), self.processed.into());
@@ -668,6 +679,11 @@ impl StoreWriter<'_> {
         let kv = std::mem::take(&mut self.kv);
         self.sink.take().unwrap().finish(&kv)
     }
+}
+
+/// The residues of records `range`.
+fn length(recs: &QueryWindow, range: &Range<usize>) -> u64 {
+    recs[range.clone()].iter().map(|r| r.residues.len() as u64).sum()
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -17,18 +17,72 @@ pub struct RawRecord {
 fn collect<'a>(mut r: Box<dyn needletail::FastxReader + 'a>, what: &str) -> Result<Vec<RawRecord>, String> {
     let mut out = Vec::new();
     while let Some(rec) = r.next() {
-        let rec = rec.map_err(|e| malformed(what, e))?;
-        let lines = if rec.raw_seq().is_empty() {
-            Vec::new()
-        } else {
-            rec.raw_seq()
-                .split(|&b| b == b'\n')
-                .map(|l| l.strip_suffix(b"\r").unwrap_or(l).to_vec())
-                .collect()
-        };
-        out.push(RawRecord { defline: rec.id().to_vec(), lines });
+        out.push(raw(&rec.map_err(|e| malformed(what, e))?));
     }
     Ok(out)
+}
+
+/// One record as [`RawRecord`] keeps it.
+fn raw(rec: &needletail::parser::SequenceRecord) -> RawRecord {
+    raw_parts(rec.id(), &rec.raw_seq())
+}
+
+fn raw_parts(id: &[u8], seq: &[u8]) -> RawRecord {
+    RawRecord { defline: id.to_vec(), lines: lines(seq).map(|l| l.to_vec()).collect() }
+}
+
+/// A record's sequence lines as [`RawRecord::lines`] holds them (none for
+/// an empty sequence; a trailing `\r` removed).
+pub fn lines(seq: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let none = seq.is_empty();
+    seq.split(|&b| b == b'\n').filter(move |_| !none).map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+}
+
+/// A FASTA/FASTQ file (or standard input, `-`) read one record at a time
+/// ([`read_file`]'s records, in order, without holding the file): the
+/// parser's buffer (needletail's, 64 kB, grown to the longest record).
+pub struct RawStream {
+    what: String,
+    r: Option<Box<dyn needletail::FastxReader>>,
+}
+
+impl RawStream {
+    /// Opens `path` (`-`: standard input); an empty input has no records.
+    pub fn open(path: &str) -> Result<RawStream, String> {
+        let (what, src): (String, Box<dyn std::io::Read + Send>) = if path == "-" {
+            ("the input".into(), Box::new(std::io::stdin()))
+        } else {
+            let f = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+            (path.to_string(), Box::new(f))
+        };
+        RawStream::from_reader(src, &what)
+    }
+
+    /// Records from `src` (`what`: its name in messages).
+    pub fn from_reader(src: Box<dyn std::io::Read + Send>, what: &str) -> Result<RawStream, String> {
+        use std::io::BufRead;
+        let what = what.to_string();
+        let mut b = std::io::BufReader::with_capacity(1 << 16, src);
+        if b.fill_buf().map_err(|e| format!("{what}: {e}"))?.is_empty() {
+            return Ok(RawStream { what, r: None });
+        }
+        let r = needletail::parse_fastx_reader(b).map_err(|e| malformed(&what, e))?;
+        Ok(RawStream { what, r: Some(r) })
+    }
+
+    /// The next record, or `None` at the end.
+    pub fn next_record(&mut self) -> Option<Result<RawRecord, String>> {
+        self.next_with(|id, seq| raw_parts(id, seq))
+    }
+
+    /// `f` on the next record as the parser holds it (its definition line
+    /// without `>`, and its sequence bytes with their line breaks), no
+    /// copy made; `None` at the end.
+    pub fn next_with<T>(&mut self, f: impl FnOnce(&[u8], &[u8]) -> T) -> Option<Result<T, String>> {
+        let r = self.r.as_mut()?;
+        let rec = r.next()?;
+        Some(rec.map(|x| f(x.id(), &x.raw_seq())).map_err(|e| malformed(&self.what, e)))
+    }
 }
 
 /// A parse error: malformed input is the user's to fix.

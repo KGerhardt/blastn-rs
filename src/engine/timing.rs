@@ -218,9 +218,12 @@ impl PartDiag {
         let helper = std::thread::current().id() != self.caller;
         let (_, rss) = rss_kb();
         let rec = ((t - self.t0).as_secs_f64(), secs, helper, rss, take_prelim_peak(), heap_in_use(), th);
-        if let Some(r) = self.rec.lock().unwrap_or_else(|e| e.into_inner()).get_mut(k) {
-            *r = Some(rec);
+        let mut all = self.rec.lock().unwrap_or_else(|e| e.into_inner());
+        if all.len() <= k {
+            // a stream's parts, numbered as they come
+            all.resize(k + 1, None);
         }
+        all[k] = Some(rec);
         x
     }
 

@@ -19,6 +19,7 @@ use std::io::Write as _;
 use crate::engine::{QueryHits, Target};
 use crate::cli::frontend::Resolved;
 use crate::query::layer::QueryRecord;
+use crate::query::window::QueryWindow;
 use crate::db::defline::{SeqId, worst_rank};
 use crate::db::seqid::{acc, clean_title, find_gi, first_token, reader_title, seqid_list, split_defline, titles};
 use crate::output::{tabular_bit_score, tabular_evalue};
@@ -189,18 +190,57 @@ impl QueryIds {
         if !parse {
             return Ok(recs.iter().map(QueryIds::plain).collect());
         }
+        IdState::default().parse(recs)
+    }
+
+    /// Without `-parse_deflines`: the title's first token (or `Query_<n>`)
+    /// as a local id; the reader title.
+    pub fn plain(rec: &QueryRecord) -> Self {
+        let t = reader_title(&rec.title);
+        let tok = first_token(t);
+        let id = if tok.is_empty() { format!("Query_{}", rec.n) } else { String::from_utf8_lossy(tok).into_owned() };
+        let title = String::from_utf8_lossy(t).into_owned();
+        QueryIds {
+            seqid: id.clone(),
+            acc: id.clone(),
+            accver: id,
+            gi: "0".into(),
+            header: title.trim_matches(|c: char| c.is_ascii_whitespace()).to_string(),
+        }
+    }
+}
+
+/// `-parse_deflines` over a run's records, window by window in file
+/// order: the records without an id numbered among themselves, and every
+/// id seen, for the duplicate refusal, as a 128-bit hash with its record
+/// number (about 40 bytes per record with an id, for the run).
+#[derive(Default)]
+pub struct IdState {
+    anon: usize,
+    seen: HashMap<u128, usize>,
+}
+
+impl IdState {
+    /// The ids of the next records (they follow the ones given before).
+    pub fn parse(&mut self, recs: &[QueryRecord]) -> Result<Vec<QueryIds>, String> {
+        use std::hash::{Hash, Hasher};
         let mut out = Vec::with_capacity(recs.len());
-        let mut anon = 0;
-        let mut seen: HashMap<String, usize> = HashMap::new();
         for rec in recs {
             let (id, title) = split_defline(&rec.title);
             let ids = if id.is_empty() {
-                anon += 1;
-                vec![SeqId::Local(crate::db::defline::ObjectId::Str(format!("Query_{anon}")))]
+                self.anon += 1;
+                vec![SeqId::Local(crate::db::defline::ObjectId::Str(format!("Query_{}", self.anon)))]
             } else {
                 let tok = String::from_utf8_lossy(id).into_owned();
                 let ids = crate::db::defline::parse_fasta_ids(&tok)?;
-                if let Some(k) = seen.insert(ids.iter().map(SeqId::fasta).collect::<Vec<_>>().join("|"), rec.n) {
+                let key = ids.iter().map(SeqId::fasta).collect::<Vec<_>>().join("|");
+                let h = |salt: u8| {
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    salt.hash(&mut h);
+                    key.hash(&mut h);
+                    h.finish() as u128
+                };
+                if let Some(k) = self.seen.insert(h(0) << 64 | h(1), rec.n) {
                     return Err(format!(
                         "-parse_deflines: query records {k} and {} have the same id {tok:?}; give them distinct ids",
                         rec.n
@@ -220,20 +260,33 @@ impl QueryIds {
         }
         Ok(out)
     }
+}
 
-    /// Without `-parse_deflines`: the title's first token (or `Query_<n>`)
-    /// as a local id; the reader title.
-    fn plain(rec: &QueryRecord) -> Self {
-        let t = reader_title(&rec.title);
-        let tok = first_token(t);
-        let id = if tok.is_empty() { format!("Query_{}", rec.n) } else { String::from_utf8_lossy(tok).into_owned() };
-        let title = String::from_utf8_lossy(t).into_owned();
-        QueryIds {
-            seqid: id.clone(),
-            acc: id.clone(),
-            accver: id,
-            gi: "0".into(),
-            header: title.trim_matches(|c: char| c.is_ascii_whitespace()).to_string(),
+/// The ids of a batch's records, indexed by record index: the window's
+/// (`-parse_deflines`, set by the run) or each record's own, made here.
+pub(crate) enum BatchIds<'w> {
+    Window(&'w QueryWindow),
+    Own(usize, Vec<QueryIds>),
+}
+
+impl<'w> BatchIds<'w> {
+    pub(crate) fn of(w: &'w QueryWindow, range: std::ops::Range<usize>, parse: bool) -> Result<Self, String> {
+        if parse {
+            return match w.parsed_ids() {
+                Some(_) => Ok(BatchIds::Window(w)),
+                None => Err("-parse_deflines: the query window has no ids".into()),
+            };
+        }
+        Ok(BatchIds::Own(range.start, w[range].iter().map(QueryIds::plain).collect()))
+    }
+}
+
+impl std::ops::Index<usize> for BatchIds<'_> {
+    type Output = QueryIds;
+    fn index(&self, i: usize) -> &QueryIds {
+        match self {
+            BatchIds::Window(w) => &w.parsed_ids().unwrap()[i - w.start()],
+            BatchIds::Own(base, v) => &v[i - base],
         }
     }
 }
@@ -918,7 +971,6 @@ pub struct TabularWriter<'a> {
     subjects: HashMap<u32, SubjectInfo>,
     names: HashMap<u32, TaxCols>,
     taxdb: Option<crate::db::seqdb::TaxDb>,
-    qids: Option<std::sync::Arc<Vec<QueryIds>>>,
     processed: usize,
     /// formatting threads (`-threads` > 1): the calling thread and helpers
     /// from the pool the search uses; the process's pool for `-threads`,
@@ -958,7 +1010,6 @@ impl<'a> TabularWriter<'a> {
             subjects: HashMap::new(),
             names: HashMap::new(),
             taxdb,
-            qids: None,
             processed: 0,
             cols,
         }
@@ -969,14 +1020,6 @@ impl<'a> TabularWriter<'a> {
     /// process's.
     pub fn with_threads(mut self, th: crate::seq::pool::Threads<'a>) -> Self {
         self.th = Some(th);
-        self
-    }
-
-    /// Use these query ids (every record's, as [`QueryIds::all`] gives
-    /// them) instead of computing them on the first batch: writers on
-    /// several threads share one copy.
-    pub fn with_ids(mut self, ids: std::sync::Arc<Vec<QueryIds>>) -> Self {
-        self.qids = Some(ids);
         self
     }
 
@@ -1008,18 +1051,16 @@ impl<'a> TabularWriter<'a> {
         }
     }
 
-    /// One batch: the records `range` of `recs` (all records of the run)
-    /// and their hit lists.
-    pub fn batch(&mut self, out: &mut Vec<u8>, tgt: &Target, recs: &[QueryRecord], range: std::ops::Range<usize>,
+    /// One batch: the records `range` of `recs` (a window of the run's
+    /// records, indexed by record) and their hit lists.
+    pub fn batch(&mut self, out: &mut Vec<u8>, tgt: &Target, recs: &QueryWindow, range: std::ops::Range<usize>,
                  hits: &[QueryHits]) -> Result<(), String> {
-        if self.qids.is_none() {
-            self.qids = Some(std::sync::Arc::new(QueryIds::all(recs, self.r.parse_deflines)?));
-        }
+        let qids = BatchIds::of(recs, range.clone(), self.r.parse_deflines)?;
         if self.th.is_none() {
             self.th = Some(crate::seq::pool::Threads::process(self.r.threads)?);
         }
         let TabularWriter { r, cols, comments, delim, csv, need_seq, need_letters, ident_cols, db_arg, subjects, names, taxdb,
-                            qids, processed, th } = self;
+                            processed, th } = self;
         let th = th.as_ref().unwrap();
         let (r, comments, csv, need_seq, delim) = (*r, *comments, *csv, *need_seq, delim.as_str());
         // identities. Default: as the search aligned them. Under
@@ -1034,7 +1075,7 @@ impl<'a> TabularWriter<'a> {
         let letter_ident = need_seq || !r.warts_and_all;
         let render = *need_letters || (r.warts_and_all && need_seq && *ident_cols && tgt.hard_masked());
         let check = output_check();
-        let qids = qids.as_ref().unwrap();
+        let qids = &qids;
         let by_record: HashMap<usize, &QueryHits> = hits.iter().map(|h| (h.record, h)).collect();
         // the batch as segments: each query's header text, then its lists
         // (formatted on the pool, each into its own buffer), in order
@@ -1265,17 +1306,15 @@ impl TabularWriter<'_> {
     /// [`Self::batch`]'s rows as typed hits into `b` (rmblastn's columns;
     /// the same coordinates, letters and statistics the rows print).
     pub(crate) fn hits_batch(&mut self, b: &mut crate::repeatmasker::hits::HitsBuilder, tgt: &Target,
-                             recs: &[QueryRecord], range: std::ops::Range<usize>, hits: &[QueryHits])
+                             recs: &QueryWindow, range: std::ops::Range<usize>, hits: &[QueryHits])
                              -> Result<(), String> {
         use crate::repeatmasker::hits;
-        if self.qids.is_none() {
-            self.qids = Some(std::sync::Arc::new(QueryIds::all(recs, self.r.parse_deflines)?));
-        }
+        let qids = BatchIds::of(recs, range.clone(), self.r.parse_deflines)?;
         if self.th.is_none() {
             self.th = Some(crate::seq::pool::Threads::process(self.r.threads)?);
         }
         let r = self.r;
-        let (qids, th) = (self.qids.as_ref().unwrap(), self.th.as_ref().unwrap());
+        let th = self.th.as_ref().unwrap();
         let by_record: HashMap<usize, &QueryHits> = hits.iter().map(|h| (h.record, h)).collect();
         // per hit list: (query index, its letters when alignments are
         // kept, record, list, searched range start and length)

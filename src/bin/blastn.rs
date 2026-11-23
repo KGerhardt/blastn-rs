@@ -9,6 +9,7 @@
 
 use blast_rs::engine::{self, RunOptions};
 use blast_rs::{cli, cli::frontend::{Program, Resolved, Target}, query::layer as query_layer, output::tabular};
+use blast_rs::query::window::QueryWindow;
 use rayon::prelude::*;
 use std::io::Write;
 use std::{env, process::exit};
@@ -227,23 +228,10 @@ fn run_into_store(res: &Resolved, mut sw: blast_rs::output::store::StoreWriter) 
     // carries its query index and ranks: blastres puts them back in
     // BLAST's order)
     let builders = StoreBuilders::new(&sw, res)?;
-    let ids = SharedIds::default();
-    let each = |tgt: &engine::Target, recs: &[query_layer::QueryRecord], range: std::ops::Range<usize>,
-                hits: &[engine::QueryHits]| builders.build(ids.get(recs, res)?, tgt, recs, range, hits);
-    engine::run_drained(res, RunOptions::default(), &mut (), &each,
-                        &mut |tgt, recs, b| sw.append(tgt, recs, b), drain_cap(res))?;
+    let each = |tgt: &engine::Target, recs: &QueryWindow, range: std::ops::Range<usize>,
+                hits: &[engine::QueryHits]| builders.build(tgt, recs, range, hits);
+    engine::run_drained(res, RunOptions::default(), &mut (), &each, &mut |tgt, b| sw.append(tgt, b), drain_cap(res))?;
     sw.finish()
-}
-
-/// Every record's query ids, computed once on the first batch and shared
-/// by all writers and row builders.
-#[derive(Default)]
-struct SharedIds(std::sync::OnceLock<Result<std::sync::Arc<Vec<tabular::QueryIds>>, String>>);
-
-impl SharedIds {
-    fn get(&self, recs: &[query_layer::QueryRecord], res: &Resolved) -> Result<std::sync::Arc<Vec<tabular::QueryIds>>, String> {
-        self.0.get_or_init(|| tabular::QueryIds::all(recs, res.parse_deflines).map(std::sync::Arc::new)).clone()
-    }
 }
 
 /// Row builders for a result file, one per search thread at a time (made
@@ -262,11 +250,9 @@ impl<'a> StoreBuilders<'a> {
         Ok(StoreBuilders { free: std::sync::Mutex::new(free) })
     }
 
-    fn build(&self, ids: std::sync::Arc<Vec<tabular::QueryIds>>, tgt: &engine::Target, recs: &[query_layer::QueryRecord],
-             range: std::ops::Range<usize>, hits: &[engine::QueryHits])
+    fn build(&self, tgt: &engine::Target, recs: &QueryWindow, range: std::ops::Range<usize>, hits: &[engine::QueryHits])
              -> Result<blast_rs::output::store::writer::StoreBatch, String> {
         let mut b = self.free.lock().unwrap_or_else(|e| e.into_inner()).pop().ok_or("no free row builder")?;
-        b = b.with_ids(ids);
         let r = b.build(tgt, recs, range, hits);
         self.free.lock().unwrap_or_else(|e| e.into_inner()).push(b);
         r
@@ -309,28 +295,27 @@ impl Drop for WorkDir {
 }
 
 /// A rendered batch for the streamer: its records, its text (a file in the
-/// work directory; `None`: no text), its queries for `-outfmt 7`'s count,
-/// and the run's record count.
+/// work directory; `None`: no text), and its queries for `-outfmt 7`'s
+/// count.
 struct Rendered {
     range: std::ops::Range<usize>,
     text: Option<std::path::PathBuf>,
     processed: usize,
-    total: usize,
 }
 
 /// Writes the rendered batches to `w` in record order as they become
 /// contiguous, deleting each file once copied: the batches tile the
 /// records, so the next one to write starts where the last ended.
 /// `head`/`foot`: the format's header, and its footer given the query
-/// count.
+/// count. Returns where the written records end and the batches left
+/// unwritten (none once every record's batch came).
 fn stream(rx: std::sync::mpsc::Receiver<Rendered>, w: &mut dyn Write, head: &[u8],
-          foot: &dyn Fn(usize) -> Vec<u8>) -> Result<(), String> {
+          foot: &dyn Fn(usize) -> Vec<u8>) -> Result<(usize, usize), String> {
     let io = |e: std::io::Error| e.to_string();
     w.write_all(head).map_err(io)?;
     let mut pending: std::collections::BTreeMap<usize, Rendered> = Default::default();
-    let (mut next, mut processed, mut total) = (0usize, 0usize, None);
+    let (mut next, mut processed) = (0usize, 0usize);
     for r in rx {
-        total = Some(r.total);
         pending.insert(r.range.start, r);
         while let Some(r) = pending.remove(&next) {
             if let Some(p) = &r.text {
@@ -343,12 +328,11 @@ fn stream(rx: std::sync::mpsc::Receiver<Rendered>, w: &mut dyn Write, head: &[u8
             next = r.range.end;
         }
     }
-    if let Some(t) = total {
-        if next != t || !pending.is_empty() {
-            return Err(format!("output: batches end at record {next} of {t} ({} not written)", pending.len()));
-        }
+    if !pending.is_empty() {
+        return Ok((next, pending.len()));
     }
-    w.write_all(&foot(processed)).and_then(|_| w.flush()).map_err(io)
+    w.write_all(&foot(processed)).and_then(|_| w.flush()).map_err(io)?;
+    Ok((next, 0))
 }
 
 /// The search and its tabular output (`-outfmt 6/7/10/20`), drained
@@ -364,8 +348,7 @@ fn search(res: &Resolved, w: Box<dyn Write + Send>, store: Option<(String, &[Str
     let mut head = Vec::new();
     proto.start(&mut head);
     // the writers rendering on the search threads (one per concurrent
-    // batch), sharing the query ids
-    let ids = SharedIds::default();
+    // batch)
     let writers: std::sync::Mutex<Vec<tabular::TabularWriter>> = Default::default();
     let (tx, rx) = std::sync::mpsc::channel::<Rendered>();
     // taken (closing the stream) when the search ends
@@ -388,14 +371,12 @@ fn search(res: &Resolved, w: Box<dyn Write + Send>, store: Option<(String, &[Str
     };
     #[cfg(not(feature = "store"))]
     let _ = &store;
-    let each = |tgt: &engine::Target, recs: &[query_layer::QueryRecord], range: std::ops::Range<usize>,
+    let each = |tgt: &engine::Target, recs: &QueryWindow, range: std::ops::Range<usize>,
                 hits: &[engine::QueryHits]| -> Result<Built, String> {
-        let ids = ids.get(recs, res)?;
         let mut tw = match writers.lock().unwrap_or_else(|e| e.into_inner()).pop() {
             Some(tw) => tw,
             None => tabular::TabularWriter::new(res, &db_arg)
-                .with_threads(blast_rs::seq::pool::Threads::process(1)?)
-                .with_ids(ids.clone()),
+                .with_threads(blast_rs::seq::pool::Threads::process(1)?),
         };
         let before = tw.processed();
         // formatted in slices of about 64k rows, so a large batch's text is
@@ -440,7 +421,7 @@ fn search(res: &Resolved, w: Box<dyn Write + Send>, store: Option<(String, &[Str
             }
             None => None,
         };
-        let msg = Rendered { range: range.clone(), text, processed, total: recs.len() };
+        let msg = Rendered { range: range.clone(), text, processed };
         {
             let tx = tx.lock().unwrap_or_else(|e| e.into_inner());
             tx.as_ref().map_or(Err(()), |t| t.send(msg).map_err(|_| ())).map_err(|_| "the output streamer stopped".to_string())?;
@@ -448,7 +429,7 @@ fn search(res: &Resolved, w: Box<dyn Write + Send>, store: Option<(String, &[Str
         // the result database's rows, built here too
         #[cfg(feature = "store")]
         if let Some(b) = &builders {
-            return b.build(ids, tgt, recs, range, hits).map(Some);
+            return b.build(tgt, recs, range, hits).map(Some);
         }
         Ok(None)
     };
@@ -462,18 +443,23 @@ fn search(res: &Resolved, w: Box<dyn Write + Send>, store: Option<(String, &[Str
             let mut w = w;
             stream(rx, &mut *w, &head, &foot)
         });
-        let searched = engine::run_drained(res, RunOptions::default(), &mut (), &each, &mut |tgt, recs, b| {
+        let searched = engine::run_drained(res, RunOptions::default(), &mut (), &each, &mut |tgt, b| {
             #[cfg(feature = "store")]
             if let (Some(sw), Some(b)) = (sw.as_mut(), b) {
-                return sw.append(tgt, recs, b);
+                return sw.append(tgt, b);
             }
             #[cfg(not(feature = "store"))]
-            let _ = (tgt, recs, b);
+            let _ = (tgt, b);
             Ok(())
         }, drain_cap(res));
         tx.lock().unwrap_or_else(|e| e.into_inner()).take();
         let streamed = streamer.join().unwrap_or_else(|_| Err("the output streamer panicked".into()));
-        searched.and(streamed)
+        let total = searched?;
+        let (next, left) = streamed?;
+        if next != total || left > 0 {
+            return Err(format!("output: batches end at record {next} of {total} ({left} not written)"));
+        }
+        Ok(())
     })?;
     #[cfg(feature = "store")]
     if let Some(sw) = sw {

@@ -55,6 +55,18 @@ fn plausible(line: &[u8]) -> bool {
     !(bad >= good / 3 && (check.len() > 3 || good == 0 || bad > good))
 }
 
+/// The upper-case letters [`NuclReader`] keeps as they are.
+static UPPER_RESIDUE: [bool; 256] = {
+    let mut t = [false; 256];
+    let s = b"ABCDGHKMNRSTUVWY";
+    let mut i = 0;
+    while i < s.len() {
+        t[s[i] as usize] = true;
+        i += 1;
+    }
+    t
+};
+
 /// A `>?N` / `>?unkN` gap line: the number of N residues it stands for.
 fn gap_line(defline: &[u8]) -> Option<usize> {
     let rest = defline.strip_prefix(b"?")?;
@@ -67,20 +79,49 @@ fn gap_line(defline: &[u8]) -> Option<usize> {
 /// fHyphensIgnoreAndWarn | fNoSplit`, ids not parsed): records in file
 /// order, `>?N` gap lines merged into the record before them.
 pub fn ncbi_nucleotide(raw: &[RawRecord], report: &mut ReadReport) -> Result<Vec<NuclRecord>, String> {
-    let mut out: Vec<NuclRecord> = Vec::new();
-    let mut line_no = 0usize;
+    let mut rd = NuclReader::default();
+    let mut out = Vec::new();
     for r in raw {
-        line_no += 1;
-        if let (Some(n), Some(cur)) = (gap_line(&r.defline), out.last_mut()) {
+        out.extend(rd.push(r, report)?);
+    }
+    out.extend(rd.finish());
+    Ok(out)
+}
+
+/// [`ncbi_nucleotide`] one raw record at a time (a streamed file): a
+/// record is complete once the next one that is not a gap line starts, or
+/// at the end. Holds the record being read.
+#[derive(Default)]
+pub struct NuclReader {
+    line_no: usize,
+    cur: Option<NuclRecord>,
+}
+
+impl NuclReader {
+    /// The next raw record: the record it completes, if any.
+    pub fn push(&mut self, r: &RawRecord, report: &mut ReadReport) -> Result<Option<NuclRecord>, String> {
+        self.push_parts(&r.defline, r.lines.iter().map(|l| l.as_slice()), 0, Some(report))
+    }
+
+    /// [`Self::push`] on a record as the parser holds it: its definition
+    /// line and its sequence lines (`hint`: about the residues they hold).
+    /// Without a `report` the warnings are not made.
+    pub fn push_parts<'l>(&mut self, defline: &[u8], lines: impl Iterator<Item = &'l [u8]>, hint: usize,
+                          mut report: Option<&mut ReadReport>) -> Result<Option<NuclRecord>, String> {
+        let line_no = &mut self.line_no;
+        let mut done = None;
+        *line_no += 1;
+        if let (Some(n), Some(cur)) = (gap_line(defline), self.cur.as_mut()) {
             // a gap inside the current record
             cur.residues.extend(std::iter::repeat_n(b'N', n));
         } else {
-            out.push(NuclRecord { defline: r.defline.clone(), ..Default::default() });
+            done = self.cur.replace(NuclRecord { defline: defline.to_vec(), residues: Vec::with_capacity(hint),
+                                                 masks: Vec::new() });
         }
-        let cur = out.last_mut().unwrap();
+        let cur = self.cur.as_mut().unwrap();
         let mut open_mask: Option<u32> = None;
-        for line in &r.lines {
-            line_no += 1;
+        for line in lines {
+            *line_no += 1;
             if matches!(line.first(), Some(b'!' | b'#' | b';')) {
                 continue; // comment line
             }
@@ -89,6 +130,11 @@ pub fn ncbi_nucleotide(raw: &[RawRecord], report: &mut ReadReport) -> Result<Vec
                     "CFastaReader: Near line {line_no}, there's a line that doesn't look like plausible data, but it's \
                      not marked as defline or comment."
                 ));
+            }
+            // the common line: upper-case residues only
+            if open_mask.is_none() && line.iter().all(|&c| UPPER_RESIDUE[c as usize]) {
+                cur.residues.extend_from_slice(line);
+                continue;
             }
             let (mut bad, mut hyphen) = (Vec::new(), false);
             for (pos, &c) in line.iter().enumerate() {
@@ -112,6 +158,7 @@ pub fn ncbi_nucleotide(raw: &[RawRecord], report: &mut ReadReport) -> Result<Vec
                     _ => bad.push(pos),
                 }
             }
+            let Some(report) = report.as_deref_mut() else { continue };
             if hyphen {
                 report.warnings.push(format!(
                     "CFastaReader: Hyphens are invalid and will be ignored around line {line_no}"
@@ -127,8 +174,13 @@ pub fn ncbi_nucleotide(raw: &[RawRecord], report: &mut ReadReport) -> Result<Vec
         if let Some(s) = open_mask.take() {
             cur.masks.push((s, cur.residues.len() as u32 - 1));
         }
+        Ok(done)
     }
-    Ok(out)
+
+    /// The end of the input: the last record, if any.
+    pub fn finish(&mut self) -> Option<NuclRecord> {
+        self.cur.take()
+    }
 }
 
 /// One subject as the engine sees it.

@@ -102,26 +102,31 @@ pub fn read_bytes_rmblast(text: &[u8], loc: Option<crate::query::Range>) -> Vec<
             continue;
         }
         let Some(r) = out.last_mut() else { continue };
-        for &c in line.iter().filter(|c| !c.is_ascii_whitespace()) {
-            let at = r.residues.len() as u32;
-            if c.is_ascii_lowercase() {
-                match r.lcase.last_mut() {
-                    Some(m) if m.1 + 1 == at => m.1 = at,
-                    _ => r.lcase.push((at, at)),
-                }
-            }
-            let u = match c.to_ascii_uppercase() {
-                b'U' => b'T',
-                x if b"ACGTRYMKWSBDHVN".contains(&x) => x,
-                _ => b'N',
-            };
-            r.residues.push(u);
-        }
+        rmblast_line(r, line);
     }
     for r in &mut out {
         r.range = cut(r.residues.len(), loc);
     }
     out
+}
+
+/// One sequence line of [`read_bytes_rmblast`]'s record `r`.
+pub(crate) fn rmblast_line(r: &mut QueryRecord, line: &[u8]) {
+    for &c in line.iter().filter(|c| !c.is_ascii_whitespace()) {
+        let at = r.residues.len() as u32;
+        if c.is_ascii_lowercase() {
+            match r.lcase.last_mut() {
+                Some(m) if m.1 + 1 == at => m.1 = at,
+                _ => r.lcase.push((at, at)),
+            }
+        }
+        let u = match c.to_ascii_uppercase() {
+            b'U' => b'T',
+            x if b"ACGTRYMKWSBDHVN".contains(&x) => x,
+            _ => b'N',
+        };
+        r.residues.push(u);
+    }
 }
 
 fn records(raw: &[fasta::RawRecord], loc: Option<crate::query::Range>)

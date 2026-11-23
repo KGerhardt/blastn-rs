@@ -321,6 +321,129 @@ where
     out.map(|()| stats)
 }
 
+/// What a [`stream`]'s source gives: jobs, nothing yet, or the end.
+pub(crate) enum More<J> {
+    Jobs(Vec<J>),
+    Later,
+    End,
+}
+
+/// Runs jobs that arrive while earlier ones run (the parts of a query file
+/// read in windows), unordered: each job hands its results on itself.
+/// The caller asks `more(block)` for jobs whenever fewer than `low` wait
+/// (`block`: it has nothing else to run, so the source may wait for them),
+/// and runs waiting jobs in arrival order; up to `helpers` helper jobs on
+/// `pool` take waiting jobs too, in that order, and leave when none waits
+/// (the caller spawns them again with the next jobs). No barrier between
+/// arrivals. The first error stops the stream: no job starts after it.
+pub(crate) fn stream<J, M, R>(pool: Option<&rayon::ThreadPool>, helpers: usize, low: usize, mut more: M, run: R)
+                              -> Result<CfStats, String>
+where
+    J: Send,
+    M: FnMut(bool) -> Result<More<J>, String>,
+    R: Fn(J) -> Result<(), String> + Sync,
+{
+    use std::sync::atomic::Ordering::*;
+    let mut stats = CfStats::default();
+    let pool = pool.filter(|p| helpers > 0 && (p.current_thread_index().is_some() || !in_item()));
+    let Some(pool) = pool else {
+        // one thread: the jobs in order
+        loop {
+            match more(true)? {
+                More::Jobs(v) => {
+                    for j in v {
+                        stats.real += 1;
+                        run(j)?;
+                    }
+                }
+                More::Later => {}
+                More::End => return Ok(stats),
+            }
+        }
+    };
+    struct Sh<J> {
+        queue: std::sync::Mutex<std::collections::VecDeque<J>>,
+        stop: std::sync::atomic::AtomicBool,
+        err: std::sync::Mutex<Option<String>>,
+        live: std::sync::atomic::AtomicUsize,
+        spec: std::sync::atomic::AtomicU64,
+    }
+    let sh: Sh<J> = Sh { queue: Default::default(), stop: false.into(), err: Default::default(), live: 0.into(),
+                         spec: 0.into() };
+    let (sh, run) = (&sh, &run);
+    let pop = move || if sh.stop.load(Acquire) { None } else { sh.queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front() };
+    let fail = move |e: String| {
+        sh.err.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(e);
+        sh.stop.store(true, Release);
+    };
+    let one = move |j: J| {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = ItemGuard::enter();
+            run(j)
+        }));
+        match r {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => fail(e),
+            Err(_) => fail("a search thread panicked".into()),
+        }
+    };
+    let helper = move || {
+        while let Some(j) = pop() {
+            sh.spec.fetch_add(1, Relaxed);
+            one(j);
+        }
+        sh.live.fetch_sub(1, AcqRel);
+    };
+    pool.in_place_scope(|s| {
+        let waiting = || sh.queue.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let spawn_up_to = |stats: &mut CfStats| {
+            let n = waiting();
+            while sh.live.load(Acquire) < helpers.min(n) {
+                sh.live.fetch_add(1, AcqRel);
+                stats.jobs += 1;
+                s.spawn(move |_| helper());
+            }
+        };
+        let mut ended = false;
+        loop {
+            if sh.stop.load(Acquire) {
+                break;
+            }
+            if !ended && waiting() < low {
+                // nothing waiting: the source may block
+                match more(waiting() == 0) {
+                    Ok(More::Jobs(v)) => {
+                        sh.queue.lock().unwrap_or_else(|e| e.into_inner()).extend(v);
+                        spawn_up_to(&mut stats);
+                        continue;
+                    }
+                    Ok(More::Later) => {}
+                    Ok(More::End) => ended = true,
+                    Err(e) => {
+                        fail(e);
+                        break;
+                    }
+                }
+            }
+            match pop() {
+                Some(j) => {
+                    stats.real += 1;
+                    one(j);
+                }
+                None if ended => break,
+                None => {}
+            }
+        }
+        // the helpers finish their jobs before the scope ends
+        sh.stop.store(true, Release);
+    });
+    stats.spec += sh.spec.load(Relaxed);
+    match sh.err.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        Some(e) => Err(e),
+        None => Ok(stats),
+    }
+}
+
 /// `f(i)` for every `i` in `0..n`, in order, on the caller plus up to
 /// `helpers` helper jobs ([`caller_first`] over blocks of items, so a busy
 /// pool costs the caller nothing but its own work).
