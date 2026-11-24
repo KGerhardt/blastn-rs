@@ -12,8 +12,17 @@ use super::tags::{self, Want};
 use super::{err, reverse_complement, strings, Alignment, Result, Strand};
 
 pub fn write(recs: &[Alignment]) -> Result<String> {
-    let mut out = String::from("@HD\tVN:1.6\tSO:unsorted\n");
-    let mut seen: Vec<(&str, u64)> = Vec::new();
+    let mut out = header(&subjects(recs)?);
+    let mut queries: HashMap<&str, ()> = HashMap::new();
+    let secondary: Vec<bool> = recs.iter().map(|r| queries.insert(&r.qname, ()).is_some()).collect();
+    body(&mut out, recs, &secondary)?;
+    Ok(out)
+}
+
+/// The subjects of `recs` in first-seen order, with their lengths.
+pub fn subjects(recs: &[Alignment]) -> Result<Vec<(String, u64)>> {
+    let mut seen: Vec<(String, u64)> = Vec::new();
+    let mut at: HashMap<&str, usize> = HashMap::new();
     for r in recs {
         let l = r.slen.ok_or_else(|| {
             super::Error(format!(
@@ -21,18 +30,31 @@ pub fn write(recs: &[Alignment]) -> Result<String> {
                 r.who()
             ))
         })?;
-        match seen.iter().find(|s| s.0 == r.sname) {
-            Some(s) if s.1 != l => return err(format!("subject {} has two lengths ({} and {l})", r.sname, s.1)),
+        match at.get(r.sname.as_str()) {
+            Some(&k) if seen[k].1 != l => return err(format!("subject {} has two lengths ({} and {l})", r.sname, seen[k].1)),
             Some(_) => {}
-            None => seen.push((&r.sname, l)),
+            None => {
+                at.insert(&r.sname, seen.len());
+                seen.push((r.sname.clone(), l));
+            }
         }
     }
-    for (n, l) in &seen {
+    Ok(seen)
+}
+
+/// The header: `@HD`, an `@SQ` line per subject, `@PG`.
+pub fn header(subjects: &[(String, u64)]) -> String {
+    let mut out = String::from("@HD\tVN:1.6\tSO:unsorted\n");
+    for (n, l) in subjects {
         out += &format!("@SQ\tSN:{n}\tLN:{l}\n");
     }
     out += &format!("@PG\tID:alnconvert\tPN:alnconvert\tVN:{}\n", env!("CARGO_PKG_VERSION"));
-    let mut queries: HashMap<&str, ()> = HashMap::new();
-    for r in recs {
+    out
+}
+
+/// The alignment lines of `recs` (`secondary[i]`: FLAG 256 on record i).
+pub fn body(out: &mut String, recs: &[Alignment], secondary: &[bool]) -> Result<()> {
+    for (r, &sec) in recs.iter().zip(secondary) {
         let who = r.who();
         if r.edits.is_none() {
             return err(format!(
@@ -43,7 +65,7 @@ pub fn write(recs: &[Alignment]) -> Result<String> {
             super::Error(format!("{who}: SAM needs the query length to clip the CIGAR (give a qlen column or --query-fasta)"))
         })?;
         let mut flag = if r.minus() { 16 } else { 0 };
-        if queries.insert(&r.qname, ()).is_some() {
+        if sec {
             flag |= 256;
         }
         let (lead, trail) = if r.minus() { (ql - r.qend, r.qstart) } else { (r.qstart, ql - r.qend) };
@@ -61,7 +83,7 @@ pub fn write(recs: &[Alignment]) -> Result<String> {
             cigar += &format!("{trail}{clip}");
         }
         let t = tags::write(r, &Want { cg: false, cs: seq == "*", md: true }, &["mapq"]);
-        out += &format!(
+        *out += &format!(
             "{}\t{flag}\t{}\t{}\t{}\t{cigar}\t*\t0\t0\t{seq}\t*",
             r.qname,
             r.sname,
@@ -70,11 +92,11 @@ pub fn write(recs: &[Alignment]) -> Result<String> {
         );
         for x in t {
             out.push('\t');
-            out += &x;
+            *out += &x;
         }
         out.push('\n');
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Reads SAM. Unmapped records (FLAG 4) are skipped and counted in the

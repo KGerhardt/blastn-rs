@@ -507,6 +507,25 @@ disk partitions, which render their text in parallel.
   files x 5 formats (6, 7, 10, 20, qseq/sseq rebuilt from btop); blastn /
   rmblastn text and databases 33/33 identical. Local (1.24M rows, 19
   units): 0.70 s -> 0.18 s (T4) -> 0.13 s (T8).
+- **SAM and PAF** (same units and threads; not streamed during the
+  search). Each unit's rows go to records and text 8 Ki rows at a time
+  (was: the whole file as tabular text, then every record, then the whole
+  output as one string). SAM's `@SQ` lines come from a first pass over
+  the subject id and length columns only. FLAG 256 marks a row whose
+  query's previous row precedes it (was: a query name seen before; the
+  same output unless two query records share an id, user 2026-11-24: not
+  a case to keep).
+- **Query records** (SAM's SEQ, qseq/sseq rebuilt from btop): a seekable
+  query file is prescanned once for a checkpoint every 1024 records; each
+  unit reads only its own records from the checkpoint before them (was:
+  the whole file in memory, about 15 GB for w12). `-query` must be the
+  file the search read: records are taken by position and their ids
+  checked (a clear error otherwise; was: looked up by id). Standard input
+  or a compressed file: read whole, as before.
+- **SAM/PAF measured** (1.24M rows, 179 MB of SAM): SAM 4.44 s / 1.07 GB
+  -> T1 3.86 s / 66 MB, T8 0.83 s / 307 MB; PAF 4.10 s / 1.11 GB -> T1
+  3.35 s / 57 MB, T8 0.70 s / 290 MB. Identical to 3b6ee9f: 384 SAM/PAF
+  views (32 files, recorded and given -query, T1/3/8).
 
 ## Open topics
 

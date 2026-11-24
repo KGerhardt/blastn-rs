@@ -79,6 +79,7 @@ pub(crate) fn btop_cigar(btop: &str, minus: bool, eqx: bool) -> String {
 type Cell<'a> = Box<dyn Fn(usize, &mut Vec<u8>) + 'a>;
 
 /// What a run's text needs from its metadata.
+#[derive(Clone)]
 struct RunInfo {
     db_arg: String,
     program_line: String,
@@ -129,13 +130,34 @@ pub struct ViewOptions {
 /// disagreement a printer finds (a printer cannot fail; [`view_with`]
 /// reports it afterwards).
 pub(crate) struct QuerySeqs {
+    /// the query index of `residues[0]` (a slice of the file: [`QuerySource`])
+    base: usize,
     residues: Vec<Arc<Vec<u8>>>,
+    /// the records' ids (a slice's; empty for the whole file, which has
+    /// `ids`)
+    names: Vec<String>,
     /// id → record index; `None` for an id more than one record has
     ids: std::collections::HashMap<String, Option<usize>>,
     error: std::sync::Mutex<Option<String>>,
 }
 
 impl QuerySeqs {
+    /// Whether query record `qi`'s id is `id` (a slice's records; the
+    /// whole file's by its id map).
+    fn is_named(&self, qi: usize, id: &str) -> bool {
+        match qi.checked_sub(self.base).and_then(|k| self.names.get(k)) {
+            Some(n) => n == id,
+            None => self.names.is_empty() && self.ids.get(id) == Some(&Some(qi)),
+        }
+    }
+
+    /// Query record `qi`'s letters.
+    fn record(&self, qi: usize) -> Result<&Arc<Vec<u8>>, String> {
+        qi.checked_sub(self.base)
+            .and_then(|k| self.residues.get(k))
+            .ok_or_else(|| format!("query record {} is not in the query file", qi + 1))
+    }
+
     fn fail(&self, msg: String) {
         let mut e = self.error.lock().unwrap();
         if e.is_none() {
@@ -155,7 +177,7 @@ impl QuerySeqs {
     /// them: query on its plus strand, gaps as `-`. Checks btop's query
     /// letters against the record.
     pub(crate) fn aligned(&self, qi: usize, qstart: u32, btop: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
-        let res = self.residues.get(qi).ok_or_else(|| format!("query record {} is not in the query file", qi + 1))?;
+        let res = self.record(qi)?;
         let b = btop.as_bytes();
         let (mut qa, mut sa) = (Vec::with_capacity(b.len()), Vec::with_capacity(b.len()));
         let mut p = (qstart as usize).checked_sub(1).ok_or("qstart 0")?;
@@ -190,6 +212,60 @@ impl QuerySeqs {
             }
         }
         Ok((qa, sa))
+    }
+}
+
+/// A run's query records for the units of a view: the whole file read
+/// once (a file that can't be read again from an offset), or a seekable
+/// file's checkpoints, each unit reading only its own records.
+enum QuerySource {
+    Whole(Arc<QuerySeqs>),
+    File { path: String, rmblast: bool, checks: Vec<crate::query::window::Checkpoint> },
+}
+
+/// Records between checkpoints: a unit reads at most this many records
+/// before its own.
+const QUERY_EVERY: usize = 1024;
+
+impl QuerySource {
+    /// The query file of `run` (or `given`) as [`load_queries`] finds it.
+    fn open(run: Option<&serde_json::Value>, given: Option<&str>) -> Result<QuerySource, String> {
+        let r = run.cloned().unwrap_or_default();
+        let path = match given {
+            Some(p) => p.to_string(),
+            None => recorded_query(&r)?,
+        };
+        let rmblast = r.get("program").and_then(|v| v.as_str()) == Some("rmblastn");
+        use crate::query::window;
+        let regular = std::fs::metadata(&path).map(|m| m.is_file()).unwrap_or(false);
+        if path == "-" || !regular || (!rmblast && !window::seekable(&path)) {
+            return load_queries(run, given).map(QuerySource::Whole);
+        }
+        let pre = if rmblast { window::prescan_rmblast(&path, None, QUERY_EVERY) } else { window::prescan(&path, None, QUERY_EVERY) }
+            .map_err(|e| format!("{path}: {e}"))?;
+        Ok(QuerySource::File { path, rmblast, checks: pre.checks })
+    }
+
+    /// Records `lo..=hi` (query indexes).
+    fn slice(&self, lo: usize, hi: usize) -> Result<Arc<QuerySeqs>, String> {
+        let (path, rmblast, checks) = match self {
+            QuerySource::Whole(q) => return Ok(q.clone()),
+            QuerySource::File { path, rmblast, checks } => (path, *rmblast, checks),
+        };
+        let at = checks.partition_point(|c| c.index <= lo);
+        let c = checks.get(at.wrapping_sub(1)).ok_or_else(|| format!("query record {} is not in the query file", lo + 1))?;
+        let mut rd = crate::query::window::QueryReader::open_at(path, c, rmblast, None)?;
+        let (mut residues, mut names) = (Vec::with_capacity(hi + 1 - lo), Vec::with_capacity(hi + 1 - lo));
+        let mut i = c.index;
+        while i <= hi {
+            let rec = rd.next_record()?.ok_or_else(|| format!("query record {} is not in the query file", i + 1))?;
+            if i >= lo {
+                residues.push(Arc::new(rec.residues.iter().map(|&c| crate::seq::alphabet::BLASTNA[crate::query::encode(c) as usize]).collect()));
+                names.push(rec.id());
+            }
+            i += 1;
+        }
+        Ok(Arc::new(QuerySeqs { base: lo, residues, names, ids: Default::default(), error: std::sync::Mutex::new(None) }))
     }
 }
 
@@ -242,6 +318,8 @@ impl QuerySeqs {
             ids.entry(rec.id()).and_modify(|v: &mut Option<usize>| *v = None).or_insert(Some(k));
         }
         QuerySeqs {
+            base: 0,
+            names: Vec::new(),
             // the letters the search prints (src/output/tabular.rs, Row::new):
             // each residue through the blastna encoding and back
             residues: recs
@@ -464,7 +542,12 @@ pub fn view(res: &Results, outfmt: &str, out: &mut dyn Write) -> Result<(), Stri
 pub fn view_with(res: &Results, outfmt: &str, out: &mut dyn Write, o: &ViewOptions) -> Result<(), String> {
     let w = |out: &mut dyn Write, b: &[u8]| out.write_all(b).map_err(|e| e.to_string());
     match outfmt.trim() {
-        "sam" | "paf" => return w(out, alignment_text(res, outfmt.trim(), o)?.as_bytes()),
+        "sam" | "paf" => {
+            if let Some(units) = res.ordered_hit_units()? {
+                return alignment_ordered(res, &units, outfmt.trim(), o, out);
+            }
+            return w(out, alignment_text(res, outfmt.trim(), o)?.as_bytes());
+        }
         "0" => return super::pairwise::render(res, out, o),
         _ => {}
     }
@@ -500,10 +583,9 @@ pub fn view_with(res: &Results, outfmt: &str, out: &mut dyn Write, o: &ViewOptio
     // a search's own file: streamed in BLAST's order by its order index
     if let Some(units) = res.ordered_hit_units()? {
         let queries = if l.kind == 7 { res.ordered_queries()? } else { None };
-        let mut info = run_info(runs_meta.first());
-        info.query = query(0)?;
-        view_ordered(&l, &info, Hits::Units(&units, o.threads.max(1)), queries, out)?;
-        return info.query.as_ref().map_or(Ok(()), |q| q.check());
+        let info = run_info(runs_meta.first());
+        let src = if rebuild { Some(QuerySource::open(runs_meta.first(), o.query.as_deref())?) } else { None };
+        return view_ordered(&l, &info, Hits::Units(&units, o.threads.max(1), src.as_ref()), queries, out);
     }
     for (k, run) in by_run(res)?.iter().enumerate() {
         let mut info = run_info(runs_meta.get(k));
@@ -603,19 +685,54 @@ pub fn view_with(res: &Results, outfmt: &str, out: &mut dyn Write, o: &ViewOptio
 enum Hits<'a> {
     /// batches, rendered as they arrive (one thread)
     Iter(super::BatchIter),
-    /// units read and rendered on `.1` threads, written in order
-    Units(&'a super::OrderedUnits, usize),
+    /// units read and rendered on `.1` threads, written in order; `.2`:
+    /// the query records the units' rows need (each unit reads its own)
+    Units(&'a super::OrderedUnits, usize, Option<&'a QuerySource>),
+}
+
+/// The lowest and highest `query_index` of `batches`' rows.
+fn query_span(batches: &[RecordBatch]) -> Result<Option<(usize, usize)>, String> {
+    let mut span: Option<(usize, usize)> = None;
+    for b in batches {
+        let qi = super::u32s(b, "query_index").ok_or("no query_index column")?;
+        for i in 0..b.num_rows() {
+            let q = qi.value(i) as usize;
+            span = Some(span.map_or((q, q), |(lo, hi)| (lo.min(q), hi.max(q))));
+        }
+    }
+    Ok(span)
+}
+
+/// `info` for one unit: with its own slice of the query records when the
+/// view needs them.
+fn unit_info(info: &RunInfo, q: Option<&QuerySource>, batches: &[RecordBatch]) -> Result<RunInfo, String> {
+    let mut i = info.clone();
+    if let (Some(q), Some((lo, hi))) = (q, query_span(batches)?) {
+        i.query = Some(q.slice(lo, hi)?);
+    }
+    Ok(i)
 }
 
 /// `f` of each hits batch, in order, to `consume`: batch by batch for
 /// [`Hits::Iter`], unit by unit on threads for [`Hits::Units`].
-fn each_batch<T: Send, R>(hits: Hits, f: &(dyn Fn(&RecordBatch) -> Result<T, String> + Sync),
+fn each_batch<T: Send, R>(hits: Hits, info: &RunInfo, f: &(dyn Fn(&RecordBatch, &RunInfo) -> Result<T, String> + Sync),
                           consume: impl FnOnce(&mut dyn Iterator<Item = Result<T, String>>) -> Result<R, String>)
                           -> Result<R, String> {
     match hits {
-        Hits::Iter(it) => consume(&mut it.map(|b| b.and_then(|b| f(&b)))),
-        Hits::Units(u, threads) => {
-            let unit = |k: usize| -> Result<Vec<T>, String> { u.read(k)?.iter().map(f).collect() };
+        Hits::Iter(it) => {
+            let r = consume(&mut it.map(|b| b.and_then(|b| f(&b, info))))?;
+            info.query.as_ref().map_or(Ok(()), |q| q.check())?;
+            Ok(r)
+        }
+        Hits::Units(u, threads, q) => {
+            let unit = |k: usize| -> Result<Vec<T>, String> {
+                let batches = u.read(k)?;
+                let info = unit_info(info, q, &batches)?;
+                let v = batches.iter().map(|b| f(b, &info)).collect::<Result<Vec<T>, String>>()?;
+                // a letter disagreement a printer found (in this unit)
+                info.query.as_ref().map_or(Ok(()), |q| q.check())?;
+                Ok(v)
+            };
             ordered(u.len(), threads, unit, |it| {
                 consume(&mut it.flat_map(|r| -> Box<dyn Iterator<Item = Result<T, String>>> {
                     match r {
@@ -740,7 +857,7 @@ fn view_ordered(l: &Layout, info: &RunInfo, hits: Hits, queries: Option<super::B
         buf.push(b'\n');
     };
     if l.kind != 7 {
-        let render = |b: &RecordBatch| -> Result<Vec<u8>, String> {
+        let render = |b: &RecordBatch, info: &RunInfo| -> Result<Vec<u8>, String> {
             let printers = cells(b, &l.cols, csv, info)?;
             let mut t = Vec::new();
             for i in 0..b.num_rows() {
@@ -748,7 +865,7 @@ fn view_ordered(l: &Layout, info: &RunInfo, hits: Hits, queries: Option<super::B
             }
             Ok(t)
         };
-        return each_batch(hits, &render, |texts| {
+        return each_batch(hits, info, &render, |texts| {
             for t in texts {
                 buf.extend_from_slice(&t?);
                 if buf.len() > 1 << 20 {
@@ -775,7 +892,7 @@ fn view_ordered(l: &Layout, info: &RunInfo, hits: Hits, queries: Option<super::B
     // the hits as (query index, the row's id when it starts a query's
     // run: titles blocks without a queries table, row text), in order
     type HitRow = (u32, Option<String>, Vec<u8>);
-    let render = |b: &RecordBatch| -> Result<Vec<HitRow>, String> {
+    let render = |b: &RecordBatch, info: &RunInfo| -> Result<Vec<HitRow>, String> {
         let qi = super::u32s(b, "query_index").ok_or("no query_index column")?;
         let ids = query_ids(b);
         let printers = cells(b, &l.cols, csv, info)?;
@@ -789,7 +906,7 @@ fn view_ordered(l: &Layout, info: &RunInfo, hits: Hits, queries: Option<super::B
         }
         Ok(v)
     };
-    each_batch(hits, &render, |batches| {
+    each_batch(hits, info, &render, |batches| {
     let mut hit_rows = batches.flat_map(|r| -> Box<dyn Iterator<Item = Result<HitRow, String>>> {
         match r {
             Ok(v) => Box::new(v.into_iter().map(Ok)),
@@ -949,6 +1066,160 @@ fn view_session(l: &Layout, res: &Results, infos: &[RunInfo], out: &mut dyn Writ
     }
     flush(&mut pending, cur, out)?;
     w(out, &buf)
+}
+
+/// SAM or PAF of a search's own file (its order index): unit by unit on
+/// [`ViewOptions::threads`] threads, written in order. Each unit's rows go
+/// through the tabular text of [`alignment_columns`] into records, as
+/// [`alignment_text`] does with the whole file; SAM first reads the
+/// subjects (its `@SQ` lines) in a pass of their own. A record is SAM's
+/// secondary (FLAG 256) when its query's previous row precedes it.
+fn alignment_ordered(res: &Results, units: &super::OrderedUnits, to: &str, o: &ViewOptions, out: &mut dyn Write)
+                     -> Result<(), String> {
+    use crate::output::alnfmt::{self, Format, paf, sam, tabular::Spec};
+    let w = |out: &mut dyn Write, b: &[u8]| out.write_all(b).map_err(|e| e.to_string());
+    let spec = alignment_columns(res)?;
+    let l = layout(&spec)?;
+    let fmt = Format::Tabular(Spec::parse(&spec).map_err(|e| e.0)?);
+    let runs = res.runs();
+    let info = run_info(runs.first());
+    let threads = o.threads.max(1);
+    let is_sam = to == "sam";
+    // SAM's SEQ: the records of -query, else of the search's own query
+    // file while it is as the search saw it (else no SEQ, `*`)
+    let src = match (is_sam, &o.query) {
+        (false, _) => None,
+        (true, Some(p)) => Some(QuerySource::open(runs.first(), Some(p))?),
+        (true, None) => QuerySource::open(runs.first(), None).ok(),
+    };
+    let tab_rows = |b: &RecordBatch| -> Result<Vec<alnfmt::Alignment>, String> {
+        let printers = cells(b, &l.cols, false, &info)?;
+        let mut t = Vec::new();
+        for i in 0..b.num_rows() {
+            for (k, p) in printers.iter().enumerate() {
+                if k > 0 {
+                    t.push(b'\t');
+                }
+                p(i, &mut t);
+            }
+            t.push(b'\n');
+        }
+        let t = String::from_utf8(t).map_err(|e| e.to_string())?;
+        let recs = alnfmt::read(&fmt, &t).map_err(|e| e.0)?.0;
+        if recs.len() != b.num_rows() {
+            return Err("a row of the file did not read back as an alignment".into());
+        }
+        Ok(recs)
+    };
+    // SAM: the subjects, in first-seen order, and each unit's last query;
+    // only the subject id and length columns rendered (as the records'
+    // sname and slen read them)
+    let mut last: Vec<u32> = Vec::new();
+    if is_sam {
+        let scol = spec.split_whitespace().nth(2).ok_or("no subject id column")?;
+        if !res.has("slen") {
+            return Err("SAM needs the subject length for its @SQ line: the file has no slen column".into());
+        }
+        let sl = layout(&format!("6 {scol} slen"))?;
+        let scan = |k: usize| -> Result<(Vec<(String, u64)>, u32), String> {
+            let batches = units.read(k)?;
+            let (mut subs, mut at) = (Vec::<(String, u64)>::new(), std::collections::HashMap::<String, usize>::new());
+            let mut q = 0;
+            let mut t = Vec::new();
+            for b in &batches {
+                let printers = cells(b, &sl.cols, false, &info)?;
+                for i in 0..b.num_rows() {
+                    t.clear();
+                    printers[0](i, &mut t);
+                    let name = String::from_utf8_lossy(&t).into_owned();
+                    t.clear();
+                    printers[1](i, &mut t);
+                    let len: u64 = std::str::from_utf8(&t).ok().and_then(|x| x.parse().ok())
+                        .ok_or_else(|| format!("subject {name}: no subject length for its @SQ line"))?;
+                    match at.get(&name) {
+                        Some(&j) if subs[j].1 != len => {
+                            return Err(format!("subject {name} has two lengths ({} and {len})", subs[j].1));
+                        }
+                        Some(_) => {}
+                        None => {
+                            at.insert(name.clone(), subs.len());
+                            subs.push((name, len));
+                        }
+                    }
+                }
+                let qi = super::u32s(b, "query_index").ok_or("no query_index column")?;
+                if b.num_rows() > 0 {
+                    q = qi.value(b.num_rows() - 1);
+                }
+            }
+            Ok((subs, q))
+        };
+        let mut subjects: Vec<(String, u64)> = Vec::new();
+        let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        ordered(units.len(), threads, scan, |it| -> Result<(), String> {
+            for r in it {
+                let (subs, q) = r?;
+                for (n, len) in subs {
+                    match at.get(&n) {
+                        Some(&k) if subjects[k].1 != len => {
+                            return Err(format!("subject {n} has two lengths ({} and {len})", subjects[k].1));
+                        }
+                        Some(_) => {}
+                        None => {
+                            at.insert(n.clone(), subjects.len());
+                            subjects.push((n, len));
+                        }
+                    }
+                }
+                last.push(q);
+            }
+            Ok(())
+        })?;
+        w(out, sam::header(&subjects).as_bytes())?;
+    }
+    let unit = |k: usize| -> Result<Vec<u8>, String> {
+        let batches = units.read(k)?;
+        let qs = match (&src, query_span(&batches)?) {
+            (Some(q), Some((lo, hi))) => Some(q.slice(lo, hi)?),
+            _ => None,
+        };
+        let mut prev = k.checked_sub(1).and_then(|j| last.get(j).copied());
+        // rows to records to text a piece at a time (records are large)
+        const PIECE: usize = 8192;
+        let mut text = String::new();
+        for b in &batches {
+            for at in (0..b.num_rows()).step_by(PIECE) {
+                let b = b.slice(at, PIECE.min(b.num_rows() - at));
+                let mut recs = tab_rows(&b)?;
+                let qi = super::u32s(&b, "query_index").ok_or("no query_index column")?;
+                let mut secondary = Vec::with_capacity(recs.len());
+                for (i, r) in recs.iter_mut().enumerate() {
+                    let q = qi.value(i);
+                    secondary.push(prev == Some(q));
+                    prev = Some(q);
+                    if let Some(qs) = &qs {
+                        if !qs.is_named(q as usize, &r.qname) {
+                            return Err(format!("query {}: record {} of the query file has another id \
+                                                (not the query file this search read)", r.qname, q + 1));
+                        }
+                        r.add_query_sequence(qs.record(q as usize)?.clone()).map_err(|e| e.0)?;
+                    }
+                }
+                if is_sam {
+                    sam::body(&mut text, &recs, &secondary).map_err(|e| e.0)?;
+                } else {
+                    text += &paf::write(&recs).map_err(|e| e.0)?;
+                }
+            }
+        }
+        Ok(text.into_bytes())
+    };
+    ordered(units.len(), threads, unit, |it| -> Result<(), String> {
+        for t in it {
+            w(out, &t?)?;
+        }
+        Ok(())
+    })
 }
 
 /// The columns SAM and PAF are made from (those the file has; the
