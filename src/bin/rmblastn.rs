@@ -127,7 +127,8 @@ fn main() {
             None => Box::new(io::stdout().lock()),
         };
         let r = blast_rs::results::Results::open(&kept).unwrap_or_else(|e| fail(e));
-        blast_rs::results::view(&r, &res.outfmt.spec(), &mut *out)
+        blast_rs::results::view_with(&r, &res.outfmt.spec(), &mut *out,
+                                       &blast_rs::results::ViewOptions { threads: res.threads, ..Default::default() })
             .and_then(|_| out.flush().map_err(|e| e.to_string()))
             .unwrap_or_else(|e| fail(format!("cannot write output: {e}")));
     }

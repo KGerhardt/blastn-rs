@@ -230,7 +230,8 @@ fn search_final(res: &Resolved, mut out: Box<dyn Write + Send>, kept: &str, argv
     let sw = store::StoreWriter::new(res, &spec, meta).map_err(|e| format!("{kept}: {e}"))?;
     store::drain::search(res, None, sw, &spec)?;
     let r = blast_rs::results::Results::open(kept)?;
-    blast_rs::results::view(&r, &res.outfmt.spec(), &mut *out)?;
+    blast_rs::results::view_with(&r, &res.outfmt.spec(), &mut *out,
+                                   &blast_rs::results::ViewOptions { threads: res.threads, ..Default::default() })?;
     out.flush().map_err(|e| e.to_string())
 }
 

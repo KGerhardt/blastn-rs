@@ -1,7 +1,7 @@
 //! blastres: blast-rs result files (Parquet, Arrow IPC, SQLite; see
 //! `blast_rs::results`) on the command line.
 //!
-//!   blastres view <file> [-outfmt "6 std" | "7 …" | "10 …" | "20 …" | bb | sam | paf] [-out <file>] [-query <fasta>]
+//!   blastres view <file> [-outfmt "6 std" | "7 …" | "10 …" | "20 …" | bb | sam | paf] [-out <file>] [-query <fasta>] [-threads N]
 //!       render a result file as BLAST text (the search's own bytes), SAM or PAF;
 //!       qseq/sseq the file does not store are rebuilt from btop and the
 //!       query FASTA (-query, else the search's own query file when it is
@@ -33,7 +33,8 @@ use std::path::Path;
 use std::process::exit;
 
 const USAGE: &str = "usage:
-  blastres view <file> [-outfmt \"6 std\" | \"7 ...\" | \"10 ...\" | \"20 ...\" | bb | sam | paf] [-out <file>] [-from <text format>] [-query <fasta>]
+  blastres view <file> [-outfmt \"6 std\" | \"7 ...\" | \"10 ...\" | \"20 ...\" | bb | sam | paf] [-out <file>] [-from <text format>] [-query <fasta>] [-threads N]
+      (-threads: threads rendering a search's own file as tabular text; default: all cores)
   blastres view <file> -outfmt 0 [-query <fasta>] [-db <db>] [-num_descriptions N] [-num_alignments N] [-out <file>]
       (BLAST's pairwise report of a blastn search's file)
   blastres convert <in> <out> [-to parquet|arrow|sqlite] [-from \"6 std ...\" | 7 | 10 | 20 | sam | paf]
@@ -108,7 +109,10 @@ fn main() {
             let num = |k: &str| opt.get(k).map(|v| v.parse::<usize>().unwrap_or_else(|_| die(format!("-{k} {v}: not a count"))));
             let vo = results::ViewOptions { query: opt.get("query").cloned(), db: opt.get("db").cloned(),
                                             num_descriptions: num("num_descriptions"),
-                                            num_alignments: num("num_alignments") };
+                                            num_alignments: num("num_alignments"),
+                                            threads: num("threads").unwrap_or_else(|| {
+                                                std::thread::available_parallelism().map_or(1, |n| n.get())
+                                            }) };
             results::view_with(&r, fmt, &mut out, &vo).unwrap_or_else(|e| die(e));
             out.flush().unwrap_or_else(|e| die(e));
         }

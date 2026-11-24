@@ -119,6 +119,9 @@ pub struct ViewOptions {
     /// defaults for the run's hit-list size)
     pub num_descriptions: Option<usize>,
     pub num_alignments: Option<usize>,
+    /// threads reading and rendering a search's own file (tabular
+    /// formats; 0 or 1: this thread alone). Output never depends on it
+    pub threads: usize,
 }
 
 /// A run's query records as the search prints them (upper-case IUPAC, U
@@ -495,11 +498,11 @@ pub fn view_with(res: &Results, outfmt: &str, out: &mut dyn Write, o: &ViewOptio
         load_queries(runs_meta.get(k), o.query.as_deref()).map(Some)
     };
     // a search's own file: streamed in BLAST's order by its order index
-    if let Some(hits) = res.ordered_hits()? {
+    if let Some(units) = res.ordered_hit_units()? {
         let queries = if l.kind == 7 { res.ordered_queries()? } else { None };
         let mut info = run_info(runs_meta.first());
         info.query = query(0)?;
-        view_ordered(&l, &info, hits, queries, out)?;
+        view_ordered(&l, &info, Hits::Units(&units, o.threads.max(1)), queries, out)?;
         return info.query.as_ref().map_or(Ok(()), |q| q.check());
     }
     for (k, run) in by_run(res)?.iter().enumerate() {
@@ -596,10 +599,128 @@ pub fn view_with(res: &Results, outfmt: &str, out: &mut dyn Write, o: &ViewOptio
     Ok(())
 }
 
+/// Where [`view_ordered`]'s hits rows come from, in query order.
+enum Hits<'a> {
+    /// batches, rendered as they arrive (one thread)
+    Iter(super::BatchIter),
+    /// units read and rendered on `.1` threads, written in order
+    Units(&'a super::OrderedUnits, usize),
+}
+
+/// `f` of each hits batch, in order, to `consume`: batch by batch for
+/// [`Hits::Iter`], unit by unit on threads for [`Hits::Units`].
+fn each_batch<T: Send, R>(hits: Hits, f: &(dyn Fn(&RecordBatch) -> Result<T, String> + Sync),
+                          consume: impl FnOnce(&mut dyn Iterator<Item = Result<T, String>>) -> Result<R, String>)
+                          -> Result<R, String> {
+    match hits {
+        Hits::Iter(it) => consume(&mut it.map(|b| b.and_then(|b| f(&b)))),
+        Hits::Units(u, threads) => {
+            let unit = |k: usize| -> Result<Vec<T>, String> { u.read(k)?.iter().map(f).collect() };
+            ordered(u.len(), threads, unit, |it| {
+                consume(&mut it.flat_map(|r| -> Box<dyn Iterator<Item = Result<T, String>>> {
+                    match r {
+                        Ok(v) => Box::new(v.into_iter().map(Ok)),
+                        Err(e) => Box::new(std::iter::once(Err(e))),
+                    }
+                }))
+            })
+        }
+    }
+}
+
+/// `f(0)`, ..., `f(n - 1)` computed on `threads` threads and handed to
+/// `consume` in order; a thread starts unit `k` only when `consume` has
+/// taken all but `2 x threads` of the units before it, so at most that
+/// many results are held.
+fn ordered<T: Send, R>(n: usize, threads: usize, f: impl Fn(usize) -> Result<T, String> + Sync,
+                       consume: impl FnOnce(&mut dyn Iterator<Item = Result<T, String>>) -> R) -> R {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    use std::sync::{mpsc, Condvar, Mutex};
+    let threads = threads.clamp(1, n.max(1));
+    if threads == 1 {
+        return consume(&mut (0..n).map(&f));
+    }
+    let window = threads + 2;
+    let next = AtomicUsize::new(0);
+    // units `consume` has taken
+    let taken = Mutex::new(0usize);
+    let cv = Condvar::new();
+    let stop = AtomicBool::new(false);
+    struct InOrder<'s, T> {
+        rx: mpsc::Receiver<(usize, Result<T, String>)>,
+        pending: std::collections::BTreeMap<usize, Result<T, String>>,
+        at: usize,
+        n: usize,
+        taken: &'s Mutex<usize>,
+        cv: &'s Condvar,
+    }
+    impl<T> Iterator for InOrder<'_, T> {
+        type Item = Result<T, String>;
+        fn next(&mut self) -> Option<Self::Item> {
+            if self.at >= self.n {
+                return None;
+            }
+            loop {
+                if let Some(r) = self.pending.remove(&self.at) {
+                    self.at += 1;
+                    *self.taken.lock().unwrap() = self.at;
+                    self.cv.notify_all();
+                    return Some(r);
+                }
+                match self.rx.recv() {
+                    Ok((k, r)) => {
+                        self.pending.insert(k, r);
+                    }
+                    Err(_) => {
+                        self.at = self.n;
+                        return Some(Err("the view's threads ended early".into()));
+                    }
+                }
+            }
+        }
+    }
+    std::thread::scope(|s| {
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..threads {
+            let (tx, next, taken, cv, stop, f) = (tx.clone(), &next, &taken, &cv, &stop, &f);
+            s.spawn(move || loop {
+                let k = next.fetch_add(1, Relaxed);
+                if k >= n {
+                    break;
+                }
+                {
+                    let mut t = taken.lock().unwrap();
+                    while k >= *t + window && !stop.load(Relaxed) {
+                        t = cv.wait(t).unwrap();
+                    }
+                }
+                if stop.load(Relaxed) {
+                    break;
+                }
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(k)))
+                    .unwrap_or_else(|_| Err("a view thread panicked".into()));
+                if tx.send((k, r)).is_err() {
+                    break;
+                }
+            });
+        }
+        drop(tx);
+        let mut it = InOrder { rx, pending: Default::default(), at: 0, n, taken: &taken, cv: &cv };
+        let r = consume(&mut it);
+        // an early end (an error): wake and stop the threads
+        stop.store(true, Relaxed);
+        drop(it);
+        let _g = taken.lock().unwrap();
+        cv.notify_all();
+        r
+    })
+}
+
 /// [`view`] of a file with an order index: `hits` (and, for `-outfmt 7`,
-/// `queries`) arrive in query order, one batch at a time, so the text is
-/// written as it is read; nothing is held beyond one query's rows.
-fn view_ordered(l: &Layout, info: &RunInfo, hits: super::BatchIter, queries: Option<super::BatchIter>,
+/// `queries`) arrive in query order, so the text is written as it is
+/// rendered; with [`Hits::Units`] the rows are read and rendered on
+/// threads and written in order (at most 2 x threads units held).
+fn view_ordered(l: &Layout, info: &RunInfo, hits: Hits, queries: Option<super::BatchIter>,
                 out: &mut dyn Write) -> Result<(), String> {
     let csv = l.delim == ",";
     let w = |out: &mut dyn Write, b: &[u8]| out.write_all(b).map_err(|e| e.to_string());
@@ -619,18 +740,24 @@ fn view_ordered(l: &Layout, info: &RunInfo, hits: super::BatchIter, queries: Opt
         buf.push(b'\n');
     };
     if l.kind != 7 {
-        for b in hits {
-            let b = b?;
-            let printers = cells(&b, &l.cols, csv, info)?;
+        let render = |b: &RecordBatch| -> Result<Vec<u8>, String> {
+            let printers = cells(b, &l.cols, csv, info)?;
+            let mut t = Vec::new();
             for i in 0..b.num_rows() {
-                row(&mut buf, &printers, i);
+                row(&mut t, &printers, i);
+            }
+            Ok(t)
+        };
+        return each_batch(hits, &render, |texts| {
+            for t in texts {
+                buf.extend_from_slice(&t?);
                 if buf.len() > 1 << 20 {
                     w(out, &buf)?;
                     buf.clear();
                 }
             }
-        }
-        return w(out, &buf);
+            w(out, &buf)
+        });
     }
     // -outfmt 7: one block per query; its rows are rendered first (the
     // block's "# N hits found" precedes them)
@@ -648,23 +775,24 @@ fn view_ordered(l: &Layout, info: &RunInfo, hits: super::BatchIter, queries: Opt
     // the hits as (query index, the row's id when it starts a query's
     // run: titles blocks without a queries table, row text), in order
     type HitRow = (u32, Option<String>, Vec<u8>);
-    let mut hit_rows = hits.flat_map(|b| -> Box<dyn Iterator<Item = Result<HitRow, String>>> {
-        let r = b.and_then(|b| {
-            let qi = super::u32s(&b, "query_index").ok_or("no query_index column")?;
-            let ids = query_ids(&b);
-            let printers = cells(&b, &l.cols, csv, info)?;
-            let mut v = Vec::with_capacity(b.num_rows());
-            for i in 0..b.num_rows() {
-                let mut t = Vec::new();
-                row(&mut t, &printers, i);
-                let first = i == 0 || qi.value(i) != qi.value(i - 1);
-                let id = first.then(|| ids.as_ref().map_or(String::new(), |a| a.value(i).to_string()));
-                v.push(Ok((qi.value(i), id, t)));
-            }
-            Ok(v)
-        });
+    let render = |b: &RecordBatch| -> Result<Vec<HitRow>, String> {
+        let qi = super::u32s(b, "query_index").ok_or("no query_index column")?;
+        let ids = query_ids(b);
+        let printers = cells(b, &l.cols, csv, info)?;
+        let mut v = Vec::with_capacity(b.num_rows());
+        for i in 0..b.num_rows() {
+            let mut t = Vec::new();
+            row(&mut t, &printers, i);
+            let first = i == 0 || qi.value(i) != qi.value(i - 1);
+            let id = first.then(|| ids.as_ref().map_or(String::new(), |a| a.value(i).to_string()));
+            v.push((qi.value(i), id, t));
+        }
+        Ok(v)
+    };
+    each_batch(hits, &render, |batches| {
+    let mut hit_rows = batches.flat_map(|r| -> Box<dyn Iterator<Item = Result<HitRow, String>>> {
         match r {
-            Ok(v) => Box::new(v.into_iter()),
+            Ok(v) => Box::new(v.into_iter().map(Ok)),
             Err(e) => Box::new(std::iter::once(Err(e))),
         }
     }).peekable();
@@ -733,6 +861,7 @@ fn view_ordered(l: &Layout, info: &RunInfo, hits: super::BatchIter, queries: Opt
     }
     let _ = writeln!(buf, "# BLAST processed {processed} queries");
     w(out, &buf)
+    })
 }
 
 /// A session file's per-run text facts (`None`: not a session file), from
@@ -779,7 +908,7 @@ fn view_session(l: &Layout, res: &Results, infos: &[RunInfo], out: &mut dyn Writ
     let flush = |pending: &mut Vec<RecordBatch>, run: Option<u32>, out: &mut dyn Write| -> Result<(), String> {
         if let Some(r) = run {
             let it: super::BatchIter = Box::new(std::mem::take(pending).into_iter().map(Ok));
-            view_ordered(l, info(r)?, it, None, out)?;
+            view_ordered(l, info(r)?, Hits::Iter(it), None, out)?;
         }
         Ok(())
     };

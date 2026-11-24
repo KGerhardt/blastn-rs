@@ -472,13 +472,41 @@ decoded every worker's Arrow IPC rows only to re-encode them.
   footer and appends the pages unchanged.
 - **Output.** Values and the order index are unchanged; row group
   boundaries (so file bytes and sizes) may differ, which no reader depends
-  on. Checked 34/34 identical against e1c74ca (text, database views in all
+  on. Checked 33/33 identical against e1c74ca (text, database views in all
   three formats, warts, `-procs 2`).
 - **Measured.** `BLAST_RS_TIMING` adds `timing output build / encode
   (thread-s) / write (s)`. Anvil w12 pending.
 - **Memory.** No new tables. An encoded batch takes its record batch's
   place in the writer queue (compressed, so smaller); while it is encoded,
   its thread holds one row group's column writers and pages.
+
+## Text rendered from the result database on threads (2026-11-24)
+
+Text output is rendered from the kept database at the end of a run
+(`results::view`). On Anvil w12 (100M reads, T=64) that pass took 127 s
+on one thread, more than the search (73 s): the whole remaining gap to 64
+disk partitions, which render their text in parallel.
+
+- **How.** A search's own file is cut into units in query order: the
+  order index's segments as whole row groups, each sliced into at most
+  64 Ki rows (Parquet, read with a row selection), or record batches
+  (Arrow IPC) (`results::OrderedUnits`). Threads take units in order,
+  read and render them; the writer takes the texts in unit order. A
+  thread starts unit k only when the writer has taken all but
+  threads + 2 of the units before it. `-outfmt 7` renders rows on the
+  threads and assembles query blocks on the writer. Session files,
+  `-outfmt 0`, SAM and PAF are unchanged (one thread).
+- **Threads.** `blastn` and `rmblastn`: the run's thread count;
+  `blastres view -threads N` (default: all cores); library calls
+  (`ViewOptions::threads`, default 0 = one thread). Output never depends
+  on it.
+- **Memory.** About 20 MB per thread (one decoded unit and its text) plus
+  at most threads + 2 rendered units; freed when the text is written. At
+  T = 64 about 1.3 GB, after the search's own memory is released.
+- **Checked.** `blastres view` at 1, 3 and 8 threads == 3b6ee9f's on 32
+  files x 5 formats (6, 7, 10, 20, qseq/sseq rebuilt from btop); blastn /
+  rmblastn text and databases 33/33 identical. Local (1.24M rows, 19
+  units): 0.70 s -> 0.18 s (T4) -> 0.13 s (T8).
 
 ## Open topics
 
