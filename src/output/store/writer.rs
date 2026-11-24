@@ -12,6 +12,7 @@ use std::ops::Range;
 use arrow_schema::SchemaRef;
 
 use super::build::{Builders, ColB};
+use super::pq::{Encoded, Encoder};
 use super::sink::Sink;
 use super::{schema, StoreSpec};
 use crate::cli::frontend::Resolved;
@@ -157,6 +158,9 @@ pub struct StoreWriter<'a> {
     hs: SchemaRef,
     qs: Option<SchemaRef>,
     sink: Option<Box<dyn Sink>>,
+    /// the hits and queries tables' Parquet encoders, shared with the row
+    /// builders (`None`: the rows go to the sink as record batches)
+    enc: Option<Encoders>,
     kv: Vec<(String, String)>,
     run: serde_json::Map<String, serde_json::Value>,
     described: bool,
@@ -183,6 +187,10 @@ struct Order {
     segs: Vec<[u64; 4]>,
     open: Option<[u64; 4]>,
 }
+
+/// A Parquet file's encoders: the hits table's and (`-query-table`) the
+/// queries table's.
+type Encoders = (std::sync::Arc<Encoder>, Option<std::sync::Arc<Encoder>>);
 
 /// Rows a segment may grow to by taking in the next contiguous batches
 /// (Parquet's row group limit).
@@ -239,19 +247,57 @@ pub struct StoreRows<'a> {
     processed: usize,
     rows: u64,
     th: Option<crate::seq::pool::Threads<'a>>,
+    /// encode the rows here into Parquet row groups ([`StoreWriter::rows`])
+    enc: Option<Encoders>,
+}
+
+/// Puts a worker's batches into bytes ([`StoreWriter::sender`]).
+pub struct Sender(Option<Encoders>);
+
+impl Sender {
+    /// A batch of the worker's [`StoreRows`] as bytes for the parent's
+    /// writer ([`StoreBatch::decode`]).
+    pub fn send(&self, b: StoreBatch, out: &mut Vec<u8>) -> Result<(), String> {
+        b.encode(out, self.0.as_ref())
+    }
+}
+
+/// One table's rows of a [`StoreBatch`]: record batches, or Parquet row
+/// groups encoded on the thread that built them.
+enum Table {
+    Rows(arrow_array::RecordBatch),
+    Encoded(Encoded, u64),
+}
+
+impl Table {
+    fn rows(&self) -> u64 {
+        match self {
+            Table::Rows(b) => b.num_rows() as u64,
+            Table::Encoded(_, n) => *n,
+        }
+    }
 }
 
 /// Rows built by [`StoreRows::build`], ready for [`StoreWriter::append`].
 pub struct StoreBatch {
     /// the query records the batch covers
     range: Range<usize>,
-    hits: Option<arrow_array::RecordBatch>,
-    queries: Option<arrow_array::RecordBatch>,
+    hits: Option<Table>,
+    queries: Option<Table>,
     rows: u64,
     processed: usize,
     /// the residues of the records `range` covers
     length: u64,
 }
+
+/// Rows a table's batch needs to be encoded into Parquet row groups of its
+/// own on the thread that built it. Fewer go to the writer as record
+/// batches, which joins them to the open row group when they continue it
+/// (as every batch did before): a row group's fixed cost (column writers,
+/// page headers, statistics, page index; about 25 us and 100-200 bytes per
+/// column) stays under about 10% of its rows' encoding, and a run of tiny
+/// batches keeps the file layout it had.
+const ENCODE_ROWS: usize = 1 << 13;
 
 /// Rows per written batch (Parquet row groups hold up to 1 Mi).
 const FLUSH_ROWS: usize = 1 << 16;
@@ -327,34 +373,48 @@ impl<'a> StoreRows<'a> {
             processed: 0,
             rows: 0,
             th: Some(th),
+            enc: None,
         })
     }
 }
 
 impl StoreBatch {
-    /// The batch's hits rows (`None`: none).
+    /// The batch's hits rows (`None`: none; a library session's builder
+    /// makes record batches).
     pub fn into_hits(self) -> Option<arrow_array::RecordBatch> {
-        self.hits
+        match self.hits {
+            Some(Table::Rows(b)) => Some(b),
+            _ => None,
+        }
     }
 
     /// The batch as bytes ([`Self::decode`]; a `-procs` worker's batch on
-    /// its way to the parent): its counts, then each table's rows as an
-    /// Arrow IPC stream.
-    pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), String> {
+    /// its way to the parent): its counts, then each table's rows, as an
+    /// Arrow IPC stream (`I`) or as a Parquet file of the row groups
+    /// encoded already (`P`; `enc`: the worker writer's encoders).
+    fn encode(self, out: &mut Vec<u8>, enc: Option<&Encoders>) -> Result<(), String> {
         for x in [self.range.start as u64, self.range.end as u64, self.rows, self.processed as u64, self.length] {
             out.extend_from_slice(&x.to_le_bytes());
         }
-        for b in [&self.hits, &self.queries] {
+        let encs = [enc.map(|e| &e.0), enc.and_then(|e| e.1.as_ref())];
+        for (b, e) in [self.hits, self.queries].into_iter().zip(encs) {
             let Some(b) = b else {
                 out.extend_from_slice(&u64::MAX.to_le_bytes());
                 continue;
             };
             let at = out.len();
             out.extend_from_slice(&0u64.to_le_bytes());
-            {
-                let mut w = arrow_ipc::writer::StreamWriter::try_new(&mut *out, &b.schema()).map_err(|e| e.to_string())?;
-                w.write(b).map_err(|e| e.to_string())?;
-                w.finish().map_err(|e| e.to_string())?;
+            match b {
+                Table::Rows(b) => {
+                    out.push(b'I');
+                    let mut w = arrow_ipc::writer::StreamWriter::try_new(&mut *out, &b.schema()).map_err(|e| e.to_string())?;
+                    w.write(&b).map_err(|e| e.to_string())?;
+                    w.finish().map_err(|e| e.to_string())?;
+                }
+                Table::Encoded(g, _) => {
+                    out.push(b'P');
+                    g.to_file(e.ok_or("a worker's encoded rows without an encoder")?, out)?;
+                }
             }
             let n = (out.len() - at - 8) as u64;
             out[at..at + 8].copy_from_slice(&n.to_le_bytes());
@@ -363,7 +423,8 @@ impl StoreBatch {
     }
 
     /// A batch [`Self::encode`] made, its tables in this writer's schemas
-    /// (`hs`, `qs`: [`StoreWriter::schemas`]).
+    /// (`hs`, `qs`: [`StoreWriter::schemas`]). Encoded row groups stay
+    /// encoded (their footer read here, on the caller's thread).
     pub fn decode(b: &[u8], hs: &SchemaRef, qs: Option<&SchemaRef>) -> Result<StoreBatch, String> {
         let short = || "a worker's batch: short".to_string();
         let mut at = 0usize;
@@ -374,7 +435,7 @@ impl StoreBatch {
         };
         let (start, end) = (u64_at(&mut at)? as usize, u64_at(&mut at)? as usize);
         let (rows, processed, length) = (u64_at(&mut at)?, u64_at(&mut at)? as usize, u64_at(&mut at)?);
-        let table = |at: &mut usize, schema: Option<&SchemaRef>| -> Result<Option<arrow_array::RecordBatch>, String> {
+        let table = |at: &mut usize, schema: Option<&SchemaRef>| -> Result<Option<Table>, String> {
             let n = u64_at(at)?;
             if n == u64::MAX {
                 return Ok(None);
@@ -382,10 +443,21 @@ impl StoreBatch {
             let bytes = b.get(*at..*at + n as usize).ok_or_else(short)?;
             *at += n as usize;
             let schema = schema.ok_or("a worker's batch: a table this file doesn't have")?;
+            let (&tag, bytes) = bytes.split_first().ok_or_else(short)?;
+            if tag == b'P' {
+                let g = Encoded::from_file(bytes.to_vec())?;
+                let n = match &g {
+                    Encoded::File(_, gs) => gs.iter().map(|c| c.first().map_or(0, |c| c.rows_written)).sum(),
+                    Encoded::Chunks(_) => unreachable!(),
+                };
+                return Ok(Some(Table::Encoded(g, n)));
+            }
             let mut rd = arrow_ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None)
                 .map_err(|e| e.to_string())?;
             let got = rd.next().ok_or_else(short)?.map_err(|e| e.to_string())?;
-            arrow_array::RecordBatch::try_new(schema.clone(), got.columns().to_vec()).map(Some).map_err(|e| e.to_string())
+            arrow_array::RecordBatch::try_new(schema.clone(), got.columns().to_vec())
+                .map(|b| Some(Table::Rows(b)))
+                .map_err(|e| e.to_string())
         };
         let hits = table(&mut at, Some(hs))?;
         let queries = table(&mut at, qs)?;
@@ -404,9 +476,17 @@ impl<'a> StoreWriter<'a> {
     }
 
     /// A writer without a file (a `-procs` worker's): row builders only
-    /// ([`Self::rows`]); its batches go to the parent's writer.
+    /// ([`Self::rows`]); its batches go to the parent's writer
+    /// ([`Self::sender`]), as Parquet row groups when `spec.format` is
+    /// Parquet.
     pub fn detached(r: &'a Resolved, spec: &StoreSpec) -> Result<Self, String> {
         Self::make(r, spec, Default::default(), false)
+    }
+
+    /// What puts this (detached) writer's batches into bytes for the
+    /// parent's writer.
+    pub fn sender(&self) -> Sender {
+        Sender(self.enc.clone())
     }
 
     /// The hits and (`-query-table`) queries tables' schemas.
@@ -428,6 +508,14 @@ impl<'a> StoreWriter<'a> {
             true => Some(super::sink::create(spec.format, std::path::Path::new(&spec.path), hs.clone(), qs.clone())?),
             false => None,
         };
+        let enc = match &sink {
+            Some(s) => s.encoders(),
+            None if spec.format == super::Format::Parquet => {
+                let q = qs.as_ref().map(|q| Encoder::detached(q, "queries").map(std::sync::Arc::new)).transpose()?;
+                Some((std::sync::Arc::new(Encoder::detached(&hs, "hits")?), q))
+            }
+            None => None,
+        };
         Ok(StoreWriter {
             r,
             kinds,
@@ -436,6 +524,7 @@ impl<'a> StoreWriter<'a> {
             hs,
             qs,
             sink,
+            enc,
             kv: Vec::new(),
             run,
             described: false,
@@ -466,6 +555,7 @@ impl<'a> StoreWriter<'a> {
             processed: 0,
             rows: 0,
             th: Some(crate::seq::pool::Threads::process(1)?),
+            enc: self.enc.clone(),
         })
     }
 
@@ -478,18 +568,24 @@ impl<'a> StoreWriter<'a> {
         self.query_records += b.range.len() as u64;
         self.query_length += b.length;
         let sink = self.sink.as_mut().unwrap();
-        let n = |x: &Option<arrow_array::RecordBatch>| x.as_ref().map_or(0, |b| b.num_rows() as u64);
+        let n = |x: &Option<Table>| x.as_ref().map_or(0, |b| b.rows());
+        // encoded row groups need no segment ends: the next rows start a
+        // row group of their own anyway
         if self.order[0].add(&b.range, n(&b.hits), b.hits.is_some() as u64) {
             sink.end_segment(false)?;
         }
-        if let Some(h) = &b.hits {
-            sink.hits(h)?;
+        match b.hits {
+            Some(Table::Rows(h)) => sink.hits(&h)?,
+            Some(Table::Encoded(g, _)) => sink.encoded(false, g)?,
+            None => {}
         }
         if self.qs.is_some() && self.order[1].add(&b.range, n(&b.queries), b.queries.is_some() as u64) {
             sink.end_segment(true)?;
         }
-        if let Some(q) = &b.queries {
-            sink.queries(q)?;
+        match b.queries {
+            Some(Table::Rows(q)) => sink.queries(&q)?,
+            Some(Table::Encoded(g, _)) => sink.encoded(true, g)?,
+            None => {}
         }
         self.rows += b.rows;
         self.processed += b.processed;
@@ -554,6 +650,8 @@ impl<'a> StoreRows<'a> {
     /// One batch's rows as record batches for [`StoreWriter::append`].
     pub fn build(&mut self, tgt: &Target, recs: &QueryWindow, range: Range<usize>, hits: &[QueryHits])
                  -> Result<StoreBatch, String> {
+        use crate::engine::timing;
+        let t = std::time::Instant::now();
         let length = length(recs, &range);
         let (p0, r0) = (self.processed, self.rows);
         self.add(tgt, recs, range.clone(), hits)?;
@@ -562,6 +660,23 @@ impl<'a> StoreRows<'a> {
             Some(q) if q.rows > 0 => Some(q.take()?),
             _ => None,
         };
+        let t = timing::add_output(0, t);
+        // Parquet: encoded and compressed here, not on the writer thread,
+        // unless too few rows for a row group of their own
+        let table = |b: Option<arrow_array::RecordBatch>, e: Option<&std::sync::Arc<Encoder>>| -> Result<Option<Table>, String> {
+            Ok(match (b, e) {
+                (Some(b), Some(e)) if b.num_rows() >= ENCODE_ROWS => {
+                    Some(Table::Encoded(e.encode(&b)?, b.num_rows() as u64))
+                }
+                (b, _) => b.map(Table::Rows),
+            })
+        };
+        let enc = self.enc.as_ref();
+        let hits = table(hits, enc.map(|e| &e.0))?;
+        let queries = table(queries, enc.and_then(|e| e.1.as_ref()))?;
+        if [&hits, &queries].iter().any(|t| matches!(t, Some(Table::Encoded(..)))) {
+            timing::add_output(1, t);
+        }
         Ok(StoreBatch { range, hits, queries, rows: self.rows - r0, processed: self.processed - p0, length })
     }
 

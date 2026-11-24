@@ -10,6 +10,23 @@ static NS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 static FLT: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
+/// Result-database output work on the threads that build the rows, summed
+/// over threads: building the Arrow rows, encoding and compressing them
+/// (Parquet row groups), and the batches encoded; the `output` phase is
+/// the writer thread's.
+static OUT_NS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Add the time since `t0` to output work `i` (0 build, 1 encode, which
+/// also counts a batch); returns now.
+pub fn add_output(i: usize, t0: Instant) -> Instant {
+    let now = Instant::now();
+    OUT_NS[i].fetch_add((now - t0).as_nanos() as u64, Relaxed);
+    if i == 1 {
+        OUT_NS[2].fetch_add(1, Relaxed);
+    }
+    now
+}
+
 thread_local! {
     /// this thread's minor faults at its last [`add`]
     static LAST_FLT: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
@@ -62,6 +79,7 @@ pub(crate) fn snapshot() -> Vec<u64> {
     let mut v: Vec<u64> = NS[..7].iter().chain(&FLT).chain(&STAGE_NS).chain(&STAGE_COUNTS)
         .chain(super::subjcache::COUNTS.iter()).map(|x| x.load(Relaxed)).collect();
     v.extend(crate::seq::sched::recorded());
+    v.extend(OUT_NS.iter().map(|x| x.load(Relaxed)));
     v
 }
 
@@ -76,6 +94,9 @@ pub(crate) fn absorb(v: &[u64]) {
     }
     if let Some(cf) = v.get(n..n + 7) {
         crate::seq::sched::add_recorded(cf);
+    }
+    for (x, &d) in OUT_NS.iter().zip(v.get(n + 7..).unwrap_or(&[])) {
+        x.fetch_add(d, Relaxed);
     }
 }
 
@@ -98,6 +119,9 @@ pub fn report() {
         let ns = if i == 7 { total } else { NS[i].load(Relaxed) as f64 };
         eprintln!("timing {name:13} {:8.3} s {:5.1}%", ns / 1e9, 100.0 * ns / total);
     }
+    eprintln!("timing output build {:.3} thread-s, encode {:.3} thread-s ({} batches), write {:.3} s",
+              OUT_NS[0].load(Relaxed) as f64 / 1e9, OUT_NS[1].load(Relaxed) as f64 / 1e9, OUT_NS[2].load(Relaxed),
+              NS[6].load(Relaxed) as f64 / 1e9);
     let f: Vec<String> = PHASES[..7].iter().zip(&FLT).map(|(n, x)| format!("{n}={}", x.load(Relaxed))).collect();
     eprintln!("timing minor faults by phase (a thread's since its previous phase) {}", f.join(" "));
     report_stages();

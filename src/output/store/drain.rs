@@ -88,18 +88,21 @@ pub fn worker(mut r: Resolved, tgt: Option<&Target>) -> Result<(), String> {
     let spec = decode_spec(&init.extra)?;
     let sw = StoreWriter::detached(&r, &spec)?;
     let builders = Builders::new(&sw, r.threads)?;
+    let sender = sw.sender();
     let each = |t: &Target, recs: &QueryWindow, range: std::ops::Range<usize>, hits: &[QueryHits]| {
         let mut v = Vec::new();
-        builders.build(t, recs, range, hits)?.encode(&mut v)?;
+        sender.send(builders.build(t, recs, range, hits)?, &mut v)?;
         Ok(v)
     };
     engine::procs::run_worker(&r, tgt, &init, &each)
 }
 
-/// What a worker needs of the parent's request: the columns and whether
-/// the queries table is written (the format and file are the parent's).
+/// What a worker needs of the parent's request: the columns, whether the
+/// queries table is written, and the format (Parquet: the worker sends
+/// encoded row groups; the file is the parent's).
 fn encode_spec(spec: &StoreSpec) -> Vec<u8> {
-    let mut v = vec![u8::from(spec.queries)];
+    let f = [super::Format::Parquet, super::Format::Arrow, super::Format::Sqlite].iter().position(|f| *f == spec.format);
+    let mut v = vec![u8::from(spec.queries), f.unwrap() as u8];
     for c in &spec.columns {
         v.extend_from_slice(c.as_bytes());
         v.push(0);
@@ -108,10 +111,12 @@ fn encode_spec(spec: &StoreSpec) -> Vec<u8> {
 }
 
 fn decode_spec(b: &[u8]) -> Result<StoreSpec, String> {
-    let (&q, cols) = b.split_first().ok_or("worker: no output request")?;
+    let [q, f, cols @ ..] = b else { return Err("worker: no output request".into()) };
+    let format = *[super::Format::Parquet, super::Format::Arrow, super::Format::Sqlite].get(*f as usize)
+        .ok_or("worker: an unknown output format")?;
     let columns = cols.split(|&c| c == 0).filter(|c| !c.is_empty())
         .map(|c| String::from_utf8_lossy(c).into_owned()).collect();
-    Ok(StoreSpec { format: super::Format::Parquet, path: String::new(), columns, queries: q != 0 })
+    Ok(StoreSpec { format, path: String::new(), columns, queries: *q != 0 })
 }
 
 #[cfg(test)]
@@ -120,6 +125,8 @@ mod tests {
     fn spec_round_trips() {
         let s = super::StoreSpec { format: super::super::Format::Parquet, path: String::new(),
                                    columns: vec!["std".into(), "qlen".into()], queries: true };
+        assert_eq!(super::decode_spec(&super::encode_spec(&s)).unwrap(), s);
+        let s = super::StoreSpec { format: super::super::Format::Sqlite, ..s };
         assert_eq!(super::decode_spec(&super::encode_spec(&s)).unwrap(), s);
     }
 }

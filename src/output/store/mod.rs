@@ -15,6 +15,7 @@
 
 pub mod build;
 pub mod drain;
+pub mod pq;
 pub mod schema;
 pub mod session;
 pub mod sink;

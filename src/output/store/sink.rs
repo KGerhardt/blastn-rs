@@ -14,6 +14,7 @@ use arrow_schema::{DataType, SchemaRef};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use super::pq::{self, Encoded, Encoder};
 use super::schema;
 
 /// A database result format.
@@ -103,6 +104,16 @@ pub trait Sink: Send {
     fn end_segment(&mut self, _queries: bool) -> Result<(), String> {
         Ok(())
     }
+    /// The hits and queries tables' encoders, when this sink takes row
+    /// groups encoded elsewhere ([`Self::encoded`]; Parquet).
+    fn encoders(&self) -> Option<(Arc<Encoder>, Option<Arc<Encoder>>)> {
+        None
+    }
+    /// Row groups of the `hits` (or `queries`) table its
+    /// [`Self::encoders`] made, appended after the rows so far.
+    fn encoded(&mut self, _queries: bool, _e: Encoded) -> Result<(), String> {
+        Err("this format takes no encoded row groups".into())
+    }
 }
 
 /// A sink for `path` in `fmt`. `hits` / `queries`: the tables' schemas
@@ -134,42 +145,80 @@ fn rename(from: &Path, to: &Path) -> Result<(), String> {
 
 struct ParquetSink {
     path: PathBuf,
-    hits: parquet::arrow::ArrowWriter<std::io::BufWriter<std::fs::File>>,
-    queries: Option<parquet::arrow::ArrowWriter<std::io::BufWriter<std::fs::File>>>,
+    hits: PqTable,
+    queries: Option<PqTable>,
 }
 
-/// No `sorting_columns`: a search writes the queries in the order their
-/// parts finish (each query's rows together, in BLAST's order), so the
-/// rows are not sorted by `query_index`; readers sort (`results::view`).
-fn parquet_props(table: &str) -> parquet::file::properties::WriterProperties {
-    use parquet::basic::{Compression, ZstdLevel};
-    use parquet::file::metadata::KeyValue;
-    use parquet::file::properties::{EnabledStatistics, WriterProperties};
-    let mut p = WriterProperties::builder()
-        .set_compression(Compression::ZSTD(ZstdLevel::try_new(3).unwrap()))
-        .set_max_row_group_row_count(Some(1 << 20))
-        .set_statistics_enabled(EnabledStatistics::Page)
-        .set_key_value_metadata(Some(vec![KeyValue::new(schema::KEY_TABLE.into(), table.to_string())]));
-    // per-row strings: dictionaries only waste time
-    for c in ["btop", "qseq", "sseq", "cigar", "cigar_eqx"] {
-        p = p.set_column_dictionary_enabled(c.into(), false);
+/// One Parquet file being written: its writer, its table's encoder (shared
+/// with the threads encoding row groups, [`Sink::encoders`]), and the row
+/// group record batches are going into.
+struct PqTable {
+    fw: parquet::file::writer::SerializedFileWriter<std::io::BufWriter<std::fs::File>>,
+    enc: Arc<Encoder>,
+    open: Option<pq::Group>,
+}
+
+impl PqTable {
+    fn new(p: &Path, s: &SchemaRef, table: &str) -> Result<Self, String> {
+        let (enc, fw) = Encoder::open(create_file(&partial(p))?, s, table)?;
+        Ok(PqTable { fw, enc: Arc::new(enc), open: None })
     }
-    p.build()
+
+    /// `b`'s rows into the open row group, closed at the row group limit
+    /// (as `ArrowWriter::write`).
+    fn write(&mut self, b: &RecordBatch) -> Result<(), String> {
+        let max = self.enc.max_rows();
+        let mut at = 0;
+        while at < b.num_rows() {
+            let g = match self.open.as_mut() {
+                Some(g) => g,
+                None => self.open.insert(self.enc.group()?),
+            };
+            let n = (b.num_rows() - at).min(max - g.rows);
+            g.write(&self.enc, &b.slice(at, n))?;
+            at += n;
+            if g.rows >= max {
+                self.flush()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Closes the open row group.
+    fn flush(&mut self) -> Result<(), String> {
+        match self.open.take() {
+            Some(g) => Encoded::Chunks(vec![g.close()?]).append(&mut self.fw),
+            None => Ok(()),
+        }
+    }
+
+    fn append(&mut self, e: Encoded) -> Result<(), String> {
+        self.flush()?;
+        e.append(&mut self.fw)
+    }
+
+    fn finish(mut self, kv: &[(String, String)]) -> Result<(), String> {
+        use parquet::file::metadata::KeyValue;
+        self.flush()?;
+        for (k, v) in kv {
+            self.fw.append_key_value_metadata(KeyValue::new(k.clone(), v.clone()));
+        }
+        self.fw.into_inner().map_err(|e| e.to_string())?.into_inner().map_err(|e| e.to_string())?.sync_all().ok();
+        Ok(())
+    }
 }
 
 impl ParquetSink {
     fn new(path: &Path, hits: SchemaRef, queries: Option<SchemaRef>, table: &str) -> Result<Self, String> {
-        let open = |p: &Path, s: SchemaRef, table: &str| {
-            let props = parquet_props(table);
-            // the footer's key/value map holds the metadata (at finish)
-            let s = Arc::new(s.as_ref().clone().with_metadata(std::collections::HashMap::<String, String>::new()));
-            parquet::arrow::ArrowWriter::try_new(create_file(&partial(p))?, s, Some(props)).map_err(|e| e.to_string())
-        };
         Ok(ParquetSink {
-            hits: open(path, hits, table)?,
-            queries: queries.map(|q| open(&companion(path), q, "queries")).transpose()?,
+            hits: PqTable::new(path, &hits, table)?,
+            queries: queries.map(|q| PqTable::new(&companion(path), &q, "queries")).transpose()?,
             path: path.to_path_buf(),
         })
+    }
+
+    fn table(&mut self, queries: bool) -> Result<&mut PqTable, String> {
+        if queries { self.queries.as_mut().ok_or_else(no_queries) } else { Ok(&mut self.hits) }
     }
 }
 
@@ -181,27 +230,31 @@ pub fn parquet_table(path: &Path, schema: SchemaRef, table: &str) -> Result<Box<
 
 impl Sink for ParquetSink {
     fn hits(&mut self, b: &RecordBatch) -> Result<(), String> {
-        self.hits.write(b).map_err(|e| e.to_string())
+        self.hits.write(b)
     }
 
     fn queries(&mut self, b: &RecordBatch) -> Result<(), String> {
-        self.queries.as_mut().ok_or_else(no_queries)?.write(b).map_err(|e| e.to_string())
+        self.table(true)?.write(b)
     }
 
     fn end_segment(&mut self, queries: bool) -> Result<(), String> {
-        let w = if queries { self.queries.as_mut().ok_or_else(no_queries)? } else { &mut self.hits };
-        w.flush().map_err(|e| e.to_string())
+        self.table(queries)?.flush()
+    }
+
+    fn encoders(&self) -> Option<(Arc<Encoder>, Option<Arc<Encoder>>)> {
+        Some((self.hits.enc.clone(), self.queries.as_ref().map(|q| q.enc.clone())))
+    }
+
+    fn encoded(&mut self, queries: bool, e: Encoded) -> Result<(), String> {
+        self.table(queries)?.append(e)
     }
 
     fn finish(self: Box<Self>, kv: &[(String, String)]) -> Result<(), String> {
-        use parquet::file::metadata::KeyValue;
         let ParquetSink { path, hits, queries } = *self;
         let has_q = queries.is_some();
-        for mut w in std::iter::once(hits).chain(queries) {
-            for (k, v) in kv {
-                w.append_key_value_metadata(KeyValue::new(k.clone(), v.clone()));
-            }
-            w.into_inner().map_err(|e| e.to_string())?.into_inner().map_err(|e| e.to_string())?.sync_all().ok();
+        hits.finish(kv)?;
+        if let Some(q) = queries {
+            q.finish(kv)?;
         }
         if has_q {
             let q = companion(&path);

@@ -195,6 +195,7 @@ dependencies = [
  "arrow-ipc",
  "arrow-schema",
  "arrow-select",
+ "bytes",
  "cc",
  "chrono",
  "libc",

@@ -451,6 +451,35 @@ processes of about 8 threads (one CCX and its L3), each with its own lock.
   found while cutting units fail the run before those records are
   searched.
 
+## Parquet encoded on the search threads (2026-11-24)
+
+With every search thread feeding one writer thread, Parquet encoding and
+zstd compression on the writer is a serial stage that grows with the hit
+rows (many short reads: the w12 shape). Under `-procs` the parent also
+decoded every worker's Arrow IPC rows only to re-encode them.
+
+- **Where.** A batch whose hits (or queries) table has at least
+  `ENCODE_ROWS` = 8192 rows is encoded into whole Parquet row groups
+  (split at the 1 Mi row limit) on the thread that built its rows
+  (`output::store::pq::Encoder`, shared, the file's own writer
+  properties); the writer thread only appends the encoded column chunks.
+  Smaller batches go to the writer as record batches and join the open
+  row group, as before, so a run of tiny batches keeps its file layout (a
+  row group costs about 25 us and 100-200 bytes per column).
+- **`-procs`.** A Parquet run's workers send each batch's encoded row
+  groups as a small Parquet file's bytes (tag `P`; Arrow IPC, tag `I`, for
+  small batches and for Arrow/SQLite output); the parent reads only its
+  footer and appends the pages unchanged.
+- **Output.** Values and the order index are unchanged; row group
+  boundaries (so file bytes and sizes) may differ, which no reader depends
+  on. Checked 34/34 identical against e1c74ca (text, database views in all
+  three formats, warts, `-procs 2`).
+- **Measured.** `BLAST_RS_TIMING` adds `timing output build / encode
+  (thread-s) / write (s)`. Anvil w12 pending.
+- **Memory.** No new tables. An encoded batch takes its record batch's
+  place in the writer queue (compressed, so smaller); while it is encoded,
+  its thread holds one row group's column writers and pages.
+
 ## Open topics
 
 Each entry: what's open, where it shows up, what decides it.

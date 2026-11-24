@@ -13,7 +13,7 @@ members = ["python"]
 # (arrow-rs) beside SQLite, the `blastres` tool and `blast_rs::results`;
 # on by default (easy install), `--no-default-features` drops them
 default = ["store", "jemalloc"]
-store = ["dep:arrow-array", "dep:arrow-schema", "dep:arrow-select", "dep:arrow-ipc", "dep:parquet", "dep:serde_json"]
+store = ["dep:arrow-array", "dep:bytes", "dep:arrow-schema", "dep:arrow-select", "dep:arrow-ipc", "dep:parquet", "dep:serde_json"]
 # kernel counters, off in production builds: the ungapped kernel's block
 # paths (ubench prints them) and the gapped lane engine's vector steps,
 # sweeps, re-centrings and evictions (the checker prints them)
@@ -92,6 +92,7 @@ arrow-schema = { version = "60", optional = true }
 arrow-select = { version = "60", optional = true }
 arrow-ipc = { version = "60", optional = true, features = ["zstd"] }
 parquet = { version = "60", optional = true, default-features = false, features = ["arrow", "zstd"] }
+bytes = { version = "1", optional = true }
 serde_json = { version = "1", optional = true }
 # feature "jemalloc"
 tikv-jemallocator = { version = "0.6", optional = true }
