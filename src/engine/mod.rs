@@ -781,7 +781,8 @@ where
         }
     };
     let low = 2 * env.run.threads;
-    let st = crate::seq::sched::stream(env.run.th.pool(), env.run.th.helpers(), low, feed, run)?;
+    let pool = env.run.th.pool();
+    let st = crate::seq::sched::on_pool(pool, || crate::seq::sched::stream(pool, env.run.th.helpers(), low, feed, run))?;
     crate::seq::sched::record(&st);
     if let Some(d) = &diag {
         let db_bases: usize = env.oids.iter().map(|&x| env.tgt.len(x)).sum();
@@ -1593,7 +1594,12 @@ fn run_plan_drained(b: &BatchEnv, plan: &Plan, emit: &DrainEmit) -> Result<(), S
     };
     let st = match prelim::chaos_seed() {
         Some(seed) => crate::seq::sched::chaos(seed, parts.len(), one, step)?,
-        None => crate::seq::sched::caller_first_unordered(b.run.th.pool(), b.run.th.helpers(), parts.len(), one, step)?,
+        None => {
+            let pool = b.run.th.pool();
+            crate::seq::sched::on_pool(pool, || {
+                crate::seq::sched::caller_first_unordered(pool, b.run.th.helpers(), parts.len(), one, step)
+            })?
+        }
     };
     crate::seq::sched::record(&st);
     if let Some(d) = &diag {

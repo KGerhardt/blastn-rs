@@ -38,6 +38,21 @@ pub(crate) fn in_item() -> bool {
     IN_ITEM.with(|c| c.get() > 0)
 }
 
+/// `f` run as one of `pool`'s workers when called from outside it (and
+/// outside any item): the run's parts then all start on workers, so every
+/// part's nested streams may have helpers. A thread outside the pool runs
+/// the nested streams of its own part serially (see [`caller_first`]);
+/// with fewer parts in flight than threads, that part was the run's tail
+/// while idle workers helped the others (w03, 33 parts at T=64: the
+/// caller's part 335 s, the others 160-186 s). Called where the pool is
+/// idle (a run's top level), so the injected job starts at once.
+pub(crate) fn on_pool<R: Send>(pool: Option<&rayon::ThreadPool>, f: impl FnOnce() -> R + Send) -> R {
+    match pool {
+        Some(p) if p.current_thread_index().is_none() && !in_item() => p.install(f),
+        _ => f(),
+    }
+}
+
 const FREE: u8 = 0;
 const REAL: u8 = 1;
 const SPEC: u8 = 2;
@@ -186,6 +201,8 @@ where
     // busy workers look at only when they run out of their own work, and
     // the scope's end would wait until each was taken. Its nested streams
     // run serially instead (the pool's workers are on the other items).
+    // The engine starts its parts on workers ([`on_pool`]), so this is a
+    // library caller's case.
     let pool = pool.filter(|p| helpers > 0 && n > 1 && (p.current_thread_index().is_some() || !in_item()));
     let Some(pool) = pool else {
         // one thread: one piece

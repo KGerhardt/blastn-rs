@@ -527,6 +527,35 @@ disk partitions, which render their text in parallel.
   3.35 s / 57 MB, T8 0.70 s / 290 MB. Identical to 3b6ee9f: 384 SAM/PAF
   views (32 files, recorded and given -query, T1/3/8).
 
+## The run's parts start on the pool's workers (2026-11-24)
+
+Anvil w03 (10,000 blastn-short probes vs gator, default mode) at T=64:
+33 parts in flight on 64 threads, 353 s against 211 s for 64 disk
+partitions. The calling thread's own part took 335 s; the 32 parts on
+workers took 160-186 s, each helped by idle workers. A thread outside
+the pool runs its part's nested streams serially (e4d1d49: its spawns
+would go to the injector, which busy workers check only when out of
+work, and the scope's end waits for them; w10 at T=16 lost 1,295 s that
+way). That assumed every worker busy on another part, which fails when
+parts are fewer than threads: the caller's part was then the run's tail.
+
+- **Change.** The default mode's drained parts (`run_plan_drained`) and
+  streamed windows (`run_stream`) run their scheduler as one of the
+  pool's workers (`seq::sched::on_pool`: `install` from outside the
+  pool, outside any item; at a run's top level the pool is idle, so the
+  injected job starts at once). Every part then spawns its helpers to
+  its worker's own deque. The serial rule stays for a thread outside the
+  pool inside an item (library callers; `run_plan` without a drain,
+  whose sink is not `Send`).
+- **Threads.** Unchanged: the caller now waits in `install` while the
+  pool's T workers run, where before it ran beside T-1 helpers. No new
+  buffers.
+- **Checked.** 33/33 blastn/rmblastn cases identical to 3384271 (text
+  and databases). Local, 2,000 athal probes, blastn-short, T=8, 5 parts
+  (`BLAST_RS_PARTS=5`): the caller's part 36.1 s against 16.2-22.4 s for
+  the others, wall 37.8 s -> every part 24.0-26.8 s, wall 28.7 s;
+  output identical.
+
 ## Open topics
 
 Each entry: what's open, where it shows up, what decides it.
