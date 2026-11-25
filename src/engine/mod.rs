@@ -587,6 +587,7 @@ fn run_on_inner<X: Send>(r: &Resolved, mut feed: Feed<'_>, tgt: &Target, opts: R
     let want = std::sync::atomic::AtomicUsize::new(0);
     let records = std::thread::scope(|s| -> Result<usize, String> {
         // (a lock: whichever search thread finds parts short takes the next window)
+        let caller_waits = feed.source.is_some();
         let windows = std::sync::Mutex::new(spawn_reader(s, feed, first_size, &want));
         let mut end = records_lazy.unwrap_or(win0.w.end());
         // the next window from the reader and its parts
@@ -686,7 +687,7 @@ fn run_on_inner<X: Send>(r: &Resolved, mut feed: Feed<'_>, tgt: &Target, opts: R
                     }
                     run_stream(&env, plan.target, plan.warts, (win0, first), later.as_ref().map(|c| {
                         move |block: bool| next(c, block)
-                    }), &emit)
+                    }), &emit, caller_waits)
                 })();
                 drop(tx);
                 let written = writer.join().unwrap_or_else(|_| Err("the output writer panicked".into()));
@@ -792,7 +793,7 @@ fn run_first(env: &RunEnv, win0: &Win, plan: Plan, later: Option<Later>, out: &O
 /// part is done. No barrier between windows: the next window's parts queue
 /// behind the current one's while fewer than two per thread wait.
 fn run_stream<M>(env: &RunEnv, target: usize, warts: bool, first: (std::sync::Arc<Win>, Vec<Part>), more: Option<M>,
-                 emit: &DrainEmit) -> Result<(), String>
+                 emit: &DrainEmit, caller_waits: bool) -> Result<(), String>
 where
     M: FnMut(bool) -> Result<Next<std::sync::Arc<Win>>, String> + Send,
 {
@@ -831,7 +832,13 @@ where
     };
     let low = 2 * env.run.threads;
     let pool = env.run.th.pool();
-    let st = crate::seq::sched::on_pool(pool, || crate::seq::sched::stream(pool, env.run.th.helpers(), low, feed, run))?;
+    let st = if caller_waits {
+        // a caller's source may block on the caller: the stream runs on the
+        // calling thread, which alone waits for it (never a pool worker)
+        crate::seq::sched::stream_with(pool, env.run.th.helpers(), low, feed, run, false)?
+    } else {
+        crate::seq::sched::on_pool(pool, || crate::seq::sched::stream(pool, env.run.th.helpers(), low, feed, run))?
+    };
     crate::seq::sched::record(&st);
     if let Some(d) = &diag {
         let db_bases: usize = env.oids.iter().map(|&x| env.tgt.len(x)).sum();

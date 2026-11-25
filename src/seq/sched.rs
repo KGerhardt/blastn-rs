@@ -355,7 +355,23 @@ pub(crate) enum More<J> {
 /// waits for the source if no other thread does, else leaves. No barrier
 /// between arrivals, and no thread busy with a job holds the next ones up.
 /// The first error stops the stream: no job starts after it.
-pub(crate) fn stream<J, M, R>(pool: Option<&rayon::ThreadPool>, helpers: usize, low: usize, mut more: M, run: R)
+pub(crate) fn stream<J, M, R>(pool: Option<&rayon::ThreadPool>, helpers: usize, low: usize, more: M, run: R)
+                              -> Result<CfStats, String>
+where
+    J: Send,
+    M: FnMut(bool) -> Result<More<J>, String> + Send,
+    R: Fn(J) -> Result<(), String> + Sync,
+{
+    stream_with(pool, helpers, low, more, run, true)
+}
+
+/// [`stream`], `helpers_wait` false: a helper that finds nothing waiting
+/// leaves instead of waiting for the source (only the caller waits), for a
+/// source that may block on someone outside the pool: helpers parked on
+/// sources of several streams sharing one pool could take every worker and
+/// stall them all (MaskerAide's mode-3 lanes).
+pub(crate) fn stream_with<J, M, R>(pool: Option<&rayon::ThreadPool>, helpers: usize, low: usize, mut more: M, run: R,
+                                   helpers_wait: bool)
                               -> Result<CfStats, String>
 where
     J: Send,
@@ -392,6 +408,7 @@ where
         run: &run,
         helpers,
         low: low.max(1),
+        helpers_wait,
     };
     let sh = &sh;
     pool.in_place_scope(|s| {
@@ -451,6 +468,10 @@ struct Stream<'r, J, M, R> {
     run: &'r R,
     helpers: usize,
     low: usize,
+    /// helpers may wait on the source when nothing is waiting (else they
+    /// leave: a caller's source that can block must never hold a pool
+    /// worker)
+    helpers_wait: bool,
 }
 
 impl<'r, J, M, R> Stream<'r, J, M, R>
@@ -556,7 +577,7 @@ where
                 // nothing waiting: wait for the source unless another
                 // thread does
                 None => {
-                    if !self.refill(Wait::IfFree) {
+                    if !self.refill(if self.helpers_wait { Wait::IfFree } else { Wait::No }) {
                         break;
                     }
                     self.spawn_up_to(s);
