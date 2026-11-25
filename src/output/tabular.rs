@@ -1366,7 +1366,7 @@ impl TabularWriter<'_> {
         let lists: Vec<Vec<hits::RmHit>> = crate::seq::sched::fill(th.pool(), th.helpers(), jobs.len(), |i| {
             let (_, letters, rec, l, lf, ql) = &jobs[i];
             let so = tgt.offset(l.oid as usize);
-            let (mut runs, mut win, mut rd) = (Vec::new(), Vec::new(), Rendered::default());
+            let (mut runs, mut win) = (Vec::new(), Vec::new());
             tgt.amb_runs(l.oid as usize, &mut runs);
             l.hsps
                 .iter()
@@ -1375,8 +1375,8 @@ impl TabularWriter<'_> {
                     if !r.warts_and_all {
                         tgt.hard_mask_window(l.oid as usize, h.s_off as usize, &mut win);
                     }
-                    rd.render(h, &rec.residues, *lf, *ql, &win, h.s_off);
-                    hits::hit(h.score, crate::output::render::coords(h, *lf, *ql, so), &rd, letters.as_ref())
+                    hits::hit_from(h.score, crate::output::render::coords(h, *lf, *ql, so), h, &rec.residues, *lf, *ql,
+                                   &win, h.s_off, letters.as_ref())
                 })
                 .collect()
         });

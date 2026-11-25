@@ -179,6 +179,72 @@ static SLETTER: std::sync::LazyLock<[[u8; 17]; 2]> = std::sync::LazyLock::new(||
     [std::array::from_fn(|c| at(c, false)), std::array::from_fn(|c| at(c, true))]
 });
 
+/// One HSP's columns in printed order, as [`Rendered::render`] writes them
+/// (same arguments), handed to `f(query letter, subject letter)` one by one
+/// without building the strings: a minus-strand HSP is walked from its end,
+/// its subject complemented. `-` marks a gap.
+pub fn columns(h: &TbHsp, res: &[u8], lf: usize, ql: usize, s: &[u8], base: i32, mut f: impl FnMut(u8, u8)) {
+    let minus = h.context % 2 == 1;
+    let (ql_t, sl_t) = (&*QLETTER, &SLETTER[minus as usize]);
+    let q_at = |p: i32| -> u8 {
+        if minus { ql_t[res[lf + ql - 1 - p as usize] as usize] } else { ql_t[res[lf + p as usize] as usize] }
+    };
+    let s_at = |p: i32| sl_t[s[(p - base + 1) as usize] as usize];
+    if !minus {
+        let (mut qi, mut si) = (h.q_off, h.s_off);
+        for (op, num) in runs(h) {
+            for _ in 0..num {
+                match op {
+                    OP_SUB => {
+                        f(q_at(qi), s_at(si));
+                        qi += 1;
+                        si += 1;
+                    }
+                    OP_DEL => {
+                        f(b'-', s_at(si));
+                        si += 1;
+                    }
+                    _ => {
+                        f(q_at(qi), b'-');
+                        qi += 1;
+                    }
+                }
+            }
+        }
+        return;
+    }
+    // printed column j is context column n - 1 - j: walk from the end
+    let (mut qi, mut si) = (h.q_off, h.s_off);
+    for (op, num) in runs(h) {
+        if op != OP_DEL {
+            qi += num;
+        }
+        if op != OP_INS {
+            si += num;
+        }
+    }
+    let rs: Vec<(u8, i32)> = runs(h).collect();
+    for &(op, num) in rs.iter().rev() {
+        for _ in 0..num {
+            match op {
+                OP_SUB => {
+                    qi -= 1;
+                    si -= 1;
+                    f(q_at(qi), s_at(si));
+                }
+                OP_DEL => {
+                    si -= 1;
+                    f(b'-', s_at(si));
+                }
+                _ => {
+                    qi -= 1;
+                    f(q_at(qi), b'-');
+                }
+            }
+        }
+    }
+}
+
 /// One HSP's aligned letters in printed order (the query on its plus
 /// strand; a minus-strand HSP reversed, its subject complemented), in
 /// buffers reused from HSP to HSP.

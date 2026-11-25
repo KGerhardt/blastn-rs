@@ -4,7 +4,6 @@
 //! the one the row prints, and [`RmHits::write_tabular`] prints the rows
 //! `call` returns, byte for byte (the identity gate).
 
-use crate::output::render::Rendered;
 use crate::output::tabular::Col;
 use crate::seq::alphabet::BLASTNA;
 use std::fmt;
@@ -128,50 +127,15 @@ fn code(c: u8) -> u8 {
 }
 
 impl RmAlignment {
-    /// From the printed strings (`qa` over the query residues from `q0`).
+    /// From the printed strings (`qa` over the query residues from `q0`):
+    /// the tests' reference for [`Encoder`].
+    #[cfg(test)]
     pub(crate) fn encode(query: Arc<[u8]>, q0: u32, qa: &[u8], sa: &[u8]) -> Self {
-        let mut ops = Vec::new();
-        let mut run: Option<(u8, u32)> = None;
-        let flush = |ops: &mut Vec<u8>, r: Option<(u8, u32)>| {
-            if let Some((op, mut n)) = r {
-                while n > 0 {
-                    let k = n.min(64);
-                    ops.push(op << 6 | (k - 1) as u8);
-                    n -= k;
-                }
-            }
-        };
-        let mut qi = q0 as usize;
+        let mut e = Encoder::new(query, q0);
         for (&q, &s) in qa.iter().zip(sa) {
-            if q != b'-' {
-                debug_assert_eq!(q, query[qi], "query letter at {qi}");
-                qi += 1;
-            }
-            let op = if q == b'-' {
-                QGAP
-            } else if s == b'-' {
-                SGAP
-            } else if q == s {
-                RUN
-            } else {
-                MIS
-            };
-            match op {
-                RUN | SGAP => match run.as_mut() {
-                    Some((o, n)) if *o == op => *n += 1,
-                    _ => {
-                        flush(&mut ops, run.take());
-                        run = Some((op, 1));
-                    }
-                },
-                _ => {
-                    flush(&mut ops, run.take());
-                    ops.push(op << 6 | code(s) << 2);
-                }
-            }
+            e.push(q, s);
         }
-        flush(&mut ops, run);
-        RmAlignment { query, q0, ops: ops.into() }
+        e.finish()
     }
 
     /// The (query, subject) letters of every column, in printed order.
@@ -272,6 +236,68 @@ impl RmAlignment {
     }
 }
 
+/// [`RmAlignment::encode`] one column at a time (printed order): the
+/// typed hits push the columns as [`crate::output::render::columns`]
+/// walks them, without the letter strings.
+pub(crate) struct Encoder {
+    query: Arc<[u8]>,
+    q0: u32,
+    qi: usize,
+    ops: Vec<u8>,
+    run: Option<(u8, u32)>,
+}
+
+impl Encoder {
+    pub(crate) fn new(query: Arc<[u8]>, q0: u32) -> Self {
+        Encoder { query, q0, qi: q0 as usize, ops: Vec::new(), run: None }
+    }
+
+    fn flush(&mut self) {
+        if let Some((op, mut n)) = self.run.take() {
+            while n > 0 {
+                let k = n.min(64);
+                self.ops.push(op << 6 | (k - 1) as u8);
+                n -= k;
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, q: u8, s: u8) {
+        if q != b'-' {
+            debug_assert_eq!(q, self.query[self.qi], "query letter at {}", self.qi);
+            self.qi += 1;
+        }
+        let op = if q == b'-' {
+            QGAP
+        } else if s == b'-' {
+            SGAP
+        } else if q == s {
+            RUN
+        } else {
+            MIS
+        };
+        match op {
+            RUN | SGAP => match self.run.as_mut() {
+                Some((o, n)) if *o == op => *n += 1,
+                _ => {
+                    self.flush();
+                    self.run = Some((op, 1));
+                }
+            },
+            _ => {
+                self.flush();
+                self.ops.push(op << 6 | code(s) << 2);
+            }
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> RmAlignment {
+        self.flush();
+        RmAlignment { query: self.query, q0: self.q0, ops: self.ops.into() }
+    }
+}
+
 /// One call's hits, in the order of the rows `call` prints.
 #[derive(Clone, Debug, Default)]
 pub struct RmHits {
@@ -369,12 +395,23 @@ impl HitsBuilder {
 }
 
 /// One row's hit (query and subject indices filled by the caller):
-/// `coords` as [`crate::output::render::coords`] gives them; the letters
-/// rendered; `query` the record's residues (shared) for the alignment.
-pub(crate) fn hit(score: i32, coords: (bool, i32, i32, i32, i32), rd: &Rendered, query: Option<&Arc<[u8]>>)
-                  -> RmHit {
+/// `coords` as [`crate::output::render::coords`] gives them; the columns
+/// walked once ([`crate::output::render::columns`], the renderer's
+/// arguments) into the statistics and, with `query` (the record's printed
+/// letters, shared), the alignment. No letter strings are built.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hit_from(score: i32, coords: (bool, i32, i32, i32, i32), h: &crate::traceback::TbHsp, res: &[u8],
+                       lf: usize, ql: usize, win: &[u8], base: i32, query: Option<&Arc<[u8]>>) -> RmHit {
     let (minus, qs, qe, ss, se) = coords;
-    let st = crate::output::rmblast_stats(&rd.qa, &rd.sa);
+    let mut st = crate::output::RmStats::default();
+    let mut enc = query.map(|q| Encoder::new(q.clone(), qs as u32 - 1));
+    crate::output::render::columns(h, res, lf, ql, win, base, |q, s| {
+        st.push(q, s);
+        if let Some(e) = enc.as_mut() {
+            e.push(q, s);
+        }
+    });
+    let st = st.finish();
     RmHit {
         query: 0,
         subject: 0,
@@ -392,13 +429,14 @@ pub(crate) fn hit(score: i32, coords: (bool, i32, i32, i32, i32), rd: &Rendered,
         transitions: st.2 as u32,
         transversions: st.3 as u32,
         cpg_sites: st.4 as u32,
-        aln: query.map(|q| RmAlignment::encode(q.clone(), qs as u32 - 1, &rd.qa, &rd.sa)),
+        aln: enc.map(Encoder::finish),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::output::render::Rendered;
 
     #[test]
     fn dec2_matches_format() {

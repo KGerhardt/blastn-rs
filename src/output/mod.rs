@@ -14,5 +14,5 @@ pub mod tabular;
 pub mod text;
 
 pub use crate::hits::HitList;
-pub use rmblast::rmblast_stats;
+pub use rmblast::{rmblast_stats, RmStats};
 pub use text::{tabular_bit_score, tabular_evalue};
