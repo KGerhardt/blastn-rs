@@ -246,9 +246,20 @@ Made (user, 2026-11-25):
 - **Order of work:** S1 → S2 → S3 (mode 2 done; it's the correctness
   reference for mode 3), then S4 → S5.
 
-Open:
-- MaskerAide's mode-3 shape: stage-major or pipelined (§1a). This decides
-  whether S4 needs R3.
+- **Scope for this task** (user, 2026-11-25): the API gets the options
+  MaskerAide needs to run mode 3 as efficiently as it can while keeping its
+  results. Faithful means RepeatMasker's results under blast-rs's default
+  mode, whose corrected diagonal handling is an improvement for every BLAST
+  task, not a departure. So S4 includes R3: MaskerAide may pipeline (§1a).
+
+Open (to settle with measurements, not now):
+- **R6, a matrix per record.** Mode 3 makes one call per (stage, matrix),
+  up to about 8 GC matrices per stage. If that many concurrent calls cost
+  measurably more than one (each has its own windows and lookup tables),
+  a record could carry its scoring group instead: parts are searched
+  independently, seeds don't depend on the matrix, and each part would
+  score with its records' matrix. Add only if S4's measurements show the
+  per-matrix calls cost something.
 
 ## 6. MaskerAide's side (not blast-rs; for coordination)
 
