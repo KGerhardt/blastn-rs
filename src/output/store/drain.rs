@@ -16,18 +16,18 @@ use crate::query::window::QueryWindow;
 
 /// Row builders for a result file, one per search thread at a time (made
 /// up front: the writer they belong to is on the writer thread).
-struct Builders<'a> {
+pub(crate) struct Builders<'a> {
     free: Mutex<Vec<StoreRows<'a>>>,
 }
 
 impl<'a> Builders<'a> {
     /// For `threads` search threads and the caller.
-    fn new(sw: &StoreWriter<'a>, threads: usize) -> Result<Self, String> {
+    pub(crate) fn new(sw: &StoreWriter<'a>, threads: usize) -> Result<Self, String> {
         let free = (0..threads.max(1) + 1).map(|_| sw.rows()).collect::<Result<Vec<_>, String>>()?;
         Ok(Builders { free: Mutex::new(free) })
     }
 
-    fn build(&self, tgt: &Target, recs: &QueryWindow, range: std::ops::Range<usize>, hits: &[QueryHits])
+    pub(crate) fn build(&self, tgt: &Target, recs: &QueryWindow, range: std::ops::Range<usize>, hits: &[QueryHits])
              -> Result<StoreBatch, String> {
         let mut b = self.free.lock().unwrap_or_else(|e| e.into_inner()).pop().ok_or("no free row builder")?;
         let r = b.build(tgt, recs, range, hits);

@@ -173,6 +173,23 @@ pub fn run_file_drained<X: Send>(r: &Resolved, tgt: &Target, th: crate::seq::poo
     res
 }
 
+/// [`run_file_drained`] on a library caller's records instead of the query
+/// file ([`crate::query::window::QueryRef`], RMBlast's reader rules), read
+/// in windows as the search goes; the iterator may block until the caller
+/// has the next record. Returns the number of records.
+#[allow(clippy::too_many_arguments)]
+pub fn run_source_drained<'a, X: Send>(r: &Resolved, tgt: &Target, th: crate::seq::pool::Threads, opts: RunOptions,
+                                       src: Box<dyn Iterator<Item = crate::query::window::QueryRef<'a>> + Send + 'a>,
+                                       obs: &mut impl Observer, each: &EachHook<X>, sink: &mut SendSink<X>, cap: usize)
+                                       -> Result<usize, String> {
+    let t = std::time::Instant::now();
+    let feed = Feed::source(r, crate::query::window::SourceReader::new(src, r.query_loc))?;
+    timing::add(0, t);
+    let res = run_on_inner(r, feed, tgt, opts, Output::Drain(each, sink, cap.max(1)), th, obs);
+    crate::query::mask::ultra::release();
+    res
+}
+
 /// [`run_with_out`] on a target already opened and the threads given: the
 /// query file `r.query`, read in windows (searched a window at a time,
 /// committed in query order). Returns the number of records.
@@ -277,7 +294,7 @@ fn window_for(threads: usize, part: usize) -> usize {
 /// file through [`QueryReader`] (its first window read when opened), or
 /// records given (one window). `-parse_deflines` ids are made window by
 /// window, in order, before a window is searched.
-pub(crate) struct Feed {
+pub(crate) struct Feed<'f> {
     first: Option<QueryWindow>,
     reader: Option<QueryReader>,
     ids: Option<crate::output::tabular::IdState>,
@@ -295,11 +312,13 @@ pub(crate) struct Feed {
     seed: Option<Option<(LutType, usize)>>,
     /// a worker's `-warts-and-all` partitions
     lazy: Option<LazyParts>,
+    /// a library caller's records ([`run_source_drained`])
+    source: Option<crate::query::window::SourceReader<'f>>,
 }
 
-impl Feed {
+impl<'f> Feed<'f> {
     /// The run's query file, its first window read.
-    fn open(r: &Resolved) -> Result<Feed, String> {
+    fn open(r: &Resolved) -> Result<Feed<'static>, String> {
         let reader = QueryReader::open(&r.query, r.program == crate::cli::frontend::Program::Rmblastn, r.query_loc)?;
         let size = (r.query != "-").then(|| std::fs::metadata(&r.query).ok()).flatten().filter(|m| m.is_file())
             .map(|m| m.len());
@@ -309,12 +328,20 @@ impl Feed {
         Ok(f)
     }
 
-    fn empty() -> Feed {
-        Feed { first: None, reader: None, ids: None, size: None, units: None, want: 0, seed: None, lazy: None }
+    fn empty() -> Feed<'f> {
+        Feed { first: None, reader: None, ids: None, size: None, units: None, want: 0, seed: None, lazy: None,
+               source: None }
+    }
+
+    /// A library caller's records, its first window read.
+    fn source(r: &Resolved, src: crate::query::window::SourceReader<'f>) -> Result<Feed<'f>, String> {
+        let mut f = Feed { source: Some(src), ids: r.parse_deflines.then(Default::default), ..Feed::empty() };
+        f.first = f.read(first_window(r.threads))?;
+        Ok(f)
     }
 
     /// Records given: one window.
-    fn records(r: &Resolved, recs: Vec<QueryRecord>) -> Feed {
+    fn records(r: &Resolved, recs: Vec<QueryRecord>) -> Feed<'f> {
         let w = (!recs.is_empty()).then(|| QueryWindow::new(0, recs));
         Feed { first: w, ids: r.parse_deflines.then(Default::default), ..Feed::empty() }
     }
@@ -323,7 +350,7 @@ impl Feed {
     /// the parent (`size`: about this worker's share of the file), its
     /// first window read; or, under `-warts-and-all`, its partitions.
     fn worker(r: &Resolved, units: procs::Units, seed: Option<Option<(LutType, usize)>>, lazy: Option<LazyParts>,
-              size: Option<u64>) -> Result<Feed, String> {
+              size: Option<u64>) -> Result<Feed<'f>, String> {
         if lazy.is_some() {
             return Ok(Feed { lazy, ..Feed::empty() });
         }
@@ -351,6 +378,13 @@ impl Feed {
 
     fn read(&mut self, size: usize) -> Result<Option<QueryWindow>, String> {
         self.want = size;
+        if let Some(src) = self.source.as_mut() {
+            let mut w = src.window(size);
+            if let (Some(w), Some(st)) = (w.as_mut(), self.ids.as_mut()) {
+                w.set_ids(st.parse(w.records())?);
+            }
+            return Ok(w);
+        }
         loop {
             if let Some(rd) = self.reader.as_mut() {
                 if let Some(mut w) = rd.window(size)? {
@@ -374,7 +408,7 @@ impl Feed {
             Some(w) => Some(w),
             None => self.read(size)?,
         };
-        if let (Some(w), Some(st), None) = (w.as_mut(), self.ids.as_mut(), self.reader.as_ref()) {
+        if let (Some(w), Some(st), None, None) = (w.as_mut(), self.ids.as_mut(), self.reader.as_ref(), self.source.as_ref()) {
             // records given
             w.set_ids(st.parse(w.records())?);
         }
@@ -385,6 +419,9 @@ impl Feed {
     fn at_end(&mut self) -> Result<bool, String> {
         if self.first.is_some() {
             return Ok(false);
+        }
+        if let Some(src) = self.source.as_mut() {
+            return Ok(src.at_end());
         }
         loop {
             if let Some(rd) = self.reader.as_mut() {
@@ -432,7 +469,7 @@ impl std::ops::Index<usize> for Stored {
 /// while window k is searched. Sizes double from `first` up to `want`
 /// (0: not known yet, the first size), so the parts after the measured
 /// ones start soon.
-fn spawn_reader<'s>(s: &'s std::thread::Scope<'s, '_>, mut feed: Feed, first: usize,
+fn spawn_reader<'s, 'f: 's>(s: &'s std::thread::Scope<'s, '_>, mut feed: Feed<'f>, first: usize,
                     want: &'s std::sync::atomic::AtomicUsize)
                     -> std::sync::mpsc::Receiver<Result<QueryWindow, String>> {
     let (tx, rx) = std::sync::mpsc::sync_channel::<Result<QueryWindow, String>>(0);
@@ -458,7 +495,7 @@ fn spawn_reader<'s>(s: &'s std::thread::Scope<'s, '_>, mut feed: Feed, first: us
     rx
 }
 
-fn run_on_inner<X: Send>(r: &Resolved, mut feed: Feed, tgt: &Target, opts: RunOptions, output: Output<X>,
+fn run_on_inner<X: Send>(r: &Resolved, mut feed: Feed<'_>, tgt: &Target, opts: RunOptions, output: Output<X>,
                          th: crate::seq::pool::Threads, obs: &mut impl Observer) -> Result<usize, String> {
     let o = &r.core;
     let run = Run::new(r, tgt, th)?;
@@ -1265,7 +1302,7 @@ impl LazyParts {
     /// output, a file read again from its checkpoints (blastn's reader: a
     /// plain FASTA/FASTQ file; RMBlast's: any regular file), BLAST's own
     /// batch sizes (`$BATCH_SIZE` cuts fixed batches from the whole file).
-    fn new(r: &Resolved, run: &Run, feed: &Feed, drained: bool) -> Result<Option<LazyParts>, String> {
+    fn new(r: &Resolved, run: &Run, feed: &Feed<'_>, drained: bool) -> Result<Option<LazyParts>, String> {
         let rmblast = r.program == crate::cli::frontend::Program::Rmblastn;
         let file = r.query != "-" && std::fs::metadata(&r.query).map(|m| m.is_file()).unwrap_or(false);
         let ok = drained

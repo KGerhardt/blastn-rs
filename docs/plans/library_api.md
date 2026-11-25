@@ -232,6 +232,40 @@ for MaskerAide's pipelined shape (§1a), so it can come second within S4.
 Memory: the held parts are bounded by the window of parts in flight, as
 for the streamed query file today.
 
+### S4 done (2026-11-25)
+
+`rmblastn::search(args, matrix_dir, libs, pool, queries, kept, hits)`:
+borrowed `QueryRef`s (defline, residues), read with RMBlast's rules a window
+at a time (`query::window::SourceReader`, a `Feed` source for
+`engine::run_source_drained`). On the search threads, each batch's store
+rows (the drain's `Builders`) and typed hits are built. On the writer
+thread, rows go to `kept` and the hits are held until every earlier record's
+are in, then handed to `hits(first, n, RmHits)` in supply order.
+
+Checked on the workstation (callcheck, searchmem):
+- `CALLCHECK=search`: all 646 captured calls through `search`. Fragments
+  contiguous and in order, every record covered, rows identical to RMBlast's,
+  Parquet row counts right. Also with `BLAST_RS_QUERY_WINDOW` 2000 and 20000
+  (many windows, finishing out of order).
+- `CALLCHECK=merged` (mode 3's shape): calls grouped by arguments (stage,
+  matrix, library), each group's records through ONE `search`. 59 of 59
+  groups identical to the per-batch captured outputs, in order.
+- Memory (`searchmem`, 4 threads, A. thaliana in 60 kb fragments with 2 kb
+  overlap, 113 Dfam families): the search's own peak 270 / 316 / 351 MB at
+  5 / 20 / 40 Mb, against 214 / 341 / 486 MB for `call_hits` on one FASTA
+  blob. That's 2.3 against 7.7 MB per Mb. What still grows is the Parquet
+  copy's row group (up to 1 Mi rows); it's bounded by rows, not genome size.
+- CPU: 122.8 s against 128.9 s for the blob (20 Mb). The blob's call ran
+  4.67 cores on a 4-thread budget (the ordered path's caller part beside 4
+  pool workers, a pre-existing quirk); `search` 3.86.
+- R3, concurrent calls on one pool of 4: 2 or 4 calls side by side each
+  start within 0.14–0.45 s, total wall 29.6 / 28.1 s against 31.8 s for one
+  call (CPU 114 / 111 s against 123 s), same hits; about 35–40 MB per
+  extra call. No injector stall seen: workers waiting inside parts steal
+  the injected jobs. Re-check with Anvil-sized parts.
+- Unit test: `SourceReader` == `read_bytes_rmblast` on the same FASTA
+  (titles, residues, lower-case runs, `-query_loc`, numbering, windows).
+
 ### S5. `makeblastdb` from a path with a thread count (mode 3)
 - `makeblastdb::build_path(fasta, out_prefix, title, threads)`: the
   library twin of the program. Today the library takes `build(bytes)` or

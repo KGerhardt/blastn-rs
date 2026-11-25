@@ -9,6 +9,7 @@
 
 use crate::{engine::Target, cli::frontend::Resolved};
 pub use super::hits::{Dec2, RmAlignment, RmHit, RmHits, RmQuery, RmSubject};
+pub use crate::query::window::QueryRef;
 pub use crate::output::tabular::{Col, parse_columns};
 use super::hits::HitsBuilder;
 use std::{
@@ -405,6 +406,87 @@ pub fn call_kept_file_stream(args: &[String], matrix_dir: &Path, libs: &Librarie
     tw.finish(&mut buf);
     stream.write_all(&buf).and_then(|_| stream.flush()).map_err(io)?;
     sw.finish()
+}
+
+/// One search over a library caller's records (docs/plans/library_api.md
+/// S4), in the default mode's streamed windows: `queries` are borrowed
+/// ([`QueryRef`]: a defline and residues in the caller's memory, read with
+/// RMBlast's rules) and pulled a window at a time as the search goes; the
+/// iterator may block until the caller has the next record. Nothing of the
+/// caller's data is copied beyond the windows in flight.
+///
+/// - `hits(first, n, h)` gets the typed hits ([`call_hits`]'s) of the next
+///   `n` records in the order given, starting at record `first` (0-based),
+///   complete and in order: finished batches are held until every earlier
+///   record's are in, while the search threads move on. It runs on the
+///   writer thread; `h.queries` lists those records (less any `-query_loc`
+///   leaves empty), every row in BLAST's order.
+/// - `kept`: the result database (Parquet), built on the search threads,
+///   as the rmblastn program keeps it ([`call_kept_file`]).
+/// - `pool`: helpers from the caller's pool, as [`call_in`]; else the
+///   process's.
+///
+/// `args` as [`call_hits`] takes them (`-query` ignored, `-out` refused,
+/// `-outfmt 6`). Returns the number of records.
+#[cfg(feature = "store")]
+pub fn search<'a>(args: &[String], matrix_dir: &Path, libs: &Libraries, pool: Option<&rayon::ThreadPool>,
+                  queries: impl Iterator<Item = QueryRef<'a>> + Send + 'a, kept: &str,
+                  mut hits: impl FnMut(usize, usize, RmHits) -> Result<(), String> + Send)
+                  -> Result<usize, String> {
+    use crate::{cli::frontend, engine, output::{store, tabular}, seq::pool::Threads};
+    let mut r = frontend::resolve_program(frontend::Program::Rmblastn, args).map_err(|e| e.msg)?;
+    r.matrix_dir = Some(matrix_dir.to_string_lossy().into_owned());
+    if out_path(args).is_some() {
+        return Err("search returns its hits: -out is not accepted".into());
+    }
+    if r.outfmt.kind != 6 {
+        return Err(format!("search needs -outfmt 6, not {}", r.outfmt.kind));
+    }
+    let r = r;
+    let cols = tabular::parse_columns(&r.outfmt.columns);
+    let keep = cols.iter().any(|c| matches!(c, tabular::Col::Qseq | tabular::Col::Sseq | tabular::Col::Btop));
+    let tgt = libs.target(&r)?;
+    let db_arg = db_arg(&r);
+    let th = match pool {
+        Some(p) => Threads::in_pool(p, r.threads),
+        None => Threads::process(r.threads)?,
+    };
+    let spec = store::StoreSpec { format: store::Format::Parquet, path: kept.to_string(), columns: r.outfmt.columns.clone(),
+                                  queries: false };
+    let meta = store::run_metadata("rmblastn", &r, args, &db_arg, &spec.columns);
+    let mut sw = store::StoreWriter::new(&r, &spec, meta).map_err(|e| format!("{kept}: {e}"))?;
+    let builders = store::drain::Builders::new(&sw, r.threads)?;
+    // a batch's typed hits, on its search thread (one thread: the batch is
+    // already one of many running at once)
+    let one = Threads::process(1)?;
+    let each = |t: &engine::Target, w: &crate::query::window::QueryWindow, range: std::ops::Range<usize>,
+                qh: &[engine::QueryHits]| -> Result<(store::writer::StoreBatch, usize, usize, RmHits), String> {
+        let rows = builders.build(t, w, range.clone(), qh)?;
+        let mut b = HitsBuilder::new(keep);
+        tabular::TabularWriter::new(&r, &db_arg).with_threads(one.clone()).hits_batch(&mut b, t, w, range.clone(), qh)?;
+        Ok((rows, range.start, range.len(), b.out))
+    };
+    // finished batches waiting for an earlier one, by first record
+    let mut held: std::collections::BTreeMap<usize, (usize, RmHits)> = Default::default();
+    let mut next = 0usize;
+    let mut sink = |t: &engine::Target, (rows, first, n, h): (store::writer::StoreBatch, usize, usize, RmHits)|
+                   -> Result<(), String> {
+        sw.append(t, rows)?;
+        held.insert(first, (n, h));
+        while let Some((n, h)) = held.remove(&next) {
+            hits(next, n, h)?;
+            next += n;
+        }
+        Ok(())
+    };
+    let records = engine::run_source_drained(&r, &tgt, th, engine::RunOptions::default(), Box::new(queries), &mut (),
+                                             &each, &mut sink, 2 * r.threads.max(1))?;
+    // every record's batch is in: nothing may be left held
+    if let Some((&first, _)) = held.iter().next() {
+        return Err(format!("search: records {next}..{first} never came back"));
+    }
+    sw.finish()?;
+    Ok(records)
 }
 
 /// `-db`'s text in the output (`# Database:`, the store's metadata).

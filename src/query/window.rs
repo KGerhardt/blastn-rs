@@ -91,6 +91,67 @@ impl Index<Range<usize>> for QueryWindow {
     }
 }
 
+/// A query record borrowed from a library caller ([`crate::rmblastn::search`]):
+/// its defline (the text after `>`, no line end) and its residues as a
+/// FASTA file's sequence lines hold them, in one slice (line breaks don't
+/// matter to the reader). Read with RMBlast's rules, as a query file is.
+#[derive(Clone, Copy, Debug)]
+pub struct QueryRef<'a> {
+    pub title: &'a [u8],
+    pub residues: &'a [u8],
+}
+
+/// Windows of query records from a caller's iterator of [`QueryRef`]s
+/// (RMBlast's reader rules, `-query_loc` applied), numbered in the order
+/// given. Each window's records are owned copies, freed with the window;
+/// nothing else of the caller's data is copied. The iterator may block
+/// until the caller has the next record.
+pub(crate) struct SourceReader<'a> {
+    it: Box<dyn Iterator<Item = QueryRef<'a>> + Send + 'a>,
+    loc: Option<crate::query::Range>,
+    /// records made so far
+    n: usize,
+    peeked: Option<QueryRecord>,
+}
+
+impl<'a> SourceReader<'a> {
+    pub(crate) fn new(it: Box<dyn Iterator<Item = QueryRef<'a>> + Send + 'a>, loc: Option<crate::query::Range>)
+                      -> Self {
+        SourceReader { it, loc, n: 0, peeked: None }
+    }
+
+    fn make(&mut self) -> Option<QueryRecord> {
+        let q = self.it.next()?;
+        self.n += 1;
+        let mut r = QueryRecord { n: self.n, title: q.title.to_vec(), residues: Vec::with_capacity(q.residues.len()),
+                                  lcase: Vec::new(), range: None };
+        crate::query::layer::rmblast_line(&mut r, q.residues);
+        r.range = crate::query::layer::cut(r.residues.len(), self.loc);
+        Some(r)
+    }
+
+    /// Whether the caller has no more records (waits for the next one).
+    pub(crate) fn at_end(&mut self) -> bool {
+        if self.peeked.is_none() {
+            self.peeked = self.make();
+        }
+        self.peeked.is_none()
+    }
+
+    /// The next window: records until their [`weight`] reaches `min` (at
+    /// least one), or `None` at the end.
+    pub(crate) fn window(&mut self, min: usize) -> Option<QueryWindow> {
+        let base = self.n - usize::from(self.peeked.is_some());
+        let (mut recs, mut w) = (Vec::new(), 0usize);
+        while w < min.max(1) {
+            let Some(r) = self.peeked.take().or_else(|| self.make()) else { break };
+            w += weight(&r);
+            recs.push(r);
+        }
+        (!recs.is_empty()).then(|| QueryWindow::new(base, recs))
+    }
+}
+
 /// The weight a record adds to a window: its residues and title bytes (and
 /// one, so empty records count).
 pub fn weight(r: &QueryRecord) -> usize {
@@ -498,5 +559,51 @@ mod tests {
         let want = crate::query::layer::read_bytes(bad, None).unwrap_err();
         let mut rd = QueryReader::from_reader(Box::new(std::io::Cursor::new(bad.to_vec())), "t", false, None, 0).unwrap();
         assert_eq!(rd.window(10).err(), Some(want));
+    }
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+
+    /// A caller's records read as RMBlast reads the same FASTA text: titles,
+    /// residues (U, IUPAC, anything else N), lower-case runs, `-query_loc`,
+    /// numbering, and windows cut by weight.
+    #[test]
+    fn source_reader_matches_the_fasta_reader() {
+        let recs: Vec<(&[u8], &[u8])> = vec![
+            (b"chr1:1-60 some words", b"ACGTacgtNNxx*UuRYKMswbdhv-ACGT"),
+            (b"chr1:41-100", b""),
+            (b"two", b"acgtACGTacgt"),
+            (b"3", b"TTTTTTTTTTTTTTTTTTTTTTTTTTTTTT"),
+        ];
+        let mut fasta = Vec::new();
+        for (t, r) in &recs {
+            fasta.push(b'>');
+            fasta.extend_from_slice(t);
+            fasta.push(b'\n');
+            for l in r.chunks(7) {
+                fasta.extend_from_slice(l);
+                fasta.push(b'\n');
+            }
+        }
+        for loc in [None, Some(crate::query::Range { from: 2, to: 9 })] {
+            let want = crate::query::layer::read_bytes_rmblast(&fasta, loc);
+            for min in [1usize, 20, usize::MAX] {
+                let it = recs.iter().map(|(t, r)| QueryRef { title: t, residues: r });
+                let mut src = SourceReader::new(Box::new(it), loc);
+                let mut got = Vec::new();
+                assert!(!src.at_end());
+                while let Some(w) = src.window(min) {
+                    assert_eq!(w.start(), got.len());
+                    got.extend(w.into_records());
+                }
+                assert!(src.at_end());
+                assert_eq!(got.len(), want.len());
+                for (g, w) in got.iter().zip(&want) {
+                    assert_eq!((g.n, &g.title, &g.residues, &g.lcase, &g.range), (w.n, &w.title, &w.residues, &w.lcase, &w.range));
+                }
+            }
+        }
     }
 }

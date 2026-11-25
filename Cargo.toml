@@ -45,6 +45,10 @@ name = "callcheck"
 required-features = ["devtools"]
 
 [[bin]]
+name = "searchmem"
+required-features = ["devtools", "store"]
+
+[[bin]]
 name = "callmany"
 required-features = ["devtools"]
 

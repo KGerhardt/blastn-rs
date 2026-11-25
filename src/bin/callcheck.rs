@@ -129,8 +129,16 @@ fn main() {
     if std::env::var("CALLCHECK").as_deref() == Ok("session") {
         std::process::exit(if session(&calls, &libs, workers) { 0 } else { 1 });
     }
-    if std::env::var("CALLCHECK").as_deref() == Ok("session") {
-        eprintln!("CALLCHECK=session needs the store feature");
+    #[cfg(feature = "store")]
+    if std::env::var("CALLCHECK").as_deref() == Ok("merged") {
+        std::process::exit(if merged(&calls, &libs, workers) { 0 } else { 1 });
+    }
+    #[cfg(feature = "store")]
+    if std::env::var("CALLCHECK").as_deref() == Ok("search") {
+        std::process::exit(if search(&calls, &libs, workers) { 0 } else { 1 });
+    }
+    if matches!(std::env::var("CALLCHECK").as_deref(), Ok("session") | Ok("search")) {
+        eprintln!("CALLCHECK=session and =search need the store feature");
         std::process::exit(2);
     }
     if std::env::var("CALLCHECK").as_deref() == Ok("hits") {
@@ -242,6 +250,131 @@ fn session(calls: &[Call], libs: &rmblastn::Libraries, workers: usize) -> bool {
         ok &= bad1 == 0 && bad2 == 0;
     }
     ok
+}
+
+/// A FASTA query as owned (title, residues) records.
+#[cfg(feature = "store")]
+fn fasta_records(q: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut recs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for line in q.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        match line.strip_prefix(b">") {
+            Some(t) => recs.push((t.to_vec(), Vec::new())),
+            None => {
+                if let Some(r) = recs.last_mut() {
+                    r.1.extend_from_slice(line);
+                }
+            }
+        }
+    }
+    recs
+}
+
+/// `CALLCHECK=merged` (docs/plans/library_api.md S4, mode 3's shape): the
+/// calls grouped by their arguments (the same stage, matrix and library),
+/// each group's records, call after call, through ONE `rmblastn::search`.
+/// Its rows must be the group's captured outputs in call order: default
+/// mode searches each query as if alone, so a call's batching can't change
+/// a record's hits. Prints per group the records, hits, time and peak RSS.
+#[cfg(feature = "store")]
+fn merged(calls: &[Call], libs: &rmblastn::Libraries, workers: usize) -> bool {
+    let pool = blast_rs::rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
+    let dir = std::env::temp_dir().join(format!("callcheck_merged_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let mut groups: Vec<(Vec<String>, Vec<&Call>)> = Vec::new();
+    for c in calls {
+        let key: Vec<String> = blast_rs::cli::take_opt(c.args.clone(), "-query").0;
+        match groups.iter_mut().find(|g| g.0 == key) {
+            Some(g) => g.1.push(c),
+            None => groups.push((key, vec![c])),
+        }
+    }
+    let mut ok = true;
+    for (gi, (key, cs)) in groups.iter().enumerate() {
+        let recs: Vec<(Vec<u8>, Vec<u8>)> = cs.iter().flat_map(|c| fasta_records(&c.query)).collect();
+        let want: Vec<u8> = cs.iter().flat_map(|c| c.want.iter().copied()).collect();
+        let refs = recs.iter().map(|(t, r)| rmblastn::QueryRef { title: t, residues: r });
+        let (cols, _) = with_cols(&cs[0].args, |c| c.to_vec());
+        let cols = rmblastn::parse_columns(&cols);
+        let kept = dir.join(format!("g{gi}.parquet"));
+        let mut out = Vec::new();
+        let (mut next, mut order_ok, mut rows) = (0usize, true, 0usize);
+        let (t, cpu0) = (std::time::Instant::now(), cpu());
+        let r = rmblastn::search(key, &cs[0].mat, libs, Some(&pool), refs, &kept.to_string_lossy(), |first, n, h| {
+            order_ok &= first == next;
+            next = first + n;
+            rows += h.hits.len();
+            h.write_tabular(&cols, &mut out)
+        });
+        let good = r.is_ok() && order_ok && next == recs.len() && out == want;
+        ok &= good;
+        let res: usize = recs.iter().map(|r| r.1.len()).sum();
+        println!("group {gi}: {} calls, {} records, {:.1} Mb, {rows} hits: {}  {:.2} s wall {:.2} s CPU{}", cs.len(),
+                 recs.len(), res as f64 / 1e6, if good { "identical" } else { "DIFFER" }, t.elapsed().as_secs_f64(),
+                 cpu() - cpu0, r.err().map_or(String::new(), |e| format!("  ({e})")));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    ok
+}
+
+/// `CALLCHECK=search` (docs/plans/library_api.md S4): every call's query
+/// as borrowed records through `rmblastn::search` (helpers from a pool of
+/// `workers`): the fragments must come contiguous and in record order,
+/// cover every record, and print the call's captured rows when
+/// concatenated; each call's Parquet copy is checked for its row count.
+/// `BLAST_RS_QUERY_WINDOW` (small) makes many windows, out of order.
+#[cfg(feature = "store")]
+fn search(calls: &[Call], libs: &rmblastn::Libraries, workers: usize) -> bool {
+    let pool = blast_rs::rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
+    let dir = std::env::temp_dir().join(format!("callcheck_search_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let (t, cpu0) = (std::time::Instant::now(), cpu());
+    let mut bad = Vec::new();
+    let (mut nrec, mut nhits) = (0usize, 0usize);
+    for c in calls {
+        // the query as owned records, handed over borrowed
+        let mut recs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for line in c.query.split(|&b| b == b'\n') {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            match line.strip_prefix(b">") {
+                Some(t) => recs.push((t.to_vec(), Vec::new())),
+                None => {
+                    if let Some(r) = recs.last_mut() {
+                        r.1.extend_from_slice(line);
+                    }
+                }
+            }
+        }
+        let refs = recs.iter().map(|(t, r)| rmblastn::QueryRef { title: t, residues: r });
+        let (cols, _) = with_cols(&c.args, |c| c.to_vec());
+        let cols = rmblastn::parse_columns(&cols);
+        let kept = dir.join(format!("{}.parquet", c.name));
+        let mut out = Vec::new();
+        let (mut next, mut order_ok, mut rows) = (0usize, true, 0usize);
+        let r = rmblastn::search(&c.args, &c.mat, libs, Some(&pool), refs, &kept.to_string_lossy(), |first, n, h| {
+            order_ok &= first == next;
+            next = first + n;
+            rows += h.hits.len();
+            h.write_tabular(&cols, &mut out)
+        });
+        let stored = blast_rs::results::Results::open(&kept)
+            .and_then(|f| f.read(&blast_rs::results::Filter::default()))
+            .ok()
+            .map(|v| v.iter().map(|b| b.num_rows() as u64).sum::<u64>());
+        let good = matches!(r, Ok(k) if k == recs.len()) && order_ok && next == recs.len() && out == c.want
+            && stored == Some(rows as u64);
+        if !good {
+            bad.push(format!("{} (ok {} order {order_ok} covered {next}/{} same {} stored {stored:?}/{rows})", c.name,
+                             r.is_ok(), recs.len(), out == c.want));
+        }
+        nrec += recs.len();
+        nhits += rows;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    println!("search     {} identical {} differ  {:.2} s wall {:.2} s CPU  ({nrec} records, {nhits} hits){}",
+             calls.len() - bad.len(), bad.len(), t.elapsed().as_secs_f64(), cpu() - cpu0,
+             bad.first().map_or(String::new(), |b| format!("  e.g. {b}")));
+    bad.is_empty()
 }
 
 fn hits(calls: &[Call], libs: &rmblastn::Libraries, workers: usize) -> bool {
