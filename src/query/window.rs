@@ -101,13 +101,41 @@ pub struct QueryRef<'a> {
     pub residues: &'a [u8],
 }
 
+/// What a library caller's record source yields ([`crate::rmblastn::search`]).
+#[derive(Clone, Debug)]
+pub enum Query<'a> {
+    /// a record in the caller's memory
+    Ref(QueryRef<'a>),
+    /// a record handed over (a caller whose sequences live elsewhere, e.g.
+    /// on other threads, for no longer than the hand-off)
+    Owned { title: Vec<u8>, residues: Vec<u8> },
+    /// no more records for now: the window in progress is cut here and
+    /// searched instead of waiting to fill (a caller feeding the search as
+    /// its own work allows, e.g. batches that wait on this search's hits).
+    /// Never changes a record's hits, only how windows are cut.
+    Flush,
+}
+
+impl<'a> From<QueryRef<'a>> for Query<'a> {
+    fn from(q: QueryRef<'a>) -> Self {
+        Query::Ref(q)
+    }
+}
+
+/// One step of a [`SourceReader`].
+enum Pulled {
+    Rec(QueryRecord),
+    Flush,
+    End,
+}
+
 /// Windows of query records from a caller's iterator of [`QueryRef`]s
 /// (RMBlast's reader rules, `-query_loc` applied), numbered in the order
 /// given. Each window's records are owned copies, freed with the window;
 /// nothing else of the caller's data is copied. The iterator may block
 /// until the caller has the next record.
 pub(crate) struct SourceReader<'a> {
-    it: Box<dyn Iterator<Item = QueryRef<'a>> + Send + 'a>,
+    it: Box<dyn Iterator<Item = Query<'a>> + Send + 'a>,
     loc: Option<crate::query::Range>,
     /// records made so far
     n: usize,
@@ -115,38 +143,69 @@ pub(crate) struct SourceReader<'a> {
 }
 
 impl<'a> SourceReader<'a> {
-    pub(crate) fn new(it: Box<dyn Iterator<Item = QueryRef<'a>> + Send + 'a>, loc: Option<crate::query::Range>)
+    pub(crate) fn new(it: Box<dyn Iterator<Item = Query<'a>> + Send + 'a>, loc: Option<crate::query::Range>)
                       -> Self {
         SourceReader { it, loc, n: 0, peeked: None }
     }
 
-    fn make(&mut self) -> Option<QueryRecord> {
-        let q = self.it.next()?;
-        self.n += 1;
-        let mut r = QueryRecord { n: self.n, title: q.title.to_vec(), residues: Vec::with_capacity(q.residues.len()),
-                                  lcase: Vec::new(), range: None };
-        crate::query::layer::rmblast_line(&mut r, q.residues);
-        r.range = crate::query::layer::cut(r.residues.len(), self.loc);
-        Some(r)
-    }
-
-    /// Whether the caller has no more records (waits for the next one).
-    pub(crate) fn at_end(&mut self) -> bool {
-        if self.peeked.is_none() {
-            self.peeked = self.make();
+    fn pull(&mut self) -> Pulled {
+        if let Some(r) = self.peeked.take() {
+            return Pulled::Rec(r);
         }
-        self.peeked.is_none()
+        let (title, residues): (Vec<u8>, &[u8]);
+        let owned;
+        match self.it.next() {
+            None => return Pulled::End,
+            Some(Query::Flush) => return Pulled::Flush,
+            Some(Query::Ref(q)) => {
+                title = q.title.to_vec();
+                residues = q.residues;
+            }
+            Some(Query::Owned { title: t, residues: r }) => {
+                owned = r;
+                title = t;
+                residues = &owned;
+            }
+        }
+        self.n += 1;
+        let mut r = QueryRecord { n: self.n, title, residues: Vec::with_capacity(residues.len()), lcase: Vec::new(),
+                                  range: None };
+        crate::query::layer::rmblast_line(&mut r, residues);
+        r.range = crate::query::layer::cut(r.residues.len(), self.loc);
+        Pulled::Rec(r)
     }
 
-    /// The next window: records until their [`weight`] reaches `min` (at
-    /// least one), or `None` at the end.
+    /// Whether the caller has no more records. A flush answers "not
+    /// known": false, without waiting for the next record (the caller may
+    /// be waiting on this search).
+    pub(crate) fn at_end(&mut self) -> bool {
+        if self.peeked.is_some() {
+            return false;
+        }
+        match self.pull() {
+            Pulled::Rec(r) => {
+                self.peeked = Some(r);
+                false
+            }
+            Pulled::Flush => false,
+            Pulled::End => true,
+        }
+    }
+
+    /// The next window: records until their [`weight`] reaches `min` or the
+    /// caller flushes (at least one record), or `None` at the end.
     pub(crate) fn window(&mut self, min: usize) -> Option<QueryWindow> {
         let base = self.n - usize::from(self.peeked.is_some());
         let (mut recs, mut w) = (Vec::new(), 0usize);
         while w < min.max(1) {
-            let Some(r) = self.peeked.take().or_else(|| self.make()) else { break };
-            w += weight(&r);
-            recs.push(r);
+            match self.pull() {
+                Pulled::Rec(r) => {
+                    w += weight(&r);
+                    recs.push(r);
+                }
+                Pulled::Flush if recs.is_empty() => {}
+                Pulled::Flush | Pulled::End => break,
+            }
         }
         (!recs.is_empty()).then(|| QueryWindow::new(base, recs))
     }
@@ -590,7 +649,7 @@ mod source_tests {
         for loc in [None, Some(crate::query::Range { from: 2, to: 9 })] {
             let want = crate::query::layer::read_bytes_rmblast(&fasta, loc);
             for min in [1usize, 20, usize::MAX] {
-                let it = recs.iter().map(|(t, r)| QueryRef { title: t, residues: r });
+                let it = recs.iter().map(|(t, r)| Query::from(QueryRef { title: t, residues: r }));
                 let mut src = SourceReader::new(Box::new(it), loc);
                 let mut got = Vec::new();
                 assert!(!src.at_end());
@@ -604,6 +663,43 @@ mod source_tests {
                     assert_eq!((g.n, &g.title, &g.residues, &g.lcase, &g.range), (w.n, &w.title, &w.residues, &w.lcase, &w.range));
                 }
             }
+        }
+    }
+
+    /// Owned records read as borrowed ones; a flush cuts the window in
+    /// progress (and is skipped before a window's first record); at_end
+    /// answers a flush with "not at end" without waiting.
+    #[test]
+    fn owned_records_and_flush() {
+        let recs: Vec<(Vec<u8>, Vec<u8>)> =
+            (0..6).map(|i| (format!("r{i}").into_bytes(), b"ACGTacgtNN".repeat(i + 1))).collect();
+        let items = |flush_after: &[usize]| -> Vec<Query<'static>> {
+            let mut v = vec![Query::Flush];
+            for (i, (t, r)) in recs.iter().enumerate() {
+                v.push(Query::Owned { title: t.clone(), residues: r.clone() });
+                if flush_after.contains(&i) {
+                    v.push(Query::Flush);
+                    v.push(Query::Flush);
+                }
+            }
+            v
+        };
+        let want: Vec<QueryRecord> = {
+            let it = recs.iter().map(|(t, r)| Query::from(QueryRef { title: t, residues: r }));
+            let mut src = SourceReader::new(Box::new(it), None);
+            src.window(usize::MAX).unwrap().into_records()
+        };
+        let mut src = SourceReader::new(Box::new(items(&[1, 4]).into_iter()), None);
+        // the leading flush: "not at end", nothing consumed but the flush
+        assert!(!src.at_end());
+        let sizes: Vec<usize> = std::iter::from_fn(|| src.window(usize::MAX)).map(|w| w.records().len()).collect();
+        assert_eq!(sizes, vec![2, 3, 1]);
+        assert!(src.at_end());
+        let mut src = SourceReader::new(Box::new(items(&[]).into_iter()), None);
+        let got = src.window(usize::MAX).unwrap().into_records();
+        assert_eq!(got.len(), want.len());
+        for (g, w) in got.iter().zip(&want) {
+            assert_eq!((g.n, &g.title, &g.residues, &g.lcase, &g.range), (w.n, &w.title, &w.residues, &w.lcase, &w.range));
         }
     }
 }

@@ -9,7 +9,7 @@
 
 use crate::{engine::Target, cli::frontend::Resolved};
 pub use super::hits::{Dec2, RmAlignment, RmHit, RmHits, RmQuery, RmSubject};
-pub use crate::query::window::QueryRef;
+pub use crate::query::window::{Query, QueryRef};
 pub use crate::output::tabular::{Col, parse_columns};
 use super::hits::HitsBuilder;
 use std::{
@@ -411,8 +411,10 @@ pub fn call_kept_file_stream(args: &[String], matrix_dir: &Path, libs: &Librarie
 /// One search over a library caller's records (docs/plans/library_api.md
 /// S4), in the default mode's streamed windows: `queries` are borrowed
 /// ([`QueryRef`]: a defline and residues in the caller's memory, read with
-/// RMBlast's rules) and pulled a window at a time as the search goes; the
-/// iterator may block until the caller has the next record. Nothing of the
+/// RMBlast's rules; or [`Query::Owned`], handed over) and pulled a window at
+/// a time as the search goes; the iterator may block until the caller has
+/// the next record, and [`Query::Flush`] cuts the window in progress (a
+/// caller that feeds the search as its own work allows). Nothing of the
 /// caller's data is copied beyond the windows in flight.
 ///
 /// - `hits(first, n, h)` gets the typed hits ([`call_hits`]'s) of the next
@@ -430,7 +432,7 @@ pub fn call_kept_file_stream(args: &[String], matrix_dir: &Path, libs: &Librarie
 /// `-outfmt 6`). Returns the number of records.
 #[cfg(feature = "store")]
 pub fn search<'a>(args: &[String], matrix_dir: &Path, libs: &Libraries, pool: Option<&rayon::ThreadPool>,
-                  queries: impl Iterator<Item = QueryRef<'a>> + Send + 'a, kept: &str,
+                  queries: impl Iterator<Item = impl Into<Query<'a>>> + Send + 'a, kept: &str,
                   mut hits: impl FnMut(usize, usize, RmHits) -> Result<(), String> + Send)
                   -> Result<usize, String> {
     use crate::{cli::frontend, engine, output::{store, tabular}, seq::pool::Threads};
@@ -479,7 +481,7 @@ pub fn search<'a>(args: &[String], matrix_dir: &Path, libs: &Libraries, pool: Op
         }
         Ok(())
     };
-    let records = engine::run_source_drained(&r, &tgt, th, engine::RunOptions::default(), Box::new(queries), &mut (),
+    let records = engine::run_source_drained(&r, &tgt, th, engine::RunOptions::default(), Box::new(queries.map(Into::into)), &mut (),
                                              &each, &mut sink, 2 * r.threads.max(1))?;
     // every record's batch is in: nothing may be left held
     if let Some((&first, _)) = held.iter().next() {

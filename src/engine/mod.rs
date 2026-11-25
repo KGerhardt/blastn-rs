@@ -179,7 +179,7 @@ pub fn run_file_drained<X: Send>(r: &Resolved, tgt: &Target, th: crate::seq::poo
 /// has the next record. Returns the number of records.
 #[allow(clippy::too_many_arguments)]
 pub fn run_source_drained<'a, X: Send>(r: &Resolved, tgt: &Target, th: crate::seq::pool::Threads, opts: RunOptions,
-                                       src: Box<dyn Iterator<Item = crate::query::window::QueryRef<'a>> + Send + 'a>,
+                                       src: Box<dyn Iterator<Item = crate::query::window::Query<'a>> + Send + 'a>,
                                        obs: &mut impl Observer, each: &EachHook<X>, sink: &mut SendSink<X>, cap: usize)
                                        -> Result<usize, String> {
     let t = std::time::Instant::now();
@@ -525,7 +525,12 @@ fn run_on_inner<X: Send>(r: &Resolved, mut feed: Feed<'_>, tgt: &Target, opts: R
         while given.is_none() && !eof && rule && !seed_settled(w0.records(), &stored, lo, ws) {
             timing::add(2, t);
             let t0 = std::time::Instant::now();
-            let more = feed.next(first_size)?.expect("records left");
+            // a caller's source may say "not at end" and then end
+            let Some(more) = feed.next(first_size)? else {
+                timing::add(0, t0);
+                eof = true;
+                break;
+            };
             timing::add(0, t0);
             stored.extend(masks(&more)?);
             w0.append(more);
