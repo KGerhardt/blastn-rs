@@ -176,6 +176,19 @@ sample() {
   log "sample $name k=$ks"
   "${DERIVE[@]}" sample "$src" "q/$name" --k "$ks" --seed "$SEED" --id-only 2>> logs/derive.log
 }
+# sra_fasta NAME OUT: read 1 of a pinned SRA run (.sra, kind reads_sra) as
+# one-line FASTA, via sra-tools' fasterq-dump (split-3; read 2 is dropped).
+# Read ids are <run>.<spot>, as in ENA's FASTQ, so sampling picks the same reads.
+# OUT stays in src/ (a pure function of the pinned .sra; not in the manifest).
+FASTERQ_DUMP=${FASTERQ_DUMP:-fasterq-dump}
+sra_fasta() {
+  local n=$1 o=$2 f t; f=$(src_file "$n"); t=$o.d
+  command -v "$FASTERQ_DUMP" > /dev/null \
+    || { log "ERROR $n: fasterq-dump not found (install sra-tools, or set FASTERQ_DUMP)"; exit 1; }
+  rm -rf "$t"; mkdir -p "$t"
+  "$FASTERQ_DUMP" --fasta --split-3 -e "${SLURM_CPUS_PER_TASK:-4}" -t "$t" -O "$t" "./$f"
+  mv "$t/$(basename "$f")_1.fasta" "$o.tmp" && mv "$o.tmp" "$o" && rm -rf "$t"
+}
 klabel() { local k=$1; if (( k >= 1000000 && k % 1000000 == 0 )); then echo "$((k/1000000))M";
   elif (( k >= 1000 && k % 1000 == 0 )); then echo "$((k/1000))k"; else echo "$k"; fi; }
 # prefix NAME FROM KLIST: q/NAME.<k>.fa = first k records of FROM (single-line FASTA)
@@ -209,6 +222,7 @@ else
   K_ALYR=1000,5000;              K_DFAM=200,1000,5000,26292
   N_APROBE=100000;               K_APROBE=10000,100000
   K_ATH_IL=100000,1000000,4000000
+  K_ECOLI_NS=10000000,30000000,100000000
   K_GRNA=100000,1000000,4000000,10000000
   K_GHIFI=1000,10000,50000
   K_CHRNA=1000,10000,50000
@@ -242,6 +256,8 @@ fi
 # query sets -> q/
 have ecoli_illumina && sample ecoli_illumina "$(src_file ecoli_illumina)" $K_ECOLI_IL
 have ecoli_ont      && sample ecoli_ont      "$(src_file ecoli_ont)"      $K_ECOLI_ONT
+have ecoli_novaseq  && step src/ecoli_novaseq_1.fa sra_fasta ecoli_novaseq src/ecoli_novaseq_1.fa \
+                    && sample ecoli_novaseq  src/ecoli_novaseq_1.fa      $K_ECOLI_NS
 have zymo16s_hifi   && sample zymo16s_hifi   "$(src_file zymo16s_hifi)"   $K_ZHIFI
 have zymo16s_miseq  && sample zymo16s_miseq  "$(src_file zymo16s_miseq)"  $K_ZMISEQ
 have ncbi16s_db     && sample ncbi16s_recs   fa/ncbi16s.fa                $K_16SREC
@@ -333,6 +349,7 @@ l18	large	rmblastn	rm	q/gator_slices.36M.fa	db/edta/edta	$RM_ARGS -matrix 20p43g
 l19	large	rmblastn	rm	q/gator_slices.36M.fa	db/dfam/dfam	$RM_ARGS -matrix 20p43g.matrix	public alternative to l18
 l20	large	rmblastn	rm	q/zebrafish_slices.36M.fa	db/dfam_danio/dfam_danio	$RM_ARGS -matrix 20p37g.matrix	species library vs its own genome (zebrafish, Dfam Danio families)
 l21	large	megablast	massive	q/gator_rnaseq.4M.fa	db/gator/gator	-	4x10^6 reads
+l22	large	megablast	massive	q/ecoli_novaseq.100M.fa	db/ecoli/ecoli	-	10^8 NovaSeq reads vs a tiny db: query-side cost at a scale that runs for minutes
 EOF
 )
 

@@ -126,34 +126,57 @@ def cmd_fasta(a):
 
 
 def cmd_sample(a):
+    """k records chosen by hash of their id, nested across ks (the k smallest
+    (hash, index) pairs; hash = the id's keyed BLAKE2b, compared big-endian),
+    written in file order. Memory: 8 bytes per input record (one array of
+    hashes), so a 10^8-record sample fits on a login node; the selection is
+    exact (a 2^16-bucket count, then a sort of the boundary bucket)."""
+    import array
     ks = sorted({int(k) for k in a.k.split(',')})
-    kmax = ks[-1]
-    # pass 1: hash every id; keep the kmax smallest (hash, index), O(kmax) memory
-    seen = [0]
-
-    def keys():
-        for i, (head, _) in enumerate(records(a.inp)):
-            seen[0] = i + 1
-            yield hkey(a.seed, rid(head)), i
-    keyed = heapq.nsmallest(kmax, keys())
-    seen = seen[0]
-    rank = {}                                   # index -> rank in hash order
-    for r, (_, i) in enumerate(keyed):
-        rank[i] = r
-    del keyed
+    # pass 1: every record's hash, in file order
+    hs = array.array('Q')
+    for head, _ in records(a.inp):
+        hs.append(int.from_bytes(hkey(a.seed, rid(head)), 'big'))
+    seen = len(hs)
+    # the cut for each k: the k-th smallest (hash, index), or None (all records)
+    counts = [0] * 65536
+    for h in hs:
+        counts[h >> 48] += 1
+    need = {}                                   # bucket -> ranks within it
+    for k in ks:
+        if k >= seen:
+            continue
+        acc = 0
+        for b, c in enumerate(counts):
+            if acc + c >= k:
+                need.setdefault(b, []).append((k, k - acc))
+                break
+            acc += c
+    cand = {b: [] for b in need}
+    if need:
+        for i, h in enumerate(hs):
+            b = h >> 48
+            if b in cand:
+                cand[b].append((h, i))
+    cut = {}
+    for b, wants in need.items():
+        cand[b].sort()
+        for k, r in wants:
+            cut[k] = cand[b][r - 1]
+    del cand, counts
     outs = []
     for k in ks:
         if k > seen:
             print(f'sample: k={k} > {seen} records; writing all {seen}', file=sys.stderr)
-        outs.append((k, Out(a.out_prefix + f'.{label(k)}.fa')))
+        outs.append((cut.get(k), Out(a.out_prefix + f'.{label(k)}.fa')))
     # pass 2: emit in file order
     for i, (head, seq) in enumerate(records(a.inp)):
-        r = rank.get(i)
-        if r is None:
-            continue
-        h = rid(head) if a.id_only else head
-        for k, o in outs:
-            if r < k:
+        key = (hs[i], i)
+        h = None
+        for c, o in outs:
+            if c is None or key <= c:
+                if h is None:
+                    h = rid(head) if a.id_only else head
                 o.rec(h, seq, 0)
     for _, o in outs:
         o.close()

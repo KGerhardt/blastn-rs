@@ -34,6 +34,8 @@ else
   export TT_ROOT=$BT_ROOT                       # the RepeatMasker env, inputs and reference run live here too
   export TT_RM_ENV=$BT_ROOT/env_rm              # built by maskeraide/setup_rm_env.sh
   export BT_RMB_BIN=$TT_RM_ENV/bin
+  # sra-tools (conda env): fasterq-dump turns the pinned .sra of ecoli_novaseq into FASTA
+  export FASTERQ_DUMP=${FASTERQ_DUMP:-$BT_ROOT/env_ncbi_tk/bin/fasterq-dump}
   export BT_GENOME=$BT_ROOT/inputs/GATOR_GENOME.fa.mod
   export BT_RM_OUT=$BT_ROOT/maskeraide_runs/rm_edta_lib/GATOR_GENOME.fa.mod.out   # maskeraide/run_rm_ref.sbatch
   export BT_TE_LIB=$BT_ROOT/inputs/GCF_030867095.1.fa.mod.EDTA.TElib.fa

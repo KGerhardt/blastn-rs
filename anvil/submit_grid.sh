@@ -43,7 +43,8 @@
 # backfill): the newest successful row of the same workload, way and N in
 # results/runs.tsv (for a workload in PARENT, its parent's when it has none of
 # its own) gives 2 x its wall + 15 min, at least 30 min, never above the
-# estimate's limit. Unmeasured runs, and runs that failed or ran out of memory
+# estimate's limit. A run's own rows are skipped (a parent's still count) for
+# stock runs under --redo-stock and for runs whose last attempt left no row. Unmeasured runs, and runs that failed or ran out of memory
 # last time, keep the estimate's limit.
 
 set -euo pipefail
@@ -114,7 +115,14 @@ while IFS=$'\t' read -r wid case qovr outfmt kind est mincpu note; do
         else if (w == "sp" || w == "bp" || w == "bwp") l = 2 * e / (n * 0.6)
         else l = 2 * e / (n * 0.4)
         if (l < 1) l = 1; if (l > 48) l = 48; printf "%.1f", l }')
-      m=$(measured "$wid" "$way" "$n")
+      # not timed by its own old row when that row may be stale: a stock run
+      # being redone, or a run whose last attempt left no row (killed, e.g. at
+      # its limit). w11's empty-query rows gave its resubmits the 30 min floor
+      m=""
+      if ! [[ $REDO_STOCK == 1 && ( $way == st || $way == sp ) ]] \
+         && ! [[ -d $BT_RUNS/$wid/${way}_$n && ! -f $BT_RUNS/$wid/${way}_$n/row.tsv ]]; then
+        m=$(measured "$wid" "$way" "$n")
+      fi
       [[ -z $m && -n ${PARENT[$wid]:-} ]] && m=$(measured "${PARENT[$wid]}" "$way" "$n")
       if [[ -n $m ]]; then
         lim=$(awk -v w="$m" -v f="$lim" 'BEGIN { l = 2 * w / 3600 + 0.25; if (l < 0.5) l = 0.5; if (l > f) l = f; printf "%.2f", l }')

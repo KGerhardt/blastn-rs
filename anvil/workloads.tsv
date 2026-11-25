@@ -18,3 +18,4 @@ w09	l18	-	6 std	full	2.4	1	rmblastn threaded: 36 Mb of gator in 60 kb slices vs 
 w09i	l18	q/gator_slices.36M.fa@100	6 std	id	0.4	1	identity slice of w09 (6 Mb)	-
 w11	l06	q/gator_hifi.10k.nosat.fa	6 std	full	13	1	w10 minus its one centromeric satellite read (9,999 HiFi reads vs their own genome, megablast); the satellite case is docs/plans/heavy_query_split.md	-max_target_seqs 5 -max_hsps 5
 w10i	l06	q/gator_hifi.10k.fa@100	6 std	id	0.15	6	identity slice of w10 (first 100 reads)	-max_target_seqs 5 -max_hsps 5
+w12	l22	-	6 std	full	8.5	1	massive: 100M E. coli NovaSeq reads vs a 4.6 Mb db (w08 at a scale that runs for minutes; query-side cost only)	-max_target_seqs 5 -max_hsps 5

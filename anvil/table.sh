@@ -5,7 +5,11 @@
 #   partitions  stock sp N, blast-rs bp N, warts bwp N
 #   id slices   stock st 1, warts bw 1, warts bw 16
 # A triplet is listed once all three runs have a row (an OOM or failed run
-# counts as a result and shows as OOM / exitN).
+# counts as a result and shows as OOM / exitN). A run killed at its time limit
+# writes no row; it is found from its run directory (no row.tsv), the queue
+# (not queued or running) and its Slurm log ("DUE TO TIME LIMIT"), and shows as
+# `>Lm TIMEOUT` with L its time limit (sacct, else the log's start and cancel
+# times), replacing any older row of the same run. Its identity is '-'.
 # Columns: wall time (minutes) and RAM per run (threads: max RSS; partitions: peak
 # summed PSS), then warts vs stock identity, from the md5s in the rows:
 #   same   byte-identical    DIFF   differs    -   no finished reference
@@ -29,7 +33,7 @@ for a in "$@"; do
   esac
 done
 "$BT_PY" - "$BT_RES/runs.tsv" "$LIMIT" "$LINES" << 'EOF'
-import os, subprocess, sys
+import datetime, glob, os, re, subprocess, sys
 path, limit, count = sys.argv[1], int(sys.argv[2]), sys.argv[3] == '1'
 rows = []
 with open(path) as f:
@@ -43,6 +47,74 @@ for r in rows:  # the latest row per (wid, way, n) wins (resubmits)
     by[(r['wid'], r['way'], int(r['n']))] = r
 
 
+def sh(cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=60).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ''
+
+
+def slurm_secs(t):
+    # [D-]HH:MM:SS or MM:SS
+    m = re.match(r'(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$', t.strip())
+    if not m:
+        return None
+    d, h, mi, s = (int(x or 0) for x in m.groups())
+    return ((d * 24 + h) * 60 + mi) * 60 + s
+
+
+def timeouts():
+    # runs killed at their time limit: (wid, way, n) -> pseudo-row
+    runs_dir, logs = os.environ.get('BT_RUNS', ''), os.environ.get('BT_LOGS', '')
+    prefix = os.environ.get('BT_JOB_PREFIX', 'bt')
+    if not runs_dir or not logs:
+        return {}
+    queued = set(sh(['squeue', '-u', os.environ.get('USER', ''), '-h', '-o', '%j']).split())
+    out = {}
+    for d in glob.glob(os.path.join(runs_dir, '*', '*_*')):
+        if not os.path.isdir(d) or os.path.exists(os.path.join(d, 'row.tsv')):
+            continue
+        wid = os.path.basename(os.path.dirname(d))
+        way, _, n = os.path.basename(d).rpartition('_')
+        if not n.isdigit():
+            continue
+        name = f'{prefix}_{wid}_{way}{n}'
+        if name in queued:
+            continue
+        errs = []
+        for e in glob.glob(os.path.join(logs, f'{name}_*.err')):
+            j = e[len(os.path.join(logs, name)) + 1:-4]
+            if j.isdigit():
+                errs.append((int(j), e))
+        if not errs:
+            continue
+        jobid, err = max(errs)
+        txt = open(err, errors='replace').read()
+        m = re.search(r'CANCELLED AT (\S+) DUE TO TIME LIMIT', txt)
+        if not m:
+            continue
+        lim = None
+        acct = sh(['sacct', '-n', '-X', '-j', str(jobid), '-o', 'Timelimit']).split()
+        if acct:
+            lim = slurm_secs(acct[0])
+        if lim is None:  # the log's first line "[date] ..." to the cancel time
+            outlog = err[:-4] + '.out'
+            try:
+                first = open(outlog, errors='replace').readline()
+                start = sh(['date', '-d', first[1:first.index(']')], '+%s']).strip()
+                end = sh(['date', '-d', m.group(1), '+%s']).strip()
+                lim = int(end) - int(start)
+            except (OSError, ValueError):
+                lim = None
+        out[(wid, way, int(n))] = {'wid': wid, 'way': way, 'n': n, 'exit': 'timeout', 'wall_s': '-',
+                                   'limit_s': lim, 'maxrss_kb': '-', 'peak_pss_kb': '-', 'md5': '-',
+                                   'extra': '', 'outdir': d, 'date': m.group(1)}
+    return out
+
+
+by.update(timeouts())
+
+
 def num(x):
     try:
         return float(x)
@@ -54,11 +126,17 @@ def ok(r):
     return r is not None and r['exit'] == '0'
 
 
+def timed_out(r):
+    return r is not None and r['exit'] == 'timeout'
+
+
 def oom(r):
     return 'oom' in (r.get('extra') or '').lower() or r['exit'] in ('137', '-9')
 
 
 def wall(r):
+    if timed_out(r):
+        return f">{r['limit_s'] / 60:.1f}m" if r.get('limit_s') else '>?'
     if ok(r):
         w = num(r['wall_s'])
         if w is None:
@@ -68,6 +146,8 @@ def wall(r):
 
 
 def ram(r, part):
+    if timed_out(r):
+        return 'TIMEOUT'
     kb = num(r['peak_pss_kb']) if part else None
     kb = kb or num(r['maxrss_kb'])
     return (f'{kb / 1024:.0f}M' if kb < 1048576 else f'{kb / 1048576:.1f}G') if kb else '-'
@@ -112,8 +192,10 @@ for wid in sorted({k[0] for k in by}):
             ref = sp
             if kind == 'thr' and not ok(ref):  # bw's fallback reference: bwp at that N
                 ref = None
+            # a stock run that timed out: no identity for the row
+            idv = '-' if timed_out(rs[0]) else ident(rs[2], ref)
             trip.append((max(r['date'] for r in rs), wid, kind, n,
-                         [(f'{w}{n}', r, part) for w, r in zip(ways, rs)], [ident(rs[2], ref)]))
+                         [(f'{w}{n}', r, part) for w, r in zip(ways, rs)], [idv]))
 
 trip.sort(key=lambda t: t[0], reverse=True)
 if limit:  # the most recent, then listed by workload
@@ -130,5 +212,6 @@ for date, wid, kind, n, mem, ids in trip:
 print()
 print("thr: st/bt/bw at N threads; part: sp/bp/bwp at N partitions (RAM = peak summed PSS);")
 print("id: st T=1 / bw T=1 / bw T=16 (blast-rs column = warts at T=1; identity of both vs st T=1).")
-print("warts=stock: warts vs stock partitions sp at the same N ('-' = no finished sp).")
+print("warts=stock: warts vs stock partitions sp at the same N ('-' = no finished sp, or the row's stock run timed out).")
+print(">Lm TIMEOUT: killed at its time limit L (minutes): a lower bound on the wall time.")
 EOF
