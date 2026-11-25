@@ -62,6 +62,79 @@ The costs, from reading the code at db2efb9:
 6. **All of a call's hits arrive at once,** when the call returns. For mode
    3's single call, that is every hit of the stage held in memory at once.
 
+## 1a. What MaskerAide does with the hits (read in rmpr, feat/blastrs-hits f3630b9)
+
+- **Batch-major today.** `stream_batches` hands whole batches to workers.
+  `run_batch` runs every stage of one batch on one worker, and the `.cat`
+  text is emitted in batch order through a reorder window
+  (`32 × workers + 2` batches, 1 GB cap). A batch is one fragment of a long
+  sequence (60 kb, 2 kb overlap) or several short sequences packed
+  together.
+- **Per stage, per batch** (`Stages::run_stage`), in order:
+  1. `fasta_bytes(&seqdb)`: the batch's current, masked sequence as FASTA
+     text (today's copy for `call_hits`).
+  2. One `search` with the stage's recipe. The **matrix depends on the
+     batch**: `stage_matrix(recipe, gc)` picks the `NNp<GC>g` matrix from
+     the batch's GC content (41g … 53g) when the batch is a single sequence
+     over 2 kb, and 43 otherwise.
+  3. `from_rm_hits`: a stable sort by (query name, query begin). Ties keep
+     BLAST's row order, so **per-query row order is part of the result**.
+  4. `filter_contained`, `pre_mask_level_filter` (stages 401/501/502/452),
+     `mask_level_filter`, `filter_results`. These all sort, and ties again
+     keep the incoming order.
+  5. `post_process_search`: masks (or, in cut stages, excises) the batch's
+     own `SeqDb` in place. The next stage searches what's left.
+- **Branching per batch.** A batch stops once less than 15 bp is left
+  unmasked (`subt() < 15`), and some stages only run if an earlier one cut
+  something (353 after 352). So which batches take part changes from stage
+  to stage. TRF stages (251, 252) and the IS check sit between the BLAST
+  stages.
+- **At the end of a batch:** `adjust_fragment_positions` maps a fragmented
+  batch back to genome coordinates and trims hits at the middle of the
+  overlap. Then the batch's `.cat` is emitted.
+- **With `-lib`** (MaskerAide's common use: EDTA, custom libraries) there
+  is **one** BLAST stage (001) between the two TRF stages.
+
+So for mode 3:
+- Each BLAST call covers one (stage, matrix) group of batches. Each batch
+  keeps its own `SeqDb`, so the two copies of an overlap are masked
+  separately, as in RepeatMasker. The borrowed records point into those
+  per-batch buffers, with no copy beyond what MaskerAide already holds.
+- MaskerAide needs each batch's hits complete, with every query's rows in
+  BLAST's row order. Default mode's per-query results don't depend on what
+  else is in the call, so query-order delivery gives exactly the rows a
+  per-batch call would. That's the gate against mode 2 run in default mode.
+- Two shapes for MaskerAide (its choice, but it decides what S4 must
+  support):
+  - **Stage-major with barriers.** Stage s's calls cover every batch that
+    reaches s; MaskerAide post-processes, then starts stage s+1. Simple,
+    but every batch's state (sequence and hits so far) is alive at once.
+    For `-lib` runs this is the only shape that matters (one BLAST stage).
+  - **Pipelined.** One long-lived call per (stage, matrix), fed batches as
+    they finish the previous stage. Memory is bounded by the batches in
+    flight, and batches emit early. This needs R2 and R3 below.
+
+**Requirements for S4,** from the above:
+- **R1. Complete records in supply order** (user, 2026-11-25): each
+  record's rows are handed over complete, in the order the caller supplied
+  the records. As BLAST does it, a finished part's hits are held in memory
+  and its worker moves on. MaskerAide just keeps the returned values and
+  schedules its own processing.
+- **R2. A source that may wait.** Pulling the next record may block until
+  the caller has one. The streamed search already allows a source to answer
+  "later" (`More::Later`); the other threads keep working meanwhile.
+- **R3. Several calls at once on one pool.** For the pipelined shape. Each
+  call must start its work without waiting for a busy pool. That is the
+  injector stall e4d1d49 fixed for a part, and `on_pool` (db2efb9) must not
+  bring it back for a call started from a thread outside the pool while
+  other calls keep the pool busy.
+- **R4. Defline titles, not ids.** A record carries its defline title.
+  blast-rs derives `qseqid` by its BLAST rules, as for FASTA input
+  (maskeraide_hits.md §8), plus the caller's own tag.
+- **R5. Parquet with many calls.** Each call writes its own result file
+  during the search, and the run's files are merged into one at the end by
+  copying row groups (no re-encoding). Same for mode 2's merged artifact.
+
 ## 2. Steps
 
 Each step lands on its own, keeps output identical, and is gated as in §3.
@@ -114,16 +187,22 @@ One new entry point (working name `search`):
   second window source next to the query-file reader. Each window's records
   are encoded into blast-rs's own buffers and freed when the window's last
   part is done, as for files today.
-- **Results:** typed hits handed to a callback per query record, from the
-  thread that finished the part (the S2 builder); the Parquet rows built on
-  the same threads (Parquet encoded on the search threads, 3b6ee9f) into the
-  call's result file.
+- **Results:** typed hits handed to a callback per query record, complete
+  and in supply order (R1). Finished parts are held until the earlier ones
+  are done, and their workers move on. The hits are built on the thread that
+  finished the part (the S2 builder). The Parquet rows are built on the same
+  threads (Parquet encoded on the search threads, 3b6ee9f) into the call's
+  own result file (R5).
+- **Source:** may block (R2). A record carries its defline title and a
+  caller tag (R4).
 - **Threads:** the caller's pool or the process pool, as `call_in`.
 - Memory: the windows in flight (as for a query file today) plus the hits
   not yet taken by the callback. Nothing proportional to the genome.
 
-Open choice (§5a): callback in completion order (nothing held back) or in
-query order (finished parts held until earlier ones finish).
+Several `search` calls may run at once on one pool (R3). Needed only
+for MaskerAide's pipelined shape (§1a), so it can come second within S4.
+Memory: the held parts are bounded by the window of parts in flight, as
+for the streamed query file today.
 
 ### S5. `makeblastdb` from a path with a thread count (mode 3)
 - `makeblastdb::build_path(fasta, out_prefix, title, threads)`: the
@@ -137,8 +216,10 @@ query order (finished parts held until earlier ones finish).
   `RMFAST_HITS_CHECK` clean on a local RepeatMasker run. Session rows ==
   text rows rendered from the session file.
 - **S4:** `search` over borrowed records gives exactly `call_hits`'s hits
-  on the FASTA of the same records, in any thread count; the result file ==
-  `call_store`'s. Memory: on a genome-sized record set, peak RSS minus the
+  on the FASTA of the same records, per record and in the same row order, in
+  any thread count. Delivery order == supply order. The result file ==
+  `call_store`'s. With R3, two concurrent calls on one pool each give their
+  single-call output and neither waits on the other to start. Memory: on a genome-sized record set, peak RSS minus the
   caller's own buffer stays at the window size, not the genome size.
 - **S5:** `build_path` == the `makeblastdb` program's files.
 
@@ -153,15 +234,21 @@ checks.
 - RSS of a mode-3-shaped call before (`call_hits` on one FASTA blob of all
   slices) and after (`search` over borrowed slices).
 
-## 5. Decisions for the user
+## 5. Decisions
 
-a. S4's callback order: completion order (cheapest; MaskerAide re-sorts or
-   resolves overlaps as neighbours arrive) or query order (simpler for the
-   caller; holds finished parts).
-b. Is the Parquet copy mandatory for `search`, as for other library calls
-   (2026-11-20 rule)? Assumed yes.
-c. Order of work: S1 → S2 → S3 (finishes mode 2) → S4 → S5, or S4 first to
-   unblock mode 3.
+Made (user, 2026-11-25):
+- **Callback order:** supply order where MaskerAide needs it, and it does
+  (§1a: per-query row order feeds stable sorts). Results are held BLAST's
+  way while the workers continue.
+- **The Parquet copy:** on by default for `search` too. A small artifact
+  that costs 1–2% of a run saves ever repeating tens of CPU-hours of
+  search.
+- **Order of work:** S1 → S2 → S3 (mode 2 done; it's the correctness
+  reference for mode 3), then S4 → S5.
+
+Open:
+- MaskerAide's mode-3 shape: stage-major or pipelined (§1a). This decides
+  whether S4 needs R3.
 
 ## 6. MaskerAide's side (not blast-rs; for coordination)
 
