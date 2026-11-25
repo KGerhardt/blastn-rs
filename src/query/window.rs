@@ -140,12 +140,16 @@ pub(crate) struct SourceReader<'a> {
     /// records made so far
     n: usize,
     peeked: Option<QueryRecord>,
+    /// the last window ended on a flush: until the next record, asking
+    /// for more would wait on the caller (who may be waiting on this
+    /// search)
+    pub(crate) flushed: bool,
 }
 
 impl<'a> SourceReader<'a> {
     pub(crate) fn new(it: Box<dyn Iterator<Item = Query<'a>> + Send + 'a>, loc: Option<crate::query::Range>)
                       -> Self {
-        SourceReader { it, loc, n: 0, peeked: None }
+        SourceReader { it, loc, n: 0, peeked: None, flushed: false }
     }
 
     fn pull(&mut self) -> Pulled {
@@ -175,11 +179,11 @@ impl<'a> SourceReader<'a> {
         Pulled::Rec(r)
     }
 
-    /// Whether the caller has no more records. A flush answers "not
-    /// known": false, without waiting for the next record (the caller may
-    /// be waiting on this search).
+    /// Whether the caller has no more records. After a flush the answer is
+    /// "not known": false, without asking the caller again (it may be
+    /// waiting on this search, and a source yields one flush per lull).
     pub(crate) fn at_end(&mut self) -> bool {
-        if self.peeked.is_some() {
+        if self.peeked.is_some() || self.flushed {
             return false;
         }
         match self.pull() {
@@ -200,11 +204,16 @@ impl<'a> SourceReader<'a> {
         while w < min.max(1) {
             match self.pull() {
                 Pulled::Rec(r) => {
+                    self.flushed = false;
                     w += weight(&r);
                     recs.push(r);
                 }
                 Pulled::Flush if recs.is_empty() => {}
-                Pulled::Flush | Pulled::End => break,
+                Pulled::Flush => {
+                    self.flushed = true;
+                    break;
+                }
+                Pulled::End => break,
             }
         }
         (!recs.is_empty()).then(|| QueryWindow::new(base, recs))
@@ -695,6 +704,13 @@ mod source_tests {
         let sizes: Vec<usize> = std::iter::from_fn(|| src.window(usize::MAX)).map(|w| w.records().len()).collect();
         assert_eq!(sizes, vec![2, 3, 1]);
         assert!(src.at_end());
+        // after a window cut by a flush, at_end asks nothing of the caller:
+        // a source that panics when asked again
+        let mut once = vec![Query::Owned { title: b"a".to_vec(), residues: b"ACGT".to_vec() }, Query::Flush].into_iter();
+        let it = std::iter::from_fn(move || Some(once.next().expect("asked again after a flush")));
+        let mut src = SourceReader::new(Box::new(it), None);
+        assert_eq!(src.window(usize::MAX).map(|w| w.records().len()), Some(1));
+        assert!(!src.at_end());
         let mut src = SourceReader::new(Box::new(items(&[]).into_iter()), None);
         let got = src.window(usize::MAX).unwrap().into_records();
         assert_eq!(got.len(), want.len());

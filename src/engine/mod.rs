@@ -415,6 +415,11 @@ impl<'f> Feed<'f> {
         Ok(w)
     }
 
+    /// A caller's source whose last window ended on a flush.
+    fn flushed(&self) -> bool {
+        self.source.as_ref().is_some_and(|s| s.flushed)
+    }
+
     /// Whether every record has been handed out.
     fn at_end(&mut self) -> Result<bool, String> {
         if self.first.is_some() {
@@ -522,7 +527,9 @@ fn run_on_inner<X: Send>(r: &Resolved, mut feed: Feed<'_>, tgt: &Target, opts: R
         let mut eof = feed.at_end()?;
         // a worker process: the parent's choice for the whole input
         let given = feed.seed.take();
-        while given.is_none() && !eof && rule && !seed_settled(w0.records(), &stored, lo, ws) {
+        // a caller's source that flushed has nothing more for now (it may
+        // be waiting on this search): the choice is made on what it gave
+        while given.is_none() && !eof && rule && !feed.flushed() && !seed_settled(w0.records(), &stored, lo, ws) {
             timing::add(2, t);
             let t0 = std::time::Instant::now();
             // a caller's source may say "not at end" and then end
