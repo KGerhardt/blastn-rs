@@ -1123,6 +1123,25 @@ pub fn run(args: &[String], time: BuildTime) -> Result<String, String> {
     let input = *opt.get("-in").ok_or("-in is required")?;
     let out = opt.get("-out").copied().unwrap_or(input);
     let title = opt.get("-title").copied().unwrap_or(input);
+    let log = build_path(Path::new(input), Path::new(out), title, threads, time)?;
+    let mut text = format!("\n\nBuilding a new DB\nNew DB name:   {out}\nNew DB title:  {title}\nSequence type: Nucleotide\n");
+    for k in &log.skipped {
+        text.push_str(&format!("Ignoring sequence 'lcl|{k}' as it has no sequence data\n"));
+    }
+    text.push_str(&format!("Adding sequences from FASTA; added {} sequences\n", log.added));
+    Ok(text)
+}
+
+/// The database of the FASTA file `fasta` at `out` (its files `out.nsq`,
+/// `out.nhr`, ...), titled `title`, built on `threads` threads (the same
+/// files at any count): what [`run`] does for `-dbtype nucl -in fasta -out
+/// out -title title -num_threads threads`, for a library caller. Streams
+/// the input (memory-mapped, its pages released as the build passes them);
+/// on an error no database file is left behind.
+pub fn build_path(fasta: &Path, out: &Path, title: &str, threads: usize, time: BuildTime) -> Result<BuildLog, String> {
+    let input = fasta.to_str().ok_or("the FASTA path is not UTF-8")?;
+    let out = out.to_str().ok_or("the database path is not UTF-8")?;
+    let threads = threads.max(1);
     let dbname = Path::new(out).file_name().and_then(|f| f.to_str()).ok_or("bad -out")?;
     let f = std::fs::File::open(input).map_err(|e| format!("cannot read {input}: {e}"))?;
     let len = f.metadata().map_err(|e| format!("cannot read {input}: {e}"))?.len();
@@ -1187,13 +1206,51 @@ pub fn run(args: &[String], time: BuildTime) -> Result<String, String> {
     mv(&tsq, "nsq")?;
     w("ntf", &rest.ntf)?;
     w("nto", &rest.nto)?;
-    let log = body.log;
-    let mut text = format!("\n\nBuilding a new DB\nNew DB name:   {out}\nNew DB title:  {title}\nSequence type: Nucleotide\n");
-    for k in &log.skipped {
-        text.push_str(&format!("Ignoring sequence 'lcl|{k}' as it has no sequence data\n"));
+    Ok(body.log)
+}
+
+#[cfg(test)]
+mod build_path_tests {
+    use super::*;
+
+    /// `build_path` writes the files `run` does, at any thread count.
+    #[test]
+    fn build_path_matches_run() {
+        let dir = std::env::temp_dir().join(format!("mkdb_build_path_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fa = dir.join("in.fa");
+        let mut text = String::new();
+        for i in 0..300 {
+            text.push_str(&format!(">seq{i} words\n"));
+            for j in 0..(i % 7 + 1) {
+                text.push_str(&"ACGTNRYacgt"[(i + j) % 5..]);
+                text.push('\n');
+            }
+        }
+        std::fs::write(&fa, text).unwrap();
+        let time = || BuildTime::parse("2026-11-25T12:00").expect("a build time");
+        // the same base name in separate directories: byte-comparable files
+        let db = |d: &str| {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+            dir.join(d).join("db")
+        };
+        let a = db("run");
+        let args: Vec<String> = ["-dbtype", "nucl", "-in", fa.to_str().unwrap(), "-out", a.to_str().unwrap(), "-title", "t"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        run(&args, time()).unwrap();
+        for threads in [1, 4] {
+            let b = db(&format!("t{threads}"));
+            let log = build_path(&fa, &b, "t", threads, time()).unwrap();
+            assert_eq!(log.added, 300);
+            for ext in ["ndb", "nhr", "nin", "njs", "not", "nsq", "ntf", "nto"] {
+                let rd = |p: &std::path::Path| std::fs::read(format!("{}.{ext}", p.display())).unwrap();
+                assert!(rd(&a) == rd(&b), "{ext} at {threads} threads");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
-    text.push_str(&format!("Adding sequences from FASTA; added {} sequences\n", log.added));
-    Ok(text)
 }
 
 #[cfg(test)]

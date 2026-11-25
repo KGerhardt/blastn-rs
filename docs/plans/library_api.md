@@ -271,6 +271,14 @@ Checked on the workstation (callcheck, searchmem):
   library twin of the program. Today the library takes `build(bytes)` or
   `run(args)`. Small: the threading is already inside `build`.
 
+### S5 done (2026-11-25)
+
+`makeblastdb::build_path(fasta, out, title, threads, time) -> BuildLog`:
+the build `run` does, typed, for a library caller. `run` now parses its
+arguments and calls it. Checked: a unit test (files byte-identical to
+`run`'s at 1 and 4 threads); the program's 8 files on Dfam (4 threads)
+identical to db2efb9's.
+
 ## 3. Gates (identity first, then cost)
 
 - **S1, S2, S3:** `RmHits::write_tabular` == `call`'s bytes on the
