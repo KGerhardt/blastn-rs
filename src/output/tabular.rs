@@ -1348,9 +1348,12 @@ impl TabularWriter<'_> {
             let Some(rg) = rec.range.clone() else { continue };
             self.processed += 1;
             let (lf, ql) = (rg.start, rg.len());
-            let qi = b.query(&qids[rec.n - 1].seqid, qlen_col(r, rec, ql), &rec.residues);
-            let letters = b.keep_aln.then(|| b.out.queries[qi as usize].residues.clone());
-            if let Some(qh) = by_record.get(&(rec.n - 1)) {
+            let qh = by_record.get(&(rec.n - 1)).filter(|qh| qh.lists.iter().any(|l| !l.hsps.is_empty()));
+            // the letters only for a record whose alignments are kept
+            let keep = (b.keep_aln && qh.is_some()).then_some(&rec.residues[..]);
+            let qi = b.query(&qids[rec.n - 1].seqid, qlen_col(r, rec, ql), keep);
+            let letters = b.out.queries[qi as usize].residues.clone();
+            if let Some(qh) = qh {
                 for l in &qh.lists {
                     jobs.push((qi, letters.clone(), rec, l, lf, ql));
                 }

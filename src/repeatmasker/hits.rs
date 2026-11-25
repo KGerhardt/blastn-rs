@@ -53,8 +53,10 @@ pub struct RmQuery {
     /// the `qlen` column
     pub len: u32,
     /// the record's residues as alignments print them (uppercase IUPAC, U
-    /// as T, anything else N)
-    pub residues: Arc<[u8]>,
+    /// as T, anything else N): only when the call keeps alignments
+    /// (`qseq`, `sseq` or `btop`) and the record has hits, the letters its
+    /// alignments render from; `None` otherwise (no copy of the queries)
+    pub residues: Option<Arc<[u8]>>,
 }
 
 /// One subject with hits.
@@ -108,10 +110,12 @@ pub struct RmHit {
 /// - `10cccc00`: a query gap over subject letter `BLASTNA[cccc]`;
 /// - `11nnnnnn`: n+1 subject-gap columns (the next query residues).
 #[derive(Clone, Debug)]
+///
+/// Cloning is cheap: the query letters and the ops are shared.
 pub struct RmAlignment {
     query: Arc<[u8]>,
     q0: u32,
-    ops: Box<[u8]>,
+    ops: Arc<[u8]>,
 }
 
 const RUN: u8 = 0;
@@ -167,7 +171,7 @@ impl RmAlignment {
             }
         }
         flush(&mut ops, run);
-        RmAlignment { query, q0, ops: ops.into_boxed_slice() }
+        RmAlignment { query, q0, ops: ops.into() }
     }
 
     /// The (query, subject) letters of every column, in printed order.
@@ -346,9 +350,11 @@ impl HitsBuilder {
         HitsBuilder { out: RmHits::default(), keep_aln, subject_of: Default::default() }
     }
 
-    /// A query record: its residues kept as alignments print them.
-    pub(crate) fn query(&mut self, id: &str, len: usize, residues: &[u8]) -> u32 {
-        let residues: Arc<[u8]> = residues.iter().map(|&c| crate::output::render::query_letter(c)).collect();
+    /// A query record; `residues` (kept as alignments print them) only for
+    /// a record whose alignments are kept.
+    pub(crate) fn query(&mut self, id: &str, len: usize, residues: Option<&[u8]>) -> u32 {
+        let residues: Option<Arc<[u8]>> =
+            residues.map(|r| r.iter().map(|&c| crate::output::render::query_letter(c)).collect());
         self.out.queries.push(RmQuery { id: id.into(), len: len as u32, residues });
         self.out.queries.len() as u32 - 1
     }
