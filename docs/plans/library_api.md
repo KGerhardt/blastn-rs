@@ -174,6 +174,34 @@ Each step lands on its own, keeps output identical, and is gated as in §3.
 - Memory: a call's record batches until the caller appends them. That's
   what `call_hits_rows` holds today.
 
+### Measured (2026-11-25, workstation, captured RepeatMasker calls, 8 workers)
+
+- **S1** (1849e3f) and **S2** (abc2d66) done; all 646 captured calls
+  identical (`CALLCHECK=hits`: hits, hits-18, btop/seg).
+- **S2 saved nothing measurable.** Building typed hits costs 0.38 / 0.68 /
+  0.70 s over three gate modes (alu / contigs / gator_slice), against 0.39 /
+  0.71 / 0.70 s with rendering. It is under 1% of the calls' CPU, so the
+  rendering this plan (and maskeraide_hits.md §7) expected to matter
+  doesn't. Kept: identical, no letter buffers, shared accumulators.
+- **S3's single pass dropped.** `CALLCHECK=session` (callcheck): the
+  session's Parquet copy costs +0.1–6.5% CPU (alu ~2–4%, contigs ~5–6%,
+  gator ~0.1–2.5%; run-to-run spread about ±2%).
+  - Building the store rows inside the calls: 0.25 / 0.52 / 0.50
+    thread-s, about 2% / 2% / 0.4% of the calls' CPU.
+  - The appends, serial and in call order: 0.20 / 0.36 / 0.35 s; finish
+    0.03–0.17 s.
+  - A single pass could only share the subject decode and the statistics.
+    The store's `qseq`/`sseq` need the letters regardless, so the gain is
+    about 1% of CPU at best, for a coupling of the two builders. Not done.
+- **Mode 2 therefore needs nothing more from blast-rs.** It uses
+  `call_hits_rows_in` per batch, and one `Session` appended at MaskerAide's
+  emitter in batch order. That is MaskerAide-side work (§6).
+- **Watch at scale:** the appends are serial, about 1.5% of the search CPU
+  on hit-dense calls (alu). One thread keeps up to about 60 search threads.
+  If MaskerAide's emitter shows up as a bottleneck on Anvil at 64 or more,
+  encode the session's row groups off the emitter (slabs of at least 8 Ki
+  rows, on helper threads, appended in order: par-encode's scheme).
+
 ### S4. Records from the caller's memory, hits back per query (mode 3)
 One new entry point (working name `search`):
 - **Queries:** a source the search pulls from in windows. Each record is

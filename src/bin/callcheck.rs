@@ -12,6 +12,10 @@
 //! workers (default `threads`). Prints per mode the
 //! identical/differ counts and wall time.
 //!
+//! `CALLCHECK=session`: what the session store's Parquet copy costs typed
+//! hits (docs/plans/library_api.md S3): wall and CPU with and without it,
+//! the appends' serial time, and the hits checked as in G1.
+//!
 //! `CALLCHECK=hits`: the typed results instead (docs/plans/maskeraide_hits.md
 //! §5): `call_hits_many` printed by `RmHits::write_tabular` against the
 //! captured output (G1); the same with `qseq sseq` dropped from `-outfmt`
@@ -121,6 +125,14 @@ fn main() {
     let home = std::env::var("HOME").unwrap();
     std::env::set_current_dir(std::env::var("ORACLE").unwrap_or(format!("{home}/rmfast-work/oracle/blastprof"))).unwrap();
     let libs = rmblastn::Libraries::default();
+    #[cfg(feature = "store")]
+    if std::env::var("CALLCHECK").as_deref() == Ok("session") {
+        std::process::exit(if session(&calls, &libs, workers) { 0 } else { 1 });
+    }
+    if std::env::var("CALLCHECK").as_deref() == Ok("session") {
+        eprintln!("CALLCHECK=session needs the store feature");
+        std::process::exit(2);
+    }
     if std::env::var("CALLCHECK").as_deref() == Ok("hits") {
         std::process::exit(if hits(&calls, &libs, workers) { 0 } else { 1 });
     }
@@ -168,6 +180,68 @@ fn with_cols(args: &[String], f: impl Fn(&[String]) -> Vec<String>) -> (Vec<Stri
     let mut new = args.to_vec();
     new[k] = format!("{pre}{}", std::iter::once(toks[0].clone()).chain(f(&cols)).collect::<Vec<_>>().join(" "));
     (cols, new)
+}
+
+/// `CALLCHECK=session` (docs/plans/library_api.md S3): what the session
+/// store's Parquet copy costs a caller of typed hits. Every call as typed
+/// hits only (`call_hits_in`), then as typed hits plus its store rows
+/// (`call_hits_rows_in`), appended in call order to one session and finished;
+/// wall and CPU of each, the second's hits checked as in G1, and the rows
+/// stored against the hits.
+#[cfg(feature = "store")]
+fn session(calls: &[Call], libs: &rmblastn::Libraries, workers: usize) -> bool {
+    use blast_rs::output::store::session::Session;
+    let pool = blast_rs::rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
+    // warm the library cache
+    for c in calls.iter().take(1) {
+        let _ = rmblastn::call_hits(&c.args, &c.mat, &c.query, libs);
+    }
+    let rows = |h: &rmblastn::RmHits, c: &Call| {
+        let (cols, _) = with_cols(&c.args, |c| c.to_vec());
+        let mut out = Vec::new();
+        h.write_tabular(&rmblastn::parse_columns(&cols), &mut out).is_ok() && out == c.want
+    };
+    let mut ok = true;
+    for round in 0..2 {
+        let (t, cpu0) = (std::time::Instant::now(), cpu());
+        let res: Vec<_> = pool.install(|| {
+            calls.par_iter().map(|c| rmblastn::call_hits_in(&c.args, &c.mat, &c.query, libs, &pool)).collect()
+        });
+        let (w1, c1) = (t.elapsed().as_secs_f64(), cpu() - cpu0);
+        let bad1 = calls.iter().zip(&res).filter(|(c, r)| !r.as_ref().is_ok_and(|h| rows(h, c))).count();
+        let dir = std::env::temp_dir().join(format!("callcheck_session_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("session.parquet");
+        let (t, cpu0) = (std::time::Instant::now(), cpu());
+        let s = Session::open(&path).expect("session");
+        let res: Vec<_> = pool.install(|| {
+            calls.par_iter().map(|c| rmblastn::call_hits_rows_in(&c.args, &c.mat, &c.query, libs, &pool, &s)).collect()
+        });
+        let t_calls = t.elapsed().as_secs_f64();
+        let mut bad2 = 0;
+        let mut nrows = 0u64;
+        for (c, r) in calls.iter().zip(res) {
+            match r {
+                Ok((h, cr)) => {
+                    bad2 += usize::from(!rows(&h, c));
+                    nrows += h.hits.len() as u64;
+                    s.append(&c.name, cr).expect("append");
+                }
+                Err(_) => bad2 += 1,
+            }
+        }
+        let t_app = t.elapsed().as_secs_f64() - t_calls;
+        s.finish().expect("finish");
+        let (w2, c2) = (t.elapsed().as_secs_f64(), cpu() - cpu0);
+        println!("  session: calls {t_calls:.2} s, appends {t_app:.2} s, finish {:.2} s", w2 - t_calls - t_app);
+        let size = std::fs::metadata(&path).map_or(0, |m| m.len());
+        let _ = std::fs::remove_dir_all(&dir);
+        println!("round {round}: hits only {w1:.2} s wall {c1:.2} s CPU ({bad1} differ); hits + session {w2:.2} s wall \
+                  {c2:.2} s CPU ({bad2} differ); CPU +{:.1}%, {nrows} rows, {:.1} MB",
+                 100.0 * (c2 / c1.max(1e-9) - 1.0), size as f64 / 1e6);
+        ok &= bad1 == 0 && bad2 == 0;
+    }
+    ok
 }
 
 fn hits(calls: &[Call], libs: &rmblastn::Libraries, workers: usize) -> bool {
