@@ -189,46 +189,98 @@ pub(crate) fn fit(tgt: &Target) -> DbFit {
 impl DbFit {
     /// The `timing db` line (BLAST_RS_TIMING).
     pub(crate) fn report(&self) -> String {
-        format!("timing db nsq_bytes {} budget {} source {} resident {} order {} stretch_bytes {} read {}",
+        format!("timing db nsq_bytes {} budget {} source {} resident {} order {} stretch_bytes {} db_read {}",
                 self.nsq_bytes, self.budget, self.source.name(), u8::from(self.resident),
                 match self.order { Order::Query => "query", Order::Stretch => "stretch" }, self.stretch_bytes,
                 Read::get().name())
     }
 }
 
-/// How a stretch's pages come in (`BLAST_RS_STRETCH_READ`; measured,
-/// docs/plans/big_db.md).
+/// How database bytes are brought into memory: one path for every cold
+/// access ([`bring_in`]: the default mode's pre-read before the measured
+/// parts, a stretch-major pass's read-ahead). `BLAST_RS_DB_READ`; the
+/// default is chosen by measurement (docs/plans/big_db.md). Output never
+/// depends on it: it only changes how pages arrive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Read {
-    /// page faults as the scan reaches them
+    /// a load of one byte per 4 kB page (a page fault each: ~11 us cold)
     Fault,
-    /// `MADV_WILLNEED` on the next stretch when one starts
+    /// `MADV_WILLNEED`: the kernel's read-ahead, asynchronous
     WillNeed,
-    /// a helper thread reads the next stretch through the page cache
-    /// (large `pread`s) while one is scanned
+    /// large `pread`s into the page cache (the mapping then takes minor
+    /// faults only)
     Pread,
+    /// `MADV_POPULATE_READ`: the mapping's page tables filled in the kernel
+    /// (no faults later); falls back to `Pread` where unsupported
+    Populate,
 }
 
 impl Read {
     pub(crate) fn get() -> Read {
-        match std::env::var("BLAST_RS_STRETCH_READ").ok().as_deref() {
+        match std::env::var("BLAST_RS_DB_READ").ok().as_deref() {
             Some("fault") => Read::Fault,
             Some("willneed") => Read::WillNeed,
             Some("pread") => Read::Pread,
+            Some("populate") => Read::Populate,
             _ => Read::DEFAULT,
         }
     }
 
     /// chosen by the local measurement (docs/plans/big_db.md)
-    const DEFAULT: Read = Read::WillNeed;
+    const DEFAULT: Read = Read::Populate;
 
     fn name(self) -> &'static str {
         match self {
             Read::Fault => "fault",
             Read::WillNeed => "willneed",
             Read::Pread => "pread",
+            Read::Populate => "populate",
         }
     }
+}
+
+/// The bytes one [`bring_in`] work item covers.
+const PIECE: usize = 8 << 20;
+
+/// Brings `.nsq` byte ranges `ranges` (volume, bytes) into memory by
+/// `read`, in pieces of [`PIECE`] bytes on `run` (the calling thread and
+/// the pool's helpers; `None`: this thread alone). Returns when the bytes
+/// are in, except under `WillNeed` (advice only).
+pub(crate) fn bring_in(tgt: &Target, ranges: &[(usize, std::ops::Range<usize>)], read: Read,
+                       run: Option<&super::setup::Run>) {
+    let Target::Db(db) = tgt else { return };
+    if read == Read::WillNeed {
+        for (v, br) in ranges {
+            db.volumes[*v].advise_nsq(br.clone(), Advice::WillNeed);
+        }
+        return;
+    }
+    let pieces: Vec<(usize, std::ops::Range<usize>)> = ranges
+        .iter()
+        .flat_map(|(v, br)| {
+            (br.start..br.end).step_by(PIECE).map(move |a| (*v, a..(a + PIECE).min(br.end)))
+        })
+        .collect();
+    let one = |(v, br): &(usize, std::ops::Range<usize>)| {
+        let vol = &db.volumes[*v];
+        match read {
+            Read::Fault => vol.touch_nsq(br.clone()),
+            Read::Pread => vol.pread_nsq(br.clone()),
+            Read::Populate => vol.advise_nsq(br.clone(), Advice::PopulateRead),
+            Read::WillNeed => {}
+        }
+    };
+    match run {
+        Some(run) => {
+            run.map(&pieces, one);
+        }
+        None => pieces.iter().for_each(one),
+    }
+}
+
+/// The searched OIDs' `.nsq` bytes, per volume ([`bring_in`]'s ranges).
+pub(crate) fn all_ranges(tgt: &Target, oids: &[usize]) -> Vec<(usize, std::ops::Range<usize>)> {
+    byte_ranges(tgt, oids, 0..oids.len())
 }
 
 /// The searched OIDs cut into stretches of about `bytes` packed bytes each
@@ -267,57 +319,38 @@ fn byte_ranges(tgt: &Target, oids: &[usize], r: std::ops::Range<usize>) -> Vec<(
     out
 }
 
-/// A stretch-major pass's page handling: the next stretch read ahead, a
-/// finished one released (mapping and page cache), so the pass holds about
-/// two stretches' pages.
-pub(crate) struct Pages<'t> {
+/// A stretch-major pass's page handling: the next stretch brought in
+/// ([`bring_in`], on a thread of its own) while one is scanned, a finished
+/// one released (mapping and page cache), so the pass holds about two
+/// stretches' pages.
+pub(crate) struct Pages<'t, 's, 'e> {
     tgt: &'t Target,
     oids: &'t [usize],
     read: Read,
-    /// a `Read::Pread` read-ahead in flight
-    ahead: Option<std::thread::JoinHandle<()>>,
+    scope: &'s std::thread::Scope<'s, 'e>,
+    /// the read-ahead in flight
+    ahead: Option<std::thread::ScopedJoinHandle<'s, ()>>,
 }
 
-impl<'t> Pages<'t> {
-    pub(crate) fn new(tgt: &'t Target, oids: &'t [usize]) -> Self {
-        Pages { tgt, oids, read: Read::get(), ahead: None }
+impl<'t: 's, 's, 'e> Pages<'t, 's, 'e> {
+    pub(crate) fn new(tgt: &'t Target, oids: &'t [usize], scope: &'s std::thread::Scope<'s, 'e>) -> Self {
+        Pages { tgt, oids, read: Read::get(), scope, ahead: None }
     }
 
-    /// Stretch `r` is about to be scanned; `next` comes after it.
+    /// A stretch is about to be scanned (its read-ahead, if any, waited
+    /// for); `next` comes after it and is brought in meanwhile.
     pub(crate) fn start(&mut self, next: Option<std::ops::Range<usize>>) {
         if let Some(h) = self.ahead.take() {
             let _ = h.join();
         }
         let Some(next) = next else { return };
-        let Target::Db(db) = self.tgt else { return };
         let ranges = byte_ranges(self.tgt, self.oids, next);
-        match self.read {
-            Read::Fault => {}
-            Read::WillNeed => {
-                for (v, br) in ranges {
-                    db.volumes[v].advise_nsq(br, Advice::WillNeed);
-                }
-            }
-            Read::Pread => {
-                let paths: Vec<(std::path::PathBuf, std::ops::Range<usize>)> =
-                    ranges.into_iter().map(|(v, br)| (db.volumes[v].nsq_path(), br)).collect();
-                self.ahead = Some(std::thread::spawn(move || {
-                    use std::os::unix::fs::FileExt;
-                    let mut buf = vec![0u8; 8 << 20];
-                    for (p, br) in paths {
-                        let Ok(f) = std::fs::File::open(&p) else { continue };
-                        let mut at = br.start;
-                        while at < br.end {
-                            let n = (br.end - at).min(buf.len());
-                            match f.read_at(&mut buf[..n], at as u64) {
-                                Ok(0) | Err(_) => break,
-                                Ok(k) => at += k,
-                            }
-                        }
-                    }
-                }));
-            }
+        let (tgt, read) = (self.tgt, self.read);
+        if read == Read::WillNeed {
+            bring_in(tgt, &ranges, read, None);
+            return;
         }
+        self.ahead = Some(self.scope.spawn(move || bring_in(tgt, &ranges, read, None)));
     }
 
     /// Stretch `r` is done: its pages leave the mapping and the page cache.
@@ -327,16 +360,14 @@ impl<'t> Pages<'t> {
             db.volumes[v].advise_nsq(br, Advice::DontNeed);
         }
     }
-}
 
-impl Drop for Pages<'_> {
-    fn drop(&mut self) {
+    /// The read-ahead in flight, finished.
+    pub(crate) fn wait(&mut self) {
         if let Some(h) = self.ahead.take() {
             let _ = h.join();
         }
     }
 }
-
 
 #[cfg(test)]
 mod tests {

@@ -1052,11 +1052,55 @@ struct BatchOut {
 /// (else the batch is searched whole).
 fn search_batch(b: &BatchEnv, range: std::ops::Range<usize>, split: bool, obs: &mut impl Observer,
                 dg: &mut (i64, i64)) -> Result<BatchOut, String> {
-    let BatchEnv { r, run, tgt, oids, recs, scoring, space, lo, chunk, overlap, opts, stored, seed, .. } = *b;
+    let BatchEnv { r, run, tgt, oids, opts, seed, .. } = *b;
+    let Some(p) = prep_batch(b, range, split)? else {
+        return Ok(BatchOut { hits: Some(Vec::new()), extensions: 0 });
+    };
+    let mut saved_total = 0i64;
+    // a split batch's chunk setups are independent (each its own
+    // lookup, diagonal state and lists, merged afterwards in chunk
+    // order): run them at once, unless the observer records stage
+    // digests, which number setups in order
+    let lists: Vec<Option<Vec<Vec<List<PHsp>>>>> = if p.plan.is_some() && !digests(obs) {
+        run.map(&p.jobs, |(_, setup, bp)| {
+            let (mut dg, mut saved) = ((-1, -1), 0i64);
+            prelim::run_setup(r, run, tgt, oids, setup, bp, seed, opts, &mut (), &mut dg, &mut saved)
+        })
+        .into_iter()
+        .collect::<Result<_, _>>()?
+    } else {
+        let mut v = Vec::with_capacity(p.jobs.len());
+        for (_, setup, bp) in &p.jobs {
+            v.push(prelim::run_setup(r, run, tgt, oids, setup, bp, seed, opts, obs, dg, &mut saved_total)?);
+        }
+        v
+    };
+    finish_batch(b, p, lists, saved_total, obs)
+}
+
+/// A query batch ready to search ([`prep_batch`]): its kept records, BLAST's
+/// chunk plan when it is split, and the setups to search.
+struct Prep {
+    /// the kept records' indices
+    idx: Vec<usize>,
+    plan: Option<Vec<query_layer::Chunk>>,
+    ctxs: Vec<Vec<Option<(i32, i32)>>>,
+    /// (chunk index, setup, parameters) of each setup to search, in order:
+    /// unsplit, the full setup alone; split, each chunk whose contexts are
+    /// not all invalid ("search cannot proceed due to errors in all
+    /// contexts": BLAST skips the chunk)
+    jobs: Vec<(usize, QueryBatch, BatchParams)>,
+    /// split: the full setup and its parameters (traceback, statistics)
+    full: Option<(BatchParams, QueryBatch)>,
+}
+
+/// Records `range`'s masks and setups (`None`: no record kept).
+fn prep_batch(b: &BatchEnv, range: std::ops::Range<usize>, split: bool) -> Result<Option<Prep>, String> {
+    let BatchEnv { r, run, recs, scoring, space, lo, chunk, overlap, stored, .. } = *b;
     let o = &r.core;
     let idx: Vec<usize> = range.clone().filter(|&i| recs[i].range.is_some()).collect();
     if idx.is_empty() {
-        return Ok(BatchOut { hits: Some(Vec::new()), extensions: 0 });
+        return Ok(None);
     }
     let t_setup = std::time::Instant::now();
     let kept: Vec<&QueryRecord> = idx.iter().map(|&i| &recs[i]).collect();
@@ -1089,57 +1133,37 @@ fn search_batch(b: &BatchEnv, range: std::ops::Range<usize>, split: bool, obs: &
             (s, sp, Some((bp, full)), ctxs)
         }
     };
-    timing::add(2, t_setup);
-    let phl = prelim_hitlist_size(o.hitlist_size, o.gapped_calculation);
-    let mut saved_total = 0i64;
-    let mut global: Vec<Vec<List<PHsp>>> = (0..kept.len()).map(|_| Vec::new()).collect();
-    let mut batch_bp: Option<(BatchParams, QueryBatch)> = full_setup;
-    // a split batch's chunk setups are independent (each its own
-    // lookup, diagonal state and lists, merged afterwards in chunk
-    // order): run them at once, unless the observer records stage
-    // digests, which number setups in order
-    let mut setups = setups;
-    if let (Some(chunks), false) = (&plan, digests(obs)) {
-        let jobs: Vec<(usize, QueryBatch, BatchParams)> = setups
-            .drain(..)
-            .enumerate()
-            .map(|(ci, setup)| {
-                let bp = run.with_contexts(&setup.query, |c| params::derive_batch_searchsp(&scoring, c, &space, &chunk_sp))?;
-                Ok((ci, setup, bp))
-            })
-            .filter(|j: &Result<(usize, QueryBatch, BatchParams), String>| {
-                // "search cannot proceed due to errors in all contexts":
-                // BLAST skips the chunk
-                j.as_ref().map_or(true, |(_, _, bp)| bp.context.valid.iter().any(|&v| v))
-            })
-            .collect::<Result<_, String>>()?;
-        let lists = run.map(&jobs, |(_, setup, bp)| {
-            let (mut dg, mut saved) = ((-1, -1), 0i64);
-            prelim::run_setup(r, run, tgt, oids, setup, bp, seed, opts, &mut (), &mut dg, &mut saved)
-        });
-        for ((ci, _, _), l) in jobs.iter().zip(lists) {
-            if let Some(l) = l? {
-                stream_merge(&mut global, l, &chunks[*ci].parts, &ctxs[*ci], overlap as i32, phl);
-            }
-        }
-    }
+    let mut jobs = Vec::with_capacity(setups.len());
     for (ci, setup) in setups.into_iter().enumerate() {
-        let q = &setup.query;
-        let bp = run.with_contexts(q, |c| params::derive_batch_searchsp(&scoring, c, &space, &chunk_sp))?;
+        let bp = run.with_contexts(&setup.query, |c| params::derive_batch_searchsp(&scoring, c, &space, &chunk_sp))?;
         if plan.is_some() && !bp.context.valid.iter().any(|&v| v) {
-            // "search cannot proceed due to errors in all contexts":
-            // BLAST skips the chunk
             continue;
         }
-        let Some(lists) = prelim::run_setup(r, run, tgt, oids, &setup, &bp, seed, opts, obs, dg, &mut saved_total)? else {
-            continue;
-        };
+        jobs.push((ci, setup, bp));
+    }
+    timing::add(2, t_setup);
+    Ok(Some(Prep { idx, plan, ctxs, jobs, full: full_setup }))
+}
+
+/// A prepared batch's setups' hit lists (`lists[k]` of `p.jobs[k]`; `None`
+/// under `prelim_only`) merged (a split batch's chunks, `stream_merge`),
+/// then the traceback.
+fn finish_batch(b: &BatchEnv, p: Prep, lists: Vec<Option<Vec<Vec<List<PHsp>>>>>, saved_total: i64,
+                obs: &mut impl Observer) -> Result<BatchOut, String> {
+    let BatchEnv { r, run, tgt, overlap, opts, .. } = *b;
+    let o = &r.core;
+    let phl = prelim_hitlist_size(o.hitlist_size, o.gapped_calculation);
+    let Prep { idx, plan, ctxs, jobs, full } = p;
+    let mut global: Vec<Vec<List<PHsp>>> = (0..idx.len()).map(|_| Vec::new()).collect();
+    let mut batch_bp: Option<(BatchParams, QueryBatch)> = full;
+    for ((ci, setup, bp), l) in jobs.into_iter().zip(lists) {
+        let Some(l) = l else { continue };
         match &plan {
             None => {
-                global = lists;
+                global = l;
                 batch_bp = Some((bp, setup));
             }
-            Some(chunks) => stream_merge(&mut global, lists, &chunks[ci].parts, &ctxs[ci], overlap as i32, phl),
+            Some(chunks) => stream_merge(&mut global, l, &chunks[ci].parts, &ctxs[ci], overlap as i32, phl),
         }
     }
     let extensions = if plan.is_some() { 0 } else { saved_total as i32 };
@@ -1156,8 +1180,6 @@ fn search_batch(b: &BatchEnv, range: std::ops::Range<usize>, split: bool, obs: &
     timing::add(5, t);
     Ok(BatchOut { hits: Some(results), extensions })
 }
-
-
 
 // ---------------------------------------------------------------------------
 // the parts framework (docs/plans/parts_parallel.md, "One parts framework")

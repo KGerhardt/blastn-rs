@@ -69,6 +69,9 @@ pub enum NsqAdvice {
     /// done: out of the mapping (`MADV_DONTNEED`) and the page cache
     /// (`POSIX_FADV_DONTNEED`)
     DontNeed,
+    /// the mapping's page tables filled now (`MADV_POPULATE_READ`, Linux
+    /// 5.14+; else the bytes read through the page cache)
+    PopulateRead,
 }
 
 /// One volume: `<path>.nin`, `.nsq`, `.nhr`.
@@ -200,6 +203,13 @@ impl Volume {
             NsqAdvice::WillNeed => {
                 let _ = m.advise_range(memmap2::Advice::WillNeed, r.start, r.len());
             }
+            NsqAdvice::PopulateRead => {
+                #[cfg(target_os = "linux")]
+                if m.advise_range(memmap2::Advice::PopulateRead, r.start, r.len()).is_ok() {
+                    return;
+                }
+                self.pread_nsq(r);
+            }
             NsqAdvice::DontNeed => {
                 // SAFETY: a read-only shared file mapping: dropped pages are
                 // read from the file again on the next access
@@ -213,6 +223,35 @@ impl Volume {
                                             libc::POSIX_FADV_DONTNEED);
                     }
                 }
+            }
+        }
+    }
+
+    /// `.nsq` bytes `r` faulted into the mapping: one load per 4 kB page.
+    pub fn touch_nsq(&self, r: std::ops::Range<usize>) {
+        let b: &[u8] = &self.nsq;
+        let r = r.start.min(b.len())..r.end.min(b.len());
+        let mut s = 0u8;
+        let mut i = r.start;
+        while i < r.end {
+            s = s.wrapping_add(b[i]);
+            i += 4096;
+        }
+        std::hint::black_box(s);
+    }
+
+    /// `.nsq` bytes `r` read through the page cache in large `pread`s
+    /// (best effort).
+    pub fn pread_nsq(&self, r: std::ops::Range<usize>) {
+        use std::os::unix::fs::FileExt;
+        let Ok(f) = fs::File::open(self.nsq_path()) else { return };
+        let mut buf = vec![0u8; (r.end - r.start).clamp(1, 1 << 20)];
+        let mut at = r.start;
+        while at < r.end {
+            let n = (r.end - at).min(buf.len());
+            match f.read_at(&mut buf[..n], at as u64) {
+                Ok(0) | Err(_) => break,
+                Ok(k) => at += k,
             }
         }
     }

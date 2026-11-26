@@ -61,21 +61,16 @@ impl Once {
     }
 }
 
-/// Touches every page of the subjects' packed bases (one byte per 4 kB,
-/// subjects in parallel): a cold database is read before the measured
-/// parts, not by them.
+/// Brings the searched subjects' packed bases into memory before the
+/// measured parts ([`super::bigdb::bring_in`], the run's read method, on
+/// the run's threads): a cold database is read here, not by them.
 pub(crate) fn touch(run: &super::setup::Run, tgt: &crate::db::target::Target, oids: &[usize]) {
-    let sums = run.map(oids, |&o| {
-        let p = tgt.packed(o);
-        let mut s = 0u8;
-        let mut i = 0;
-        while i < p.len() {
-            s = s.wrapping_add(p[i]);
-            i += 4096;
-        }
-        s
-    });
-    std::hint::black_box(sums);
+    let t = std::time::Instant::now();
+    let read = super::bigdb::Read::get();
+    super::bigdb::bring_in(tgt, &super::bigdb::all_ranges(tgt, oids), read, Some(run));
+    if super::timing::on() {
+        eprintln!("timing touch {:.3} s", t.elapsed().as_secs_f64());
+    }
 }
 
 /// Unmasked query bases a part's table and query kernels keep in the L2

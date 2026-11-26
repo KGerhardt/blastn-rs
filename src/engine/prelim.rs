@@ -634,16 +634,41 @@ fn seed_classes(r: &Resolved, q: &crate::query::Query, segs: &[(i64, i64)], seed
 /// unit run ([`run_unit`]), then committed in order ([`commit`]). `dg`:
 /// the digest gates' (batch, last oid) count; `saved_total`: saved ungapped
 /// extensions (the batch-size chain). `None` under `prelim_only`.
+///
+/// The search is [`tables`], [`State`], [`scan`] over the OIDs and
+/// [`State::finish`]; a stretch-major pass (docs/plans/big_db.md) calls [`scan`]
+/// once per stretch on the same state.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], setup: &QueryBatch, bp: &BatchParams,
                         seed: Option<(LutType, usize)>, opts: RunOptions, obs: &mut impl Observer,
                         dg: &mut (i64, i64), saved_total: &mut i64)
                         -> Result<Option<Vec<Vec<List<PHsp>>>>, String> {
+    let t = tables(r, run, setup, bp, seed, obs)?;
+    let mut st = State::new(r, run, &t, setup);
+    scan(r, run, tgt, oids, setup, bp, &t, &mut st, opts, obs, dg, saved_total, false)?;
+    let lists = st.finish(setup.records.len(), opts);
+    t.recycle(run);
+    Ok(lists)
+}
+
+/// A setup's tables and query-side kernels, built once (the word finders
+/// of every unit and stretch borrow them).
+pub(crate) struct Tables<'q> {
+    lookups: Vec<Lookup>,
+    wps: Vec<NaWordParams>,
+    cut: NaCutoffs,
+    kern: QueryKernels,
+    gs: GapSetup,
+    cq: CompressedQuery<'q>,
+}
+
+/// The setup's seed classes' tables, word parameters, cutoffs, kernels and
+/// gapped parameters.
+pub(crate) fn tables<'q>(r: &Resolved, run: &Run, setup: &'q QueryBatch, bp: &BatchParams,
+                         seed: Option<(LutType, usize)>, obs: &mut impl Observer) -> Result<Tables<'q>, String> {
     let o = &r.core;
     let q = &setup.query;
     let (matrix, user_matrix) = (run.matrix, &run.user_matrix);
-    let nq = setup.records.len();
-    let mut writer = Writer::new(o, nq, r.warts_and_all);
     let t = std::time::Instant::now();
     // the seed classes (one table each); inside the run's pool a table
     // is built in parallel (identical). Not inside a part that runs
@@ -684,24 +709,6 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
         reduced: bp.context.reduced_cutoff.clone(),
     };
     let kern = QueryKernels::new_in(q, &matrix, &cut.x_dropoff, &mut run.keep.get());
-    // one word finder per class (a query's diagonal state lives in its
-    // class's)
-    let new_wf = || -> Vec<WordFinder> {
-        lookups
-            .iter()
-            .zip(&wps)
-            .map(|(l, &wp)| {
-                let mut w = WordFinder::new(q, l, &kern, wp, matrix, o.reward, o.penalty, cut.clone());
-                // the default mode: exact per-query state (each query as if
-                // searched alone); -warts-and-all: BLAST's array or hash
-                if per_query(r) {
-                    w.exact_diagonals();
-                }
-                w
-            })
-            .collect()
-    };
-    let mut wf = new_wf();
     let first_ctx = usize::from(r.strand == Strand::Minus);
     let cuts = &bp.hit_cutoff[first_ctx..];
     let gs = GapSetup {
@@ -725,12 +732,63 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
     };
     // the default mode: the small-table extenders read each query alone
     let cq = if per_query(r) { CompressedQuery::per_query(q) } else { CompressedQuery::new(q) };
+    Ok(Tables { lookups, wps, cut, kern, gs, cq })
+}
+
+impl Tables<'_> {
+    /// One word finder per class (a query's diagonal state lives in its
+    /// class's).
+    fn word_finders<'t>(&'t self, r: &Resolved, run: &Run, q: &'t crate::query::Query) -> Vec<WordFinder<'t>> {
+        let o = &r.core;
+        self.lookups
+            .iter()
+            .zip(&self.wps)
+            .map(|(l, &wp)| {
+                let mut w = WordFinder::new(q, l, &self.kern, wp, run.matrix, o.reward, o.penalty, self.cut.clone());
+                // the default mode: exact per-query state (each query as if
+                // searched alone); -warts-and-all: BLAST's array or hash
+                if per_query(r) {
+                    w.exact_diagonals();
+                }
+                w
+            })
+            .collect()
+    }
+}
+
+/// A setup's search state across the subjects: its word finders (diagonal
+/// state), HSP writer and the cut subjects waiting for chunks.
+pub(crate) struct State<'t> {
+    wf: Vec<WordFinder<'t>>,
+    writer: Writer,
+    pend: Pending,
+}
+
+impl<'t> State<'t> {
+    pub(crate) fn new(r: &Resolved, run: &Run, t: &'t Tables, setup: &'t QueryBatch) -> Self {
+        State { wf: t.word_finders(r, run, &setup.query),
+                writer: Writer::new(&r.core, setup.records.len(), r.warts_and_all),
+                pend: Pending::new() }
+    }
+}
+
+/// The setup's search over subjects `oids` (in order) from state `st`:
+/// units cut over them, run, and committed in order. `serial`: the units
+/// run on this thread alone (a stretch-major pass running many setups at
+/// once).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scan(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], setup: &QueryBatch, bp: &BatchParams,
+                   t: &Tables, st: &mut State, opts: RunOptions, obs: &mut impl Observer, dg: &mut (i64, i64),
+                   saved_total: &mut i64, serial: bool) -> Result<(), String> {
+    let o = &r.core;
     let ctx = Ctx {
-        r, tgt, setup, bp, lookups: &lookups, cq: &cq, gs: &gs, matrix, opts, events: digests(obs),
+        r, tgt, setup, bp, lookups: &t.lookups, cq: &t.cq, gs: &t.gs, matrix: run.matrix, opts, events: digests(obs),
         // the gapped DPs in SIMD waves (one pending extension per chunk per
         // round, so no DP runs that BLAST's containment test would skip)
-        lanes: o.gapped_calculation && gs.gp.greedy.is_none() && !opts.prelim_only,
+        lanes: o.gapped_calculation && t.gs.gp.greedy.is_none() && !opts.prelim_only,
     };
+    let q = &setup.query;
+    let State { wf, writer, pend } = st;
     let mut scratch = run.scratch();
     let t_units = std::time::Instant::now();
     // the diagonal hash carries state from subject to subject, so a hash
@@ -738,16 +796,15 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
     // workloads are parallel across queries and calls); array and exact
     // tables carry nothing across units (docs/plan.md M9 T0)
     let hash = wf.iter().any(|w| w.hash_mode());
-    let units = units(tgt, oids, if hash { 1 } else { run.threads });
+    let units = units(tgt, oids, if hash || serial { 1 } else { run.threads });
     let chaos = chaos_seed().filter(|_| !hash);
     let unordered = matches!(writer, Writer::Collector(_)) && !digests(obs);
     // a setup of one unit runs on the calling thread (nothing to split)
-    let pool = run.th.pool().filter(|_| units.len() > 1 && !hash);
-    let mut pend = Pending::new();
+    let pool = run.th.pool().filter(|_| units.len() > 1 && !hash && !serial);
     let stats = if chaos.is_none() && pool.is_none() {
         for u in &units {
-            let outs = run_unit(&ctx, &mut wf, &mut scratch, u)?;
-            commit(&ctx, obs, &mut writer, dg, saved_total, outs, &mut pend);
+            let outs = run_unit(&ctx, wf, &mut scratch, u)?;
+            commit(&ctx, obs, writer, dg, saved_total, outs, pend);
         }
         crate::seq::sched::CfStats { real: units.len() as u64, ..Default::default() }
     } else {
@@ -755,7 +812,7 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
         // state (a word finder and the DP buffers) reused from a stack
         let states: std::sync::Mutex<Vec<(Vec<WordFinder>, ScratchGuard)>> = std::sync::Mutex::new(Vec::new());
         let spec = |k: usize| {
-            let (mut w, mut sc) = states.lock().unwrap().pop().unwrap_or_else(|| (new_wf(), run.scratch()));
+            let (mut w, mut sc) = states.lock().unwrap().pop().unwrap_or_else(|| (t.word_finders(r, run, q), run.scratch()));
             w.iter_mut().for_each(|x| x.reset_unit());
             let r = run_unit(&ctx, &mut w, &mut sc, &units[k]);
             states.lock().unwrap().push((w, sc));
@@ -766,10 +823,10 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
                 Some(r) => r?,
                 None => {
                     wf.iter_mut().for_each(|x| x.reset_unit());
-                    run_unit(&ctx, &mut wf, &mut scratch, &units[ks].concat())?
+                    run_unit(&ctx, wf, &mut scratch, &units[ks].concat())?
                 }
             };
-            commit(&ctx, obs, &mut writer, dg, saved_total, outs, &mut pend);
+            commit(&ctx, obs, writer, dg, saved_total, outs, pend);
             Ok(())
         };
         match chaos {
@@ -789,18 +846,27 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
     crate::seq::sched::record(&stats);
     debug_assert!(pend.is_empty(), "a cut subject missing chunks");
     timing::add(4, t_units);
-    // the tables' and kernels' big buffers to this thread's next setup
-    drop(wf);
-    let mut keep = run.keep.get();
-    for l in lookups {
-        l.recycle(&mut keep);
+    Ok(())
+}
+
+impl State<'_> {
+    /// The setup's hit lists (`None` under `prelim_only`).
+    pub(crate) fn finish(self, nq: usize, opts: RunOptions) -> Option<Vec<Vec<List<PHsp>>>> {
+        let State { wf, writer, .. } = self;
+        drop(wf);
+        (!opts.prelim_only).then(|| writer.finish(nq))
     }
-    kern.recycle(&mut keep);
-    drop(keep);
-    if opts.prelim_only {
-        return Ok(None);
+}
+
+impl Tables<'_> {
+    /// The tables' and kernels' big buffers to this thread's next setup.
+    pub(crate) fn recycle(self, run: &Run) {
+        let mut keep = run.keep.get();
+        for l in self.lookups {
+            l.recycle(&mut keep);
+        }
+        self.kern.recycle(&mut keep);
     }
-    Ok(Some(writer.finish(nq)))
 }
 
 #[cfg(test)]
