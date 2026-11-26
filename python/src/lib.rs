@@ -285,6 +285,169 @@ fn compare(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> PyResult<Vec<String>> 
     a.py().detach(|| results::differences(&ra, &rb)).map_err(err)
 }
 
+// ---------------------------------------------------------------------------
+// searches and databases
+
+/// Databases kept open across searches (`blast_rs.Databases`): a search
+/// given this handle opens each database (with its filters) once and
+/// reuses it while its files are unchanged. Memory: what an open database
+/// holds (its index and the filters' oid lists; the sequence files are
+/// memory-mapped), for as long as the handle lives.
+#[pyclass(module = "blast_rs._native", frozen)]
+struct Databases(blast_rs::search::Libraries);
+
+#[pymethods]
+impl Databases {
+    #[new]
+    fn new() -> Self {
+        Databases(Default::default())
+    }
+}
+
+/// Query text in a Python `bytes` object, read in place (no copy): the
+/// object is held for the reader's life, and `bytes` never changes.
+struct PyBytesReader {
+    _obj: Py<pyo3::types::PyBytes>,
+    ptr: *const u8,
+    len: usize,
+    at: usize,
+}
+
+// SAFETY: the bytes object is immutable and kept alive by `_obj`; the
+// pointer is only read
+unsafe impl Send for PyBytesReader {}
+
+impl std::io::Read for PyBytesReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = buf.len().min(self.len - self.at);
+        // SAFETY: at + n <= len, inside the live bytes object
+        buf[..n].copy_from_slice(unsafe { std::slice::from_raw_parts(self.ptr.add(self.at), n) });
+        self.at += n;
+        Ok(n)
+    }
+}
+
+/// Records `(title, sequence)` as FASTA text, made a record at a time as
+/// the search reads (the records themselves are held, not their text).
+struct RecordsReader {
+    recs: std::vec::IntoIter<(Vec<u8>, Vec<u8>)>,
+    cur: Vec<u8>,
+    at: usize,
+}
+
+impl std::io::Read for RecordsReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while self.at == self.cur.len() {
+            let Some((t, q)) = self.recs.next() else { return Ok(0) };
+            self.cur.clear();
+            self.cur.push(b'>');
+            self.cur.extend_from_slice(&t);
+            self.cur.push(b'\n');
+            self.cur.extend_from_slice(&q);
+            self.cur.push(b'\n');
+            self.at = 0;
+        }
+        let n = buf.len().min(self.cur.len() - self.at);
+        buf[..n].copy_from_slice(&self.cur[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
+fn text_of(x: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
+    if let Ok(b) = x.cast::<pyo3::types::PyBytes>() {
+        return Ok(b.as_bytes().to_vec());
+    }
+    Ok(x.extract::<String>()?.into_bytes())
+}
+
+/// The query of a search: `None` (the arguments' -query), `bytes` (read in
+/// place), `str` (FASTA text, copied once), or a sequence of `(title,
+/// sequence)` pairs (copied once; FASTA made a record at a time).
+fn query_input(q: Option<&Bound<'_, PyAny>>) -> PyResult<blast_rs::search::Input> {
+    use blast_rs::search::Input;
+    let Some(q) = q else { return Ok(Input::Args) };
+    if let Ok(b) = q.cast::<pyo3::types::PyBytes>() {
+        let (ptr, len) = (b.as_bytes().as_ptr(), b.as_bytes().len());
+        let r = PyBytesReader { _obj: b.clone().unbind(), ptr, len, at: 0 };
+        return Ok(Input::Reader { src: Box::new(r), size: Some(len as u64) });
+    }
+    if let Ok(t) = q.extract::<String>() {
+        let n = t.len() as u64;
+        return Ok(Input::Reader { src: Box::new(std::io::Cursor::new(t.into_bytes())), size: Some(n) });
+    }
+    let mut recs = Vec::new();
+    let mut size = 0u64;
+    for item in q.try_iter()? {
+        let item = item?;
+        let (t, s): (Bound<'_, PyAny>, Bound<'_, PyAny>) = item.extract().map_err(|_| {
+            PyValueError::new_err("query records are (title, sequence) pairs")
+        })?;
+        let (t, s) = (text_of(&t)?, text_of(&s)?);
+        if t.contains(&b'\n') || s.contains(&b'>') {
+            return Err(PyValueError::new_err("a query record's title has a line break, or its sequence a '>'"));
+        }
+        size += (t.len() + s.len() + 3) as u64;
+        recs.push((t, s));
+    }
+    Ok(Input::Reader { src: Box::new(RecordsReader { recs: recs.into_iter(), cur: Vec::new(), at: 0 }), size: Some(size) })
+}
+
+/// A search (blast_rs.search / blast_rs.rmblastn): `program` "blastn" or
+/// "rmblastn" with `args` as its command line. `memory`: the tables in
+/// memory (returned: hits, queries or None, metadata), else the database
+/// the arguments name (returns None).
+#[pyfunction]
+#[pyo3(signature = (program, args, query = None, memory = false, matrix_dir = None, databases = None))]
+#[allow(clippy::type_complexity)]
+fn search(py: Python<'_>, program: &str, args: Vec<String>, query: Option<Bound<'_, PyAny>>, memory: bool,
+          matrix_dir: Option<std::path::PathBuf>, databases: Option<Py<Databases>>)
+          -> PyResult<Option<(ArrowStream, Option<ArrowStream>, HashMap<String, String>)>> {
+    use blast_rs::cli::frontend::Program;
+    use blast_rs::search::{Output, Search};
+    let program = match program {
+        "blastn" => Program::Blastn,
+        "rmblastn" => Program::Rmblastn,
+        p => return Err(PyValueError::new_err(format!("program {p}: blastn or rmblastn"))),
+    };
+    let input = query_input(query.as_ref())?;
+    let output = if memory { Output::Memory } else { Output::Args };
+    let dbs = databases.as_ref().map(|d| d.get());
+    let s = Search { program, args: &args, matrix_dir: matrix_dir.as_deref(), libs: dbs.map(|d| &d.0) };
+    let res = py.detach(|| blast_rs::search::search(&s, input, output)).map_err(err)?;
+    let Some(r) = res else { return Ok(None) };
+    let hits = py.detach(|| r.read(&Filter::default())).map_err(err)?;
+    let q = if r.has_queries() {
+        let names: Vec<&str> = schema::QUERIES.iter().map(|c| c.0).collect();
+        let s = schema::schema(&names, HashMap::new()).map_err(err)?;
+        Some(stream_of(r.queries().map_err(err)?, s))
+    } else {
+        None
+    };
+    let meta = r.metadata().iter().filter(|(k, _)| k.starts_with("blast_rs.")).map(|(k, v)| (k.clone(), v.clone())).collect();
+    Ok(Some((stream_of(hits, r.schema()), q, meta)))
+}
+
+/// A program's options: (name, takes a value) for each (`blastn` or
+/// `rmblastn`), as its command line spells them.
+#[pyfunction]
+fn options(program: &str) -> PyResult<Vec<(String, bool)>> {
+    let t = match program {
+        "blastn" => blast_rs::cli::args::OPTIONS,
+        "rmblastn" => blast_rs::cli::args::rmblastn_options(),
+        p => return Err(PyValueError::new_err(format!("program {p}: blastn or rmblastn"))),
+    };
+    Ok(t.iter().map(|d| (d.name.to_string(), d.ty.is_some())).collect())
+}
+
+/// makeblastdb's command line (`-dbtype nucl -in FASTA [-out PREFIX]
+/// [-title T] [-num_threads N]`); returns its log text.
+#[pyfunction]
+fn makeblastdb(py: Python<'_>, args: Vec<String>) -> PyResult<String> {
+    let time = blast_rs::makeblastdb::BuildTime::now();
+    py.detach(|| blast_rs::makeblastdb::run(&args, time)).map_err(err)
+}
+
 /// Every known column and its type (the schema reference).
 #[pyfunction]
 fn columns(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
@@ -298,6 +461,10 @@ fn columns(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ArrowStream>()?;
+    m.add_class::<Databases>()?;
+    m.add_function(wrap_pyfunction!(search, m)?)?;
+    m.add_function(wrap_pyfunction!(makeblastdb, m)?)?;
+    m.add_function(wrap_pyfunction!(options, m)?)?;
     m.add_function(wrap_pyfunction!(read, m)?)?;
     m.add_function(wrap_pyfunction!(queries, m)?)?;
     m.add_function(wrap_pyfunction!(metadata, m)?)?;

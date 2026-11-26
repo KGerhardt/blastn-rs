@@ -15,6 +15,45 @@ cd python
 maturin develop --release        # or: pip install .
 ```
 
+## Searching from Python
+
+Searches run in the Python process (no subprocess), with blastn's and
+rmblastn's own options and results: what `blastn ... -out hits.parquet`
+writes for the same arguments. Threads default to 1.
+
+```python
+import blast_rs
+
+blast_rs.makeblastdb("genome.fa", "db/genome")                 # -dbtype nucl, version 5
+
+# out is required: a database path (written, returned as a polars LazyFrame) ...
+lf = blast_rs.search("reads.fa", "db/genome", out="hits.parquet", task="megablast", threads=4)
+# ... or out=None: nothing is written, the hits come back as a DataFrame in BLAST's order
+df = blast_rs.search(b">q1\nACGTACGT...\n", "db/genome", out=None, task="blastn", evalue=1e-5)
+df = blast_rs.search([("q1", "ACGT..."), ("q2", "TTGA...")], "db/genome", out=None)
+
+# RMBlast's rmblastn (matrix files from matrix_dir, else $BLASTMAT)
+lf = blast_rs.rmblastn("slice.fa", "dfam", out="slice.parquet", matrix_dir="Matrices/ncbi/nt",
+                       matrix="20p37g.matrix", complexity_adjust=True, dust="no")
+
+# databases kept open across many searches
+dbs = blast_rs.Databases()
+for f in files:
+    blast_rs.search(f, "db/genome", out=f + ".parquet", databases=dbs)
+```
+
+- `query`: a path, FASTA/FASTQ text (`str` starting with `>`/`@`; `bytes`
+  are read in place), or `(title, sequence)` pairs.
+- Any other option by name: `evalue=1e-5`, `word_size=11`, `ungapped=True`;
+  blast-rs's hyphenated options with underscores (`mask_algo="dust"`).
+  `columns=["std", "qlen"]` picks the `-outfmt` columns; `query_table=True`
+  lists every query (with `out=None`: returns `(hits, queries)`).
+- A file's rows are in the order the search finished them: sort by
+  `query_index, subject_rank, hsp_rank` (or `blast_rs.read`/`view` it) for
+  BLAST's order.
+- `-procs` is the command-line programs' (worker processes); in Python,
+  use `threads`.
+
 ## Getting results into a file
 
 ```sh

@@ -5,7 +5,15 @@ Works with the result files blast-rs writes (``blastn ... -out hits.parquet``,
 (``-outfmt 6``, ``7``, ``10``, ``20``, from blast-rs or NCBI BLAST/RMBlast),
 SAM and PAF.
 
-Quick start::
+Searching (blastn tasks and rmblastn, in this process; threads default to 1)::
+
+    import blast_rs
+    blast_rs.makeblastdb("genome.fa", "genomedb")
+    hits = blast_rs.search("reads.fa", "genomedb", out="hits.parquet")   # a LazyFrame of the file
+    df = blast_rs.search(b">q1\nACGT...\n", "genomedb", out=None)       # in memory: a DataFrame
+    df = blast_rs.search([("q1", "ACGT...")], "genomedb", out=None, task="blastn", evalue=1e-5)
+
+Quick start (reading results)::
 
     import blast_rs
     hits = blast_rs.read("hits.parquet")                      # a polars DataFrame
@@ -33,6 +41,10 @@ import polars as pl
 from . import _native
 
 __all__ = [
+    "search",
+    "rmblastn",
+    "makeblastdb",
+    "Databases",
     "read",
     "scan",
     "queries",
@@ -294,6 +306,221 @@ def compare(a: Source, b: Source) -> list:
 def columns() -> dict:
     """Every column a result file can have, with its type."""
     return dict(_native.columns())
+
+
+# ---------------------------------------------------------------------------
+# searches
+
+#: What a search's ``out`` was given when the caller gave nothing.
+_MISSING = object()
+
+#: A database extension's format name (``-outfmt "<format> [columns]"``).
+_DB_EXT = {".parquet": "parquet", ".pq": "parquet", ".arrow": "arrow", ".feather": "arrow", ".ipc": "arrow",
+           ".sqlite": "sqlite", ".sqlite3": "sqlite", ".db": "sqlite"}
+
+#: Options a search sets from its own arguments (not as ``**flags``).
+_OWN = {"query": "query", "db": "db", "out": "out", "outfmt": "columns", "num_threads": "threads",
+        "task": "task", "query-table": "query_table"}
+
+_OPTIONS: dict = {}
+
+
+def _options(program: str) -> dict:
+    if program not in _OPTIONS:
+        _OPTIONS[program] = dict(_native.options(program))
+    return _OPTIONS[program]
+
+
+Databases = _native.Databases
+Databases.__doc__ = """Databases kept open across searches: pass ``databases=`` to
+:func:`search` / :func:`rmblastn` and each database (with its filters) is
+opened once and reused while its files are unchanged. Memory: an open
+database's index and filters (its sequence files are memory-mapped) for as
+long as the object lives.
+
+Example::
+
+    dbs = blast_rs.Databases()
+    for f in files:
+        blast_rs.search(f, "nt", out=f + ".parquet", databases=dbs)
+"""
+
+
+def _flags(program: str, flags: dict) -> list:
+    """``**flags`` as command-line arguments: ``evalue=1e-5`` is ``-evalue 1e-5``,
+    ``ungapped=True`` is ``-ungapped``; a blast-rs option spelled with
+    hyphens may be given with underscores (``mask_algo="dust"``)."""
+    table = _options(program)
+    argv = []
+    for k, v in flags.items():
+        name = k if k in table else k.replace("_", "-")
+        if name in _OWN:
+            raise TypeError(f"{k}: give it as the search's {_OWN[name]}= argument")
+        if name not in table:
+            raise TypeError(f"{k}: not a {program} option")
+        takes_value = table[name]
+        if v is None or (v is False and not takes_value):
+            continue
+        if not takes_value:
+            if v is not True:
+                raise TypeError(f"{k}: an on/off option; give True or leave it out")
+            argv.append(f"-{name}")
+            continue
+        if isinstance(v, bool):
+            v = "true" if v else "false"
+        elif isinstance(v, (list, tuple)):
+            v = " ".join(str(x) for x in v)
+        argv += [f"-{name}", str(v)]
+    return argv
+
+
+def _query(q):
+    """(the query argument for the native search, extra command-line
+    arguments): a path becomes ``-query``; text, bytes and records go in
+    memory."""
+    if isinstance(q, os.PathLike):
+        return None, ["-query", os.fspath(q)]
+    if isinstance(q, str):
+        if q.lstrip()[:1] in (">", "@"):
+            return q, []
+        return None, ["-query", q]
+    if isinstance(q, (bytearray, memoryview)):
+        return bytes(q), []
+    if isinstance(q, bytes):
+        return q, []
+    if q is None:
+        raise TypeError("query: a FASTA/FASTQ path, text or bytes, or (title, sequence) pairs")
+    return list(q), []
+
+
+def _run(program: str, query, db, out, columns, query_table: bool, threads: int, task, matrix_dir, databases,
+         flags: dict):
+    if out is _MISSING:
+        raise TypeError(
+            "out: where to write the result database (a .parquet, .arrow/.feather or .sqlite path), "
+            "or out=None to keep the results in memory only (nothing is saved)"
+        )
+    qarg, argv = _query(query)
+    if db is not None:
+        argv += ["-db", os.fspath(db)]
+    if task is not None:
+        argv += ["-task", task]
+    argv += ["-num_threads", str(int(threads))]
+    cols = " ".join(columns) if isinstance(columns, (list, tuple)) else (columns or "")
+    if out is None:
+        if cols:
+            argv += ["-outfmt", f"6 {cols}"]
+    else:
+        out = os.fspath(out)
+        if cols:
+            ext = os.path.splitext(out)[1].lower()
+            argv += ["-outfmt", f"{_DB_EXT.get(ext, ext.lstrip('.') or 'parquet')} {cols}"]
+        argv += ["-out", out]
+    if query_table:
+        argv.append("-query-table")
+    argv += _flags(program, flags)
+    res = _native.search(program, argv, qarg, out is None,
+                         os.fspath(matrix_dir) if matrix_dir is not None else None, databases)
+    if out is not None:
+        return scan(out)
+    hits, queries, _meta = res
+    hits = _frame(hits)
+    if query_table:
+        return hits, _frame(queries)
+    return hits
+
+
+def search(
+    query,
+    db=None,
+    *,
+    out=_MISSING,
+    task: str = "megablast",
+    columns: Union[str, Sequence[str], None] = None,
+    query_table: bool = False,
+    threads: int = 1,
+    databases: Optional["Databases"] = None,
+    **flags,
+):
+    """A blastn search (any ``task``: ``megablast`` (BLAST's default),
+    ``blastn``, ``blastn-short``, ``dc-megablast``, ``rmblastn``), run in
+    this process with blastn's options and results.
+
+    Args:
+        query: a FASTA/FASTQ file (a path), FASTA/FASTQ text (``str``
+            starting with ``>`` or ``@``, or ``bytes``: read in place), or
+            ``(title, sequence)`` pairs.
+        db: the BLAST database (or give ``subject="file.fa"``).
+        out: required. A result database path (``.parquet``,
+            ``.arrow``/``.feather``, ``.sqlite``): the search writes it and
+            returns a polars LazyFrame of it. ``None``: nothing is written;
+            the hits are returned as a DataFrame (in BLAST's order).
+        columns: the ``-outfmt`` columns (default ``std``), e.g.
+            ``["std", "qlen", "slen"]``.
+        query_table: also list every searched query (``-query-table``); with
+            ``out=None`` the result is then ``(hits, queries)``.
+        threads: search threads (``-num_threads``); default 1. The results
+            never depend on it.
+        databases: a :class:`Databases` keeping databases open across calls.
+        flags: any other blastn option, by name: ``evalue=1e-5``,
+            ``word_size=11``, ``ungapped=True``, ``mask_algo="dust"``.
+
+    A file's rows are in the order the search finished them; sort by
+    ``query_index``, ``subject_rank``, ``hsp_rank`` for BLAST's order
+    (:func:`view` and :func:`read` of the file give BLAST's order).
+
+    Example::
+
+        lf = blast_rs.search("reads.fa", "ecoli", out="hits.parquet", threads=4, evalue=1e-10)
+        lf.filter(pl.col("pident") > 99).collect()
+    """
+    return _run("blastn", query, db, out, columns, query_table, threads, task, flags.pop("matrix_dir", None),
+                databases, flags)
+
+
+def rmblastn(
+    query,
+    db=None,
+    *,
+    out=_MISSING,
+    matrix_dir=None,
+    columns: Union[str, Sequence[str], None] = None,
+    query_table: bool = False,
+    threads: int = 1,
+    databases: Optional["Databases"] = None,
+    **flags,
+):
+    """An rmblastn search (RMBlast's program, as RepeatMasker runs it), in
+    this process. Arguments as for :func:`search`; ``matrix_dir`` is where
+    ``matrix=`` files are (default: ``$BLASTMAT``).
+
+    Example::
+
+        lf = blast_rs.rmblastn("slice.fa", "dfam", out="slice.parquet", matrix_dir="Matrices/ncbi/nt",
+                               matrix="20p37g.matrix", gapopen=24, gapextend=6, complexity_adjust=True,
+                               mask_level=101, word_size=8, dust="no")
+    """
+    return _run("rmblastn", query, db, out, columns, query_table, threads, None, matrix_dir, databases, flags)
+
+
+def makeblastdb(fasta: Union[str, "os.PathLike[str]"], out: Union[str, "os.PathLike[str]", None] = None, *,
+                title: Optional[str] = None, threads: int = 1) -> str:
+    """Builds a nucleotide BLAST database (version 5) from a FASTA file, as
+    ``makeblastdb -dbtype nucl -in FASTA -out OUT -title TITLE``; the
+    database is the same at any ``threads`` (default 1). Returns
+    makeblastdb's log text.
+
+    Example::
+
+        blast_rs.makeblastdb("genome.fa", "db/genome")
+    """
+    argv = ["-dbtype", "nucl", "-in", os.fspath(fasta)]
+    if out is not None:
+        argv += ["-out", os.fspath(out)]
+    if title is not None:
+        argv += ["-title", title]
+    argv += ["-num_threads", str(int(threads))]
+    return _native.makeblastdb(argv)
 
 
 def _unknown(filters: dict) -> None:
