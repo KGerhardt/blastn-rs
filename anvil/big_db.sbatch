@@ -33,7 +33,14 @@
 #   (N = 1, 10, 50, 100, 415), order query or stretch forced, default read
 #   method; outputs compared between the orders (must be identical). Query-
 #   major on large N reads the db once per part: each cell has a time limit
-#   (CROSS_LIMIT, default 3 h); a timeout is a result.
+#   (CROSS_LIMIT, default 3 h); a timeout is a result. CROSS_N picks the
+#   sizes (default all five), ORDERS the orders (default "stretch query"):
+#   one job per size keeps both orders of a size on one node.
+# huge.<m>: the cross.415 stretch cell (all of nt, hits) by read method m
+#   (HUGE_METHODS, default "fault pread populate"; populate = the default).
+#
+# Submit with big_db_submit.sh (one job per cell group, so no job outlives
+# the 24 h wall limit).
 
 set -u
 D=/anvil/scratch/x-gerhardt/blastrs
@@ -81,6 +88,10 @@ if [[ ${1:-} == report ]]; then
     a=cross.$N.query/out.tsv; b=cross.$N.stretch/out.tsv
     [[ -s $a && -s $b ]] && { cmp -s "$a" "$b" && echo "cross.$N: query == stretch" || echo "cross.$N: query != stretch (DIFF)"; }
   done
+  for m in fault pread populate; do
+    a=huge.$m/out.tsv; b=cross.415.stretch/out.tsv
+    [[ -s $a && -s $b ]] && { cmp -s "$a" "$b" && echo "huge.$m == cross.415.stretch" || echo "huge.$m != cross.415.stretch (DIFF)"; }
+  done
   exit 0
 fi
 
@@ -123,7 +134,7 @@ run() {
 [[ -s results.tsv ]] || printf 'cell\twall\tuser\tsys\tmaxrss_kb\tmajflt\tminflt\texit\ttiming\n' > results.tsv
 echo "node $(hostname) job ${SLURM_JOB_ID:-} threads $T $(grep MemAvailable /proc/meminfo)" >> results.tsv.log
 
-CELLS=${CELLS:-cold cross}
+CELLS=${CELLS:-cold cross huge}
 if [[ $CELLS == *cold* ]]; then
   evict aliases/cold_old.nal
   run cold.old "$OLD" "$W/aliases/cold_old" "$W/q/rand200k.fa" megablast 2h
@@ -135,10 +146,15 @@ if [[ $CELLS == *cold* ]]; then
   done
 fi
 if [[ $CELLS == *cross* ]]; then
-  for N in 1 10 50 100 415; do
-    for order in stretch query; do
+  for N in ${CROSS_N:-1 10 50 100 415}; do
+    for order in ${ORDERS:-stretch query}; do
       run cross.$N.$order "$NEW" "$W/aliases/nt_$N" "$W/q/16s500.fa" megablast "${CROSS_LIMIT:-3h}" BLAST_RS_DB_ORDER=$order
     done
+  done
+fi
+if [[ $CELLS == *huge* ]]; then
+  for m in ${HUGE_METHODS:-fault pread populate}; do
+    run huge.$m "$NEW" "$W/aliases/nt_415" "$W/q/16s500.fa" megablast "${CROSS_LIMIT:-3h}" BLAST_RS_DB_ORDER=stretch BLAST_RS_DB_READ=$m
   done
 fi
 echo done >> results.tsv.log
