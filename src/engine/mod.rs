@@ -868,7 +868,7 @@ where
     };
     crate::seq::sched::record(&st);
     if let Some(d) = &diag {
-        let db_bases: usize = env.oids.iter().map(|&x| env.tgt.len(x)).sum();
+        let db_bases: usize = env.oids.iter().map(|&x| env.tgt.plan_len(x)).sum();
         let sizes = sizes.into_inner().unwrap_or_else(|e| e.into_inner());
         eprintln!("timing parts G {target} parts {} split {} threads {} window stream db_bases {db_bases} min_unit {} \
                    warts {}", sizes.len(), sizes.iter().filter(|x| x.4).count(), env.run.threads,
@@ -1536,7 +1536,7 @@ fn run_plan(b: &BatchEnv, plan: &Plan, out: &OutOptions, obs: &mut impl Observer
     // BLAST_RS_TIMING: per-part sizes, times, threads, RSS (stderr)
     let diag = timing::on().then(|| timing::PartDiag::new(parts.len()));
     if diag.is_some() {
-        let db_bases: usize = b.oids.iter().map(|&x| tgt.len(x)).sum();
+        let db_bases: usize = b.oids.iter().map(|&x| tgt.plan_len(x)).sum();
         eprintln!("timing parts G {} parts {} split {} threads {} window {} db_bases {} min_unit {} warts {}",
                   plan.target, parts.len(), parts.iter().filter(|p| p.runner == Runner::Batch { split: true } && !plan.warts).count(),
                   b.run.threads, window, db_bases, prelim::MIN_UNIT_BASES, u8::from(plan.warts));
@@ -1658,7 +1658,7 @@ fn run_plan_drained(b: &BatchEnv, plan: &Plan, emit: &DrainEmit) -> Result<(), S
     let parts = &plan.parts;
     let diag = timing::on().then(|| timing::PartDiag::new(parts.len()));
     if diag.is_some() {
-        let db_bases: usize = b.oids.iter().map(|&x| b.tgt.len(x)).sum();
+        let db_bases: usize = b.oids.iter().map(|&x| b.tgt.plan_len(x)).sum();
         eprintln!("timing parts G {} parts {} split {} threads {} window {} db_bases {} min_unit {} warts {}",
                   plan.target, parts.len(), parts.iter().filter(|p| p.runner == Runner::Batch { split: true } && !plan.warts).count(),
                   b.run.threads, parts.len(), db_bases, prelim::MIN_UNIT_BASES, u8::from(plan.warts));
@@ -1725,7 +1725,7 @@ fn db_units(tgt: &Target, oids: &[usize]) -> usize {
     let step = (MAX_DBSEQ_LEN - DBSEQ_CHUNK_OVERLAP) as usize;
     let (mut big, mut small) = (0usize, 0usize);
     for &o in oids {
-        let n = tgt.len(o);
+        let n = tgt.plan_len(o);
         if n > prelim::MIN_UNIT_BASES {
             big += n.saturating_sub(DBSEQ_CHUNK_OVERLAP as usize).div_ceil(step).max(1);
         } else {

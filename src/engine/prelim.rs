@@ -99,14 +99,14 @@ pub(crate) const MIN_UNIT_BASES: usize = 256 << 10;
 /// never cut), and the cut subject is finished once all its chunks are in
 /// ([`commit`]). Boundaries depend on the target and the thread count only.
 pub(crate) fn units(tgt: &Target, oids: &[usize], threads: usize) -> Vec<Vec<Piece>> {
-    let total: usize = oids.iter().map(|&o| tgt.len(o)).sum();
+    let total: usize = oids.iter().map(|&o| tgt.plan_len(o)).sum();
     let auto = if threads > 1 { (total / (4 * threads)).clamp(MIN_UNIT_BASES, UNIT_BASES) } else { UNIT_BASES };
     let unit_bases = std::env::var("BLAST_RS_UNIT_BASES").ok().and_then(|v| v.parse().ok()).unwrap_or(auto);
     let mut out: Vec<Vec<Piece>> = Vec::new();
     let mut cur: Vec<Piece> = Vec::new();
     let mut bases = 0usize;
     for &oid in oids {
-        let n = tgt.len(oid);
+        let n = tgt.plan_len(oid);
         if threads > 1 && n > unit_bases {
             let (cks, _) = tgt.subject_chunks(oid);
             if cks.len() > 1 {

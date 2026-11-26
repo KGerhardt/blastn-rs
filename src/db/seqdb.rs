@@ -61,6 +61,16 @@ fn with_ext(base: &Path, ext: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// Page advice for [`Volume::advise_nsq`].
+#[derive(Clone, Copy, Debug)]
+pub enum NsqAdvice {
+    /// read soon (`MADV_WILLNEED`)
+    WillNeed,
+    /// done: out of the mapping (`MADV_DONTNEED`) and the page cache
+    /// (`POSIX_FADV_DONTNEED`)
+    DontNeed,
+}
+
 /// One volume: `<path>.nin`, `.nsq`, `.nhr`.
 pub struct Volume {
     /// base path (no extension), as resolved
@@ -152,6 +162,59 @@ impl Volume {
     pub fn seq_len(&self, i: usize) -> usize {
         let (a, b) = (self.word(self.seq_at, i), self.word(self.amb_at, i));
         (b - a - 1) * 4 + (self.nsq[b - 1] & 3) as usize
+    }
+
+    /// An upper bound on local OID `i`'s length (at most 4 bases over) from
+    /// the `.nin` offsets alone: no `.nsq` read. For planning (units, part
+    /// counts), never for the search.
+    #[inline]
+    pub fn span_len(&self, i: usize) -> usize {
+        (self.word(self.amb_at, i) - self.word(self.seq_at, i)) * 4
+    }
+
+    /// The `.nsq` file's size.
+    pub fn nsq_len(&self) -> usize {
+        self.nsq.len()
+    }
+
+    /// The `.nsq` path.
+    pub fn nsq_path(&self) -> PathBuf {
+        with_ext(&self.path, ".nsq")
+    }
+
+    /// Local OID `i`'s `.nsq` bytes (sequence and ambiguities), from the
+    /// `.nin` offsets.
+    pub fn nsq_range(&self, i: usize) -> std::ops::Range<usize> {
+        self.word(self.seq_at, i)..self.word(self.seq_at, i + 1)
+    }
+
+    /// Page advice on `.nsq` bytes `r` (best effort: errors ignored; a
+    /// stretch-major pass, `engine::bigdb`).
+    pub fn advise_nsq(&self, r: std::ops::Range<usize>, advice: NsqAdvice) {
+        let Bytes::Map(m) = &self.nsq else { return };
+        let r = r.start.min(m.len())..r.end.min(m.len());
+        if r.is_empty() {
+            return;
+        }
+        match advice {
+            NsqAdvice::WillNeed => {
+                let _ = m.advise_range(memmap2::Advice::WillNeed, r.start, r.len());
+            }
+            NsqAdvice::DontNeed => {
+                // SAFETY: a read-only shared file mapping: dropped pages are
+                // read from the file again on the next access
+                let _ = unsafe { m.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, r.start, r.len()) };
+                #[cfg(target_os = "linux")]
+                if let Ok(f) = fs::File::open(self.nsq_path()) {
+                    use std::os::fd::AsRawFd;
+                    // SAFETY: an open descriptor; fadvise only advises
+                    unsafe {
+                        libc::posix_fadvise(f.as_raw_fd(), r.start as libc::off_t, r.len() as libc::off_t,
+                                            libc::POSIX_FADV_DONTNEED);
+                    }
+                }
+            }
+        }
     }
 
     /// The 2-bit packed sequence through its final byte (whose low two bits
@@ -647,6 +710,13 @@ impl SeqDb {
         *self.oid_start.last().unwrap()
     }
 
+    /// The index of the volume holding global OID `oid`, and the OID's
+    /// index there.
+    pub fn locate_index(&self, oid: usize) -> (usize, usize) {
+        let v = self.oid_start.partition_point(|&s| s <= oid) - 1;
+        (v, oid - self.oid_start[v])
+    }
+
     /// The volume holding global OID `oid`, and its index there.
     pub fn locate(&self, oid: usize) -> (&Volume, usize) {
         let v = self.oid_start.partition_point(|&s| s <= oid) - 1;
@@ -754,6 +824,12 @@ impl SeqDb {
     pub fn seq_len(&self, oid: usize) -> usize {
         let (v, i) = self.locate(oid);
         v.seq_len(i)
+    }
+
+    /// [`Volume::span_len`] of a global OID: planning only.
+    pub fn span_len(&self, oid: usize) -> usize {
+        let (v, i) = self.locate(oid);
+        v.span_len(i)
     }
 
     /// The sequence in IUPAC letters, ambiguity codes restored (blastdbcmd's

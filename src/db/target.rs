@@ -29,6 +29,18 @@ impl Target {
         }
     }
 
+    /// The length for planning (unit and part sizes, timing lines): a
+    /// database subject's from its `.nin` offsets alone (at most 4 bases
+    /// over; reading the exact length touches the subject's last `.nsq`
+    /// byte, for nt a random read of the whole file), a `-subject`'s exact.
+    /// Never used where output depends on the length.
+    pub fn plan_len(&self, oid: usize) -> usize {
+        match self {
+            Target::Db(db) => db.span_len(oid),
+            Target::Subjects(s) => s[oid].len(),
+        }
+    }
+
     pub fn is_empty(&self, oid: usize) -> bool {
         self.len(oid) == 0
     }

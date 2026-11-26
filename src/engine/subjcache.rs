@@ -133,8 +133,13 @@ impl SubjCache {
         let budget = budget(threads, option);
         let (mut part_of, mut parts) = (Vec::new(), Vec::<Partition>::new());
         if budget > 0 {
+            // lengths from the .nin alone (`plan_len`, at most 4 bases
+            // over): the exact one reads each subject's last .nsq byte, for
+            // nt a random read of the whole file before the search. A slot
+            // is then at least the subject (decode_part pads to it); which
+            // subjects are shared never changes a result
             for oid in tgt.oids().iter() {
-                let n = tgt.len(*oid);
+                let n = tgt.plan_len(*oid);
                 if !(PART_MIN..WHOLE_MIN).contains(&n) {
                     continue;
                 }
@@ -252,7 +257,9 @@ impl SubjCache {
         let part = &self.parts[p as usize];
         let mut v = Vec::with_capacity(part.bytes);
         for &(oid, off) in &part.subjects {
-            debug_assert_eq!(v.len(), off);
+            // slots are planned from `plan_len` (at least the subject)
+            debug_assert!(v.len() <= off);
+            v.resize(off, 0);
             v.extend_from_slice(&tgt.blastna_search(oid as usize));
         }
         v
