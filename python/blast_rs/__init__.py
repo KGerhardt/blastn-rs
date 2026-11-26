@@ -240,19 +240,22 @@ def query_coverage(source: Source, *, format: Optional[str] = None, **filters) -
                                          filters.get("min_pident"), filters.get("min_length")))
 
 
-def view(source: Source, outfmt: str = "6", *, out: Optional[str] = None, format: Optional[str] = None) -> Optional[str]:
+def view(source: Source, outfmt: str = "6", *, out: Optional[str] = None, format: Optional[str] = None,
+         threads: int = 1) -> Optional[str]:
     """The results as text: BLAST tabular (``"6"``, ``"6 std qlen"``, ``"7 ..."``
     with comment lines, ``"10 ..."`` CSV, ``"20 ..."`` CSV with a header),
     ``"sam"`` or ``"paf"``. For a blast-rs search file the text is exactly
     what the search would have printed with that ``-outfmt``.
 
-    Returns the text, or writes it to ``out`` and returns None.
+    Returns the text, or writes it to ``out`` and returns None. ``threads``
+    read and render a search's own file in parallel (default 1); the text
+    never depends on it.
 
     Example::
 
-        blast_rs.view("hits.parquet", "sam", out="hits.sam")
+        blast_rs.view("hits.parquet", "sam", out="hits.sam", threads=4)
     """
-    return _native.view(_src(source), outfmt, format, os.fspath(out) if out is not None else None)
+    return _native.view(_src(source), outfmt, format, os.fspath(out) if out is not None else None, threads)
 
 
 def convert(source: Source, dest: Union[str, "os.PathLike[str]"], *, to: Optional[str] = None,

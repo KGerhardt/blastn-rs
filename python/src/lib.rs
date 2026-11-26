@@ -90,7 +90,8 @@ fn source(src: &Bound<'_, PyAny>, fmt: Option<&str>) -> PyResult<Results> {
         return Ok(Results::from_batches(s, batches, None, HashMap::new()));
     }
     let path: std::path::PathBuf = src.extract()?;
-    open(&path, fmt)
+    // opening may parse a whole text file: without the GIL
+    src.py().detach(|| open(&path, fmt))
 }
 
 fn open(path: &Path, fmt: Option<&str>) -> PyResult<Results> {
@@ -148,9 +149,10 @@ fn read(src: &Bound<'_, PyAny>, format: Option<&str>, columns: Option<Vec<String
         subject: Option<Bound<'_, PyAny>>, max_evalue: Option<f64>, min_bitscore: Option<f64>, min_pident: Option<f64>,
         min_length: Option<u32>, query_range: Option<(u32, u32)>, subject_range: Option<(u32, u32)>)
         -> PyResult<ArrowStream> {
+    let py = src.py();
     let r = source(src, format)?;
     let f = filter(columns, query, subject, max_evalue, min_bitscore, min_pident, min_length, query_range, subject_range)?;
-    let b = r.read(&f).map_err(err)?;
+    let b = py.detach(|| r.read(&f)).map_err(err)?;
     Ok(stream_of(b, r.schema()))
 }
 
@@ -167,7 +169,8 @@ fn queries(src: &Bound<'_, PyAny>, format: Option<&str>) -> PyResult<ArrowStream
     }
     let names: Vec<&str> = schema::QUERIES.iter().map(|c| c.0).collect();
     let s = schema::schema(&names, HashMap::new()).map_err(err)?;
-    Ok(stream_of(r.queries().map_err(err)?, s))
+    let q = src.py().detach(|| r.queries()).map_err(err)?;
+    Ok(stream_of(q, s))
 }
 
 /// The file-level metadata (values as stored: JSON text for the runs).
@@ -200,7 +203,7 @@ fn best_hits(src: &Bound<'_, PyAny>, n: usize, per_subject: bool, format: Option
              min_bitscore: Option<f64>, min_pident: Option<f64>, min_length: Option<u32>) -> PyResult<ArrowStream> {
     let r = source(src, format)?;
     let f = filter(columns, query, subject, max_evalue, min_bitscore, min_pident, min_length, None, None)?;
-    let b = results::best_hits(&r, &f, n, per_subject).map_err(err)?;
+    let b = src.py().detach(|| results::best_hits(&r, &f, n, per_subject)).map_err(err)?;
     Ok(stream(b.schema(), vec![b]))
 }
 
@@ -213,7 +216,7 @@ fn subject_summary(src: &Bound<'_, PyAny>, format: Option<&str>, query: Option<B
                    min_pident: Option<f64>, min_length: Option<u32>) -> PyResult<ArrowStream> {
     let r = source(src, format)?;
     let f = filter(None, query, subject, max_evalue, min_bitscore, min_pident, min_length, None, None)?;
-    let b = results::subject_summary(&r, &f).map_err(err)?;
+    let b = src.py().detach(|| results::subject_summary(&r, &f)).map_err(err)?;
     Ok(stream(b.schema(), vec![b]))
 }
 
@@ -226,30 +229,32 @@ fn query_coverage(src: &Bound<'_, PyAny>, format: Option<&str>, query: Option<Bo
                   min_pident: Option<f64>, min_length: Option<u32>) -> PyResult<ArrowStream> {
     let r = source(src, format)?;
     let f = filter(None, query, subject, max_evalue, min_bitscore, min_pident, min_length, None, None)?;
-    let b = results::query_coverage(&r, &f).map_err(err)?;
+    let b = src.py().detach(|| results::query_coverage(&r, &f)).map_err(err)?;
     Ok(stream(b.schema(), vec![b]))
 }
 
-/// Text: `-outfmt 6/7/10/20 [columns]`, `sam` or `paf`.
+/// Text: `-outfmt 6/7/10/20 [columns]`, `sam` or `paf`, rendered on
+/// `threads` threads (the output never depends on it).
 #[pyfunction]
-#[pyo3(signature = (src, outfmt = "6", format = None, out = None))]
-fn view(src: &Bound<'_, PyAny>, outfmt: &str, format: Option<&str>, out: Option<std::path::PathBuf>)
+#[pyo3(signature = (src, outfmt = "6", format = None, out = None, threads = 1))]
+fn view(src: &Bound<'_, PyAny>, outfmt: &str, format: Option<&str>, out: Option<std::path::PathBuf>, threads: usize)
         -> PyResult<Option<String>> {
     let r = source(src, format)?;
-    match out {
+    let o = results::ViewOptions { threads: threads.max(1), ..Default::default() };
+    src.py().detach(|| match out {
         Some(p) => {
             let f = std::fs::File::create(&p).map_err(err)?;
             let mut w = std::io::BufWriter::new(f);
-            results::view(&r, outfmt, &mut w).map_err(err)?;
+            results::view_with(&r, outfmt, &mut w, &o).map_err(err)?;
             std::io::Write::flush(&mut w).map_err(err)?;
             Ok(None)
         }
         None => {
             let mut v = Vec::new();
-            results::view(&r, outfmt, &mut v).map_err(err)?;
+            results::view_with(&r, outfmt, &mut v, &o).map_err(err)?;
             Ok(Some(String::from_utf8(v).map_err(err)?))
         }
-    }
+    })
 }
 
 fn to_format(to: Option<&str>) -> PyResult<Option<Format>> {
@@ -261,20 +266,23 @@ fn to_format(to: Option<&str>) -> PyResult<Option<Format>> {
 #[pyo3(signature = (src, dst, to = None, format = None))]
 fn convert(src: &Bound<'_, PyAny>, dst: std::path::PathBuf, to: Option<&str>, format: Option<&str>) -> PyResult<()> {
     let r = source(src, format)?;
-    results::convert(&r, &dst, to_format(to)?).map_err(err)
+    let to = to_format(to)?;
+    src.py().detach(|| results::convert(&r, &dst, to)).map_err(err)
 }
 
 #[pyfunction]
 #[pyo3(signature = (srcs, dst, to = None))]
-fn merge(srcs: Vec<Bound<'_, PyAny>>, dst: std::path::PathBuf, to: Option<&str>) -> PyResult<()> {
+fn merge(py: Python<'_>, srcs: Vec<Bound<'_, PyAny>>, dst: std::path::PathBuf, to: Option<&str>) -> PyResult<()> {
     let rs: Vec<Results> = srcs.iter().map(|s| source(s, None)).collect::<PyResult<_>>()?;
-    results::merge(&rs, &dst, to_format(to)?).map_err(err)
+    let to = to_format(to)?;
+    py.detach(|| results::merge(&rs, &dst, to)).map_err(err)
 }
 
 /// Differences between two result files (empty: lossless copies).
 #[pyfunction]
 fn compare(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
-    results::differences(&source(a, None)?, &source(b, None)?).map_err(err)
+    let (ra, rb) = (source(a, None)?, source(b, None)?);
+    a.py().detach(|| results::differences(&ra, &rb)).map_err(err)
 }
 
 /// Every known column and its type (the schema reference).
