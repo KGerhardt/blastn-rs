@@ -129,8 +129,12 @@ impl Read {
         }
     }
 
-    /// chosen by the local measurement (docs/plans/big_db.md)
-    const DEFAULT: Read = Read::Populate;
+    /// `Fault`, by the Anvil measurement (docs/plans/big_db.md): all of nt
+    /// (1.24 TB, 500 16S records, 16 threads, one node) stretch-major in
+    /// 4440 s by faults vs 4820 s by `pread` (sys 1929 vs 4198 s); with
+    /// hits the read is not the bottleneck and the read-ahead methods only
+    /// add kernel work
+    const DEFAULT: Read = Read::Fault;
 
     fn name(self) -> &'static str {
         match self {

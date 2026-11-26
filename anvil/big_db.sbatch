@@ -33,11 +33,12 @@
 #   (N = 1, 10, 50, 100, 415), order query or stretch forced, default read
 #   method; outputs compared between the orders (must be identical). Query-
 #   major on large N reads the db once per part: each cell has a time limit
-#   (CROSS_LIMIT, default 3 h); a timeout is a result. CROSS_N picks the
+#   (CROSS_LIMIT, default 3 h); a timeout is a result; past 10 volumes only
+#   stretch runs by default (query-major there is measured). CROSS_N picks the
 #   sizes (default all five), ORDERS the orders (default "stretch query"):
 #   one job per size keeps both orders of a size on one node.
 # huge.<m>: the cross.415 stretch cell (all of nt, hits) by read method m
-#   (HUGE_METHODS, default "fault pread populate"; populate = the default).
+#   (HUGE_METHODS, default "fault pread populate"; fault = the default).
 #
 # Submit with big_db_submit.sh (one job per cell group, so no job outlives
 # the 24 h wall limit).
@@ -147,7 +148,10 @@ if [[ $CELLS == *cold* ]]; then
 fi
 if [[ $CELLS == *cross* ]]; then
   for N in ${CROSS_N:-1 10 50 100 415}; do
-    for order in ${ORDERS:-stretch query}; do
+    # query-major only where the db is at most the budget (its failure past
+    # it, thrash then the kill at the budget, is measured: 2026-11-26)
+    dflt="stretch query"; (( N > 10 )) && dflt=stretch
+    for order in ${ORDERS:-$dflt}; do
       run cross.$N.$order "$NEW" "$W/aliases/nt_$N" "$W/q/16s500.fa" megablast "${CROSS_LIMIT:-3h}" BLAST_RS_DB_ORDER=$order
     done
   done

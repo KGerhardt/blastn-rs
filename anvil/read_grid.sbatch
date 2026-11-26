@@ -10,7 +10,7 @@
 #SBATCH --error=/anvil/scratch/x-gerhardt/blastrs/work/dbread/dbread_%j.err
 # The grid's blast-rs threads runs (bt) retimed by database read method
 # (BLAST_RS_DB_READ: fault = the old one-load-per-page touch, willneed,
-# pread, populate = the feat/big-db default). One cell = one workload at N
+# pread, populate; fault is the default since the nt measurement). One cell = one workload at N
 # threads, REPS rounds of every method, the method order rotated each round
 # so drift on the node cancels. Each run is the grid's own run_task.sbatch
 # (same command, database read once untimed, Parquet-only timed run) into

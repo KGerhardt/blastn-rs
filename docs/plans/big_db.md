@@ -104,11 +104,27 @@ threads:
 - `populate`: `MADV_POPULATE_READ` (Linux 5.14+), the page tables filled in
   the kernel, no faults later; `pread` where unsupported.
 
-Default `populate`, tentatively: local "cold" runs (WSL; the guest's evicted
-pages are still in the host's cache) cannot rank them (1 GB db, 3 reps:
-populate 1.0-1.9 s, fault 1.5-5.0, pread 1.6-10.3, willneed 1.6-3.6; the old
-binary 4.5-6.8 s, partly the random last-byte reads `plan_len` removed). The
-Anvil grid's `cold.*` cells pick it.
+Default `fault`, by the Anvil measurement (2026-11-26, pack 37d0d2f, 16
+threads, 32 GB budget; one run per cell):
+- all of nt (1.24 TB, 289 stretches, 500 16S records, megablast), one
+  node: fault 4440 s (sys 1929 s, RSS 12.1 GB), pread 4820 s (sys 4198 s,
+  9.2 GB); populate on another node 4894 s (sys 4443 s, 7.8 GB). With hits
+  the read is not the bottleneck (about 0.28 GB/s of 10 GB/s storage); the
+  read-ahead methods only add kernel work.
+- cold 15 GB subsets, no hits: stretch-major fault 24.9 s vs 17.6-18.7 s
+  for the others; query-major fault 10.2 s vs 17.8-22.9 s; the old binary
+  19.3 s. Mixed, single runs on different subsets.
+The other methods stay selectable (`BLAST_RS_DB_READ`). The grid's
+read-method retiming (read_grid.sbatch) confirms or revisits this.
+
+Loop order (same runs): query == stretch output at every size. Wall /
+RSS, stretch vs query: 3 GB 61.6 s / 3.6 GB vs 53.1 s / 6.1 GB; 30 GB 699 s /
+5.8 GB vs 686 s / 30.8 GB; 150 GB 1216 s / 6.0 GB vs 2194 s / 30.8 GB; 300 GB
+1584 s / 6.5 GB vs 3677 s / 30.8 GB; all of nt 4440 s / 12.1 GB vs killed at
+the budget after 30 s. The resident rule (`.nsq` <= budget / 2) picks the
+faster order at every size measured. Stretch-major core use (user + sys
+over threads x wall) falls with the stretch count: 92% (7), 83% (35), 75%
+(70), 67% (289) -- the next target (full use at any stretch count).
 
 Stretch-major: stretch k + 1 is brought in on a thread of its own while k is
 scanned; a finished stretch is dropped from the mapping (`MADV_DONTNEED`) and
