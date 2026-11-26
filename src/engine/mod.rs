@@ -42,6 +42,7 @@
 
 
 pub mod observer;
+mod bigdb;
 mod prelim;
 pub mod procs;
 pub mod spill;
@@ -536,8 +537,14 @@ fn run_on_inner<X: Send>(r: &Resolved, mut feed: Feed<'_>, tgt: &Target, opts: R
     let first_size = first_window(run.threads);
     let mut w0 = feed.next(first_size)?.unwrap_or_else(|| QueryWindow::new(0, Vec::new()));
     let mut records_lazy = None;
+    // the database against the memory budget: resident or not, the loop
+    // order (docs/plans/big_db.md)
+    let fit = bigdb::fit(tgt);
+    if timing::on() {
+        eprintln!("{}", fit.report());
+    }
     let mut env = RunEnv { r, run: &run, tgt, oids: &oids, scoring: &scoring, space: &run.space, lo: &run.lo,
-                           chunk: run.chunk, overlap: run.overlap, opts, seed: None };
+                           chunk: run.chunk, overlap: run.overlap, opts, seed: None, fit };
     // the first window's plan (default mode: the measured parts A and B
     // run on it), and how the windows after it are cut
     let (win0, plan, later) = if per_query(r) {
@@ -585,7 +592,7 @@ fn run_on_inner<X: Send>(r: &Resolved, mut feed: Feed<'_>, tgt: &Target, opts: R
             (false, None) => f64::INFINITY,
         };
         let win0 = Win { stored: Some(Stored { base: w0.start(), v: stored }), w: w0 };
-        let (plan, later) = default_plan(r, &run, tgt, &oids, &win0, eof, scale)?;
+        let (plan, later) = default_plan(r, &run, tgt, &oids, &win0, eof, scale, &fit)?;
         (win0, plan, later)
     } else if let Some(lazy) = feed.lazy.take() {
         // a worker process's -warts-and-all partitions (the parent read
@@ -986,23 +993,25 @@ struct RunEnv<'a> {
     /// the run's contiguous table choice (default mode); `None`: each
     /// setup's own (BLAST's)
     seed: Option<(LutType, usize)>,
+    /// the database against the memory budget ([`bigdb::fit`])
+    fit: bigdb::DbFit,
 }
 
 impl<'a> RunEnv<'a> {
     /// The batches of window `win`.
     fn on<'b>(&'b self, win: &'b Win) -> BatchEnv<'b> {
-        let RunEnv { r, run, tgt, oids, scoring, space, lo, chunk, overlap, opts, seed } = *self;
+        let RunEnv { r, run, tgt, oids, scoring, space, lo, chunk, overlap, opts, seed, fit } = *self;
         BatchEnv { r, run, tgt, oids, recs: &win.w, scoring, space, lo, chunk, overlap, opts, stored: win.stored.as_ref(),
-                   seed }
+                   seed, fit }
     }
 }
 
 impl BatchEnv<'_> {
     /// These batches' environment on window `win`.
     fn with_window<'b>(&'b self, win: &'b Win) -> BatchEnv<'b> {
-        let BatchEnv { r, run, tgt, oids, scoring, space, lo, chunk, overlap, opts, seed, .. } = *self;
+        let BatchEnv { r, run, tgt, oids, scoring, space, lo, chunk, overlap, opts, seed, fit, .. } = *self;
         BatchEnv { r, run, tgt, oids, recs: &win.w, scoring, space, lo, chunk, overlap, opts, stored: win.stored.as_ref(),
-                   seed }
+                   seed, fit }
     }
 }
 
@@ -1026,6 +1035,8 @@ struct BatchEnv<'a> {
     /// the run's contiguous table choice (default mode); `None`: each
     /// setup's own (BLAST's)
     seed: Option<(LutType, usize)>,
+    /// the database against the memory budget ([`bigdb::fit`])
+    fit: bigdb::DbFit,
 }
 
 /// One batch's results: each kept record's hit lists (None under
@@ -1041,7 +1052,7 @@ struct BatchOut {
 /// (else the batch is searched whole).
 fn search_batch(b: &BatchEnv, range: std::ops::Range<usize>, split: bool, obs: &mut impl Observer,
                 dg: &mut (i64, i64)) -> Result<BatchOut, String> {
-    let BatchEnv { r, run, tgt, oids, recs, scoring, space, lo, chunk, overlap, opts, stored, seed } = *b;
+    let BatchEnv { r, run, tgt, oids, recs, scoring, space, lo, chunk, overlap, opts, stored, seed, .. } = *b;
     let o = &r.core;
     let idx: Vec<usize> = range.clone().filter(|&i| recs[i].range.is_some()).collect();
     if idx.is_empty() {
@@ -1219,8 +1230,9 @@ struct Rest {
 ///   input as one batch ([`run_seed_rule`], on the first window grown until
 ///   it is the whole input's; per query, as alone, under
 ///   `BLAST_RS_SEED_RULE=query`: `prelim::seed_classes`).
-fn default_plan(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], win: &Win, eof: bool, scale: f64)
-                -> Result<(Plan, Option<Later>), String> {
+#[allow(clippy::too_many_arguments)]
+fn default_plan(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], win: &Win, eof: bool, scale: f64,
+                fit: &bigdb::DbFit) -> Result<(Plan, Option<Later>), String> {
     let o = &r.core;
     let recs = &win.w;
     let stored = win.stored.as_ref().expect("the first window's masks");
@@ -1234,15 +1246,23 @@ fn default_plan(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], win: &Win
     let batcher = Batcher::new(run.mega, run.db_total)?;
     // -perf-mode: the default without query splitting
     let gapped = o.gapped_calculation && !r.perf_mode;
-    let measure = r.part_rule == crate::cli::frontend::PartRule::Measure && std::env::var_os("BLAST_RS_PARTS").is_none();
+    let rule = r.part_rule == crate::cli::frontend::PartRule::Measure && std::env::var_os("BLAST_RS_PARTS").is_none();
+    // a database that cannot stay in memory (or a stretch-major pass): no
+    // pre-read and no parts measured alone (each would read the whole
+    // database from storage); the parts are cut at the cache size
+    // (docs/plans/big_db.md)
+    let big = rule && (!fit.resident || fit.order == bigdb::Order::Stretch);
+    let measure = rule && !big;
     // an input of at most two first parts is one part: measuring would cut
     // a second part off, and a part costs a database scan (blastn-short vs
     // gator: about 145 CPU-s, a quarter of a 20 kb partition's search)
-    let small = measure && eof && free <= 2 * sizing::first_bases();
+    let small = rule && eof && free <= 2 * sizing::first_bases();
     let size = if small {
         Size::Bases(usize::MAX)
     } else if measure {
         Size::Bases(sizing::first_bases())
+    } else if big {
+        Size::Bases(sizing::cache_bases())
     } else {
         Size::Count(g)
     };
@@ -1255,7 +1275,13 @@ fn default_plan(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], win: &Win
     } else {
         None
     };
-    let later = (!eof).then_some(if measure { Later::Size(0) } else { Later::Count(g) });
+    let later = (!eof).then_some(if measure {
+        Later::Size(0)
+    } else if big {
+        Later::Size(raw_size(win, sizing::cache_bases()))
+    } else {
+        Later::Count(g)
+    });
     let parts = cut.into_iter().map(|(range, split)| Part { range, runner: Runner::Batch { split } }).collect();
     Ok((Plan { parts, target: g, warts: false, rest, lazy: None }, later))
 }
