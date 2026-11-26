@@ -219,6 +219,7 @@ dependencies = [
  "arrow-schema",
  "blast_rs",
  "pyo3",
+ "tikv-jemallocator",
 ]
 
 [[package]]

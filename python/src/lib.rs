@@ -17,6 +17,13 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyDict};
 
+/// jemalloc for this extension's Rust allocations (Python's own and other
+/// extensions' keep theirs): blast-rs's programs' allocator
+/// (`blast_rs::alloc`). Arrow buffers handed to Python are freed through
+/// their release callbacks, so by this allocator.
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 fn err(e: impl std::fmt::Display) -> PyErr {
     PyRuntimeError::new_err(e.to_string())
 }
