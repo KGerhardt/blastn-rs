@@ -87,15 +87,34 @@ size depends on the previous batch's extensions over the whole database, so
 the next batch cannot start before a full pass), digest observers (they number
 events in setup order), and `-subject` targets (always resident).
 
-## Reading a stretch
+## Bringing database bytes in (every mode)
 
-Released stretches are dropped from the mapping (`madvise(MADV_DONTNEED)`) and
-from the page cache (`posix_fadvise(POSIX_FADV_DONTNEED)`), so RSS stays at
-about two stretches plus the setups' state. Stretch k + 1 is prefetched while k
-is scanned. Read methods (`BLAST_RS_STRETCH_READ`, measured, default chosen by
-measurement): `fault` (no advice), `willneed` (`MADV_WILLNEED` on k + 1 when
-k starts), `read` (a helper thread `pread`s k + 1 in large blocks into the
-page cache).
+The cold cost is mmap page faults (~11 us per fault cold vs ~2.2 us warm;
+3.65 M faults per 15 GB), not storage bandwidth. One path brings `.nsq` bytes
+in for every cold access (`bigdb::bring_in`; [[one-engine]]): the default
+mode's pre-read before the measured parts (`sizing::touch`, which used to
+fault one byte per 4 kB page: the slow path itself) and a stretch-major
+pass's read-ahead. Methods (`BLAST_RS_DB_READ`), in 8 MB pieces on the run's
+threads:
+
+- `fault`: one load per page (the old touch);
+- `willneed`: `MADV_WILLNEED`, the kernel's asynchronous read-ahead;
+- `pread`: large `pread`s through the page cache (the mapping then takes
+  minor faults only);
+- `populate`: `MADV_POPULATE_READ` (Linux 5.14+), the page tables filled in
+  the kernel, no faults later; `pread` where unsupported.
+
+Default `populate`, tentatively: local "cold" runs (WSL; the guest's evicted
+pages are still in the host's cache) cannot rank them (1 GB db, 3 reps:
+populate 1.0-1.9 s, fault 1.5-5.0, pread 1.6-10.3, willneed 1.6-3.6; the old
+binary 4.5-6.8 s, partly the random last-byte reads `plan_len` removed). The
+Anvil grid's `cold.*` cells pick it.
+
+Stretch-major: stretch k + 1 is brought in on a thread of its own while k is
+scanned; a finished stretch is dropped from the mapping (`MADV_DONTNEED`) and
+the page cache (`POSIX_FADV_DONTNEED`), so RSS stays at about two stretches
+plus the setups' state (local, 1 GB db, 5 parts, 64 MB stretches: peak RSS
+156 MB vs 1000 MB query-major, same output).
 
 ## When (selection by input properties only)
 

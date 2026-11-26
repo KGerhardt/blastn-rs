@@ -678,7 +678,9 @@ fn run_on_inner<X: Send>(r: &Resolved, mut feed: Feed<'_>, tgt: &Target, opts: R
                     let out = OutOptions { unordered: true, spill: None };
                     let mut no_sink = |_: &Target, _: &QueryWindow, _, _| Err("drained output: no caller sink".into());
                     // -warts-and-all: its P parts in one plan
-                    let streamed = !digests(obs) && prelim::chaos_seed().is_none() && !plan.warts;
+                    // stretch-major: a window's parts in one pass (run_plan)
+                    let streamed = !digests(obs) && prelim::chaos_seed().is_none() && !plan.warts
+                        && env.fit.order != bigdb::Order::Stretch;
                     if !streamed {
                         // in order, a window at a time
                         let later = run_first(&env, &win0, plan, later, &out, obs, &mut no_sink, Some(&emit), &want)?;
@@ -1566,6 +1568,9 @@ fn run_plan(b: &BatchEnv, plan: &Plan, out: &OutOptions, obs: &mut impl Observer
         timing::add(6, t);
         Ok(())
     };
+    if stretched(b, plan, obs) {
+        return run_plan_stretched(b, plan, &mut to_sink);
+    }
     if let (Some(d), false) = (drain, digests(obs)) {
         return run_plan_drained(b, plan, d);
     }
@@ -1676,6 +1681,138 @@ fn run_plan(b: &BatchEnv, plan: &Plan, out: &OutOptions, obs: &mut impl Observer
         eprintln!("timing parts spilled {} bytes {} unordered {}", spilled.0.load(Relaxed), spilled.1.load(Relaxed),
                   u8::from(out.unordered && !plan.warts));
         d.report(&part_sizes(b, plan));
+    }
+    Ok(())
+}
+
+/// Whether a plan runs stretch-major (docs/plans/big_db.md): the run's
+/// order says so ([`bigdb::fit`]), the target is a database, there is more
+/// than one part, every part is one setup batch ([`Runner::Batch`]; a
+/// warts batch chain sizes each batch from the last one's whole pass), and
+/// no digest observer numbers events in setup order (nor the chaos
+/// schedule).
+fn stretched(b: &BatchEnv, plan: &Plan, obs: &impl Observer) -> bool {
+    b.fit.order == bigdb::Order::Stretch
+        && matches!(b.tgt, Target::Db(_))
+        && plan.parts.len() > 1
+        && plan.parts.iter().all(|p| matches!(p.runner, Runner::Batch { .. }))
+        && !digests(obs)
+        && prelim::chaos_seed().is_none()
+}
+
+/// The plan's parts stretch-major (docs/plans/big_db.md): every part's
+/// setups built at once, then the database stretch by stretch (searched
+/// OIDs cut at subject boundaries, [`bigdb::stretches`]), each setup's
+/// search state ([`prelim::State`]) fed every stretch in OID order, the next
+/// stretch brought in while one is scanned and a finished one released
+/// ([`bigdb::Pages`]); then each part merged and traced back
+/// ([`finish_batch`]) and emitted in query order. Each setup sees the
+/// subjects, units and commits of a query-major run in the same order, so
+/// its hit lists are the same.
+///
+/// Memory: every setup of the plan at once (tables, kernels, word finders,
+/// writers: about `s_q` bytes per unmasked query base, plus the held prelim
+/// lists), about two stretches' pages, and every part's hits until the
+/// last part's traceback.
+fn run_plan_stretched(b: &BatchEnv, plan: &Plan,
+                      emit: &mut dyn FnMut(&QueryWindow, std::ops::Range<usize>, Vec<QueryHits>) -> Result<(), String>)
+                      -> Result<(), String> {
+    let BatchEnv { r, run, tgt, oids, opts, seed, .. } = *b;
+    let parts = &plan.parts;
+    // every part's masks and setups (parts in parallel)
+    let preps: Vec<Option<Prep>> = run
+        .map(parts, |p| match p.runner {
+            Runner::Batch { split } => prep_batch(b, p.range.clone(), split),
+            _ => Err("stretch-major: a part that is not one batch".into()),
+        })
+        .into_iter()
+        .collect::<Result<_, _>>()?;
+    let jobs: Vec<(usize, usize)> = preps
+        .iter()
+        .enumerate()
+        .flat_map(|(pi, p)| (0..p.as_ref().map_or(0, |p| p.jobs.len())).map(move |ji| (pi, ji)))
+        .collect();
+    let job = |&(pi, ji): &(usize, usize)| -> &(usize, QueryBatch, BatchParams) {
+        &preps[pi].as_ref().expect("a part with setups").jobs[ji]
+    };
+    // each setup's tables, then its search state (they borrow the tables)
+    let tables: Vec<prelim::Tables> = run
+        .map(&jobs, |j| {
+            let (_, setup, bp) = job(j);
+            prelim::tables(r, run, setup, bp, seed, &mut ())
+        })
+        .into_iter()
+        .collect::<Result<_, _>>()?;
+    let states: Vec<std::sync::Mutex<(prelim::State, i64)>> = jobs
+        .iter()
+        .zip(&tables)
+        .map(|(j, t)| std::sync::Mutex::new((prelim::State::new(r, run, t, &job(j).1), 0i64)))
+        .collect();
+    let cuts = bigdb::stretches(tgt, oids, b.fit.stretch_bytes);
+    if timing::on() {
+        eprintln!("timing stretch parts {} setups {} stretches {} stretch_bytes {}", parts.len(), jobs.len(), cuts.len(),
+                  b.fit.stretch_bytes);
+    }
+    // many setups: each scans a stretch on one thread, setups side by
+    // side; few: one after another, each over the threads
+    let side_by_side = jobs.len() >= run.threads;
+    let t_pass = std::time::Instant::now();
+    std::thread::scope(|s| -> Result<(), String> {
+        let mut pages = bigdb::Pages::new(tgt, oids, s);
+        pages.start(cuts.first().cloned());
+        for (k, c) in cuts.iter().enumerate() {
+            pages.start(cuts.get(k + 1).cloned());
+            let sub = &oids[c.clone()];
+            let one = |i: usize, serial: bool| -> Result<(), String> {
+                let (_, setup, bp) = job(&jobs[i]);
+                let mut g = states[i].lock().unwrap_or_else(|e| e.into_inner());
+                let (st, saved) = &mut *g;
+                prelim::scan(r, run, tgt, sub, setup, bp, &tables[i], st, opts, &mut (), &mut (-1, -1), saved, serial)
+            };
+            if side_by_side {
+                let ix: Vec<usize> = (0..jobs.len()).collect();
+                run.map(&ix, |&i| one(i, true)).into_iter().collect::<Result<(), String>>()?;
+            } else {
+                for i in 0..jobs.len() {
+                    one(i, false)?;
+                }
+            }
+            pages.release(c.clone());
+        }
+        pages.wait();
+        Ok(())
+    })?;
+    if timing::on() {
+        eprintln!("timing stretch pass {:.3} s", t_pass.elapsed().as_secs_f64());
+    }
+    // the setups' lists (states first: they borrow the tables)
+    let mut lists: Vec<Vec<(Option<Vec<Vec<List<PHsp>>>>, i64)>> = (0..parts.len()).map(|_| Vec::new()).collect();
+    for (m, j) in states.into_iter().zip(&jobs) {
+        let (st, saved) = m.into_inner().unwrap_or_else(|e| e.into_inner());
+        lists[j.0].push((st.finish(job(j).1.records.len(), opts), saved));
+    }
+    for t in tables {
+        t.recycle(run);
+    }
+    // each part merged and traced back (parts in parallel), emitted in order
+    let work: Vec<std::sync::Mutex<Option<(Prep, Vec<(Option<Vec<Vec<List<PHsp>>>>, i64)>)>>> = preps
+        .into_iter()
+        .zip(lists)
+        .map(|(p, l)| std::sync::Mutex::new(p.map(|p| (p, l))))
+        .collect();
+    let outs: Vec<Result<BatchOut, String>> = run.map(&work, |w| {
+        match w.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            None => Ok(BatchOut { hits: Some(Vec::new()), extensions: 0 }),
+            Some((p, l)) => {
+                let saved: i64 = l.iter().map(|x| x.1).sum();
+                finish_batch(b, p, l.into_iter().map(|x| x.0).collect(), saved, &mut ())
+            }
+        }
+    });
+    for (part, out) in parts.iter().zip(outs) {
+        if let Some(hits) = out?.hits {
+            emit(b.recs, part.range.clone(), hits)?;
+        }
     }
     Ok(())
 }
