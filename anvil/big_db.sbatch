@@ -1,0 +1,144 @@
+#!/bin/bash
+#SBATCH --job-name=big_db
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=16
+#SBATCH --time=24:00:00
+#SBATCH --partition=shared
+#SBATCH --account=bio250178
+#SBATCH --output=/anvil/scratch/x-gerhardt/blastrs/work/big_db/big_db_%j.out
+#SBATCH --error=/anvil/scratch/x-gerhardt/blastrs/work/big_db/big_db_%j.err
+# Databases larger than memory (docs/plans/big_db.md): measures the read
+# methods and the loop-order crossover on NCBI nt ($BT_ROOT/ncbi_nt, v5,
+# 415 volumes). Threads only (2 GB/thread comes with them).
+#
+#   bash big_db.sbatch aliases     # once: the alias files and query sets
+#   sbatch big_db.sbatch           # every cell (CELLS="cold cross" to pick)
+#   bash big_db.sbatch report      # the table
+#
+# Binaries: BT_BRS_BIN (feat/big-db build, default $BT_ROOT/build/release)
+# and BT_OLD_BIN (74d07e7, the old touch; default $BT_ROOT/build_old/release).
+#
+# Cells (one line each in results.tsv: cell, wall, user, sys, maxrss_kb,
+# majflt, minflt, exit, and the timing lines' read/touch/stretch figures):
+#
+# cold.*: a 200 kb random query (no hits: read cost alone) vs a FRESH 5-volume
+#   subset of nt per cell (never read before in this job; also fadvise-evicted
+#   first), so every cell reads cold:
+#   cold.old            the old binary: touch = one load per 4 kB page
+#   cold.q.<m>          query-major (resident subset): the pre-read by method m
+#   cold.s.<m>          stretch-major forced: stretch read-ahead by method m
+#   m in fault, willneed, pread, populate
+# cross.<N>.<order>: 500 16S records (megablast, hits) vs nt's first N volumes
+#   (N = 1, 10, 50, 100, 415), order query or stretch forced, default read
+#   method; outputs compared between the orders (must be identical). Query-
+#   major on large N reads the db once per part: each cell has a time limit
+#   (CROSS_LIMIT, default 3 h); a timeout is a result.
+
+set -u
+D=/anvil/scratch/x-gerhardt/blastrs
+source "$D/bt_env.sh"
+W=$D/work/big_db
+NT=$D/ncbi_nt
+NEW=${BT_BRS_BIN:-$D/build/release}/blastn
+OLD=${BT_OLD_BIN:-$D/build_old/release}/blastn
+T=${SLURM_CPUS_PER_TASK:-16}
+mkdir -p "$W" && cd "$W" || exit 1
+
+vol() { printf '%s/nt.%03d' "$NT" "$1"; }
+
+if [[ ${1:-} == aliases ]]; then
+  mkdir -p aliases q
+  # nt's first N volumes
+  for N in 1 10 50 100 415; do
+    { echo "TITLE nt first $N volumes"; printf 'DBLIST'; for ((i = 0; i < N; i++)); do printf ' %s' "$(vol $i)"; done; echo; } \
+      > aliases/nt_$N.nal
+  done
+  # fresh 5-volume subsets for the cold cells: volumes 300.. in fives
+  k=0
+  for c in old q.fault q.willneed q.pread q.populate s.fault s.willneed s.pread s.populate; do
+    { echo "TITLE cold $c"; printf 'DBLIST'; for ((i = 0; i < 5; i++)); do printf ' %s' "$(vol $((300 + 5 * k + i)))"; done; echo; } \
+      > aliases/cold_$c.nal
+    k=$((k + 1))
+  done
+  # queries: 200 kb random (no hits) and 500 16S records (hits)
+  "$BT_PY" - > q/rand200k.fa <<'PY'
+import random
+random.seed(11)
+for i in range(200):
+    print(f">r{i}\n" + "".join(random.choices("ACGT", k=1000)))
+PY
+  awk '/^>/{k++} k<=500' "$BT_DATA/q/ncbi16s_recs.1k.fa" > q/16s500.fa
+  grep -c '>' q/rand200k.fa q/16s500.fa
+  ls aliases
+  exit 0
+fi
+
+if [[ ${1:-} == report ]]; then
+  column -t -s $'\t' results.tsv
+  echo
+  for N in 1 10 50 100 415; do
+    a=cross.$N.query/out.tsv; b=cross.$N.stretch/out.tsv
+    [[ -s $a && -s $b ]] && { cmp -s "$a" "$b" && echo "cross.$N: query == stretch" || echo "cross.$N: query != stretch (DIFF)"; }
+  done
+  exit 0
+fi
+
+# drop a database's .nsq/.nhr pages from the page cache (clean pages, no root)
+evict() {
+  "$BT_PY" - "$@" <<'PY'
+import os, sys, glob
+for nal in sys.argv[1:]:
+    for line in open(nal):
+        if line.startswith("DBLIST"):
+            for v in line.split()[1:]:
+                for p in glob.glob(v + ".n[sh][qr]"):
+                    fd = os.open(p, os.O_RDONLY)
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                    os.close(fd)
+PY
+}
+
+# run <cell> <bin> <db alias> <query> <task> <limit> [env...]
+run() {
+  local cell=$1 bin=$2 db=$3 q=$4 task=$5 limit=$6
+  shift 6
+  mkdir -p "$cell" && pushd "$cell" > /dev/null || return
+  rm -f out.tsv out.tsv.parquet time.txt err.txt
+  env BLAST_RS_TIMING=1 "$@" /usr/bin/time -v -o time.txt timeout "$limit" "$bin" -task "$task" -query "$q" \
+    -db "$db" -outfmt "6 std" -num_threads "$T" -out out.tsv 2> err.txt
+  local ex=$?
+
+  g() { grep -m1 "$1" time.txt | awk -F': ' '{print $2}'; }
+  local wall user sys rss maj min
+  wall=$(g 'Elapsed (wall'); user=$(g 'User time'); sys=$(g 'System time'); rss=$(g 'Maximum resident')
+  maj=$(g 'Major'); min=$(g 'Minor')
+  local extra
+  extra=$(grep -hoE 'timing (db .*|touch [0-9.]+ s|stretch parts .*|stretch pass [0-9.]+ s)' err.txt | tr '\n' '; ')
+  popd > /dev/null
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$cell" "$wall" "$user" "$sys" "$rss" "$maj" "$min" "$ex" "$extra" \
+    >> results.tsv
+}
+
+[[ -s results.tsv ]] || printf 'cell\twall\tuser\tsys\tmaxrss_kb\tmajflt\tminflt\texit\ttiming\n' > results.tsv
+echo "node $(hostname) job ${SLURM_JOB_ID:-} threads $T $(grep MemAvailable /proc/meminfo)" >> results.tsv.log
+
+CELLS=${CELLS:-cold cross}
+if [[ $CELLS == *cold* ]]; then
+  evict aliases/cold_old.nal
+  run cold.old "$OLD" "$W/aliases/cold_old" "$W/q/rand200k.fa" megablast 2h
+  for m in fault willneed pread populate; do
+    evict aliases/cold_q.$m.nal
+    run cold.q.$m "$NEW" "$W/aliases/cold_q.$m" "$W/q/rand200k.fa" megablast 2h BLAST_RS_DB_ORDER=query BLAST_RS_DB_READ=$m
+    evict aliases/cold_s.$m.nal
+    run cold.s.$m "$NEW" "$W/aliases/cold_s.$m" "$W/q/rand200k.fa" megablast 2h BLAST_RS_DB_ORDER=stretch BLAST_RS_DB_READ=$m
+  done
+fi
+if [[ $CELLS == *cross* ]]; then
+  for N in 1 10 50 100 415; do
+    for order in stretch query; do
+      run cross.$N.$order "$NEW" "$W/aliases/nt_$N" "$W/q/16s500.fa" megablast "${CROSS_LIMIT:-3h}" BLAST_RS_DB_ORDER=$order
+    done
+  done
+fi
+echo done >> results.tsv.log
