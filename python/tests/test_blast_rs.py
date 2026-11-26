@@ -40,7 +40,11 @@ def test_import_view_round_trip():
             blast_rs.convert(src, out, format=fmt)
             assert blast_rs.view(out, fmt) == TEXT
             assert blast_rs.read(out).equals(hits)
-        assert blast_rs.compare(os.path.join(d, "hits.parquet"), os.path.join(d, "hits.sqlite")) == []
+        # a copy of one import is lossless (two imports differ in their
+        # "imported" time when a second passes between them)
+        copy = os.path.join(d, "copy.sqlite")
+        blast_rs.convert(os.path.join(d, "hits.parquet"), copy)
+        assert blast_rs.compare(os.path.join(d, "hits.parquet"), copy) == []
         # outfmt 6 lists queries with hits only: no queries table
         assert not blast_rs.has_queries(os.path.join(d, "hits.parquet"))
         try:
