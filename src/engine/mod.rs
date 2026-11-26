@@ -539,7 +539,7 @@ fn run_on_inner<X: Send>(r: &Resolved, mut feed: Feed<'_>, tgt: &Target, opts: R
     let mut records_lazy = None;
     // the database against the memory budget: resident or not, the loop
     // order (docs/plans/big_db.md)
-    let fit = bigdb::fit(tgt);
+    let fit = bigdb::fit(tgt, run.threads);
     if timing::on() {
         eprintln!("{}", fit.report());
     }

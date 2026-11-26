@@ -118,10 +118,14 @@ plus the setups' state (local, 1 GB db, 5 parts, 64 MB stretches: peak RSS
 
 ## When (selection by input properties only)
 
-- **Memory budget**: the smallest finite of: the process's cgroup v2
-  `memory.max` or v1 `memory.limit_in_bytes` (`/proc/self/cgroup`), Slurm's
-  `SLURM_MEM_PER_NODE` or `SLURM_MEM_PER_CPU` x CPUs, and `MemAvailable`. The
-  source is printed on the `timing db` line.
+- **Memory budget**: the memory rule, 2 GB x threads for the whole run
+  (`bigdb::MEM_PER_THREAD`, `BLAST_RS_MEM_PER_THREAD` overrides; the same
+  rule the traceback sizes its pieces by). It INCLUDES working space: the
+  database's mapped pages get a share (at most half when resident, at most a
+  quarter in flight when stretch-major), working space the rest. Never a
+  probed cgroup, Slurm or `MemAvailable` figure: on Anvil memory scales at
+  2 GB per thread, and a job's memory is its threads'. Printed on the
+  `timing db` line (`budget`, `per_thread`).
 - **Resident**: the searched volumes' `.nsq` bytes (file sizes) at most half
   the budget (placeholder). Then query-major, as today, touch pre-read and
   A/B measurement included (wall time is king: the warm-up helps a cold

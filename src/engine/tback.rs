@@ -385,27 +385,22 @@ pub(crate) fn tb_ranges(n: usize, hsps: impl Iterator<Item = (i32, i32, usize)>,
     crate::seq::packed::sb_windows(r, n, WINDOW_GAP, out);
 }
 
-/// The memory rule: bytes of resident memory per working thread.
-/// `BLAST_RS_MEM_PER_THREAD` overrides it.
-const MEM_PER_THREAD: usize = 2 << 30;
-
 /// The decoded-window bytes the next traced piece may take with `threads`
 /// working threads: a thread's share of what the memory rule
-/// ([`MEM_PER_THREAD`] per thread) leaves above the resident set now
+/// ([`super::bigdb::mem_per_thread`] per thread) leaves above the resident set now
 /// (VmRSS, read per piece; where it is unreadable, the whole rule), the
 /// caller's arena (`reused` bytes, which the piece overwrites) not counted
 /// as used. `BLAST_RS_TB_BYTES` overrides it (tests: 1 = every group
 /// alone).
 fn tb_piece_bytes(threads: usize, reused: usize) -> usize {
     let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<usize>().ok());
-    static B: std::sync::OnceLock<(Option<usize>, Option<usize>)> = std::sync::OnceLock::new();
-    let (fixed, per) = *B.get_or_init(|| (env("BLAST_RS_TB_BYTES"), env("BLAST_RS_MEM_PER_THREAD")));
-    if let Some(b) = fixed {
+    static B: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    if let Some(b) = *B.get_or_init(|| env("BLAST_RS_TB_BYTES")) {
         return b;
     }
     let t = threads.max(1);
     let rss = (crate::engine::timing::rss_kb().1 as usize * 1024).saturating_sub(reused);
-    (per.unwrap_or(MEM_PER_THREAD).saturating_mul(t)).saturating_sub(rss) / t
+    (super::bigdb::budget(t) as usize).saturating_sub(rss) / t
 }
 
 /// The end of the piece that starts at item `start` of items with bounds

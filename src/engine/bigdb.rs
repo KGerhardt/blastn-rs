@@ -8,131 +8,27 @@
 use crate::db::seqdb::NsqAdvice as Advice;
 use crate::db::target::Target;
 
-/// Where the memory budget came from (the `timing db` line).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Source {
-    /// `BLAST_RS_MEM_BUDGET`
-    Env,
-    /// the process's cgroup v2 `memory.max` (or an ancestor's)
-    CgroupV2,
-    /// the process's cgroup v1 `memory.limit_in_bytes` (or an ancestor's)
-    CgroupV1,
-    /// `SLURM_MEM_PER_NODE`
-    SlurmNode,
-    /// `SLURM_MEM_PER_CPU` x the job's CPUs on the node
-    SlurmCpu,
-    /// `/proc/meminfo` `MemAvailable`
-    MemAvailable,
-    /// nothing readable: unlimited
-    None,
-}
+/// The memory rule: 2 GB per working thread, pooled: the run as a whole
+/// gets threads x 2 GB, shared among threads as needed (no thread is held to
+/// 2 GB itself). It covers the WHOLE run, working
+/// space (setups, hit lists, the subject cache, traceback windows) and the
+/// database's mapped pages alike. `BLAST_RS_MEM_PER_THREAD` (bytes)
+/// overrides it. Every memory decision uses it: the traceback's piece
+/// sizing ([`super::tback`]) and the database's fit here.
+pub(crate) const MEM_PER_THREAD: u64 = 2 << 30;
 
-impl Source {
-    fn name(self) -> &'static str {
-        match self {
-            Source::Env => "env",
-            Source::CgroupV2 => "cgroup2",
-            Source::CgroupV1 => "cgroup1",
-            Source::SlurmNode => "slurm_node",
-            Source::SlurmCpu => "slurm_cpu",
-            Source::MemAvailable => "memavailable",
-            Source::None => "none",
-        }
-    }
-}
-
-/// A limit at or past this is "unlimited" (cgroup v1 writes 2^63 - 4096).
-const UNLIMITED: u64 = 1 << 60;
-
-fn read_u64(path: &str) -> Option<u64> {
-    let s = std::fs::read_to_string(path).ok()?;
-    let s = s.trim();
-    if s == "max" {
-        return None;
-    }
-    s.parse::<u64>().ok().filter(|&v| v < UNLIMITED)
-}
-
-/// The smallest finite limit of `file` in `root + path` and its ancestors.
-fn cgroup_limit(root: &str, path: &str, file: &str) -> Option<u64> {
-    let mut p = std::path::PathBuf::from(path.trim_start_matches('/'));
-    let mut best: Option<u64> = None;
-    loop {
-        let full = std::path::Path::new(root).join(&p).join(file);
-        if let Some(v) = full.to_str().and_then(read_u64) {
-            best = Some(best.map_or(v, |b| b.min(v)));
-        }
-        if !p.pop() {
-            break;
-        }
-    }
-    best
-}
-
-/// The process's cgroup memory limit: v2 (`0::/path`) or v1 (a line whose
-/// controllers include `memory`), the smallest of the cgroup and its
-/// ancestors.
-fn cgroup() -> Option<(u64, Source)> {
-    let text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    let mut out: Option<(u64, Source)> = None;
-    for line in text.lines() {
-        let mut it = line.splitn(3, ':');
-        let (_, ctl, path) = (it.next()?, it.next()?, it.next()?);
-        let found = if ctl.is_empty() {
-            cgroup_limit("/sys/fs/cgroup", path, "memory.max").map(|v| (v, Source::CgroupV2))
-        } else if ctl.split(',').any(|c| c == "memory") {
-            cgroup_limit("/sys/fs/cgroup/memory", path, "memory.limit_in_bytes").map(|v| (v, Source::CgroupV1))
-        } else {
-            None
-        };
-        if let Some(f) = found {
-            if out.is_none_or(|o| f.0 < o.0) {
-                out = Some(f);
-            }
-        }
-    }
-    out
-}
-
-/// Slurm's memory grant for this job on this node (MB in the environment).
-fn slurm() -> Option<(u64, Source)> {
-    let mb = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&v| v > 0);
-    if let Some(n) = mb("SLURM_MEM_PER_NODE") {
-        return Some((n << 20, Source::SlurmNode));
-    }
-    let per = mb("SLURM_MEM_PER_CPU")?;
-    // the job's CPUs on this node: SLURM_CPUS_ON_NODE, else per task
-    let cpus = ["SLURM_CPUS_ON_NODE", "SLURM_CPUS_PER_TASK"]
-        .iter()
-        .find_map(|k| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok()))
-        .unwrap_or(1)
-        .max(1);
-    Some((per * cpus << 20, Source::SlurmCpu))
-}
-
-fn mem_available() -> Option<u64> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let line = text.lines().find(|l| l.starts_with("MemAvailable:"))?;
-    line.split_whitespace().nth(1)?.parse::<u64>().ok().map(|kb| kb << 10)
-}
-
-/// The run's memory budget, bytes, and where it came from: the smallest of
-/// the cgroup limit, Slurm's grant and `MemAvailable`
-/// (`BLAST_RS_MEM_BUDGET` overrides).
-pub(crate) fn budget() -> (u64, Source) {
-    static B: std::sync::OnceLock<(u64, Source)> = std::sync::OnceLock::new();
+/// [`MEM_PER_THREAD`], or `BLAST_RS_MEM_PER_THREAD`.
+pub(crate) fn mem_per_thread() -> u64 {
+    static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *B.get_or_init(|| {
-        if let Some(v) = std::env::var("BLAST_RS_MEM_BUDGET").ok().and_then(|v| v.parse::<u64>().ok()) {
-            return (v, Source::Env);
-        }
-        let mut best = (u64::MAX, Source::None);
-        for c in [cgroup(), slurm(), mem_available().map(|v| (v, Source::MemAvailable))].into_iter().flatten() {
-            if c.0 < best.0 {
-                best = c;
-            }
-        }
-        best
+        std::env::var("BLAST_RS_MEM_PER_THREAD").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&v| v > 0)
+            .unwrap_or(MEM_PER_THREAD)
     })
+}
+
+/// The run's memory budget, bytes: [`mem_per_thread`] x `threads`.
+pub(crate) fn budget(threads: usize) -> u64 {
+    mem_per_thread().saturating_mul(threads.max(1) as u64)
 }
 
 /// The loop order of a window's parts.
@@ -150,7 +46,6 @@ pub(crate) struct DbFit {
     /// the searched volumes' `.nsq` bytes (0: a `-subject` set)
     pub(crate) nsq_bytes: u64,
     pub(crate) budget: u64,
-    pub(crate) source: Source,
     /// the database stays in memory while the parts scan it
     pub(crate) resident: bool,
     /// the order the windows' parts run in (when there is more than one)
@@ -159,13 +54,21 @@ pub(crate) struct DbFit {
     pub(crate) stretch_bytes: u64,
 }
 
-/// The database's fit: resident while its `.nsq` is at most half the
-/// budget (placeholder until the Anvil grid, docs/plans/big_db.md); a
-/// database that is not resident runs stretch-major, stretches an eighth of
-/// the budget (two in flight). `BLAST_RS_DB_ORDER=query|stretch` forces the
+/// The database's fit within the run's budget ([`budget`]: 2 GB x threads,
+/// working space included). Shares (placeholders until the Anvil grid,
+/// docs/plans/big_db.md):
+/// - resident (query-major) while the `.nsq` is at most half the budget:
+///   the mapped database keeps at most half, working space the rest;
+/// - otherwise stretch-major, a stretch an eighth of the budget with two in
+///   flight: mapped pages at most a quarter, working space the rest.
+/// Working space in either order: the window's setups (about `s_q` bytes
+/// per unmasked query base; two cache-sized parts per thread, a few MB per
+/// thread), the held prelim lists (bounded per query by the hit-list
+/// size), and the traceback, which sizes its pieces from the resident set
+/// against the same budget. `BLAST_RS_DB_ORDER=query|stretch` forces the
 /// order, `BLAST_RS_STRETCH_BYTES` the stretch size.
-pub(crate) fn fit(tgt: &Target) -> DbFit {
-    let (budget, source) = budget();
+pub(crate) fn fit(tgt: &Target, threads: usize) -> DbFit {
+    let budget = budget(threads);
     let nsq_bytes = match tgt {
         Target::Db(db) => db.volumes.iter().map(|v| v.nsq_len() as u64).sum(),
         Target::Subjects(_) => 0,
@@ -183,14 +86,14 @@ pub(crate) fn fit(tgt: &Target) -> DbFit {
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(budget / 8)
         .max(1);
-    DbFit { nsq_bytes, budget, source, resident, order, stretch_bytes }
+    DbFit { nsq_bytes, budget, resident, order, stretch_bytes }
 }
 
 impl DbFit {
     /// The `timing db` line (BLAST_RS_TIMING).
     pub(crate) fn report(&self) -> String {
-        format!("timing db nsq_bytes {} budget {} source {} resident {} order {} stretch_bytes {} db_read {}",
-                self.nsq_bytes, self.budget, self.source.name(), u8::from(self.resident),
+        format!("timing db nsq_bytes {} budget {} per_thread {} resident {} order {} stretch_bytes {} db_read {}",
+                self.nsq_bytes, self.budget, mem_per_thread(), u8::from(self.resident),
                 match self.order { Order::Query => "query", Order::Stretch => "stretch" }, self.stretch_bytes,
                 Read::get().name())
     }
@@ -374,18 +277,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cgroup_limits_walk_ancestors() {
-        let d = std::env::temp_dir().join(format!("bigdb_cg_{}", std::process::id()));
-        let leaf = d.join("a/b");
-        std::fs::create_dir_all(&leaf).unwrap();
-        std::fs::write(d.join("a/memory.max"), "1000\n").unwrap();
-        std::fs::write(leaf.join("memory.max"), "max\n").unwrap();
-        assert_eq!(cgroup_limit(d.to_str().unwrap(), "/a/b", "memory.max"), Some(1000));
-        std::fs::write(leaf.join("memory.max"), "500\n").unwrap();
-        assert_eq!(cgroup_limit(d.to_str().unwrap(), "/a/b", "memory.max"), Some(500));
-        std::fs::write(d.join("a/memory.max"), "9223372036854771712\n").unwrap();
-        std::fs::write(leaf.join("memory.max"), "9223372036854771712\n").unwrap();
-        assert_eq!(cgroup_limit(d.to_str().unwrap(), "/a/b", "memory.max"), None);
-        let _ = std::fs::remove_dir_all(&d);
+    fn budget_is_the_per_thread_rule() {
+        if std::env::var_os("BLAST_RS_MEM_PER_THREAD").is_none() {
+            assert_eq!(budget(1), 2 << 30);
+            assert_eq!(budget(16), 32 << 30);
+            assert_eq!(budget(0), 2 << 30);
+        }
     }
 }
