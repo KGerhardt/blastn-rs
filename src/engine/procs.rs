@@ -85,15 +85,28 @@ pub fn note(r: &Resolved, why: &str) {
     }
 }
 
-/// The run's worker processes (`None`: the run is one process, as by
-/// default; with `-procs` given, a one-line note says why).
-pub fn plan(r: &Resolved) -> Option<Procs> {
-    if r.procs <= 1 || is_worker() {
-        return None;
+/// Refuses `-procs` outside the `blastn` and `rmblastn` programs: worker
+/// processes are copies of the running executable, which for a library
+/// caller is its own program (for Python, the interpreter). A library
+/// caller uses `-num_threads`.
+pub fn in_process(r: &Resolved) -> Result<(), String> {
+    if r.procs > 1 && ARGV.get().is_none() && !is_worker() {
+        return Err(format!(
+            "-procs {}: worker processes are started by the blastn and rmblastn programs only \
+             (they run copies of the program itself); in process, use -num_threads",
+            r.procs
+        ));
     }
-    if ARGV.get().is_none() {
-        note(r, "worker processes are started by the blastn and rmblastn programs only");
-        return None;
+    Ok(())
+}
+
+/// The run's worker processes (`None`: the run is one process, as by
+/// default; with `-procs` given, a one-line note says why). A library
+/// caller's `-procs` is refused ([`in_process`]).
+pub fn plan(r: &Resolved) -> Result<Option<Procs>, String> {
+    in_process(r)?;
+    if r.procs <= 1 || is_worker() {
+        return Ok(None);
     }
     let rmblast = r.program == crate::cli::frontend::Program::Rmblastn;
     let file = if rmblast {
@@ -103,13 +116,13 @@ pub fn plan(r: &Resolved) -> Option<Procs> {
     };
     if !file {
         note(r, "the query is not a plain FASTA/FASTQ file (standard input, compressed or empty), so it can't be cut into byte ranges");
-        return None;
+        return Ok(None);
     }
     if !per_query(r) && Batcher::new(false, 0).map(|b| b.is_fixed()).unwrap_or(true) {
         note(r, "-warts-and-all with $BATCH_SIZE cuts its batches from the whole file");
-        return None;
+        return Ok(None);
     }
-    Some(Procs { threads: split(r.threads, r.procs) })
+    Ok(Some(Procs { threads: split(r.threads, r.procs) }))
 }
 
 /// `t` threads over `k` processes: t/k each, the remainder one each to the
@@ -717,6 +730,19 @@ mod tests {
         assert_eq!(warts_shares(8, &[4, 4]), vec![0..4, 4..8]);
         assert_eq!(warts_shares(4, &[3, 3, 2]), vec![0..1, 1..3, 3..4]);
         assert_eq!(warts_shares(2, &[1, 1, 1, 1]), vec![0..0, 0..1, 1..1, 1..2]);
+    }
+
+    #[test]
+    fn library_callers_cannot_start_workers() {
+        // no binary() here: the test harness is a library caller
+        let q = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"); // any readable file
+        let res = |a: &[&str]| crate::cli::frontend::resolve_program(crate::cli::frontend::Program::Blastn, a).unwrap();
+        let one = res(&["-query", q, "-db", "d", "-num_threads", "2"]);
+        assert!(in_process(&one).is_ok());
+        let two = res(&["-query", q, "-db", "d", "-num_threads", "2", "-procs", "2"]);
+        let e = in_process(&two).unwrap_err();
+        assert!(e.contains("-procs 2") && e.contains("-num_threads"), "{e}");
+        assert!(plan(&two).is_err());
     }
 
     #[test]

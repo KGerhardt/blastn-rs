@@ -41,7 +41,7 @@ impl<'a> Builders<'a> {
 /// here. With `-procs`, in worker processes.
 pub fn search(r: &Resolved, tgt: Option<&Target>, mut sw: StoreWriter, spec: &StoreSpec) -> Result<(), String> {
     let cap = 2 * r.threads.max(1);
-    if let Some(procs) = engine::procs::plan(r) {
+    if let Some(procs) = engine::procs::plan(r)? {
         let opened;
         let tgt = match tgt {
             Some(t) => t,

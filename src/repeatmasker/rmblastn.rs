@@ -276,6 +276,7 @@ pub fn call_store(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libra
     let (argv, spec) = store::from_argv(args)?;
     let spec = spec.ok_or("call_store needs -outfmt parquet|arrow|sqlite or a database -out")?;
     let mut r = frontend::resolve_program(frontend::Program::Rmblastn, &argv).map_err(|e| e.msg)?;
+    crate::engine::procs::in_process(&r)?;
     r.matrix_dir = Some(matrix_dir.to_string_lossy().into_owned());
     let tgt = libs.target(&r)?;
     let recs = query_layer::read_bytes_rmblast(query, r.query_loc);
@@ -304,6 +305,7 @@ pub fn call_kept(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Librar
                  mut stream: Option<&mut dyn std::io::Write>) -> Result<(), String> {
     use crate::{engine, cli::frontend, query::layer as query_layer, output::{store, tabular}, seq::pool::Threads};
     let mut r = frontend::resolve_program(frontend::Program::Rmblastn, args).map_err(|e| e.msg)?;
+    crate::engine::procs::in_process(&r)?;
     r.matrix_dir = Some(matrix_dir.to_string_lossy().into_owned());
     let tgt = libs.target(&r)?;
     let recs = query_layer::read_bytes_rmblast(query, r.query_loc);
@@ -349,6 +351,7 @@ pub fn call_store_file(args: &[String], matrix_dir: &Path, libs: &Libraries) -> 
     let (argv, spec) = store::from_argv(args)?;
     let spec = spec.ok_or("call_store_file needs -outfmt parquet|arrow|sqlite or a database -out")?;
     let mut r = frontend::resolve_program(frontend::Program::Rmblastn, &argv).map_err(|e| e.msg)?;
+    crate::engine::procs::in_process(&r)?;
     r.matrix_dir = Some(matrix_dir.to_string_lossy().into_owned());
     let tgt = libs.target(&r)?;
     let db_arg = db_arg(&r);
@@ -364,6 +367,7 @@ pub fn call_store_file(args: &[String], matrix_dir: &Path, libs: &Libraries) -> 
 pub fn call_kept_file(args: &[String], matrix_dir: &Path, libs: &Libraries, kept: &str) -> Result<(), String> {
     use crate::{cli::frontend, output::store};
     let mut r = frontend::resolve_program(frontend::Program::Rmblastn, args).map_err(|e| e.msg)?;
+    crate::engine::procs::in_process(&r)?;
     r.matrix_dir = Some(matrix_dir.to_string_lossy().into_owned());
     let tgt = libs.target(&r)?;
     let db_arg = db_arg(&r);
@@ -382,6 +386,7 @@ pub fn call_kept_file_stream(args: &[String], matrix_dir: &Path, libs: &Librarie
                              stream: &mut dyn std::io::Write) -> Result<(), String> {
     use crate::{engine, cli::frontend, output::{store, tabular}, seq::pool::Threads};
     let mut r = frontend::resolve_program(frontend::Program::Rmblastn, args).map_err(|e| e.msg)?;
+    crate::engine::procs::in_process(&r)?;
     r.matrix_dir = Some(matrix_dir.to_string_lossy().into_owned());
     let tgt = libs.target(&r)?;
     let db_arg = db_arg(&r);
@@ -437,6 +442,7 @@ pub fn search<'a>(args: &[String], matrix_dir: &Path, libs: &Libraries, pool: Op
                   -> Result<usize, String> {
     use crate::{cli::frontend, engine, output::{store, tabular}, seq::pool::Threads};
     let mut r = frontend::resolve_program(frontend::Program::Rmblastn, args).map_err(|e| e.msg)?;
+    crate::engine::procs::in_process(&r)?;
     r.matrix_dir = Some(matrix_dir.to_string_lossy().into_owned());
     if out_path(args).is_some() {
         return Err("search returns its hits: -out is not accepted".into());
@@ -552,6 +558,7 @@ fn call_rows<S: Sink>(args: &[String], matrix_dir: &Path, query: &[u8], libs: &L
                       -> Result<(S::Out, Option<RowsOut>), String> {
     use crate::{engine, cli::frontend, query::layer as query_layer, output::tabular, seq::pool::Threads};
     let mut r = frontend::resolve_program(frontend::Program::Rmblastn, args).map_err(|e| e.msg)?;
+    crate::engine::procs::in_process(&r)?;
     r.matrix_dir = Some(matrix_dir.to_string_lossy().into_owned());
     let hits = S::HITS;
     let cols = tabular::parse_columns(&r.outfmt.columns);
