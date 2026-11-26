@@ -72,7 +72,7 @@ impl TargetKey {
 
 impl Libraries {
     /// The engine's target for this call's `-db`, opened on first use.
-    fn target(&self, r: &Resolved) -> Result<Arc<Target>, String> {
+    pub(crate) fn target(&self, r: &Resolved) -> Result<Arc<Target>, String> {
         let name = match &r.target {
             crate::cli::frontend::Target::Db(n) => n.clone(),
             _ => return Err("-db is required".into()),

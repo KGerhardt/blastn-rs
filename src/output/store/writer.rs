@@ -180,6 +180,16 @@ pub struct StoreWriter<'a> {
     serial: Option<Range<usize>>,
 }
 
+/// Where a [`StoreWriter`]'s tables go.
+enum Into {
+    /// the file `spec.path`
+    File,
+    /// a sink given ([`StoreWriter::with_sink`])
+    Sink(Box<dyn super::sink::Sink>),
+    /// nowhere: a `-procs` worker's batches go to the parent
+    Detached,
+}
+
 /// One table's order index: closed segments `[first record, end record,
 /// rows, batches]` in file order, and the open one.
 #[derive(Default)]
@@ -472,7 +482,14 @@ impl<'a> StoreWriter<'a> {
     /// summary and the finish time.
     pub fn new(r: &'a Resolved, spec: &StoreSpec, run: serde_json::Map<String, serde_json::Value>)
                -> Result<Self, String> {
-        Self::make(r, spec, run, true)
+        Self::make(r, spec, run, Into::File)
+    }
+
+    /// A writer into `sink` instead of `spec.path` (e.g. [`super::sink::memory`]);
+    /// `spec`'s columns and queries table as for a file.
+    pub fn with_sink(r: &'a Resolved, spec: &StoreSpec, run: serde_json::Map<String, serde_json::Value>,
+                     sink: Box<dyn super::sink::Sink>) -> Result<Self, String> {
+        Self::make(r, spec, run, Into::Sink(sink))
     }
 
     /// A writer without a file (a `-procs` worker's): row builders only
@@ -480,7 +497,7 @@ impl<'a> StoreWriter<'a> {
     /// ([`Self::sender`]), as Parquet row groups when `spec.format` is
     /// Parquet.
     pub fn detached(r: &'a Resolved, spec: &StoreSpec) -> Result<Self, String> {
-        Self::make(r, spec, Default::default(), false)
+        Self::make(r, spec, Default::default(), Into::Detached)
     }
 
     /// What puts this (detached) writer's batches into bytes for the
@@ -494,7 +511,7 @@ impl<'a> StoreWriter<'a> {
         (self.hs.clone(), self.qs.clone())
     }
 
-    fn make(r: &'a Resolved, spec: &StoreSpec, run: serde_json::Map<String, serde_json::Value>, file: bool)
+    fn make(r: &'a Resolved, spec: &StoreSpec, run: serde_json::Map<String, serde_json::Value>, into: Into)
             -> Result<Self, String> {
         let Layout { names, kinds, cols, want } = layout(r, &spec.columns);
         let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
@@ -504,9 +521,10 @@ impl<'a> StoreWriter<'a> {
         let hs = schema::schema(&refs, start.clone())?;
         let qnames: Vec<&str> = schema::QUERIES.iter().map(|c| c.0).collect();
         let qs: Option<SchemaRef> = if spec.queries { Some(schema::schema(&qnames, start)?) } else { None };
-        let sink = match file {
-            true => Some(super::sink::create(spec.format, std::path::Path::new(&spec.path), hs.clone(), qs.clone())?),
-            false => None,
+        let sink = match into {
+            Into::File => Some(super::sink::create(spec.format, std::path::Path::new(&spec.path), hs.clone(), qs.clone())?),
+            Into::Sink(s) => Some(s),
+            Into::Detached => None,
         };
         let enc = match &sink {
             Some(s) => s.encoders(),

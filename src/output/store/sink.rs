@@ -324,6 +324,84 @@ impl Sink for IpcSink {
 }
 
 // ---------------------------------------------------------------------------
+// memory
+
+/// A result "file" kept in memory (a library caller asking for no file):
+/// each table's record batches as the writer hands them over (completion
+/// order; see [`MemoryTables::into_query_order`]) and, once finished, the
+/// file-level metadata.
+#[derive(Default)]
+pub struct MemoryTables {
+    pub hits: Vec<RecordBatch>,
+    pub queries: Vec<RecordBatch>,
+    pub kv: Vec<(String, String)>,
+    pub finished: bool,
+}
+
+impl MemoryTables {
+    /// The tables in BLAST's order. A search's batches each cover a
+    /// contiguous range of query records (and every row of a record is in
+    /// one batch, in BLAST's order), so ordering the batches by their
+    /// first row's `query_index` orders the rows: no row is moved within
+    /// a batch, nothing is copied.
+    pub fn into_query_order(mut self) -> Result<Self, String> {
+        for t in [&mut self.hits, &mut self.queries] {
+            t.retain(|b| b.num_rows() > 0);
+            let mut keyed = t
+                .drain(..)
+                .map(|b| first_query_index(&b).map(|k| (k, b)))
+                .collect::<Result<Vec<_>, String>>()?;
+            keyed.sort_by_key(|(k, _)| *k);
+            t.extend(keyed.into_iter().map(|(_, b)| b));
+        }
+        Ok(self)
+    }
+}
+
+fn first_query_index(b: &RecordBatch) -> Result<u32, String> {
+    use arrow_array::cast::AsArray;
+    let c = b.column_by_name("query_index").ok_or("a result batch without query_index")?;
+    let v = c.as_primitive_opt::<arrow_array::types::UInt32Type>().ok_or("query_index is not UInt32")?;
+    Ok(v.value(0))
+}
+
+struct MemorySink {
+    out: Arc<std::sync::Mutex<MemoryTables>>,
+    has_queries: bool,
+}
+
+/// A sink keeping the tables in memory (`queries`: whether there is a
+/// queries table); the tables are in the returned handle once the writer
+/// finishes. Memory: the result rows as Arrow record batches (what a file
+/// would hold, uncompressed), held until the caller takes them.
+pub fn memory(queries: bool) -> (Box<dyn Sink>, Arc<std::sync::Mutex<MemoryTables>>) {
+    let out: Arc<std::sync::Mutex<MemoryTables>> = Default::default();
+    (Box::new(MemorySink { out: out.clone(), has_queries: queries }), out)
+}
+
+impl Sink for MemorySink {
+    fn hits(&mut self, b: &RecordBatch) -> Result<(), String> {
+        self.out.lock().unwrap_or_else(|e| e.into_inner()).hits.push(b.clone());
+        Ok(())
+    }
+
+    fn queries(&mut self, b: &RecordBatch) -> Result<(), String> {
+        if !self.has_queries {
+            return Err(no_queries());
+        }
+        self.out.lock().unwrap_or_else(|e| e.into_inner()).queries.push(b.clone());
+        Ok(())
+    }
+
+    fn finish(self: Box<Self>, kv: &[(String, String)]) -> Result<(), String> {
+        let mut t = self.out.lock().unwrap_or_else(|e| e.into_inner());
+        t.kv = kv.to_vec();
+        t.finished = true;
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
 // SQLite
 
 struct SqliteSink {

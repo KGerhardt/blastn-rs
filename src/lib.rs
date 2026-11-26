@@ -21,6 +21,9 @@ pub mod repeatmasker;
 #[cfg(feature = "store")]
 pub mod results;
 pub mod scoring;
+/// One library entry for every search (blastn tasks, rmblastn).
+#[cfg(feature = "store")]
+pub mod search;
 pub mod seed;
 pub mod seq;
 pub mod traceback;

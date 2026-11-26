@@ -69,6 +69,31 @@ pub fn search(r: &Resolved, tgt: Option<&Target>, mut sw: StoreWriter, spec: &St
     sw.finish()
 }
 
+/// [`search`] on query text from `src` (a library caller's in-memory
+/// FASTA/FASTQ, read as the query file would be; `size`: its length when
+/// known) instead of `r.query`. One process (`-procs` is the programs').
+pub fn search_reader(r: &Resolved, tgt: Option<&Target>, mut sw: StoreWriter, src: Box<dyn std::io::Read + Send>,
+                     size: Option<u64>) -> Result<(), String> {
+    engine::procs::in_process(r)?;
+    let cap = 2 * r.threads.max(1);
+    let opened;
+    let tgt = match tgt {
+        Some(t) => t,
+        None => {
+            opened = Target::open(r)?;
+            &opened
+        }
+    };
+    let builders = Builders::new(&sw, r.threads)?;
+    let each = |t: &Target, recs: &QueryWindow, range: std::ops::Range<usize>, hits: &[QueryHits]| {
+        builders.build(t, recs, range, hits)
+    };
+    let th = crate::seq::pool::Threads::process(r.threads)?;
+    engine::run_reader_drained(r, tgt, th, RunOptions::default(), src, size, &mut (), &each,
+                               &mut |t, b| sw.append(t, b), cap)?;
+    sw.finish()
+}
+
 /// A `-procs` worker process ([`crate::engine::procs`]): `r` as the
 /// parent resolved it, its threads and subject budget then set by the
 /// parent; `tgt` as in [`search`]. Its batches go to the parent.

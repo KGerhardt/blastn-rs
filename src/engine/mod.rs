@@ -190,6 +190,23 @@ pub fn run_source_drained<'a, X: Send>(r: &Resolved, tgt: &Target, th: crate::se
     res
 }
 
+/// [`run_file_drained`] on query text from `src` instead of the query file
+/// (a library caller's in-memory FASTA/FASTQ, read with the program's
+/// reader as a file would be, in windows as the search goes); `size`: its
+/// length in bytes when known (the part count's hint, as a file's size).
+/// `r.query` must not name a file. Returns the number of records.
+#[allow(clippy::too_many_arguments)]
+pub fn run_reader_drained<X: Send>(r: &Resolved, tgt: &Target, th: crate::seq::pool::Threads, opts: RunOptions,
+                                   src: Box<dyn std::io::Read + Send>, size: Option<u64>, obs: &mut impl Observer,
+                                   each: &EachHook<X>, sink: &mut SendSink<X>, cap: usize) -> Result<usize, String> {
+    let t = std::time::Instant::now();
+    let feed = Feed::reader(r, src, size)?;
+    timing::add(0, t);
+    let res = run_on_inner(r, feed, tgt, opts, Output::Drain(each, sink, cap.max(1)), th, obs);
+    crate::query::mask::ultra::release();
+    res
+}
+
 /// [`run_with_out`] on a target already opened and the threads given: the
 /// query file `r.query`, read in windows (searched a window at a time,
 /// committed in query order). Returns the number of records.
@@ -324,6 +341,16 @@ impl<'f> Feed<'f> {
             .map(|m| m.len());
         let mut f = Feed { reader: Some(reader), ids: r.parse_deflines.then(Default::default), size,
                            ..Feed::empty() };
+        f.first = f.read(first_window(r.threads))?;
+        Ok(f)
+    }
+
+    /// Query text from `src` (read as the query file would be), its first
+    /// window read; `size`: its length when known.
+    fn reader(r: &Resolved, src: Box<dyn std::io::Read + Send>, size: Option<u64>) -> Result<Feed<'static>, String> {
+        let rmblast = r.program == crate::cli::frontend::Program::Rmblastn;
+        let reader = QueryReader::from_reader(src, "the query", rmblast, r.query_loc, 0)?;
+        let mut f = Feed { reader: Some(reader), ids: r.parse_deflines.then(Default::default), size, ..Feed::empty() };
         f.first = f.read(first_window(r.threads))?;
         Ok(f)
     }
