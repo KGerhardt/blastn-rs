@@ -3,6 +3,8 @@ name = "blast_rs"
 version = "0.1.0"
 edition = "2024"
 description = "NCBI BLAST blastn and RMBlast rmblastn in Rust, byte-identical, one engine for every task"
+license = "MIT"
+repository = "https://github.com/KGerhardt/blast-rs"
 
 # python/: the Python package (PyO3 + maturin; `maturin develop` there)
 [workspace]

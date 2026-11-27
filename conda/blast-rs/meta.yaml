@@ -1,0 +1,70 @@
+{% set name = "blast-rs" %}
+{% set version = "0.1.0" %}
+
+package:
+  name: {{ name }}
+  version: {{ version }}
+
+source:
+{% if environ.get("BLAST_RS_SRC") %}
+  # local test build (conda/README.md): the checkout itself
+  path: {{ environ["BLAST_RS_SRC"] }}
+{% else %}
+  url: https://github.com/KGerhardt/blast-rs/archive/refs/tags/v{{ version }}.tar.gz
+  sha256: 0000000000000000000000000000000000000000000000000000000000000000
+{% endif %}
+
+build:
+  number: 0
+  # Linux only until the macOS build has been tried
+  skip: True  # [osx or win]
+  run_exports:
+    - {{ pin_subpackage(name, max_pin="x.x") }}
+
+requirements:
+  build:
+    - {{ compiler('c') }}
+    - {{ compiler('cxx') }}
+    - {{ stdlib('c') }}
+    - {{ compiler('rust') }}
+    - cargo-bundle-licenses
+  host:
+    - python
+    - pip
+    - maturin >=1.7,<2
+  run:
+    - python
+    - polars >=1.0
+
+test:
+  imports:
+    - blast_rs
+  commands:
+    - blastn-rs -version
+    - rmblastn-rs -version
+    - makeblastdb-rs -version
+    - blastres --help
+    - alnconvert --help
+
+about:
+  home: https://github.com/KGerhardt/blast-rs
+  summary: NCBI BLAST blastn and RMBlast rmblastn in Rust with identical results, Parquet output and Python bindings
+  description: |
+    blast-rs reimplements BLAST+'s blastn tasks (megablast, dc-megablast,
+    blastn, blastn-short), RMBlast's rmblastn and makeblastdb. The programs
+    are installed as blastn-rs, rmblastn-rs and makeblastdb-rs so they can sit
+    beside the blast and rmblast packages; blastres and alnconvert view and
+    convert result files. The blast_rs Python module runs searches in process
+    and reads results as polars DataFrames.
+  license: MIT
+  license_family: MIT
+  license_file:
+    - LICENSE
+    - THIRDPARTY.yml
+    - vendor/longdust/LICENSE.txt
+    - vendor/ULTRA/LICENSE
+  dev_url: https://github.com/KGerhardt/blast-rs
+
+extra:
+  recipe-maintainers:
+    - KGerhardt

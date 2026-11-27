@@ -3,6 +3,7 @@ name = "blast_rs_python"
 version = "0.1.0"
 edition = "2024"
 description = "Python bindings for blast-rs result files (polars DataFrames)"
+license = "MIT"
 publish = false
 
 [lib]
