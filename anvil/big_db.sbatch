@@ -40,6 +40,16 @@
 # huge.<m>: the cross.415 stretch cell (all of nt, hits) by read method m
 #   (HUGE_METHODS, default "fault pread populate"; fault = the default).
 #
+# util.<N>.<q>: the barrier-free stretch pass (prelim::scan_stretched) on
+#   nt's first N volumes (UTIL_N, default "100 415": nt_100 first, all of nt
+#   if time allows), stretch-major, default read method, by query count
+#   (UTIL_Q, default "500 1k": the 500-record 16S set, 14 parts at 16
+#   threads, and all 1000 records of ncbi16s_recs.1k.fa, about 28 parts --
+#   fewer and more parts than threads); compare with cross.<N>.stretch /
+#   huge.fault (the per-stretch barrier build). report: wall, utilisation
+#   (user + sys) / (T x wall), and the timing stretch parts / setups / waits
+#   / pass ("use") lines. Only when CELLS names util.
+#
 # Submit with big_db_submit.sh (one job per cell group, so no job outlives
 # the 24 h wall limit).
 
@@ -89,6 +99,18 @@ if [[ ${1:-} == report ]]; then
     a=cross.$N.query/out.tsv; b=cross.$N.stretch/out.tsv
     [[ -s $a && -s $b ]] && { cmp -s "$a" "$b" && echo "cross.$N: query == stretch" || echo "cross.$N: query != stretch (DIFF)"; }
   done
+  for N in 100 415; do
+    a=util.$N.q500/out.tsv; b=cross.$N.stretch/out.tsv
+    [[ -s $a && -s $b ]] && { cmp -s "$a" "$b" && echo "util.$N.q500 == cross.$N.stretch" || echo "util.$N.q500 != cross.$N.stretch (DIFF)"; }
+  done
+  # utilisation (user + sys) / (T x wall) of every stretch-major cell
+  echo
+  awk -F'\t' -v T="$T" 'NR > 1 && $1 ~ /^(util|cross\.[0-9]+\.stretch|huge)/ {
+      n = split($2, p, ":"); w = 0; for (i = 1; i <= n; i++) w = w * 60 + p[i]
+      u = ($3 + $4) / (T * w)
+      pass = ""; if (match($9, /stretch pass [0-9.]+ s( cpu [0-9.]+ s use [0-9.]+)?/)) pass = substr($9, RSTART, RLENGTH)
+      parts = ""; if (match($9, /stretch parts [0-9]+ setups [0-9]+ stretches [0-9]+/)) parts = substr($9, RSTART, RLENGTH)
+      printf "%-20s wall %9.1f s  util %5.1f%%  %s; %s\n", $1, w, 100 * u, parts, pass }' results.tsv
   for m in fault pread populate; do
     a=huge.$m/out.tsv; b=cross.415.stretch/out.tsv
     [[ -s $a && -s $b ]] && { cmp -s "$a" "$b" && echo "huge.$m == cross.415.stretch" || echo "huge.$m != cross.415.stretch (DIFF)"; }
@@ -126,7 +148,7 @@ run() {
   wall=$(g 'Elapsed (wall'); user=$(g 'User time'); sys=$(g 'System time'); rss=$(g 'Maximum resident')
   maj=$(g 'Major'); min=$(g 'Minor')
   local extra
-  extra=$(grep -hoE 'timing (db .*|touch [0-9.]+ s|stretch parts .*|stretch pass [0-9.]+ s)' err.txt | tr '\n' '; ')
+  extra=$(grep -hoE 'timing (db .*|touch [0-9.]+ s|stretch parts .*|stretch setups .*|stretch pass [0-9.]+ s( cpu [0-9.]+ s use [0-9.]+)?)' err.txt | tr '\n' '; ')
   popd > /dev/null
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$cell" "$wall" "$user" "$sys" "$rss" "$maj" "$min" "$ex" "$extra" \
     >> results.tsv
@@ -159,6 +181,18 @@ fi
 if [[ $CELLS == *huge* ]]; then
   for m in ${HUGE_METHODS:-fault pread populate}; do
     run huge.$m "$NEW" "$W/aliases/nt_415" "$W/q/16s500.fa" megablast "${CROSS_LIMIT:-3h}" BLAST_RS_DB_ORDER=stretch BLAST_RS_DB_READ=$m
+  done
+fi
+if [[ $CELLS == *util* ]]; then
+  for N in ${UTIL_N:-100 415}; do
+    for qn in ${UTIL_Q:-500 1k}; do
+      case $qn in
+        500) qf=$W/q/16s500.fa ;;
+        1k) qf=$BT_DATA/q/ncbi16s_recs.1k.fa ;;
+        *) echo "UTIL_Q: 500 or 1k" >&2; continue ;;
+      esac
+      run util.$N.q$qn "$NEW" "$W/aliases/nt_$N" "$qf" megablast "${UTIL_LIMIT:-4h}" BLAST_RS_DB_ORDER=stretch
+    done
   done
 fi
 echo done >> results.tsv.log
