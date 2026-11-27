@@ -1783,6 +1783,23 @@ fn run_plan_stretched(b: &BatchEnv, plan: &Plan,
     for t in tables {
         t.recycle(run);
     }
+    if timing::on() {
+        // what the window holds into the traceback (its prelim lists), the
+        // resident set now, and the high-water mark of the setups and the
+        // pass; the run's final `timing peak rss` against it says whether
+        // the peak came in the pass or in the traceback after it
+        let held: usize = lists
+            .iter()
+            .flatten()
+            .filter_map(|(l, _)| l.as_ref())
+            .flatten()
+            .flatten()
+            .map(|l| std::mem::size_of::<List<PHsp>>() + l.hsps.capacity() * std::mem::size_of::<PHsp>())
+            .sum();
+        let (hwm, rss) = timing::rss_kb();
+        eprintln!("timing stretch end held_prelim_mb {:.1} rss_mb {:.1} pass_peak_rss_mb {:.1}", held as f64 / (1 << 20) as f64,
+                  rss as f64 / 1024.0, hwm as f64 / 1024.0);
+    }
     // each part merged and traced back (parts in parallel), emitted in order
     let work: Vec<std::sync::Mutex<Option<(Prep, Vec<(Option<Vec<Vec<List<PHsp>>>>, i64)>)>>> = preps
         .into_iter()

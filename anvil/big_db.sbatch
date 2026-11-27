@@ -156,7 +156,7 @@ run() {
   wall=$(g 'Elapsed (wall'); user=$(g 'User time'); sys=$(g 'System time'); rss=$(g 'Maximum resident')
   maj=$(g 'Major'); min=$(g 'Minor')
   local extra
-  extra=$(grep -hoE 'timing (db .*|touch [0-9.]+ s|stretch parts .*|stretch setups .*|stretch pass [0-9.]+ s( cpu [0-9.]+ s use [0-9.]+)?)' err.txt | tr '\n' '; ')
+  extra=$(grep -hoE 'timing (db .*|touch [0-9.]+ s|stretch parts .*|stretch setups .*|stretch pass [0-9.]+ s( cpu [0-9.]+ s use [0-9.]+)?|stretch end .*|peak rss +[0-9.]+ MB)' err.txt | tr '\n' '; ')
   popd > /dev/null
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$cell" "$wall" "$user" "$sys" "$rss" "$maj" "$min" "$ex" "$extra" \
     >> results.tsv

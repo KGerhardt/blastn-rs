@@ -24,6 +24,16 @@ if [[ ${1:-} == q1k ]]; then
   sbatch --job-name=bigdb_q1k_415 --time=6:00:00 --export=ALL,CELLS=util,UTIL_N=415,UTIL_Q=1k,BLAST_RS_DB_READ=fault "$S"
   exit 0
 fi
+# `bash big_db_submit.sh diag`: util.diag.415.q1k only (all of nt, 1000 16S
+# records, barrier-free build): its `timing stretch end` line (held prelim
+# lists, RSS and the high-water mark at the end of the pass) against the
+# run's `timing peak rss` says whether the ~28 GB peak comes in the pass
+# (held lists: scale with the query count) or in the traceback after it
+# (decoded windows sized to the budget's headroom).
+if [[ ${1:-} == diag ]]; then
+  sbatch --job-name=bigdb_diag --time=4:00:00 --export=ALL,CELLS=util,UTIL_TAG=diag,UTIL_N=415,UTIL_Q=1k "$S"
+  exit 0
+fi
 if [[ ${1:-} == util ]]; then
   sbatch --job-name=bigdb_util --time=14:00:00 --export=ALL,CELLS=util,UTIL_TAG=nb "$S"
   exit 0
