@@ -8,9 +8,9 @@ One case per line, tab-separated:
 - task: megablast | dc-megablast | blastn | blastn-short
 - query: a path under the corpus dir (q/...)
 - target: db:<path under corpus> or subject:<path under corpus>
-- outfmt: 6 or 7 (the harness supplies the column list)
-- args: extra blastn arguments, space separated (a value containing
-  spaces is written with \\x20 in place of each space)
+- outfmt: 6 or 7; the runner supplies the column list
+- args: extra blastn arguments, space separated, with \\x20 for spaces
+  inside a value
 """
 
 # reward/penalty -> (gap open, gap extend) rows of blast_stat.c's
@@ -42,7 +42,7 @@ T = {"mb": "megablast", "dc": "dc-megablast", "bn": "blastn", "bs": "blastn-shor
 V, VPS, B, B3, BMV = "db:db/viral", "db:db/viral_ps", "db:db/bact", "db:db/bact3", "db:db/bact_mv"
 S16, CHR, EDTA = "db:db16S/16S_ribosomal_RNA", "db:db/chr21_sub", "db:db/edta"
 
-# --- defaults per task over the corpus -----------------------------------
+# Defaults per task over the corpus
 defaults = {
     "mb": [("q/reads_short.fa", V), ("q/reads_short.fa", B), ("q/reads_long.fa", B3), ("q/16S_q.fa", S16),
            ("q/viral_q.fa", V), ("q/viral_q.fa", VPS), ("q/ecoli.fa", BMV), ("q/paeru_6M.fa", B3),
@@ -61,7 +61,7 @@ for t, combos in defaults.items():
     for q, d in combos:
         add(T[t], q, d, tag="default")
 
-# --- word sizes (including values BLAST rejects) ---------------------------
+# Word sizes (including values BLAST rejects)
 for w in [8, 11, 12, 16, 20, 24, 28, 32, 48, 64, 100]:
     add("megablast", "q/reads_short.fa", V, f"-word_size {w}", tag="word")
 for w in [3, 4, 5, 7, 8, 11, 12, 14, 15, 16, 20, 28, 40]:
@@ -71,20 +71,20 @@ for w in [4, 5, 6, 7, 8, 11, 16]:
 for w in [11, 12, 13, 16]:
     add("dc-megablast", "q/reads_short.fa", V, f"-word_size {w}", tag="word")
 
-# --- dc-megablast templates ------------------------------------------------
+# dc-megablast templates
 for tt in ["coding", "optimal", "coding_and_optimal"]:
     for tl in [16, 18, 21]:
         for w in [11, 12]:
             add("dc-megablast", "q/viral_q.fa", V, f"-template_type {tt} -template_length {tl} -word_size {w}",
                 tag="template")
 
-# --- scoring: every reward/penalty/gap row, per task -----------------------
+# Scoring: every reward/penalty/gap row, per task
 for (r, p), rows in TABLES.items():
     for go, ge in rows:
         a = f"-reward {r} -penalty -{p} -gapopen {go} -gapextend {ge}"
         add("blastn", "q/reads_short.fa", V, a, tag="scoring")
         add("megablast", "q/reads_short.fa", V, a, tag="scoring")
-    # reward/penalty alone (task's default gap costs)
+    # reward/penalty alone, with the task's default gap costs
     for t in ["blastn", "megablast", "dc-megablast", "blastn-short"]:
         q = "q/short.fa" if t == "blastn-short" else "q/reads_short.fa"
         add(t, q, V, f"-reward {r} -penalty -{p}", tag="scoring")
@@ -101,7 +101,7 @@ for a in ["-reward 2 -penalty -4", "-reward 2 -penalty -4 -gapopen 4 -gapextend 
     add("blastn", "q/reads_short.fa", V, a, tag="scoring-edge")
     add("megablast", "q/reads_short.fa", V, a, tag="scoring-edge")
 
-# --- e-value, hit saving, filters ------------------------------------------
+# E-value, hit saving, filters
 for t in ["megablast", "blastn", "dc-megablast"]:
     for e in ["1e-30", "1e-5", "0.001", "1", "100", "1000"]:
         add(t, "q/viral_q.fa", V, f"-evalue {e}", tag="evalue")
@@ -143,7 +143,7 @@ for t in ["megablast", "blastn", "dc-megablast"]:
     add(t, "q/viral_q.fa", V, "-no_greedy", tag="greedy")
     add(t, "q/viral_q.fa", V, "-sum_stats true", tag="sum_stats")
 
-# --- outfmt 7 on a subset -------------------------------------------------
+# outfmt 7 on a subset
 for t, q, d in [("megablast", "q/viral_q.fa", V), ("blastn", "q/reads_short.fa", V), ("dc-megablast", "q/viral_q.fa", V),
                 ("blastn-short", "q/short.fa", V), ("megablast", "q/adversarial.fa", VPS),
                 ("megablast", "q/sars2.fa", "subject:q/corona_subjects.fa")]:

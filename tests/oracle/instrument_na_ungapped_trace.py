@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Add the RMB_TRACE seed/extension trace to RMBlast's na_ungapped.c (blast_rs phase 0).
+"""Add the RMB_TRACE seed/extension trace to RMBlast's na_ungapped.c.
 
-Usage: instrument_na_ungapped.py <path/to/na_ungapped.c>   (edits in place, keeps .orig)
+Usage: instrument_na_ungapped_trace.py <path/to/na_ungapped.c>   (edits in place, keeps .orig)
 
 With RMB_TRACE=<path> set, every seed that reaches the diagonal logic writes one
 record of 12 little-endian int32 to <path>:
@@ -10,17 +10,17 @@ record of 12 little-endian int32 to <path>:
   4 q_start          5 s_start        6 length         7 score
   8 left steps       9 right steps   10 cutoff_score  11 s_off_pos - last_hit
 
-kind: 0 skipped by last_hit (fields 4-9: a speculative extension, not used by
-BLAST), 1 rejected by the mask check, 2 extended and failed, 3 extended and
-saved; +16 when the diagonal hash (not the table) was used.  Steps count loop
-iterations of each pass, including the one that breaks.  Output of rmblastn
-is unchanged: the speculative extension writes to a local only.
+kind: 0 skipped by last_hit, 1 rejected by the mask check, 2 extended and
+failed, 3 extended and saved; +16 when the diagonal hash was used instead of
+the table. For kind 0, fields 4-9 come from an extra extension BLAST does not
+use; it writes to a local only, so rmblastn's output is unchanged. Steps
+count loop iterations of each pass, including the one that breaks.
 
-<path>.seq gets what's needed to replay the extensions outside BLAST, as
-tagged little-endian records: 'Q' int32 n + n bytes (the query buffer from its
-leading sentinel: q_off k is byte k+1), 'M' 16x16 int32 (matrix[q][s]),
-'X' int32 per context (x_dropoff), and per subject, when first seen,
-'S' int32 oid, int32 length (bases), then (length+3)/4 packed bytes.
+<path>.seq holds what is needed to replay the extensions outside BLAST, as
+tagged little-endian records: 'Q' int32 n + n bytes (the query buffer from
+its leading sentinel, so q_off k is byte k+1), 'M' 16x16 int32
+(matrix[q][s]), 'X' int32 x_dropoff per context, and for each subject when
+first seen 'S' int32 oid, int32 length, then (length+3)/4 packed bytes.
 """
 import sys, shutil
 
@@ -35,7 +35,7 @@ def sub(old, new, count=1):
         sys.exit(f'expected {count} match(es), found {n}:\n{old}')
     src = src.replace(old, new)
 
-# --- trace support, placed before the exact extender ---
+# Trace support, placed before the exact extender.
 sub('''static void
 s_NuclUngappedExtendExact(BLAST_SequenceBlk * query,''', '''/* -RMB_TRACE- (blast_rs phase 0): see instrument_na_ungapped.py */
 #include <stdio.h>
@@ -112,7 +112,7 @@ static void s_TraceSeqClose(void) { if (s_TraceSeqFile) fclose(s_TraceSeqFile); 
 static void
 s_NuclUngappedExtendExact(BLAST_SequenceBlk * query,''')
 
-# --- step counters in the exact extender ---
+# Step counters in the exact extender.
 sub('''    Int4 q_avail, s_avail;
 
     base = 3 - (s_off % 4);''', '''    Int4 q_avail, s_avail;
@@ -143,7 +143,7 @@ sub('''    ungapped_data->length = (Int4)(q_end - q_beg);
     s_TraceRSteps = rsteps;
 }''')
 
-# --- the two seed/diagonal functions (table, then hash) ---
+# The two seed/diagonal functions, table version then hash version.
 def seed_fn(table):
     H = 0 if table else 16
     # skipped by last_hit: speculative extension
@@ -183,8 +183,9 @@ def seed_fn(table):
 seed_fn(True)
 seed_fn(False)
 
-# mask rejection in the one-hit branch (both functions; the indentation differs)
-# (the hash version first: the table's pattern is a substring of it)
+# Mask rejection in the one-hit branch of both functions. The indentation
+# differs, and the hash version goes first because the table's pattern is a
+# substring of it.
 sub('''                          word_length, lut_word_length, lut, FALSE, &extended)) return 0;''',
     '''                          word_length, lut_word_length, lut, FALSE, &extended)) {
             FILE *tf = s_TraceOpen();
@@ -200,7 +201,7 @@ sub('''                        word_length, lut_word_length, lut, FALSE, &extend
                                 s_off_pos - last_hit);
             return 0;
         }''')
-# extension outcome: saved / failed (both functions)
+# Extension outcome, saved or failed, in both functions.
 for H, tail in ((0, '''                s_end_pos = ungapped_data->length + ungapped_data->s_start
                           + diag_table->offset;
             } else {

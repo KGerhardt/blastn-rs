@@ -1,27 +1,22 @@
-//! callcheck <run> [threads [pool]]: every captured rmblastn call of a RepeatMasker
-//! run (as tests/oracle/check_cli.sh finds them) through the library API,
-//! compared byte for byte with rmblastn's captured output, four ways:
-//! - `call`, one call at a time (the process pool, `-num_threads` threads);
-//! - `call_in` one at a time from outside an idle pool of `threads`
-//!   workers (helpers run);
-//! - `call_in` with every call submitted at once from the pool's own workers
-//!   (a busy pool: helper jobs mostly never run; each call must still be
-//!   right and cost about its one-thread time);
-//! - `call_many` (new calls first, helping only at the tail).
-//! Each call gets `-num_threads <threads>` (default 8); the pool has `pool`
-//! workers (default `threads`). Prints per mode the
-//! identical/differ counts and wall time.
+//! Usage: callcheck <run> [threads [pool]]
 //!
-//! `CALLCHECK=session`: what the session store's Parquet copy costs typed
-//! hits (docs/plans/library_api.md S3): wall and CPU with and without it,
-//! the appends' serial time, and the hits checked as in G1.
+//! Replays every captured rmblastn call of a RepeatMasker run through the
+//! library API and compares the output with rmblastn's captured output.
+//! Four ways are tried: `call` one at a time, `call_in` one at a time on an
+//! idle pool, `call_in` with all calls submitted at once from the pool's own
+//! workers (a busy pool), and `call_many`. Each call gets
+//! `-num_threads <threads>` (default 8) and the pool has `pool` workers
+//! (default `threads`). Prints identical/differ counts and times per mode.
 //!
-//! `CALLCHECK=hits`: the typed results instead (docs/plans/maskeraide_hits.md
-//! §5): `call_hits_many` printed by `RmHits::write_tabular` against the
-//! captured output (G1); the same with `qseq sseq` dropped from `-outfmt`
-//! (no alignment kept) against the captured rows less those two fields;
-//! each alignment's `btop()` against the `btop` column `call` prints, and
-//! its `query_segment()` against `qseq` without gaps (G2).
+//! `CALLCHECK=session` measures what the session store's Parquet copy adds
+//! to typed hits.
+//!
+//! `CALLCHECK=hits` checks typed results. Hits printed by
+//! `RmHits::write_tabular` must match the captured output, also with
+//! `qseq sseq` dropped from `-outfmt`. Each alignment's `btop()` and
+//! `query_segment()` must match the `btop` and ungapped `qseq` columns.
+//!
+//! `CALLCHECK=merged` and `CALLCHECK=search` test `rmblastn::search`.
 
 use blast_rs::rayon::prelude::*;
 use blast_rs::rmblastn;
@@ -91,7 +86,7 @@ fn load(run: &str, threads: usize) -> Vec<Call> {
     calls
 }
 
-/// The process's CPU seconds so far (user + system, /proc/self/stat).
+/// CPU seconds used by this process so far, user plus system.
 fn cpu() -> f64 {
     let s = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
     let f: Vec<&str> = s.rsplit(')').next().unwrap_or("").split_whitespace().collect();
@@ -148,7 +143,7 @@ fn main() {
         Some(p) => rmblastn::call_in(&c.args, &c.mat, &c.query, &libs, p),
         None => rmblastn::call(&c.args, &c.mat, &c.query, &libs),
     };
-    // warm the library cache so the modes compare searching, not opening
+    // Warm the library cache so the modes compare searching, not opening.
     for c in &calls {
         let _ = one(c, None);
     }
@@ -165,7 +160,7 @@ fn main() {
     let (t, cpu0) = (std::time::Instant::now(), cpu());
     let outs = pool.install(|| calls.par_iter().map(|c| one(c, Some(&pool))).collect());
     ok &= report("busy pool", &calls, outs, t, &mut c0, cpu0);
-    // BLAST_RS_TIMING: the busy-pool mode's phase times, summed over calls
+    // With BLAST_RS_TIMING, print the busy-pool phase times.
     blast_rs::engine::timing::report();
     let (t, cpu0) = (std::time::Instant::now(), cpu());
     let many: Vec<rmblastn::Call> =
@@ -175,8 +170,8 @@ fn main() {
     std::process::exit(if ok { 0 } else { 1 });
 }
 
-/// The `-outfmt` value's columns of `args`, and `args` with it replaced by
-/// `f(columns)`.
+/// Returns the `-outfmt` columns of `args`, and `args` with the columns
+/// replaced by `f(columns)`.
 fn with_cols(args: &[String], f: impl Fn(&[String]) -> Vec<String>) -> (Vec<String>, Vec<String>) {
     // `-outfmt <v>` or `-outfmt=<v>`
     let (k, pre) = match args.iter().position(|a| a == "-outfmt") {
@@ -190,17 +185,15 @@ fn with_cols(args: &[String], f: impl Fn(&[String]) -> Vec<String>) -> (Vec<Stri
     (cols, new)
 }
 
-/// `CALLCHECK=session` (docs/plans/library_api.md S3): what the session
-/// store's Parquet copy costs a caller of typed hits. Every call as typed
-/// hits only (`call_hits_in`), then as typed hits plus its store rows
-/// (`call_hits_rows_in`), appended in call order to one session and finished;
-/// wall and CPU of each, the second's hits checked as in G1, and the rows
-/// stored against the hits.
+/// `CALLCHECK=session`. Runs every call as typed hits only, then as typed
+/// hits plus store rows appended to one session, and reports wall and CPU
+/// time for both. Hits from both runs are checked against the captured
+/// output.
 #[cfg(feature = "store")]
 fn session(calls: &[Call], libs: &rmblastn::Libraries, workers: usize) -> bool {
     use blast_rs::output::store::session::Session;
     let pool = blast_rs::rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
-    // warm the library cache
+    // Warm the library cache.
     for c in calls.iter().take(1) {
         let _ = rmblastn::call_hits(&c.args, &c.mat, &c.query, libs);
     }
@@ -252,7 +245,7 @@ fn session(calls: &[Call], libs: &rmblastn::Libraries, workers: usize) -> bool {
     ok
 }
 
-/// A FASTA query as owned (title, residues) records.
+/// Splits a FASTA query into owned (title, residues) records.
 #[cfg(feature = "store")]
 fn fasta_records(q: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut recs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
@@ -270,12 +263,10 @@ fn fasta_records(q: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
     recs
 }
 
-/// `CALLCHECK=merged` (docs/plans/library_api.md S4, mode 3's shape): the
-/// calls grouped by their arguments (the same stage, matrix and library),
-/// each group's records, call after call, through ONE `rmblastn::search`.
-/// Its rows must be the group's captured outputs in call order: default
-/// mode searches each query as if alone, so a call's batching can't change
-/// a record's hits. Prints per group the records, hits, time and peak RSS.
+/// `CALLCHECK=merged`. Groups calls with the same arguments and runs each
+/// group's records through a single `rmblastn::search`. The rows must equal
+/// the group's captured outputs in call order, since by default each query
+/// is searched as if alone and batching cannot change its hits.
 #[cfg(feature = "store")]
 fn merged(calls: &[Call], libs: &rmblastn::Libraries, workers: usize) -> bool {
     let pool = blast_rs::rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
@@ -317,12 +308,11 @@ fn merged(calls: &[Call], libs: &rmblastn::Libraries, workers: usize) -> bool {
     ok
 }
 
-/// `CALLCHECK=search` (docs/plans/library_api.md S4): every call's query
-/// as borrowed records through `rmblastn::search` (helpers from a pool of
-/// `workers`): the fragments must come contiguous and in record order,
-/// cover every record, and print the call's captured rows when
-/// concatenated; each call's Parquet copy is checked for its row count.
-/// `BLAST_RS_QUERY_WINDOW` (small) makes many windows, out of order.
+/// `CALLCHECK=search`. Runs each call's query as borrowed records through
+/// `rmblastn::search`. Results must arrive contiguous and in record order,
+/// cover every record and reproduce the captured rows, and the Parquet copy
+/// must have the same row count. A small `BLAST_RS_QUERY_WINDOW` gives many
+/// windows completing out of order.
 #[cfg(feature = "store")]
 fn search(calls: &[Call], libs: &rmblastn::Libraries, workers: usize) -> bool {
     let pool = blast_rs::rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
@@ -332,7 +322,6 @@ fn search(calls: &[Call], libs: &rmblastn::Libraries, workers: usize) -> bool {
     let mut bad = Vec::new();
     let (mut nrec, mut nhits) = (0usize, 0usize);
     for c in calls {
-        // the query as owned records, handed over borrowed
         let mut recs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         for line in c.query.split(|&b| b == b'\n') {
             let line = line.strip_suffix(b"\r").unwrap_or(line);
@@ -380,7 +369,7 @@ fn search(calls: &[Call], libs: &rmblastn::Libraries, workers: usize) -> bool {
 fn hits(calls: &[Call], libs: &rmblastn::Libraries, workers: usize) -> bool {
     let pool = blast_rs::rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
     let mut ok = true;
-    // G1: the rows from typed hits
+    // Rows printed from typed hits.
     let t = std::time::Instant::now();
     let many: Vec<rmblastn::Call> =
         calls.iter().map(|c| rmblastn::Call { args: &c.args, matrix_dir: &c.mat, query: &c.query }).collect();
@@ -401,7 +390,7 @@ fn hits(calls: &[Call], libs: &rmblastn::Libraries, workers: usize) -> bool {
     println!("hits       {} identical {} differ  {:.2} s  ({nhits} hits){}", calls.len() - bad.len(), bad.len(),
              t.elapsed().as_secs_f64(), bad.first().map_or(String::new(), |b| format!("  e.g. {b}")));
     ok &= bad.is_empty();
-    // without qseq/sseq: no alignment kept, rows less the two fields
+    // Without qseq/sseq no alignment is kept. Compare rows minus those fields.
     let t = std::time::Instant::now();
     let short: Vec<(Vec<String>, Vec<String>)> =
         calls.iter().map(|c| with_cols(&c.args, |c| c.iter().filter(|x| !matches!(x.as_str(), "qseq" | "sseq")).cloned().collect())).collect();
@@ -434,7 +423,7 @@ fn hits(calls: &[Call], libs: &rmblastn::Libraries, workers: usize) -> bool {
     println!("hits-18    {} identical {} differ  {:.2} s{}", calls.len() - bad.len(), bad.len(), t.elapsed().as_secs_f64(),
              bad.first().map_or(String::new(), |b| format!("  e.g. {b}")));
     ok &= bad.is_empty();
-    // G2: btop and the query segment
+    // btop and the query segment.
     let t = std::time::Instant::now();
     let wide: Vec<(Vec<String>, Vec<String>)> =
         calls.iter().map(|c| with_cols(&c.args, |c| c.iter().cloned().chain(["btop".to_string()]).collect())).collect();

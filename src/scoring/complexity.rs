@@ -1,11 +1,9 @@
-//! RMBlast's complexity-adjusted scoring: the matrix lambda (the score
-//! adjustment itself reads an alignment and stays with the traceback).
+//! Matrix lambda for RMBlast's complexity-adjusted scoring. The score
+//! adjustment itself lives with the traceback.
 
-/// RMBlast's matrix lambda for complexity-adjusted scoring (Phil Green's,
-/// from cross_match; blast_stat.c): the root of sum f_i f_j exp(l m_ij) = 1
-/// over the bases with a frequency, found by doubling from 0.5, then
-/// bisecting to an interval under 1e-5. Same loop order as the C code, and
-/// the same glibc `exp`, so the same bits.
+/// Solves sum f_i f_j exp(lambda m_ij) = 1 the way RMBlast does (Phil Green's
+/// code from cross_match, in blast_stat.c): double from 0.5, then bisect to
+/// within 1e-5. The loop order matches the C code so the result is bit-equal.
 pub fn complexity_lambda(m: &[[i32; 16]; 16], freqs: &[f64; 16]) -> f64 {
     let sum_at = |lambda: f64| {
         let mut sum = 0.0f64;

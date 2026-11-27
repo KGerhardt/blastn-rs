@@ -1,14 +1,12 @@
-//! seedscan: the blastn engine's preliminary stages for a blastn command
-//! line (src/blastn/engine.rs, run prelim-only), written as the
-//! instrumented blastn's RMB_DIGEST lines:
+//! Runs only the preliminary stages for a blastn command line and writes the
+//! same digest lines as an instrumented (RMB_DIGEST) blastn:
 //!
 //!   I  the first setup's lookup table (table, lut, step, scanner, ...)
 //!   batch qlen oid seeds seed_hash exts ext_hash saved   (per subject chunk)
 //!   G  oid inits in_hash tries try_hash hsps out_hash xdrop go ge sep greedy cut_lo cut_hi cut_hash
 //!
-//! Scope (docs/research/seed_scan_findings.md): run BLAST with BATCH_SIZE large so
-//! the query file is one batch. SEEDSCAN_PROGRAM=rmblastn resolves the
-//! command line as RMBlast's rmblastn program.
+//! Compare with BLAST run with a large BATCH_SIZE so the query file is one
+//! batch. SEEDSCAN_PROGRAM=rmblastn resolves the command line as rmblastn.
 
 use blast_rs::engine::{self, ChunkDigest, Observer, RunOptions};
 use blast_rs::cli::frontend;
@@ -98,6 +96,6 @@ fn main() {
     let t0 = Instant::now();
     let mut p = Printer { task: res.task.name().to_string(), first: true, seeds: 0 };
     engine::run(&res, RunOptions { prelim_only: true }, &mut p).unwrap_or_else(|e| die(e));
-    // the gate parses this line: "build <t> scan <t> seeds <n>"
+    // Scripts parse this line: "build <t> scan <t> seeds <n>"
     eprintln!("seedscan: build 0s scan {:.3?} seeds {}", t0.elapsed(), p.seeds);
 }

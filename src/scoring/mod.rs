@@ -1,7 +1,6 @@
-//! Scoring and statistics: matrices (reward/penalty and RMBlast's),
-//! Karlin–Altschul parameters (`ka`: computed; `nucl_ka`, `rmblast_ka`:
-//! BLAST's tables), and the per-batch parameter derivation (`params`:
-//! cutoffs, X-drops, effective lengths, e-values, bit scores).
+//! Scoring matrices, Karlin-Altschul statistics and the per-batch search
+//! parameters derived from them (cutoffs, X-drops, effective lengths,
+//! e-values and bit scores).
 
 pub mod complexity;
 pub mod ka;

@@ -1,5 +1,5 @@
-//! The usual questions about a result file, as tables; writing, converting
-//! and merging files.
+//! Summary tables over a result file, and writing, converting and merging
+//! result files.
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::Float64Type;
@@ -12,8 +12,8 @@ use std::sync::Arc;
 use super::{Filter, Format, Results, schema};
 use crate::output::store::build::Builders;
 
-/// All rows passing `f` as one batch (`extra`: columns read besides
-/// `f.columns`, dropped again by the caller's projection).
+/// All rows passing `f` as one batch. `extra` columns are read as well and
+/// the caller drops them again.
 fn gather(res: &Results, f: &Filter, extra: &[&str]) -> Result<(RecordBatch, usize), String> {
     let mut f = f.clone();
     let mut keep = 0;
@@ -35,7 +35,7 @@ fn gather(res: &Results, f: &Filter, extra: &[&str]) -> Result<(RecordBatch, usi
     Ok((b, keep))
 }
 
-/// The subject id column a file has (`sseqid`, else `saccver`, else `sacc`).
+/// The subject id column: sseqid, else saccver, else sacc.
 fn subject_key(res: &Results) -> Result<&'static str, String> {
     ["sseqid", "saccver", "sacc"].into_iter().find(|c| res.has(c)).ok_or_else(|| "the file has no subject id column".into())
 }
@@ -52,10 +52,9 @@ fn strs(b: &RecordBatch, c: &str) -> Option<StringArray> {
     b.column_by_name(c).map(|a| a.as_string::<i32>().clone())
 }
 
-/// The best `n` rows of each query: highest bit score first, then lowest
-/// e-value, then BLAST's own order (for blast-rs files, BLAST's ranking:
-/// `n = 1` is each query's first row). `per_subject`: the best `n`
-/// subjects, one row (its best HSP) each.
+/// The best `n` rows per query, by highest bit score, then lowest e-value,
+/// then BLAST's own order. With `per_subject`, the best `n` subjects per
+/// query instead, one row (the best HSP) each.
 pub fn best_hits(res: &Results, f: &Filter, n: usize, per_subject: bool) -> Result<RecordBatch, String> {
     let sk = subject_key(res)?;
     let (b, keep) = match gather(res, f, &["run", "query_index", "bitscore", "evalue", sk]) {
@@ -101,7 +100,7 @@ pub fn best_hits(res: &Results, f: &Filter, n: usize, per_subject: bool) -> Resu
     t.project(&(0..keep).collect::<Vec<_>>()).map_err(|e| e.to_string())
 }
 
-/// Covered bases of intervals (1-based inclusive, either orientation).
+/// Bases covered by 1-based inclusive intervals in either orientation.
 fn covered(mut v: Vec<(u32, u32)>) -> u64 {
     v.sort_unstable();
     let (mut total, mut end) = (0u64, 0u32);
@@ -121,9 +120,8 @@ fn table(fields: Vec<(&str, DataType)>) -> SchemaRef {
     Arc::new(Schema::new(fields.into_iter().map(|(n, t)| Field::new(n, t, true)).collect::<Vec<_>>()))
 }
 
-/// Per subject: how many queries and HSPs hit it, the best e-value and
-/// bit score, and how much of it the HSPs cover (bases, and the fraction
-/// of `slen`). Ordered by run, then best bit score.
+/// One row per subject with query and HSP counts, best e-value and bit
+/// score, and coverage. Ordered by run, then best bit score.
 pub fn subject_summary(res: &Results, f: &Filter) -> Result<RecordBatch, String> {
     let sk = subject_key(res)?;
     let s = table(vec![("run", DataType::UInt32), (sk, DataType::Utf8), ("slen", DataType::UInt32),
@@ -140,8 +138,8 @@ pub fn subject_summary(res: &Results, f: &Filter) -> Result<RecordBatch, String>
         ev: Option<f64>,
         bits: Option<f64>,
         iv: Vec<(u32, u32)>,
-        /// where the subject first appears in BLAST's order: (query
-        /// index, row); rows may come in any query order
+        /// (query index, row) where the subject first appears in BLAST's
+        /// order. Rows may arrive in any query order.
         first: (u32, u64),
     }
     let mut acc: HashMap<(u32, String), Acc> = HashMap::new();
@@ -201,10 +199,9 @@ pub fn subject_summary(res: &Results, f: &Filter) -> Result<RecordBatch, String>
     bl.take()
 }
 
-/// Per query (every searched query when the file has its queries table,
-/// else those with hits): its subjects and HSPs, the best e-value and bit
-/// score, and how much of it the HSPs cover (bases, and the fraction of
-/// `qlen`).
+/// One row per query with subject and HSP counts, best e-value and bit
+/// score, and coverage. Queries without hits are included when the file
+/// has a queries table.
 pub fn query_coverage(res: &Results, f: &Filter) -> Result<RecordBatch, String> {
     let qk = query_key(res)?;
     let sk = subject_key(res)?;
@@ -223,7 +220,7 @@ pub fn query_coverage(res: &Results, f: &Filter) -> Result<RecordBatch, String> 
         iv: Vec<(u32, u32)>,
     }
     let mut acc: std::collections::BTreeMap<(u32, u32), Acc> = Default::default();
-    // every searched query first (none filtered by id unless asked)
+    // Start from every searched query, filtered by id only if asked.
     for b in res.queries()? {
         let (run, qi, id, ql) = (super::u32s(&b, "run").unwrap(), super::u32s(&b, "query_index").unwrap(),
                                  strs(&b, "qseqid").unwrap(), super::u32s(&b, "qlen").unwrap());
@@ -282,8 +279,8 @@ pub fn query_coverage(res: &Results, f: &Filter) -> Result<RecordBatch, String> 
     bl.take()
 }
 
-/// Writes tables into a result file (`fmt`; else from `path`'s extension);
-/// `queries` `None`: no queries table.
+/// Writes tables to a result file. The format defaults to `path`'s
+/// extension.
 pub fn write(path: &Path, fmt: Option<Format>, hits_schema: SchemaRef,
              hits: impl Iterator<Item = Result<RecordBatch, String>>, queries: Option<&[RecordBatch]>,
              meta: &HashMap<String, String>) -> Result<(), String> {
@@ -312,16 +309,15 @@ pub fn write(path: &Path, fmt: Option<Format>, hits_schema: SchemaRef,
     sink.finish(&kv)
 }
 
-/// Copies a result file into another format (or the same): every column,
-/// row and metadata entry, unchanged.
+/// Copies a result file into another format, unchanged.
 pub fn convert(res: &Results, path: &Path, fmt: Option<Format>) -> Result<(), String> {
     let q = res.queries()?;
     let q = res.has_queries().then_some(q.as_slice());
     write(path, fmt, res.schema(), res.scan(&Filter::default())?, q, res.metadata())
 }
 
-/// `b` with `schema`'s columns (absent ones null) and `run` shifted by
-/// `offset`.
+/// Widens `b` to `s`, filling missing columns with nulls and shifting
+/// `run` by `offset`.
 fn widen(b: &RecordBatch, s: &SchemaRef, offset: u32) -> Result<RecordBatch, String> {
     let n = b.num_rows();
     let cols: Vec<ArrayRef> = s
@@ -339,9 +335,8 @@ fn widen(b: &RecordBatch, s: &SchemaRef, offset: u32) -> Result<RecordBatch, Str
     RecordBatch::try_new(s.clone(), cols).map_err(|e| e.to_string())
 }
 
-/// Merges result files into one: the union of their columns (null where a
-/// file lacks one), each file's runs renumbered after the previous files'
-/// (the `run` column and `blast_rs.runs` agree).
+/// Merges result files into one with the union of their columns. Runs are
+/// renumbered so each file's follow the previous file's.
 pub fn merge(inputs: &[Results], path: &Path, fmt: Option<Format>) -> Result<(), String> {
     let mut names: Vec<String> = Vec::new();
     for r in inputs {
@@ -362,8 +357,8 @@ pub fn merge(inputs: &[Results], path: &Path, fmt: Option<Format>) -> Result<(),
         }
         runs.extend(rr);
     }
-    // a queries table only when every input has one (a partial one would
-    // tell some runs' no-hit queries and not others')
+    // Write a queries table only if every input has one. A partial one
+    // would list no-hit queries for some runs and not others.
     let all_q = inputs.iter().all(|r| r.has_queries());
     let mut q = Vec::new();
     for (r, &o) in inputs.iter().zip(&offsets).filter(|_| all_q) {
@@ -382,8 +377,8 @@ pub fn merge(inputs: &[Results], path: &Path, fmt: Option<Format>) -> Result<(),
     write(path, fmt, s, iters.into_iter().flatten(), all_q.then_some(q.as_slice()), &meta)
 }
 
-/// How two result files differ (empty: the same columns, types, rows,
-/// queries and `blast_rs.*` metadata).
+/// Lists how two result files differ. Empty means the same columns, types,
+/// rows, queries and blast_rs metadata.
 pub fn differences(a: &Results, b: &Results) -> Result<Vec<String>, String> {
     let mut d = Vec::new();
     let all = |r: &Results, q: bool| -> Result<Option<RecordBatch>, String> {

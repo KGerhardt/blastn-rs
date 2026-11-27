@@ -1,19 +1,19 @@
-//! C and NCBI-toolkit number semantics the ports must reproduce exactly:
-//! `(int)` conversion, `BLAST_Nint`/`Expm1`/`Powi`/`Gcd` (ncbi_math.c), and
-//! `NStr`'s number and boolean parsing as CArgs uses it.
+//! C and NCBI toolkit numeric behaviour that the port has to match: the C
+//! `(int)` cast, the ncbi_math.c helpers, and NStr number and boolean
+//! parsing as CArgs uses it.
 
-/// `(int)x` as x86-64 compiles it (`cvttsd2si`): out of range or NaN gives
+/// `(int)x` as compiled on x86-64 (cvttsd2si). Out of range or NaN gives
 /// INT_MIN.
 pub fn c_int(x: f64) -> i32 {
     if x.is_nan() || x >= 2147483648.0 || x < -2147483648.0 { i32::MIN } else { x as i32 }
 }
 
-/// `BLAST_Nint`: round half away from zero.
+/// BLAST_Nint. Rounds half away from zero.
 pub fn nint(x: f64) -> i64 {
     (x + if x >= 0.0 { 0.5 } else { -0.5 }) as i64
 }
 
-/// `BLAST_Expm1` (ncbi_math.c): its own series for |x| <= 0.33.
+/// BLAST_Expm1, which uses its own series for |x| <= 0.33.
 pub fn expm1(x: f64) -> f64 {
     let absx = x.abs();
     if absx > 0.33 {
@@ -73,7 +73,8 @@ pub fn gcd(a: i32, b: i32) -> i32 {
     a
 }
 
-/// `NStr::StringToInt8` as CArgs calls it: sign, then decimal or 0x-hex.
+/// NStr::StringToInt8 as CArgs calls it. Accepts a sign, then decimal or
+/// 0x hex.
 pub fn parse_int(s: &str) -> Option<i64> {
     let (neg, rest) = match s.as_bytes().first()? {
         b'+' => (false, &s[1..]),
@@ -99,8 +100,8 @@ pub fn parse_int(s: &str) -> Option<i64> {
     i64::try_from(v).ok()
 }
 
-/// `NStr::StringToInt` with the default radix: optional sign, decimal
-/// digits only (as `-dust`, ranges and `-outfmt` are parsed).
+/// NStr::StringToInt with the default radix: optional sign, decimal digits
+/// only. Used for -dust, ranges and -outfmt.
 pub fn parse_decimal(s: &str) -> Option<i64> {
     let rest = s.strip_prefix(['+', '-']).unwrap_or(s);
     if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
@@ -109,7 +110,8 @@ pub fn parse_decimal(s: &str) -> Option<i64> {
     s.parse::<i64>().ok().or_else(|| s.strip_prefix('+').and_then(|t| t.parse().ok()))
 }
 
-/// A C99 hexadecimal float without its sign (`0x1.8p1`), wholly consumed.
+/// Parses an unsigned C99 hex float such as `0x1.8p1`. The whole string
+/// must be consumed.
 fn parse_hex_real(s: &str) -> Option<f64> {
     let h = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))?;
     let (mant, exp) = match h.find(['p', 'P']) {
@@ -135,9 +137,8 @@ fn parse_hex_real(s: &str) -> Option<f64> {
     Some(v * 2f64.powi(e2.clamp(-2200, 2200) as i32))
 }
 
-/// `NStr::StringToDouble` as CArgs calls it: decimal (an exponent marker
-/// without digits is accepted: `1e` is 1), or a C99 hexadecimal float
-/// (`0x1p3`).
+/// NStr::StringToDouble as CArgs calls it. Accepts decimal or a C99 hex
+/// float. An exponent marker with no digits is accepted, so `1e` is 1.
 pub fn parse_real(s: &str) -> Option<f64> {
     let b = s.as_bytes();
     let mut i = 0;

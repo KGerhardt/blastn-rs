@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
-"""Write the rmblastn front-end cases (rmblastn_cases.tsv) to stdout.
+"""Write the rmblastn option-handling cases (rmblastn_cases.tsv) to stdout.
 
     python3 -I tests/gates/cases/gen_rmblastn_cases.py > tests/gates/cases/rmblastn_cases.tsv
 
-Same format as frontend.tsv (id, complete argument list; spaces in a value
-as \\x20; {C} is the corpus directory). Two parts:
-- every distinct argument set RepeatMasker passed to rmblastn in the
-  captured runs (~/rmfast-work/runs/*/oracle/engine/rmblastn/*.meta), with
-  the query replaced by a small FASTA (the options don't depend on it);
-  calls whose -db no longer exists are skipped;
-- hand-written cases for rmblastn's own options and defaults.
+Same format as frontend.tsv: id and full argument list, spaces in a value
+as \\x20, {C} for the corpus directory. The cases are every distinct
+argument set RepeatMasker passed to rmblastn in locally captured runs, with
+the query replaced by a small FASTA and calls whose -db is gone skipped,
+plus hand-written cases for rmblastn's own options and defaults.
 Run with BLASTMAT set to RepeatMasker's matrix directory.
 """
 import glob
@@ -44,7 +42,7 @@ for meta in sorted(glob.glob(f'{HOME}/rmfast-work/runs/*/oracle/engine/rmblastn/
         cases.append(key)
 print(f'{len(cases)} distinct RepeatMasker argument sets, {skipped} calls skipped (database gone)', file=sys.stderr)
 
-# hand-written: rmblastn's own options and defaults
+# Hand-written cases for rmblastn's own options and defaults.
 LIB = f'{HOME}/rmfast-work/src/RepeatMasker/Libraries/CONS-Dfam_4.0/general/is.lib'
 COLS = ('6 score perc_sub perc_query_gap perc_db_gap qseqid qstart qend qlen sstrand sseqid sstart send slen '
         'kdiv cpg_kdiv transi transv cpg_sites qseq sseq')

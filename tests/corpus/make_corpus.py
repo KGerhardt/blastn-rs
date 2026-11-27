@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Build the blastn conformance corpus's query files (deterministic).
+"""Build the query and database FASTA files of the blastn conformance corpus.
 
     python3 -I tests/corpus/make_corpus.py <corpus dir>
 
-Reads the downloads in <corpus>/dl (bacterial genomes, viral.fa) and
-<corpus>/dl/16S_seqs.fa (from blastdbcmd), and local RepeatMasker corpus
-files, and writes queries to <corpus>/q and database FASTAs to <corpus>/dbfa.
-Every random choice comes from a fixed seed, so reruns give the same bytes.
+Reads downloads in <corpus>/dl (bacterial genomes, viral.fa, 16S_seqs.fa)
+and local RepeatMasker test files, and writes queries to <corpus>/q and
+database FASTA files to <corpus>/dbfa. All randomness is seeded, so reruns
+give the same bytes.
 """
 import os
 import random
@@ -82,13 +82,13 @@ def main():
     viral = read_fasta(os.path.join(dl, "viral.fa"))
     s16 = read_fasta(os.path.join(dl, "16S_seqs.fa"))
 
-    # databases (FASTA; built by build_dbs.sh)
+    # Database FASTA files, built into databases by build_dbs.sh.
     write_fasta(os.path.join(dbfa, "viral.fa"), viral)
     write_fasta(os.path.join(dbfa, "bact.fa"), bact)   # E. coli, Salmonella, B. subtilis, P. aeruginosa
     write_fasta(os.path.join(dbfa, "bact3.fa"), bact[:3])
 
-    # short reads: 150 bp, 0-6% substitutions, some N / IUPAC (few: a scoring
-    # difference shows on every alignment, so more reads add time, not coverage)
+    # Short reads: 150 bp, 0-6% substitutions, some N / IUPAC. A scoring
+    # difference shows on every alignment, so a few reads are enough.
     rng = random.Random(1)
     reads = []
     for i in range(26):
@@ -104,7 +104,7 @@ def main():
         reads.append((f"read{i}_{acc}_{p}{st}", "".join(s)))
     write_fasta(os.path.join(q, "reads_short.fa"), reads)
 
-    # long reads: 10-50 kb, ~10% errors (mostly indels)
+    # Long reads: 10-50 kb, ~10% errors, mostly indels.
     rng = random.Random(2)
     longr = []
     for i in range(2):
@@ -112,7 +112,7 @@ def main():
         longr.append((f"long{i}_{acc}_{p}{st}", mutate(rng, s, sub=0.03, ins=0.035, dele=0.035)))
     write_fasta(os.path.join(q, "reads_long.fa"), longr)
 
-    # sub-30 bp queries from viral genomes (exact, 1 mismatch, both strands)
+    # Sub-30 bp queries from viral genomes: exact, 1 mismatch, both strands.
     rng = random.Random(3)
     short = []
     for i in range(9):
@@ -122,7 +122,7 @@ def main():
         short.append((f"short{i}_{acc}_{p}{st}", s))
     write_fasta(os.path.join(q, "short.fa"), short)
 
-    # 16S queries: 4 type-strain sequences, mutated 0-10%, some trimmed
+    # 16S queries: 4 type-strain sequences, mutated 0-10%, some trimmed.
     rng = random.Random(4)
     picks = rng.sample(s16, 4)
     q16 = []
@@ -134,16 +134,16 @@ def main():
         q16.append((f"q16S_{i}", mutate(rng, s, sub=rng.choice([0.0, 0.02, 0.05, 0.1]), ins=0.005, dele=0.005)))
     write_fasta(os.path.join(q, "16S_q.fa"), q16)
 
-    # viral queries: two whole genomes (SARS-CoV-2, HIV-1)
+    # Viral queries: two whole genomes (SARS-CoV-2, HIV-1).
     want = {"NC_045512.2", "NC_001802.1"}
     write_fasta(os.path.join(q, "viral_q.fa"), [r for r in viral if r[0].split()[0] in want])
-    # single-sequence queries / subjects (-query_loc, -subject)
+    # Single-sequence queries and subjects for -query_loc and -subject.
     write_fasta(os.path.join(q, "sars2.fa"), [r for r in viral if r[0].startswith("NC_045512")])
     write_fasta(os.path.join(q, "sars1.fa"), [r for r in viral if r[0].startswith("NC_004718")])
     write_fasta(os.path.join(q, "corona_subjects.fa"),
                 [r for r in viral if r[0].split()[0] in {"NC_004718.3", "NC_019843.3", "NC_038294.1", "NC_006213.1"}])
 
-    # one long query per split threshold
+    # One long query per split threshold.
     chr21 = read_fasta(os.path.join(rm, "corpus/A_chr21_2M.fa"))[0]
     write_fasta(os.path.join(q, "chr21_1p2M.fa"), [("chr21_slice_1p2M", chr21[1][:1_200_000])])
     write_fasta(os.path.join(dbfa, "chr21_sub.fa"),
@@ -151,11 +151,11 @@ def main():
     write_fasta(os.path.join(q, "paeru_6M.fa"), [bact[3]])          # 6.26 Mb > megablast's 5 Mb chunk
     write_fasta(os.path.join(q, "ecoli.fa"), [bact[0]])
 
-    # RepeatMasker-like: one gator scaffold piece vs the EDTA library
+    # RepeatMasker-like: an alligator scaffold piece against a TE library.
     gator = read_fasta(os.path.join(rm, "corpus/gator_slice.fa"))
     write_fasta(os.path.join(q, "gator_200k.fa"), [(gator[0][0], gator[0][1][1_000_000:1_200_000])])
 
-    # adversarial FASTA
+    # Awkward FASTA formatting.
     rng = random.Random(5)
     base = viral[0][1][:3000].upper()
     lc = base[:500] + base[500:900].lower() + base[900:1500] + base[1500:1600].lower() + base[1600:2000]

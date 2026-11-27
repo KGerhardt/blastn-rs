@@ -1,16 +1,13 @@
-//! Exact-mode traceback: the gapped alignment with traceback that
-//! rmblastn runs on each surviving HSP (`BLAST_GappedAlignmentWithTraceback`
-//! with `ALIGN_EX`, NCBI's traceback aligner, unmodified by RMBlast;
-//! blast_gapalign.c), its start-point search
-//! (`BlastGetStartForGappedAlignmentNucl`) and subject trimming
-//! (`AdjustSubjectRange`), and RMBlast's complexity-adjusted scoring
-//! (blast_traceback.c, blast_stat.c).
+//! Gapped traceback on each surviving HSP, ported from blast_gapalign.c and
+//! blast_traceback.c. Covers `BLAST_GappedAlignmentWithTraceback` with
+//! `ALIGN_EX`, the start-point search (`BlastGetStartForGappedAlignmentNucl`),
+//! subject trimming (`AdjustSubjectRange`) and RMBlast's complexity-adjusted
+//! scoring.
 //!
-//! Orientation: here the query is the DP's row sequence (A) and the subject
-//! the column sequence (B), scored as `m[q][s]` (the ungapped kernel's
-//! orientation; the preliminary gapped DP is the other way round). The
-//! subject is read with its true ambiguity codes (`NuclDb::blastna`), not
-//! the 2-bit data the earlier stages use.
+//! The query is the DP row sequence (A) and the subject the column sequence
+//! (B), scored as `m[q][s]`. The preliminary gapped DP uses the opposite
+//! orientation. The subject is read with its real ambiguity codes, not the
+//! 2-bit data the earlier stages use.
 
 pub use crate::extend::edit::{Aligned, EditScript, OP_DEL, OP_INS, OP_SUB, Prelim};
 pub(crate) use crate::extend::edit::{SCRIPT_EXTEND_GAP_A, SCRIPT_EXTEND_GAP_B};
@@ -23,53 +20,48 @@ pub use align_ex::*;
 pub use list::*;
 pub use crate::hits::reevaluate::*;
 
-// ---- one HSP list (Blast_TracebackFromHSPList, blastn) ----
-
 use crate::extend::gapped::{qsrc, DpTask, GappedParams, Hsp, QSrc, SrcAt, Tree};
 pub use crate::scoring::complexity::complexity_lambda;
 pub use crate::scoring::ka::Karlin;
 use crate::extend::gapped::lanes::Engine;
 use crate::query::Query;
 
-/// Traceback parameters (as rmblastn sets them).
+/// Traceback parameters.
 pub struct TbParams {
-    /// the blastna matrix, `m[q][s]`
+    /// Blastna matrix, `m[q][s]`.
     pub m: [[i32; 16]; 16],
     pub gap_open: i32,
     pub gap_extend: i32,
     /// `-xdrop_gap_final`
     pub x_dropoff: i32,
-    /// per context: the hit-saving cutoff
+    /// Hit-saving cutoff per context.
     pub cutoff: Vec<i32>,
     pub min_diag_separation: i32,
-    /// RMBlast's complexity adjustment: (matrix lambda, base frequencies)
+    /// RMBlast complexity adjustment as (matrix lambda, base frequencies).
     pub complexity: Option<(f64, [f64; 16])>,
-    /// the match reward (rmblastn: 0)
+    /// Match reward. 0 for rmblastn.
     pub reward: i32,
     /// `-evalue`
     pub expect: f64,
-    /// per context: gapped Karlin block (None: no parameters) and effective
-    /// search space
+    /// Gapped Karlin block and effective search space per context.
     pub karlin: Vec<Option<Karlin>>,
     pub eff_searchsp: Vec<i128>,
-    /// e-values from the score with its low bit cleared (the nucleotide
-    /// table's `round_down`; gapped reward/penalty searches)
+    /// Compute e-values from the score with its low bit cleared, as the
+    /// nucleotide table's `round_down` asks for some reward/penalty pairs.
     pub round_down: bool,
-    /// greedy traceback (megablast's `eGreedyTbck`) with this scoring
-    /// instead of `ALIGN_EX`
+    /// Use greedy traceback (megablast's `eGreedyTbck`) with this scoring
+    /// instead of `ALIGN_EX`.
     pub greedy: Option<crate::extend::gapped::greedy::GreedyScoring>,
-    /// record every traceback tried (`TbTry`, with its alignment): only the
-    /// digest gates read them
+    /// Record every traceback attempt as a `TbTry`. Only used for digests.
     pub tries: bool,
-    /// `-perc_identity` (`s_HSPTest`; 0 never rejects)
+    /// `-perc_identity`, applied in `s_HSPTest`. 0 never rejects.
     pub percent_identity: f64,
-    /// containment trees in the list's query's own frame (the default
-    /// mode: as the query searched alone); false: the setup's
-    /// (`-warts-and-all`)
+    /// Build containment trees per query, as if each query were searched
+    /// alone. False under `-warts-and-all`, which shares the setup's tree.
     pub per_query: bool,
 }
 
-/// An HSP through traceback (the `BlastHSP` fields that matter here).
+/// The `BlastHSP` fields traceback needs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TbHsp {
     pub context: i32,
@@ -98,8 +90,8 @@ impl TbHsp {
     }
 }
 
-/// One traceback attempt, as the RMB_DIGEST try hash sees it: `None` when
-/// the HSP was contained in a kept one.
+/// One traceback attempt, as hashed in digests. `done` is `None` when the
+/// HSP was contained in one already kept.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TbTry {
     pub index: i32,

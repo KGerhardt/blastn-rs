@@ -1,14 +1,11 @@
-//! Parquet row groups encoded away from the file's writer
-//! (docs/decisions.md, "Parquet encoded on the search threads"): the
-//! thread that builds a batch's rows also encodes and compresses them into
-//! whole row groups ([`Encoder::encode`]); the writer thread only appends
-//! the encoded bytes ([`Encoded::append`]). A `-procs` worker sends its row
-//! groups as a small Parquet file's bytes ([`Encoded::to_file`]), which the
-//! parent appends without decoding a value ([`Encoded::from_file`]).
+//! Parquet encoding off the writer thread. The thread that builds a
+//! batch's rows also encodes and compresses them into whole row groups, so
+//! the writer thread only appends bytes. A `-procs` worker sends its row
+//! groups as a small Parquet file, which the parent appends without
+//! decoding.
 //!
-//! Row groups are those the batch would have had in one `ArrowWriter`: the
-//! batch's rows, split at the properties' row group limit (1 Mi). The
-//! writer properties are the file's own (one [`parquet_props`] for both).
+//! Row groups are split the same way a single `ArrowWriter` would split
+//! them, using the same `parquet_props`.
 
 use std::io::Write;
 use std::sync::Arc;
@@ -27,11 +24,9 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-/// The writer properties of a result table: zstd, page statistics, the
-/// table's name in the footer. No `sorting_columns`: a search writes the
-/// queries in the order their parts finish (each query's rows together,
-/// in BLAST's order), so the rows are not sorted by `query_index`; readers
-/// sort (`results::view`).
+/// Writer properties for a result table. No `sorting_columns` is set
+/// because a search writes queries in the order their parts finish, so
+/// rows are not sorted by `query_index`. Readers sort (`results::view`).
 pub(crate) fn parquet_props(table: &str) -> parquet::file::properties::WriterProperties {
     use parquet::basic::{Compression, ZstdLevel};
     use parquet::file::metadata::KeyValue;
@@ -41,25 +36,25 @@ pub(crate) fn parquet_props(table: &str) -> parquet::file::properties::WriterPro
         .set_max_row_group_row_count(Some(1 << 20))
         .set_statistics_enabled(EnabledStatistics::Page)
         .set_key_value_metadata(Some(vec![KeyValue::new(schema::KEY_TABLE.into(), table.to_string())]));
-    // per-row strings: dictionaries only waste time
+    // Per-row strings, where dictionaries only cost time.
     for c in ["btop", "qseq", "sseq", "cigar", "cigar_eqx"] {
         p = p.set_column_dictionary_enabled(c.into(), false);
     }
     p.build()
 }
 
-/// Encodes one table's rows into row groups, on any thread (shared).
+/// Encodes one table's rows into row groups. Shared across threads.
 pub struct Encoder {
     factory: ArrowRowGroupWriterFactory,
-    /// the Arrow schema (without metadata: the footer holds it)
+    /// Arrow schema without metadata, which goes in the footer instead.
     schema: SchemaRef,
-    /// the Parquet schema and properties, for a worker's file
+    /// Parquet schema and properties, for a worker's file.
     root: TypePtr,
     props: WriterPropertiesPtr,
     max_rows: usize,
 }
 
-/// A row group being encoded: its column writers and rows so far.
+/// A row group being encoded.
 pub(crate) struct Group {
     writers: Vec<ArrowColumnWriter>,
     pub(crate) rows: usize,
@@ -67,23 +62,23 @@ pub(crate) struct Group {
 
 /// Row groups encoded and compressed, ready to append.
 pub enum Encoded {
-    /// this process's: each row group's column chunks
+    /// Column chunks per row group, encoded in this process.
     Chunks(Vec<Vec<ArrowColumnChunk>>),
-    /// a worker process's: a Parquet file's bytes and its row groups'
-    /// columns, located in them
+    /// A worker's Parquet file bytes, with the location of each row
+    /// group's columns.
     File(bytes::Bytes, Vec<Vec<ColumnCloseResult>>),
 }
 
 impl Encoder {
-    /// The encoder of table `table` (`schema`'s columns) and the file
-    /// writer over `w` it belongs to.
+    /// Creates an encoder for `table` and the file writer over `w` it
+    /// belongs to.
     pub(crate) fn open<W: Write + Send>(w: W, schema: &SchemaRef, table: &str)
                                          -> Result<(Encoder, SerializedFileWriter<W>), String> {
         let props = parquet_props(table);
         let max_rows = props.max_row_group_row_count().unwrap_or(usize::MAX).max(1);
-        // the footer's key/value map holds the metadata (at finish)
+        // Metadata is written to the footer's key/value map at finish.
         let s = Arc::new(schema.as_ref().clone().with_metadata(std::collections::HashMap::<String, String>::new()));
-        // ArrowWriter adds the Arrow schema to the footer's metadata
+        // ArrowWriter adds the Arrow schema to the footer.
         let aw = parquet::arrow::ArrowWriter::try_new(w, s.clone(), Some(props)).map_err(err)?;
         let (fw, factory) = aw.into_serialized_writer().map_err(err)?;
         let root = fw.schema_descr().root_schema_ptr();
@@ -91,13 +86,13 @@ impl Encoder {
         Ok((Encoder { factory, schema: s, root, props, max_rows }, fw))
     }
 
-    /// An encoder without a file (a `-procs` worker's).
+    /// An encoder without a file, for a `-procs` worker.
     pub fn detached(schema: &SchemaRef, table: &str) -> Result<Encoder, String> {
         Ok(Self::open(std::io::sink(), schema, table)?.0)
     }
 
     pub(crate) fn group(&self) -> Result<Group, String> {
-        // the row group index only matters to encryption (not built)
+        // The row group index only matters for encryption, which is not used.
         Ok(Group { writers: self.factory.create_column_writers(0).map_err(err)?, rows: 0 })
     }
 
@@ -105,7 +100,7 @@ impl Encoder {
         self.max_rows
     }
 
-    /// `b`'s rows as whole row groups of at most the row group limit.
+    /// Encodes `b` into row groups of at most the row group limit.
     pub fn encode(&self, b: &RecordBatch) -> Result<Encoded, String> {
         let mut out = Vec::new();
         let mut at = 0;
@@ -138,7 +133,7 @@ impl Group {
 }
 
 impl Encoded {
-    /// Appends the row groups to `fw` (bytes copied, nothing re-encoded).
+    /// Appends the row groups to `fw` without re-encoding.
     pub(crate) fn append<W: Write + Send>(self, fw: &mut SerializedFileWriter<W>) -> Result<(), String> {
         match self {
             Encoded::Chunks(groups) => {
@@ -163,8 +158,8 @@ impl Encoded {
         Ok(())
     }
 
-    /// The row groups as a Parquet file's bytes (a worker's batch on its
-    /// way to the parent; [`Self::from_file`]).
+    /// Writes the row groups as a Parquet file, for sending a worker's
+    /// batch to the parent.
     pub fn to_file(self, enc: &Encoder, out: &mut Vec<u8>) -> Result<(), String> {
         let mut fw = SerializedFileWriter::new(out, enc.root.clone(), enc.props.clone()).map_err(err)?;
         self.append(&mut fw)?;
@@ -172,8 +167,8 @@ impl Encoded {
         Ok(())
     }
 
-    /// The row groups of a file [`Self::to_file`] made (the footer and
-    /// page indexes read; the pages are appended as they are).
+    /// Reads back a file made by [`Self::to_file`]. Only the footer and page
+    /// indexes are parsed; pages are later appended as they are.
     pub fn from_file(b: Vec<u8>) -> Result<Encoded, String> {
         use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
         let bytes = bytes::Bytes::from(b);

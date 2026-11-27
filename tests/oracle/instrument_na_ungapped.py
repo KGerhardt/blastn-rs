@@ -1,26 +1,25 @@
 #!/usr/bin/env python3
-"""Add the RMB_DIGEST stage digests to RMBlast's na_ungapped.c (blast_rs).
+"""Add the RMB_DIGEST stage digests to RMBlast's na_ungapped.c.
 
 Usage: instrument_na_ungapped.py <path/to/na_ungapped.c>
-       (edits in place; the first run keeps the pristine file as .orig, and
-       later runs start again from that .orig)
+       Edits in place. The first run saves the original as .orig and later
+       runs start again from it.
 
-Replaces the per-record RMB_TRACE (instrument_na_ungapped_trace.py), which
-wrote ~650 MB per EDTA call. With RMB_DIGEST=<path>, rmblastn appends one
+A compact replacement for the per-record RMB_TRACE of
+instrument_na_ungapped_trace.py. With RMB_DIGEST=<path>, rmblastn appends one
 TSV line per (query batch, subject) that had any seed:
 
   batch  qlen  oid  seeds  seed_hash  exts  ext_hash  saved
 
 - seeds / seed_hash: every word hit reaching the diagonal logic, in order,
-  hashed as (oid, q_off, s_off). This is the seeding stage's output.
-- exts / ext_hash: every ungapped extension performed, in order, hashed as
+  hashed as (oid, q_off, s_off).
+- exts / ext_hash: every ungapped extension, in order, hashed as
   (q_off, s_off, saved, q_start, s_start, length, score).
-- saved: extensions kept (good_init_extends; drives query batching).
-- batch counts from 0; a new batch starts when the query buffer or its
+- saved: extensions kept (good_init_extends), which drives query batching.
+- batch counts from 0. A new batch starts when the query buffer or its
   length changes, or the oid goes down. qlen is query->length.
 
-At the start of each batch, before its first subject line, parameter lines
-(tagged, so they never look like subject lines):
+Each batch starts with tagged parameter lines before its first subject line:
 
   P  batch  context  cutoff_score  x_dropoff  query_offset  query_length
   M  batch  m[0][0] ... m[15][15]      (matrix[q][s] as the extension reads it)
@@ -28,16 +27,16 @@ At the start of each batch, before its first subject line, parameter lines
 Hash: h = mix(h ^ v) per 32-bit value v, from h = 0, where mix is the
 splitmix64 finalizer. Hashes print as 16 hex digits.
 
-With RMB_DUMP_OID=<oid> as well, full records for that one subject go to
-<path>.dump, 8 little-endian int32 each:
+With RMB_DUMP_OID=<oid> as well, full records for that subject go to
+<path>.dump as 8 little-endian int32 each:
   batch, oid, q_off, s_off, kind, q_start, s_start, score
-kind: 0 seed, 2 extension failed, 3 extension saved (extension fields 0
-for seeds). Use it only to localize a digest mismatch.
+kind is 0 for a seed (extension fields 0), 2 for a failed extension and 3
+for a saved one. Meant for localizing a digest mismatch.
 
-The gapped stage's G lines come from instrument_gapalign.py, through
-RMB_DgFile() defined here.
+instrument_gapalign.py writes the gapped stage's G lines through
+RMB_DgFile(), defined here.
 
-Assumes one search thread (the harness runs -num_threads 1).
+Assumes -num_threads 1.
 """
 import os, shutil, sys
 

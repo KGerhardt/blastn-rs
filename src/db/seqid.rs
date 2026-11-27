@@ -1,6 +1,5 @@
-//! Sequence ids and titles as BLAST's readers and formatters see them:
-//! the FASTA reader's title, `-parse_deflines`'s split, the seqid list,
-//! accessions, gi, and `CDeflineGenerator`'s title cleanup.
+//! Sequence ids and titles as BLAST's FASTA reader and output formatters
+//! produce them.
 
 use crate::db::defline::{Defline, SeqId, worst_rank};
 
@@ -8,9 +7,8 @@ pub fn c_isspace(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
 }
 
-/// The title the FASTA reader keeps (`CFastaDeflineReader::ParseDefline`,
-/// without id parsing): leading white space skipped, cut at the first
-/// control byte.
+/// Title as kept by `CFastaDeflineReader::ParseDefline` without id parsing.
+/// Leading white space is skipped and the title ends at the first control byte.
 pub fn reader_title(d: &[u8]) -> &[u8] {
     let start = d.iter().position(|&c| !c_isspace(c)).unwrap_or(d.len());
     let r = &d[start..];
@@ -21,9 +19,8 @@ pub fn first_token(t: &[u8]) -> &[u8] {
     t.split(|&c| c == b' ').next().unwrap_or(&[])
 }
 
-/// `-parse_deflines`'s split of a defline (`CFastaDeflineReader`): the id
-/// is the leading run of bytes above the space, the title the rest after
-/// white space, cut at the first control byte.
+/// Splits a defline into id and title the way `CFastaDeflineReader` does
+/// under -parse_deflines.
 pub fn split_defline(d: &[u8]) -> (&[u8], &[u8]) {
     let start = d.iter().position(|&c| !c_isspace(c)).unwrap_or(d.len());
     let r = &d[start..];
@@ -59,8 +56,7 @@ pub fn acc(ids: &[SeqId], ver: bool) -> String {
     worst_rank(ids).map(|b| b.label_content(ver)).unwrap_or_default()
 }
 
-/// `CDeflineGenerator`'s cleanup as far as the first token needs it:
-/// trailing `.,;~ `, the TPA-style prefixes, leading spaces, HTML entities.
+/// The part of `CDeflineGenerator`'s title cleanup that can affect the first token.
 pub fn clean_title(t: &[u8]) -> Vec<u8> {
     let s = String::from_utf8_lossy(t).into_owned();
     let mut s = s.trim_end_matches(['.', ',', ';', '~', ' ']).to_string();

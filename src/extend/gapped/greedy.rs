@@ -1,23 +1,22 @@
-//! Greedy gapped extension (megablast's default; `greedy_align.c` and
-//! `BLAST_GreedyGappedAlignment` in `blast_gapalign.c`, BLAST 2.17),
-//! score-only as the preliminary stage runs it. A literal scalar port:
-//! docs/spec/gapped_extension.md §2 lists every rule kept here (the sentinel
-//! writes, `>=` vs `>`, the clamps, the seed estimate).
+//! Greedy gapped extension, megablast's default. Ported from greedy_align.c
+//! and `BLAST_GreedyGappedAlignment` in blast_gapalign.c (BLAST 2.17).
+//! docs/spec/gapped_extension.md section 2 lists the details kept from
+//! BLAST, such as sentinel writes, `>=` versus `>`, clamps and the seed
+//! estimate.
 //!
-//! Sequences: the query context in blastna codes and the subject as bases
-//! 0..3 (BLAST reads it packed; a database N is already its random
-//! substitute). A query ambiguity code never equals a subject base, so it is
-//! a full mismatch.
+//! The query context is in blastna codes and the subject is bases 0..3, as
+//! a database N has already been replaced by a random base. A query
+//! ambiguity code therefore never matches.
 
 /// `kInvalidOffset`
 const INVALID: i32 = -2;
 /// `kInvalidDiag`
 const INVALID_DIAG: i32 = 100_000_000;
-/// `GREEDY_MAX_COST`: the starting `max_dist` (BLAST also caps it by the
-/// database's longest sequence; output never depends on it, §2.6)
+/// `GREEDY_MAX_COST`, the starting `max_dist`. BLAST also caps it by the
+/// longest database sequence, which never changes the output.
 const MAX_DIST0: i32 = 1000;
 
-/// `SGreedySeed`: the longest exact run one side found.
+/// `SGreedySeed`, the longest exact run one side found.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Seed {
     pub start_q: i32,
@@ -25,21 +24,17 @@ pub struct Seed {
     pub match_length: i32,
 }
 
-/// One side's subject: bytes (traceback's uncompressed subject, or a
-/// decoded chunk), or the database's 2-bit packed bases (prelim), read
-/// without decoding. Index `k` is base `k` of the side's slice. Static
-/// dispatch: the byte form compiles to plain loads.
+/// One side's subject, either bytes or 2-bit packed bases read in place.
+/// Index `k` is base `k` of the side's slice.
 trait SSrc: Copy {
     fn len(&self) -> usize;
     fn at(&self, k: usize) -> u8;
     /// Bases `k..k + 8` as eight bytes, base `k` in the low byte.
-    /// SAFETY: `k + 8 <= len` (the byte form reads unchecked).
+    /// SAFETY: `k + 8 <= len`; the byte form reads unchecked.
     unsafe fn word(&self, k: usize) -> u64;
-    /// The bases as bytes, when that is the form.
     fn bytes(&self) -> Option<&[u8]> {
         None
     }
-    /// The bases packed, when that is the form.
     fn packed(&self) -> Option<PackedSide<'_>> {
         None
     }
@@ -90,22 +85,20 @@ impl SSrc for PackedSide<'_> {
 }
 
 /// Bytes `at..at + 8` of `v`, little-endian, unchecked.
-/// SAFETY: the caller keeps `at + 8 <= v.len()`.
+/// SAFETY: requires `at + 8 <= v.len()`.
 #[inline(always)]
 unsafe fn load8(v: &[u8], at: usize) -> u64 {
     debug_assert!(at + 8 <= v.len());
     u64::from_le(unsafe { std::ptr::read_unaligned(v.as_ptr().add(at) as *const u64) })
 }
 
-/// One side's sequences: forward (base i of `q`, j of `s`) or reverse
-/// (counted back from the ends).
+/// One side's sequences, read forward or, with `rev`, back from the ends.
 struct Side<'a, S: SSrc> {
     q: &'a [u8],
     s: S,
     rev: bool,
-    /// the traceback's uncompressed subject (blastna with true codes):
-    /// a query ambiguity code never matches (`seq1 < 4` in the rem == 4
-    /// branch), so neither does a subject one
+    /// Traceback's uncompressed blastna subject. A query ambiguity code
+    /// never matches (`seq1 < 4` in BLAST's rem == 4 branch).
     uncompressed: bool,
 }
 
@@ -118,18 +111,16 @@ impl<S: SSrc> Side<'_, S> {
     fn len2(&self) -> i32 {
         self.s.len() as i32
     }
-    /// the SWAR mask of query ambiguity codes (traceback only)
+    /// SWAR mask for query ambiguity codes, traceback only.
     #[inline(always)]
     fn bad(&self) -> u64 {
         if self.uncompressed { 0xFCFC_FCFC_FCFC_FCFC } else { 0 }
     }
-    /// `s_FindFirstMismatch` (compressed branch): the run of equal bases
-    /// from (i, j). Eight bases per step (SWAR): `x = (q ^ s) | (q & 0xFC…)`
-    /// is non-zero in the first byte where the bases differ or (traceback's
-    /// uncompressed subject) the query base is an ambiguity code (≥ 4), so
-    /// the run is the count of zero bytes before it, in step order: the low
-    /// bytes first going forward, the high bytes first going back. Equal by
-    /// construction to [`Side::run_bytes`] (unit test `swar_run`).
+    /// `s_FindFirstMismatch`, compressed branch. Length of the run of equal
+    /// bases from (i, j), eight bases at a time. `x = (q ^ s) | (q & bad)` is
+    /// non-zero in the first byte that differs or holds a query ambiguity
+    /// code, so the run is the count of zero bytes before it. Matches
+    /// [`Side::run_bytes`] (test `swar_run`).
     #[inline(always)]
     fn run(&self, i: i32, j: i32) -> i32 {
         if i < 0 || j < 0 {
@@ -138,7 +129,7 @@ impl<S: SSrc> Side<'_, S> {
         let (l1, l2) = (self.q.len(), self.s.len());
         let (mut a, mut b) = (i as usize, j as usize);
         let bad = self.bad();
-        // (the loop conditions keep every word inside both sequences)
+        // The loop conditions keep every word inside both sequences.
         let word = load8;
         if self.rev {
             while a + 8 <= l1 && b + 8 <= l2 {
@@ -164,13 +155,13 @@ impl<S: SSrc> Side<'_, S> {
         (a as i32 - i) + self.run_bytes(a as i32, b as i32)
     }
 
-    /// [`Side::run`] for the wavefront (`l1`, `l2` the lengths): the first
-    /// eight bases compared inline, the rest (1.4% of runs) by `run`.
+    /// [`Side::run`] with the first eight bases compared inline. Few runs
+    /// are longer.
     #[inline(always)]
     fn run_at(&self, i: i32, j: i32, l1: usize, l2: usize) -> i32 {
         let (a, b) = (i as usize, j as usize);
         if i >= 0 && j >= 0 && a + 8 <= l1 && b + 8 <= l2 {
-            // SAFETY: a + 8 <= l1, b + 8 <= l2
+            // SAFETY: a + 8 <= l1 and b + 8 <= l2.
             let (qw, sw) = unsafe {
                 if self.rev {
                     (load8(self.q, l1 - a - 8), self.s.word(l2 - b - 8))
@@ -194,7 +185,7 @@ impl<S: SSrc> Side<'_, S> {
         r
     }
 
-    /// The byte-at-a-time run (BLAST's loop).
+    /// Byte-at-a-time run, as BLAST's loop.
     fn run_bytes(&self, i: i32, j: i32) -> i32 {
         let (l1, l2) = (self.len1(), self.len2());
         let (mut a, mut b) = (i, j);
@@ -220,18 +211,17 @@ impl<S: SSrc> Side<'_, S> {
     }
 }
 
-/// Result of one side: the return value (distance or score), extents and
-/// the seed; `None` when not converged within `max_dist`. With traceback,
-/// the prelim edit block (runs, merged when the operation repeats).
+/// Result of one side: distance or score, extents and seed. With traceback,
+/// also the edit block.
 struct SideOut {
     value: i32,
     len1: i32,
     len2: i32,
     seed: Seed,
     edit: Vec<(u8, i32)>,
-    /// diagonal cells the extension visited (its cost)
+    /// Diagonal cells visited, used as the extension's cost.
     cells: u64,
-    /// the last distance run (non-affine)
+    /// Last distance reached (non-affine).
     last_d: i32,
 }
 
@@ -246,22 +236,20 @@ fn edit_add(e: &mut Vec<(u8, i32)>, op: u8, n: i32) {
     }
 }
 
-/// The distance rows (`last_seq2_off`): the prelim reuses two rows
-/// (non-affine) or a ring of `max_penalty + 1` (affine); the traceback
-/// keeps every row, over the diagonal range it covers. Only cells the
-/// forward pass wrote are ever read, so the layouts give the same results.
+/// Distance rows (`last_seq2_off`). The prelim reuses two rows (non-affine)
+/// or a ring of `max_penalty + 1` (affine). Traceback keeps every row.
+/// Only cells the forward pass wrote are read, so all layouts agree.
 trait Rows<T: Copy> {
-    /// row `d` is about to be written for diagonals `lo..=hi`
+    /// Row `d` is about to be written for diagonals `lo..=hi`.
     fn start(&mut self, d: i32, lo: i32, hi: i32);
     fn get(&self, d: i32, k: i32) -> T;
     fn set(&mut self, d: i32, k: i32, v: T);
 }
 
-/// Physical rows reused cyclically: row d is `d % n` (two for the
-/// non-affine prelim, `max_penalty + 1` for the affine one).
+/// Rows reused cyclically, row d at `d % n`.
 struct Cyclic<T> {
     rows: Vec<Vec<T>>,
-    /// `rows.len() - 1` when a power of two (`d & mask` = `d % len`)
+    /// `rows.len() - 1` when that is a power of two, else 0.
     mask: usize,
 }
 
@@ -285,11 +273,10 @@ impl<T: Copy> Rows<T> for Cyclic<T> {
     }
 }
 
-/// Every row kept (traceback): row d covers `lo - 3 ..= hi + 3`.
+/// Every row kept, for traceback. Row d covers `lo - 3 ..= hi + 3`.
 struct AllRows<T> {
-    /// per row: (first k, start in `data`, length)
+    /// Per row: (first k, start in `data`, length).
     rows: Vec<(i32, u32, u32)>,
-    /// every row's cells, one arena
     data: Vec<T>,
     blank: T,
 }
@@ -306,7 +293,7 @@ impl<T: Copy> Rows<T> for AllRows<T> {
         if self.rows.len() <= d {
             self.rows.resize(d + 1, (0, 0, 0));
         }
-        // an empty range (lo > hi) is never written or read
+        // An empty range (lo > hi) is never written or read.
         let n = (hi - lo + 7).max(0) as usize;
         let st = self.data.len();
         self.data.resize(st + n, self.blank);
@@ -329,8 +316,8 @@ impl<T: Copy> Rows<T> for AllRows<T> {
     }
 }
 
-/// `BLAST_GreedyAlign` (non-affine; costs already doubled for odd rewards),
-/// with its traceback when `tb`.
+/// `BLAST_GreedyAlign`, non-affine, with costs already doubled for odd
+/// rewards. Also traces back when `tb`.
 fn greedy_align<S: SSrc>(side: &Side<S>, xdrop: i32, match_cost: i32, mismatch_cost: i32, max_dist: i32, tb: bool)
                 -> Option<SideOut> {
     if tb {
@@ -340,18 +327,17 @@ fn greedy_align<S: SSrc>(side: &Side<S>, xdrop: i32, match_cost: i32, mismatch_c
     }
 }
 
-/// Where the row loop keeps its distance rows: raw cell pointers indexed
-/// by diagonal. Every row is `INVALID` where the loop has not written it.
+/// Storage for the row loop's distance rows, as raw pointers indexed by
+/// diagonal. Unwritten cells read `INVALID`.
 trait RowStore {
-    /// row 0, holding diagonal `origin`
+    /// Row 0, holding diagonal `origin`.
     fn first(&mut self, origin: i32) -> *mut i32;
-    /// rows `d - 1` and `d`, row `d` about to be written for `tlo..=thi`;
-    /// both readable and writable over `tlo - 2 ..= thi + 2 + LANES`
+    /// Rows `d - 1` and `d`, with row `d` about to be written for
+    /// `tlo..=thi`. Both are valid over `tlo - 2 ..= thi + 2 + LANES`.
     fn rows(&mut self, d: i32, tlo: i32, thi: i32) -> (*mut i32, *mut i32);
 }
 
-/// Two rows reused (the prelim: row `d` at `(d & 1) * width`), fresh in
-/// `origin ± (max_dist + 2)` plus the vector slack.
+/// Prelim storage: two rows reused, row `d` at `(d & 1) * width`.
 struct TwoRows {
     base: *mut i32,
     width: usize,
@@ -364,19 +350,19 @@ impl RowStore for TwoRows {
     }
     #[inline(always)]
     fn rows(&mut self, d: i32, _: i32, _: i32) -> (*mut i32, *mut i32) {
-        // SAFETY: both rows lie in the allocation (TwoRows' constructor)
+        // SAFETY: both rows lie within the allocation.
         unsafe {
             if d & 1 == 1 { (self.base, self.base.add(self.width)) } else { (self.base.add(self.width), self.base) }
         }
     }
 }
 
-/// Every row kept (the traceback), one arena: row `d` covers
-/// `tlo - 3 ..= thi + 3 + LANES`, all `INVALID` when started. The arena
-/// opens with `pad` unused cells so that every row's diagonal-indexed base
-/// pointer lies inside it.
+/// Traceback storage: every row in one arena. Row `d` covers
+/// `tlo - 3 ..= thi + 3 + LANES` and starts `INVALID`. The arena opens with
+/// `pad` unused cells so every row's diagonal-indexed base pointer is
+/// inside it.
 struct Arena {
-    /// per row: (first diagonal, start in `data`, length)
+    /// Per row: (first diagonal, start in `data`, length).
     rows: Vec<(i32, u32, u32)>,
     data: Vec<i32>,
 }
@@ -387,22 +373,22 @@ impl Arena {
         self.data.clear();
         self.data.resize(pad, INVALID);
     }
-    /// starts row `d` (`d` = the rows so far) over `lo - 3 ..= hi + 3 + LANES`
+    /// Starts the next row over `lo - 3 ..= hi + 3 + LANES`.
     fn start(&mut self, lo: i32, hi: i32) {
         let n = (hi - lo + 7).max(0) as usize + LANES;
         let st = self.data.len();
         self.data.resize(st + n, INVALID);
-        // the padding keeps the row's diagonal 0 inside the arena
+        // The padding keeps the row's diagonal 0 inside the arena.
         assert!(st as i32 >= lo - 3);
         self.rows.push((lo - 3, st as u32, n as u32));
     }
     #[inline(always)]
     fn base(&mut self, d: i32) -> *mut i32 {
         let (off, st, _) = self.rows[d as usize];
-        // SAFETY: st >= off (start's assert): the pointer is inside the arena
+        // SAFETY: st >= off by the assert in `start`.
         unsafe { self.data.as_mut_ptr().add((st as i32 - off) as usize) }
     }
-    /// cell (d, k), `INVALID` outside the row
+    /// Cell (d, k), `INVALID` outside the row.
     fn get(&self, d: i32, k: i32) -> i32 {
         let (off, st, n) = self.rows[d as usize];
         let i = k - off;
@@ -422,9 +408,8 @@ impl RowStore for Arena {
     }
 }
 
-/// The greedy kernel's scratch, one per thread (megablast runs the prelim
-/// ~10^5-10^6 times per query): the prelim's two rows of `width` cells,
-/// `INVALID` between calls, the traceback's arena, and `max_score`.
+/// Per-thread scratch, since megablast runs the prelim very often per
+/// query. The prelim's two rows stay `INVALID` between calls.
 struct GreedyScratch {
     two: Vec<i32>,
     width: usize,
@@ -440,11 +425,8 @@ thread_local! {
 }
 
 impl GreedyScratch {
-    /// [`greedy_rows`] with the traceback when `tb` (on the arena), else
-    /// on two fresh rows: a wider `max_dist` reallocates them; after the
-    /// call, the band it can have written (`origin - (d + 2) ..= origin + d
-    /// + 2 + LANES`, `d` the last distance) is reset. A byte subject runs
-    /// on `tier`'s cells (identical results).
+    /// [`greedy_rows`] on the arena when `tb`, else on the two rows. After
+    /// the call, the band it may have written is reset to `INVALID`.
     #[allow(clippy::too_many_arguments)]
     fn run<S: SSrc>(&mut self, side: &Side<S>, xdrop: i32, match_cost: i32, mismatch_cost: i32, max_dist: i32, tb: bool,
                     tier: Tier) -> Option<SideOut> {
@@ -476,8 +458,7 @@ impl GreedyScratch {
     }
 }
 
-/// [`greedy_rows`] on `tier`'s vector cells (bytes or packed subjects),
-/// or on the scalar cells.
+/// [`greedy_rows`] on `tier`'s vector cells, or the scalar cells.
 fn run_cells<S: SSrc, R: RowStore>(side: &Side<S>, k: &Kernel, rows: &mut R, max_score: &mut Vec<i32>, tier: Tier)
                                    -> Option<(SideOut, i32)> {
     if tier != Tier::Scalar {
@@ -497,7 +478,7 @@ fn run_cells<S: SSrc, R: RowStore>(side: &Side<S>, k: &Kernel, rows: &mut R, max
 #[inline(always)]
 fn run_tier<S: VSub, R: RowStore>(side: &Side<S>, k: &Kernel, rows: &mut R, max_score: &mut Vec<i32>, tier: Tier)
                                   -> Option<(SideOut, i32)> {
-    // SAFETY: `tier` is one this CPU runs (`tiers`)
+    // SAFETY: `tier` comes from `tiers`, so this CPU supports it.
     unsafe {
         match tier {
             #[cfg(target_arch = "x86_64")]
@@ -513,8 +494,8 @@ fn run_tier<S: VSub, R: RowStore>(side: &Side<S>, k: &Kernel, rows: &mut R, max_
     }
 }
 
-/// The traceback from the best point back to distance 0
-/// (`s_GetNextNonAffineTback`), appended to `out.edit`.
+/// Traceback from the best point to distance 0, appended to `out.edit`
+/// (`s_GetNextNonAffineTback`).
 fn traceback_walk(rows: &Arena, out: &mut SideOut, best_diag: i32, origin: i32) {
     let (mut d, mut diag, mut s2) = (out.value, best_diag, out.len2);
     while d > 0 {
@@ -548,7 +529,7 @@ fn traceback_walk(rows: &Arena, out: &mut SideOut, best_diag: i32, origin: i32) 
     edit_add(&mut out.edit, OP_SUB, rows.get(0, origin));
 }
 
-/// The non-affine greedy parameters (costs doubled for odd rewards).
+/// Non-affine greedy parameters, costs doubled for odd rewards.
 struct Kernel {
     xdrop: i32,
     match_cost: i32,
@@ -556,21 +537,19 @@ struct Kernel {
     max_dist: i32,
 }
 
-/// The ceiling of `x / h` for `h > 0` (BLAST's `ceil((double) x / h)`;
-/// exact for every `i32`).
+/// Integer form of BLAST's `ceil((double) x / h)` for `h > 0`.
 #[inline(always)]
 fn ceil_div(x: i32, h: i32) -> i32 {
     let q = x / h;
     if x % h != 0 && x > 0 { q + 1 } else { q }
 }
 
-/// Diagonals per vector of the SIMD cell kernel (and the rows' slack for
-/// its whole-vector loads and stores past a row's last diagonal).
+/// Diagonals per vector in the SIMD cell kernel, and the row slack its
+/// whole-vector loads and stores need past a row's end.
 const LANES: usize = 8;
 
-/// The prelim kernel's state across one distance row's cells: the low and
-/// high diagonal bounds, the sequence-end flags, the row's furthest point
-/// (`i + j`, its `j` and diagonal), and the longest run (the seed).
+/// Kernel state across one distance row. `ext`, `ext_j` and `ext_k` are the
+/// row's furthest point (i + j), its j and its diagonal.
 struct RowSt {
     lo: i32,
     hi: i32,
@@ -583,18 +562,17 @@ struct RowSt {
     seed: Seed,
 }
 
-/// The cells of one distance row: diagonals `from..=to` of row `cur` from
-/// row `prev`, `xs` the row's X-drop bound.
+/// Computes diagonals `from..=to` of row `cur` from row `prev`. `xs` is the
+/// row's X-drop bound.
 trait Cells<S: SSrc> {
-    /// SAFETY: `prev` and `cur` readable / writable over
-    /// `from - 1 ..= to + 1 + LANES`. Writes the [`sentinels`] into `prev`
-    /// (by the row's end at the latest).
+    /// SAFETY: `prev` and `cur` must be valid over `from - 1 ..= to + 1 +
+    /// LANES`. Writes the [`sentinels`] into `prev`.
     unsafe fn cells(side: &Side<S>, st: &mut RowSt, prev: *mut i32, cur: *mut i32, from: i32, to: i32, xs: i32,
                     origin: i32);
 }
 
-/// BLAST's sentinels: diagonals `from - 1`, `from`, `to`, `to + 1` of the
-/// previous row read as `INVALID` (written there before the row's cells).
+/// BLAST's sentinels: diagonals `from - 1`, `from`, `to` and `to + 1` of
+/// the previous row are set to `INVALID` before the row is computed.
 #[inline(always)]
 unsafe fn sentinels(prev: *mut i32, from: i32, to: i32) {
     unsafe {
@@ -605,7 +583,7 @@ unsafe fn sentinels(prev: *mut i32, from: i32, to: i32) {
     }
 }
 
-/// One cell at a time (BLAST's loop).
+/// One cell at a time, as BLAST's loop.
 struct Scalar;
 
 impl<S: SSrc> Cells<S> for Scalar {
@@ -619,7 +597,6 @@ impl<S: SSrc> Cells<S> for Scalar {
     }
 }
 
-/// [`Cells::cells`], one cell at a time.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn cells_scalar<S: SSrc>(side: &Side<S>, st: &mut RowSt, prev: *const i32, cur: *mut i32, from: i32, to: i32,
@@ -664,9 +641,8 @@ unsafe fn cells_scalar<S: SSrc>(side: &Side<S>, st: &mut RowSt, prev: *const i32
     }
 }
 
-/// The cell kernel's tiers, all giving the same result: the scalar loop and
-/// the vector kernel ([`cells_vec`]) on SSE4.1, AVX2, AVX-512 (F + BW) or
-/// NEON, the widest the CPU has chosen once at run time ([`best_tier`]).
+/// Cell kernel tiers: scalar, or [`cells_vec`] on SSE4.1, AVX2, AVX-512
+/// (F + BW) or NEON. All give the same result.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Tier {
     Scalar,
@@ -680,7 +656,7 @@ pub(crate) enum Tier {
     Neon,
 }
 
-/// Every tier this CPU can run, scalar first (tests).
+/// Every tier this CPU can run, scalar first.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn tiers() -> Vec<Tier> {
     #[allow(unused_mut)]
@@ -702,46 +678,42 @@ pub(crate) fn tiers() -> Vec<Tier> {
     v
 }
 
-/// The widest tier this CPU runs (read once).
+/// The widest tier this CPU runs, detected once.
 pub(crate) fn best_tier() -> Tier {
     static T: std::sync::OnceLock<Tier> = std::sync::OnceLock::new();
     *T.get_or_init(|| *tiers().last().unwrap())
 }
 
-/// One vector of `i32` lanes, a lane per diagonal. A mask has all bits set
-/// in its true lanes and none in the others.
+/// A vector of `i32` lanes, one per diagonal. Masks are all-ones or zero
+/// per lane.
 trait GVec: Copy {
     const N: usize;
     unsafe fn splat(x: i32) -> Self;
     unsafe fn iota() -> Self;
-    /// lanes `0..n` read from `p` (`n <= N`); the others any value. Tiers
-    /// up to [`LANES`] wide read whole vectors (the rows' slack).
+    /// Reads lanes `0..n`; others are unspecified. Tiers up to [`LANES`]
+    /// wide read whole vectors into the row slack.
     unsafe fn load(p: *const i32, n: usize) -> Self;
-    /// lanes `0..n` written to `p`; tiers up to [`LANES`] wide write whole
-    /// vectors (the rows' slack).
+    /// Writes lanes `0..n`. Tiers up to [`LANES`] wide write whole vectors
+    /// into the row slack.
     unsafe fn store(self, p: *mut i32, n: usize);
     unsafe fn add(self, o: Self) -> Self;
     unsafe fn sub(self, o: Self) -> Self;
     unsafe fn max(self, o: Self) -> Self;
-    /// mask of `self > o`
     unsafe fn gt(self, o: Self) -> Self;
-    /// mask of `self == o`
     unsafe fn eq(self, o: Self) -> Self;
     unsafe fn and(self, o: Self) -> Self;
     unsafe fn or(self, o: Self) -> Self;
-    /// `!self & o`
+    /// `!self & o`.
     unsafe fn andnot(self, o: Self) -> Self;
-    /// per lane `m ? b : a` (`m` a mask)
+    /// Per lane `m ? b : a`.
     unsafe fn sel(m: Self, a: Self, b: Self) -> Self;
-    /// a mask's lanes as bits, lane 0 lowest
+    /// A mask's lanes as bits, lane 0 lowest.
     unsafe fn bits(self) -> u32;
-    /// per lane where `m`: the four bytes at `base + idx` (little-endian),
-    /// else 0
+    /// Where `m`, the four bytes at `base + idx` (little-endian), else 0.
     unsafe fn gather4(base: *const u8, idx: Self, m: Self) -> Self;
-    /// per lane where `m`: the four packed bases from base `off + idx` of
-    /// `p` as bytes (0..=3, the first in the low byte, as [`GVec::gather4`]
-    /// reads bytes), else 0.
-    /// SAFETY: `((off + idx) >> 2) + 4 <= p.len()` in every lane of `m`
+    /// Where `m`, the four packed bases from base `off + idx` as bytes laid
+    /// out like [`GVec::gather4`], else 0.
+    /// SAFETY: `((off + idx) >> 2) + 4 <= p.len()` in every lane of `m`.
     #[inline(always)]
     unsafe fn gather_packed(p: *const u8, off: i32, idx: Self, m: Self) -> Self {
         unsafe {
@@ -757,20 +729,19 @@ trait GVec: Copy {
             Self::load(o.as_ptr(), Self::N)
         }
     }
-    /// bytewise mask of `self == o`
+    /// Bytewise mask of `self == o`.
     unsafe fn eq8(self, o: Self) -> Self;
-    /// logical shifts within each lane
+    /// Logical shifts within each lane.
     unsafe fn shr8(self) -> Self;
     unsafe fn shr16(self) -> Self;
     unsafe fn shl8(self) -> Self;
     unsafe fn shl16(self) -> Self;
-    /// the lanes (the first `N` of the array; the rest undefined but
-    /// initialized memory is not needed: they are never read)
+    /// The lanes, in the first `N` entries of the array.
     #[inline(always)]
     unsafe fn arr(self) -> [i32; 16] {
         let mut a = std::mem::MaybeUninit::<[i32; 16]>::uninit();
         unsafe {
-            // the lanes past N are zeroed only when N < 16 (cheap, rare)
+            // Zero the entries past N so the array is initialised.
             if Self::N < 16 {
                 (a.as_mut_ptr() as *mut i32).add(Self::N).write_bytes(0, 16 - Self::N);
             }
@@ -778,20 +749,19 @@ trait GVec: Copy {
             a.assume_init()
         }
     }
-    /// lane `l`
     #[inline(always)]
     unsafe fn lane(self, l: u32) -> i32 {
         unsafe { self.arr()[l as usize] }
     }
-    /// all `N` lanes to `p`
+    /// Writes all `N` lanes.
     unsafe fn store_all(self, p: *mut i32);
-    /// the row's first vector with the sentinels: lane 0 of `b` and lanes
-    /// 0, 1 of `c` set to `inv` (`lane0`, `lane01` their masks)
+    /// Applies the sentinels to the row's first vector: lane 0 of `b` and
+    /// lanes 0 and 1 of `c` become `inv`.
     #[inline(always)]
     unsafe fn edge(b: Self, c: Self, inv: Self, lane0: Self, lane01: Self) -> (Self, Self) {
         unsafe { (Self::sel(lane0, b, inv), Self::sel(lane01, c, inv)) }
     }
-    /// the maximum and the first lane holding it
+    /// The maximum and the first lane holding it.
     #[inline(always)]
     unsafe fn hmax(self) -> (i32, u32) {
         let a = unsafe { self.arr() };
@@ -805,19 +775,19 @@ trait GVec: Copy {
     }
 }
 
-/// One packed byte's four bases as four bytes, the first (high bits) in the
+/// Expands a packed byte to four bytes, the first base (high bits) in the
 /// low byte.
 #[inline(always)]
 fn expand4(b: u32) -> u32 {
     ((b >> 6) & 3) | ((b >> 4) & 3) << 8 | ((b >> 2) & 3) << 16 | (b & 3) << 24
 }
 
-/// A subject the vector cells read: bytes or packed bases.
+/// Subject access for the vector cells.
 trait VSub: SSrc {
-    /// per lane where `m`: bases `idx..idx + 4` as bytes, else 0
-    /// SAFETY: those bases exist and `idx < self.kmax()`
+    /// Where `m`, bases `idx..idx + 4` as bytes, else 0.
+    /// SAFETY: those bases exist and `idx < self.kmax()`.
     unsafe fn gather<V: GVec>(&self, idx: V, m: V) -> V;
-    /// positions from which a gather may read whole words: `idx < kmax`
+    /// A gather may read whole words only from `idx < kmax`.
     fn kmax(&self) -> i32;
 }
 
@@ -837,15 +807,15 @@ impl VSub for PackedSide<'_> {
     unsafe fn gather<V: GVec>(&self, idx: V, m: V) -> V {
         unsafe { V::gather_packed(self.p.as_ptr(), self.off as i32, idx, m) }
     }
-    /// a gather reads the four bytes from base `off + idx`'s byte: those
-    /// must lie in `p` (packed slices carry no padding)
+    /// A gather reads four bytes from base `off + idx`'s byte, and packed
+    /// slices have no padding.
     #[inline(always)]
     fn kmax(&self) -> i32 {
         (4 * self.p.len() as i64 - 12 - self.off as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32
     }
 }
 
-/// [`GVec::gather4`] by scalar loads (tiers without a gather).
+/// [`GVec::gather4`] by scalar loads, for tiers without a gather.
 #[inline(always)]
 unsafe fn gather4_scalar<V: GVec>(base: *const u8, idx: V, m: V) -> V {
     unsafe {
@@ -860,21 +830,17 @@ unsafe fn gather4_scalar<V: GVec>(base: *const u8, idx: V, m: V) -> V {
     }
 }
 
-/// The vector cells for byte subjects (the prelim's decoded chunks, the
-/// traceback's window), `V::N` diagonals at a time: the predecessors' max
-/// and the X-drop test for all lanes, the first four bases of every passing
-/// lane's run gathered and compared at once, a scalar run only for lanes
-/// whose four bases all match, the bounds, seed and furthest point from
-/// lane masks with BLAST's order (the first lane wins a tie, as the scalar
-/// loop's strict `>` does). A vector with a passing lane within four bases
-/// of a sequence end, or whose run reaches one, runs on [`cells_scalar`].
+/// Vector cells, `V::N` diagonals at a time. The X-drop test runs on all
+/// lanes, and the first four bases of each passing lane's run are compared
+/// at once. Only lanes whose four bases all match continue with a scalar
+/// run. Ties go to the first lane, matching the scalar loop's strict `>`.
+/// A vector near a sequence end, or whose run reaches one, falls back to
+/// [`cells_scalar`].
 ///
-/// Equal to the scalar loop: the cells written are the same, except that a
-/// failing cell on the low edge (which the scalar loop leaves unwritten) and
-/// the lanes past `to` may get `INVALID`; neither is read before it is
-/// rewritten (the next row reads `lo - 1 ..= hi + 1` of this one after
-/// overwriting its edges with `INVALID`).
-/// (`UNC`: the traceback's uncompressed sequences, `side.uncompressed`)
+/// The cells written match the scalar loop, except that a failing cell on
+/// the low edge and lanes past `to` may get `INVALID`. Neither is read
+/// before the next row overwrites its edges. `UNC` is set for traceback's
+/// uncompressed sequences.
 struct VecCells<V, const UNC: bool>(std::marker::PhantomData<V>);
 
 impl<S: VSub, V: GVec, const UNC: bool> Cells<S> for VecCells<V, UNC> {
@@ -885,8 +851,8 @@ impl<S: VSub, V: GVec, const UNC: bool> Cells<S> for VecCells<V, UNC> {
     }
 }
 
-// (no target_feature: always inlined into a tier's greedy_rows_*, which has
-// it, so the intrinsics inline there)
+// No target_feature here. This is always inlined into a tier's
+// greedy_rows_*, which has it.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn cells_vec<V: GVec, const UNC: bool, S: VSub>(side: &Side<S>, st: &mut RowSt, prev: *mut i32,
@@ -895,18 +861,18 @@ unsafe fn cells_vec<V: GVec, const UNC: bool, S: VSub>(side: &Side<S>, st: &mut 
     let (len1, len2) = (side.len1(), side.len2());
     let qp = side.q.as_ptr();
     let rev = side.rev;
-    // the subject positions a whole-word gather may start from (`kmax`),
-    // as bounds on j: forward the gather starts at j, back at len2 - 4 - j
+    // Bounds on j for a whole-word gather. Forward it starts at j, backward
+    // at len2 - 4 - j.
     let km = side.s.kmax() as i64;
     let (jhi, jlo) = if rev {
         (len2 - 3, (len2 as i64 - 4 - km).clamp(-1, i32::MAX as i64) as i32)
     } else {
         ((len2 - 3).min(km.min(i32::MAX as i64) as i32), -1)
     };
-    // SAFETY: the tier's features (the caller's target feature)
+    // SAFETY: the caller enables the tier's target features.
     unsafe {
         let (lane, one, neg1, inv, xs1) = (V::iota(), V::splat(1), V::splat(-1), V::splat(INVALID), V::splat(xs - 1));
-        // a lane is fast when its first four bases lie inside both sequences
+        // A lane is fast when its first four bases lie inside both sequences.
         let (ilim, jlim, qend, send) = (V::splat(len1 - 3), V::splat(jhi), V::splat(len1 - 4), V::splat(len2 - 4));
         let jlov = V::splat(jlo);
         let (bytes1, fc, low, z) = (V::splat(0x0101_0101), V::splat(0xFCFC_FCFCu32 as i32), V::splat(0xFF), V::splat(0));
@@ -918,8 +884,8 @@ unsafe fn cells_vec<V: GVec, const UNC: bool, S: VSub>(side: &Side<S>, st: &mut 
             let mut a = V::load(p.add(1), n as usize);
             let mut b = V::load(p, n as usize);
             let mut c = V::load(p.sub(1), n as usize);
-            // the sentinels, applied here and stored at the row's end (a
-            // load overlapping a scalar store in flight would wait for it)
+            // Apply the sentinels in registers and store them at the row's
+            // end, so loads here do not stall on pending scalar stores.
             if k0 == from {
                 (b, c) = V::edge(b, c, inv, lane0, lane01);
             }
@@ -943,7 +909,7 @@ unsafe fn cells_vec<V: GVec, const UNC: bool, S: VSub>(side: &Side<S>, st: &mut 
                 continue;
             }
             let pm = pass.bits();
-            // the low edge advances over the failing cells it meets
+            // The low edge advances over leading failing cells.
             if st.lo == k0 {
                 st.lo += (!pm & ((1u32 << n) - 1)).trailing_ones() as i32;
             }
@@ -952,17 +918,16 @@ unsafe fn cells_vec<V: GVec, const UNC: bool, S: VSub>(side: &Side<S>, st: &mut 
                 k0 += nl;
                 continue;
             }
-            // the first four bases of each passing lane's run, in step order
-            // (low byte first forward, high byte first back)
+            // First four bases of each passing lane's run, in step order.
             let (qi, si) = if rev { (qend.sub(i0), send.sub(j0)) } else { (i0, j0) };
             let qg = V::gather4(qp, qi, pass);
             let sg = side.s.gather(si, pass);
             let mut eq = qg.eq8(sg);
             if UNC {
-                // the traceback: a query ambiguity code (>= 4) never matches
+                // A query ambiguity code (>= 4) never matches.
                 eq = eq.and(qg.and(fc).eq8(z));
             }
-            // prefix AND of the equal bytes in step order, then count them
+            // Prefix AND of the equal bytes in step order, then count them.
             let pf = if rev {
                 let e = eq.and(eq.shr8().or(V::splat(0xFF00_0000u32 as i32)));
                 e.and(e.shr16().or(V::splat(0xFFFF_0000u32 as i32)))
@@ -976,8 +941,8 @@ unsafe fn cells_vec<V: GVec, const UNC: bool, S: VSub>(side: &Side<S>, st: &mut 
             let mut m = cnt.and(low).and(pass);
             let long = m.eq(V::splat(4)).bits();
             if long != 0 {
-                // runs past four bases: the scalar run; a run reaching a
-                // sequence end moves the bounds, so the vector goes scalar
+                // Longer runs continue in scalar. A run reaching a sequence
+                // end moves the bounds, so the whole vector redoes in scalar.
                 let (ia, ja, mut ma) = (i0.arr(), j0.arr(), m.arr());
                 let mut ends = false;
                 let mut bits = long;
@@ -999,14 +964,14 @@ unsafe fn cells_vec<V: GVec, const UNC: bool, S: VSub>(side: &Side<S>, st: &mut 
             let j = j0.add(m);
             V::sel(pass, inv, j).store(cur.add(k0 as usize), n as usize);
             st.hi = k0 + 31 - pm.leading_zeros() as i32;
-            // the seed: the first lane with the longest run, if it beats the
-            // longest so far (failing lanes hold 0, never above it)
+            // Seed: the first lane with the longest run, if it beats the
+            // longest so far. Failing lanes hold 0.
             if m.gt(V::splat(st.longest)).bits() != 0 {
                 let (hm, l) = m.hmax();
                 st.longest = hm;
                 st.seed = Seed { start_q: i0.lane(l), start_s: j0.lane(l), match_length: hm };
             }
-            // the furthest point i + j: the first lane holding the maximum
+            // Furthest point i + j, first lane holding the maximum.
             let v = V::sel(pass, V::splat(i32::MIN), sum.add(m.add(m)));
             let (hv, l) = v.hmax();
             if hv > st.ext {
@@ -1020,8 +985,7 @@ unsafe fn cells_vec<V: GVec, const UNC: bool, S: VSub>(side: &Side<S>, st: &mut 
     }
 }
 
-/// A tier's `greedy_rows` entry: the vector cells under its target
-/// features (the intrinsics inline here).
+/// A tier's `greedy_rows` entry, compiled with its target features.
 macro_rules! tier_rows {
     ($name:ident, $feat:literal, $v:ty) => {
         #[target_feature(enable = $feat)]
@@ -1101,7 +1065,7 @@ mod x86v {
                 let g = _mm256_add_epi32(idx.0, _mm256_set1_epi32(off));
                 let x = _mm256_mask_i32gather_epi32::<1>(_mm256_setzero_si256(), p as *const i32,
                                                          _mm256_srli_epi32::<2>(g), m.0);
-                // the base's byte and the next, big-endian, shifted to its base
+                // The base's byte and the next one, big-endian, shifted to the base.
                 let w = _mm256_or_si256(_mm256_slli_epi32::<8>(_mm256_and_si256(x, ff)),
                                         _mm256_and_si256(_mm256_srli_epi32::<8>(x), ff));
                 let sh = _mm256_slli_epi32::<1>(_mm256_and_si256(g, b3));
@@ -1164,8 +1128,8 @@ mod x86v {
         unsafe fn iota() -> Self {
             unsafe { Avx512(_mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)) }
         }
-        // masked to the lanes asked for: no read or write past the rows'
-        // eight-diagonal slack
+        // Masked, so nothing is read or written past the rows' eight-cell
+        // slack.
         #[inline(always)]
         unsafe fn load(p: *const i32, n: usize) -> Self { unsafe { Avx512(_mm512_maskz_loadu_epi32(Self::first(n), p)) } }
         #[inline(always)]
@@ -1275,12 +1239,10 @@ tier_rows!(greedy_rows_avx512, "avx512f,avx512bw", x86v::Avx512);
 #[cfg(target_arch = "aarch64")]
 tier_rows!(greedy_rows_neon, "neon", neonv::Neon);
 
-/// `BLAST_GreedyAlign`'s distance loop (non-affine), the cells of each row
-/// computed by `C` on rows from `R`, read and written unchecked: every
-/// diagonal touched lies in `tlo - 2 ..= thi + 2 + LANES` of its row (the
-/// stores guarantee it). Returns the side's result and the best point's
-/// diagonal (for the traceback), `None` when not converged within
-/// `max_dist`. `max_score` is scratch.
+/// `BLAST_GreedyAlign`'s non-affine distance loop. Cells are computed by
+/// `C` on rows from `R`, unchecked; every diagonal touched lies within
+/// `tlo - 2 ..= thi + 2 + LANES` of its row. Returns the result and the best
+/// point's diagonal, or `None` if not converged within `max_dist`.
 #[inline(always)]
 fn greedy_rows<S: SSrc, C: Cells<S>, R: RowStore>(side: &Side<S>, k: &Kernel, rows: &mut R, max_score: &mut Vec<i32>)
                                                   -> Option<(SideOut, i32)> {
@@ -1291,14 +1253,14 @@ fn greedy_rows<S: SSrc, C: Cells<S>, R: RowStore>(side: &Side<S>, k: &Kernel, ro
     let index = side.run(0, 0);
     let mut out = SideOut { value: 0, len1: index, len2: index, seed: Seed { start_q: 0, start_s: 0, match_length: index },
                             edit: Vec::new(), cells: 0, last_d: 0 };
-    // SAFETY (all row accesses): inside the rows RowStore hands out
+    // SAFETY: all row accesses stay inside the rows RowStore hands out.
     unsafe { *rows.first(origin).add(origin as usize) = index };
     if index == len1 || index == len2 {
         return Some((out, origin));
     }
-    // max_score[-xdrop_offset ..= max_dist]: the band below 0 reads as 0
+    // max_score[-xdrop_offset ..= max_dist]. Entries below 0 read as 0, and
+    // the rest are written before they are read.
     let xo = xdrop_offset as usize;
-    // (entries from xo on are written before they are read)
     if max_score.len() < xo + max_dist as usize + 1 {
         max_score.resize(xo + max_dist as usize + 1, 0);
     }
@@ -1342,8 +1304,7 @@ fn greedy_rows<S: SSrc, C: Cells<S>, R: RowStore>(side: &Side<S>, k: &Kernel, ro
     None
 }
 
-/// The literal loop over any [`Rows`] (the reference the kernels are
-/// tested against).
+/// The literal loop over any [`Rows`], used as the test reference.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn greedy_align_rows<S: SSrc>(side: &Side<S>, xdrop: i32, match_cost: i32, mismatch_cost: i32, max_dist: i32,
@@ -1442,7 +1403,7 @@ fn greedy_align_rows<S: SSrc>(side: &Side<S>, xdrop: i32, match_cost: i32, misma
     }
     out.value = best_dist;
     if tb {
-        // the traceback, from the best point back to distance 0
+        // Trace back from the best point to distance 0.
         let (mut d, mut diag, mut s2) = (best_dist, best_diag, out.len2);
         while d > 0 {
             // s_GetNextNonAffineTback
@@ -1501,8 +1462,8 @@ struct Off3 {
     delete: i32,
 }
 
-/// `BLAST_AffineGreedyAlign` (delegates to [`greedy_align`] for 0/0 gaps),
-/// with its traceback when `tb`. `mismatch` is positive.
+/// `BLAST_AffineGreedyAlign`, with traceback when `tb`. Uses
+/// [`greedy_align`] for 0/0 gap costs. `mismatch` is positive.
 #[allow(clippy::too_many_arguments)]
 fn affine_greedy_align<S: SSrc>(side: &Side<S>, mut xdrop: i32, mut match_score: i32, mut mismatch: i32, mut gap_open: i32,
                        mut gap_extend: i32, max_dist: i32, tb: bool) -> Option<SideOut> {
@@ -1533,7 +1494,7 @@ fn affine_greedy_align<S: SSrc>(side: &Side<S>, mut xdrop: i32, mut match_score:
     }
 }
 
-/// The affine costs after the odd-reward doubling and `BLAST_Gdb3`.
+/// Affine costs after the odd-reward doubling and `BLAST_Gdb3`.
 struct AffineCosts {
     half: i32,
     op: i32,
@@ -1566,7 +1527,7 @@ fn affine_rows<S: SSrc>(side: &Side<S>, c: &AffineCosts, max_dist: i32, rows: &m
     let xo = xdrop_offset as usize;
     let mut max_score = vec![0i32; xo + scaled_max as usize + 1];
     let ms = |d: i32| (d + xdrop_offset) as usize;
-    // diag bounds for d in -max_penalty ..= scaled_max
+    // Diagonal bounds for d in -max_penalty ..= scaled_max.
     let mp = max_penalty as usize;
     let mut dlo = vec![INVALID_DIAG; mp + scaled_max as usize + 2];
     let mut dhi = vec![-INVALID_DIAG; mp + scaled_max as usize + 2];
@@ -1594,7 +1555,7 @@ fn affine_rows<S: SSrc>(side: &Side<S>, c: &AffineCosts, max_dist: i32, rows: &m
         rows.start(d, tlo, thi);
         for k in tlo..=thi {
             let inb = |k: i32, e: i32| k <= dhi[db(e)] && k >= dlo[db(e)];
-            // deletion: gap in seq1 from k+1
+            // Deletion: gap in seq1 from k+1.
             let mut j = INVALID;
             if inb(k + 1, d - goe) {
                 j = rows.get(d - goe, k + 1).matched;
@@ -1603,7 +1564,7 @@ fn affine_rows<S: SSrc>(side: &Side<S>, c: &AffineCosts, max_dist: i32, rows: &m
                 j = rows.get(d - ge, k + 1).delete;
             }
             let del = if j == INVALID { INVALID } else { j + 1 };
-            // insertion: gap in seq2 from k-1
+            // Insertion: gap in seq2 from k-1.
             let mut j = INVALID;
             if inb(k - 1, d - goe) {
                 j = rows.get(d - goe, k - 1).matched;
@@ -1622,8 +1583,8 @@ fn affine_rows<S: SSrc>(side: &Side<S>, c: &AffineCosts, max_dist: i32, rows: &m
                 if k == clo {
                     clo += 1;
                 }
-                // (the match offset stays invalid either way; BLAST leaves
-                // it unwritten on the low edge, outside the stored bounds)
+                // The match offset stays invalid either way. BLAST leaves it
+                // unwritten on the low edge, outside the stored bounds.
                 continue;
             }
             chi = k;
@@ -1749,8 +1710,8 @@ fn affine_rows<S: SSrc>(side: &Side<S>, c: &AffineCosts, max_dist: i32, rows: &m
     Some(out)
 }
 
-/// The scoring a greedy extension uses (`BlastScoringParameters`):
-/// `penalty` negative, as BLAST stores it.
+/// Greedy scoring (`BlastScoringParameters`). `penalty` is negative, as
+/// BLAST stores it.
 #[derive(Clone, Copy, Debug)]
 pub struct GreedyScoring {
     pub reward: i32,
@@ -1759,8 +1720,8 @@ pub struct GreedyScoring {
     pub gap_extend: i32,
 }
 
-/// The prelim greedy extension's result (`s_BlastGreedyGapAlignStructFill`):
-/// score, box (half-open) and the seed estimate (the new gapped start).
+/// Prelim greedy result (`s_BlastGreedyGapAlignStructFill`): score,
+/// half-open box, and the seed estimate used as the new gapped start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GreedyHit {
     pub score: i32,
@@ -1770,12 +1731,12 @@ pub struct GreedyHit {
     pub s_stop: i32,
     pub q_seed: i32,
     pub s_seed: i32,
-    /// diagonal cells both sides visited (the extension's subject reads)
+    /// Diagonal cells visited on both sides.
     pub cells: u64,
 }
 
-/// One side with BLAST's retry: on non-convergence, double `max_dist` and
-/// run again (§2.1; the result does not depend on it).
+/// One side with BLAST's retry: if it does not converge, double `max_dist`
+/// and run again. The result does not depend on `max_dist`.
 fn side_retry<S: SSrc>(side: &Side<S>, x: i32, sc: &GreedyScoring, max_dist: &mut i32, tb: bool) -> SideOut {
     use crate::kstats::{bump, hist, C, H};
     loop {
@@ -1802,9 +1763,9 @@ fn side_retry<S: SSrc>(side: &Side<S>, x: i32, sc: &GreedyScoring, max_dist: &mu
     }
 }
 
-/// `BLAST_GreedyGappedAlignment` (prelim: compressed subject, no traceback)
-/// from (q_off, s_off): `query` is the context, `subject` the chunk's bases;
-/// `x` the raw gapped X-drop (not min'd with the ungapped score).
+/// Prelim `BLAST_GreedyGappedAlignment` from (q_off, s_off), without
+/// traceback. `query` is the context. `x` is the raw gapped X-drop, not
+/// capped by the ungapped score.
 pub fn greedy_gapped_alignment(query: &[u8], subject: Sb, sc: &GreedyScoring, x: i32, q_off: i32, s_off: i32)
                                -> GreedyHit {
     let at = s_off as usize;
@@ -1815,8 +1776,7 @@ pub fn greedy_gapped_alignment(query: &[u8], subject: Sb, sc: &GreedyScoring, x:
     }
 }
 
-/// [`greedy_gapped_alignment`] on the subject's two sides `..s_off` and
-/// `s_off..`.
+/// [`greedy_gapped_alignment`] on the subject halves `..s_off` and `s_off..`.
 fn prelim_sides<S: SSrc>(query: &[u8], sl: S, sr: S, sc: &GreedyScoring, x: i32, q_off: i32, s_off: i32)
                          -> GreedyHit {
     let mut max_dist = MAX_DIST0;
@@ -1831,7 +1791,7 @@ fn prelim_sides<S: SSrc>(query: &[u8], sl: S, sr: S, sc: &GreedyScoring, x: i32,
     } else if sc.reward % 2 == 1 {
         score /= 2;
     }
-    // the seed estimate
+    // Seed estimate.
     let (q_box_l, s_box_l, q_box_r, s_box_r) = (q_off - q_ext_l, s_off - s_ext_l, q_off + q_ext_r, s_off + s_ext_r);
     let (mut qsl, mut ssl) = (q_off - l.seed.start_q, s_off - l.seed.start_s);
     let (mut qsr, mut ssr) = (q_off + r.seed.start_q, s_off + r.seed.start_s);
@@ -1853,9 +1813,9 @@ fn prelim_sides<S: SSrc>(query: &[u8], sl: S, sr: S, sc: &GreedyScoring, x: i32,
                 cells: r.cells + l.cells }
 }
 
-/// The greedy score from both sides (`BLAST_GreedyGappedAlignment`): the
-/// non-affine distance converted to a score, or the doubled affine score
-/// halved for an odd reward.
+/// Combined score of both sides, as in `BLAST_GreedyGappedAlignment`. A
+/// non-affine distance is converted to a score; an affine score doubled for
+/// an odd reward is halved.
 fn wrap_score(sc: &GreedyScoring, r: &SideOut, l: &SideOut) -> i32 {
     let score = r.value + l.value;
     if sc.gap_open == 0 && sc.gap_extend == 0 {
@@ -1867,11 +1827,10 @@ fn wrap_score(sc: &GreedyScoring, r: &SideOut, l: &SideOut) -> i32 {
     }
 }
 
-/// `BLAST_GreedyGappedAlignment` with traceback (the traceback stage:
-/// uncompressed subject, `do_traceback`): `query` is the context (blastna,
-/// masked as the search sees it), `subject` the subject window
-/// (`AdjustSubjectRange`) in blastna with its true codes. Returns the score,
-/// the box and the edit script after `s_ReduceGaps`.
+/// `BLAST_GreedyGappedAlignment` with traceback, on an uncompressed
+/// subject. `query` is the masked blastna context and `subject` the blastna
+/// window from `AdjustSubjectRange`. The edit script has been through
+/// `s_ReduceGaps`.
 pub fn greedy_traceback(query: &[u8], subject: &[u8], sc: &GreedyScoring, x: i32, q_off: i32, s_off: i32)
                         -> crate::extend::edit::Aligned {
     let mut max_dist = MAX_DIST0;
@@ -1881,11 +1840,10 @@ pub fn greedy_traceback(query: &[u8], subject: &[u8], sc: &GreedyScoring, x: i32
     let l = side_retry(&left, x, sc, &mut max_dist, true);
     let score = wrap_score(sc, &r, &l);
     let (q_ext_r, s_ext_r, q_ext_l, s_ext_l) = (r.len1, r.len2, l.len1, l.len2);
-    // Blast_PrelimEditBlockToGapEditScript(rev = left, fwd = right): the
-    // left block as is, the right one reversed, the two runs at the seed
-    // merged when they are the same operation
-    // allocated at its final size: the script stays with its HSP until the
-    // final prune, so growth slack would be held that long
+    // Blast_PrelimEditBlockToGapEditScript: the left block as is, then the
+    // right one reversed, merging the runs at the seed if they match.
+    // Allocated at final size since the script lives with its HSP until the
+    // final prune.
     let fwd = &r.edit;
     let mut esp: Vec<(u8, i32)> = Vec::with_capacity(l.edit.len() + fwd.len());
     esp.extend_from_slice(&l.edit);
@@ -1909,8 +1867,8 @@ pub fn greedy_traceback(query: &[u8], subject: &[u8], sc: &GreedyScoring, x: i32
     crate::extend::edit::Aligned { score, q_start: q0, q_stop: qf, s_start: s0, s_stop: sf, edit: esp }
 }
 
-/// [`greedy_traceback`] without the traceback (kernel agenda T8
-/// measurements, `kstats`): (score, q_start, q_stop, s_start, s_stop).
+/// [`greedy_traceback`] without the edit script, for kstats measurements.
+/// Returns (score, q_start, q_stop, s_start, s_stop).
 pub fn greedy_traceback_score(query: &[u8], subject: &[u8], sc: &GreedyScoring, x: i32, q_off: i32, s_off: i32)
                               -> (i32, i32, i32, i32, i32) {
     let mut max_dist = MAX_DIST0;
@@ -2029,8 +1987,8 @@ fn rebuild_edit_script(esp: &mut Vec<(u8, i32)>) {
     esp.truncate((j + 1) as usize);
 }
 
-/// `s_ReduceGaps`: positions are indexes into the context (query) and the
-/// subject window; (q0, s0) the alignment's start, (qf, sf) its end.
+/// `s_ReduceGaps`. Positions index the query context and the subject
+/// window. (q0, s0) is the alignment start and (qf, sf) its end.
 fn reduce_gaps(esp: &mut Vec<(u8, i32)>, qat: &impl Fn(i32) -> u8, sat: &impl Fn(i32) -> u8, q0: i32, s0: i32,
                qf: i32, sf: i32) {
     let (mut q1, mut s1) = (q0, s0);
@@ -2151,9 +2109,8 @@ fn reduce_gaps(esp: &mut Vec<(u8, i32)>, qat: &impl Fn(i32) -> u8, sat: &impl Fn
 mod tests {
     use super::*;
 
-    /// Random sequence pairs: the subject a mutated copy of the query
-    /// (substitutions, insertions, deletions at `rate` per mille), with a
-    /// random tail.
+    /// Random pairs. The subject is the query mutated at `rate` per mille,
+    /// plus a random tail.
     fn pair(next: &mut impl FnMut() -> u64, n: usize, rate: u64) -> (Vec<u8>, Vec<u8>) {
         let q: Vec<u8> = (0..n).map(|_| (next() % 4) as u8).collect();
         let mut s = Vec::with_capacity(n + 16);
@@ -2176,7 +2133,7 @@ mod tests {
         }
         let tail = (next() % 40) as usize;
         s.extend((0..tail).map(|_| (next() % 4) as u8));
-        // a few query ambiguity codes (never equal to a subject base)
+        // A few query ambiguity codes, which never match.
         let mut q = q;
         for _ in 0..(next() % 3) {
             let k = (next() as usize) % q.len();
@@ -2193,9 +2150,8 @@ mod tests {
         }
     }
 
-    /// The flat prelim kernel equals the generic loop on two cyclic rows,
-    /// with reused (reset) scratch, on bytes and packed subjects, both
-    /// directions, including non-convergence at a small `max_dist`.
+    /// The prelim kernel matches the generic loop with reused scratch, on
+    /// byte and packed subjects, both directions, including non-convergence.
     #[test]
     fn prelim_kernel_matches_generic() {
         let mut x: u64 = 0x2545_f491_4f6c_dd1d;
@@ -2229,8 +2185,8 @@ mod tests {
                 }
                 let got = greedy_align(&pk, xdrop, mc, mm, max_dist, false);
                 assert!(same_side(&want, &got), "packed t {t} rev {rev}");
-                // every tier on packed bases, padded and exactly sized (the
-                // gathers' word-read limit), from a nonzero base offset too
+                // Every tier on packed bases, padded and exactly sized to
+                // test the gather limit, also from a nonzero offset.
                 let exact = &p[..s.len().div_ceil(4)];
                 for tier in tiers() {
                     for pp in [&p[..], exact] {
@@ -2248,7 +2204,7 @@ mod tests {
                         assert!(same_side(&want_o, &got), "packed off {o} {tier:?} t {t} rev {rev}");
                     }
                 }
-                // the traceback (uncompressed: subject ambiguity codes too)
+                // Traceback, with subject ambiguity codes.
                 let mut su = s.clone();
                 if t % 3 == 0 && !su.is_empty() {
                     let k = (next() as usize) % su.len();
@@ -2266,8 +2222,8 @@ mod tests {
         }
     }
 
-    /// The SWAR run equals the byte loop, both directions, compressed and
-    /// uncompressed (ambiguity codes), from every start.
+    /// The SWAR run matches the byte loop in both directions, with and
+    /// without ambiguity codes, from every start.
     #[test]
     fn swar_run() {
         let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -2281,7 +2237,7 @@ mod tests {
             let n1 = (next() % 70) as usize;
             let n2 = (next() % 70) as usize;
             let q: Vec<u8> = (0..n1).map(|_| (next() % 4) as u8).collect();
-            // the subject mostly copies the query, with mutations and codes
+            // The subject mostly copies the query, with mutations and codes.
             let s: Vec<u8> = (0..n2)
                 .map(|k| match next() % 20 {
                     0 => (next() % 16) as u8,
@@ -2304,8 +2260,8 @@ mod tests {
                     }
                 }
             }
-            // the packed subject (prelim: bases 0..=3) at every phase, with
-            // and without bytes after it, equals its bytes
+            // Packed subjects at every phase, with and without trailing
+            // bytes, match the byte form.
             let s4: Vec<u8> = s.iter().map(|&c| c & 3).collect();
             for phase in 0..4usize {
                 let mut all: Vec<u8> = (0..phase).map(|_| (next() % 4) as u8).collect();

@@ -1,30 +1,28 @@
 #!/usr/bin/env python3
-"""mask.py: blast-rs's optional query maskers (blastn -mask-algo X
--mask-out) against the reference tools, per record, masks merged where they
+"""Compares blast-rs's optional query maskers (blastn -mask-algo X
+-mask-out) with the reference tools, per record, with masks merged where they
 overlap or abut.
 
     mask.py [--filter REGEX] [--jobs N]
 
 | masker   | reference                                                          |
 |----------|--------------------------------------------------------------------|
-| sdust    | lh3/sdust 89c42cb + two patches = blast-rs's specified SDUST mode: |
-|          | symdust's end-of-run flush start, window state reset at N          |
-|          | (sdust_oracle.c; stock sdust drops intervals at run ends and keeps |
-|          | its window across N)                                               |
+| sdust    | lh3/sdust 89c42cb with two patches matching blast-rs's SDUST mode: |
+|          | symdust's end-of-run flush start and a window reset at N. Stock    |
+|          | sdust drops intervals at run ends and keeps its window across N.   |
 | longdust | lh3/longdust 1.4-r97 CLI (-k -w -t)                                |
 | tantan   | tantan 7b3a4d4 -f 3 (-w -r -s)                                     |
 | ultra    | ULTRA 1.2.2 (99418b9) -t 1 --disable_streaming_out --bed (-p -i -d |
 |          | -s --win_size) on each record alone (first 60 records); blast-rs  |
 |          | on the 60-record file at -num_threads 1 and 8                      |
 
-`-mask-combine` cases (masker "combine"): blast-rs with several maskers
-and a combine rule against the per-base vote, computed here, of blast-rs's
-single-masker masks (each gated above, dust by dust.py), plus the
-lower-case runs with -lcase_masking; and option errors (N > M, bad rule).
+`-mask-combine` cases run blast-rs with several maskers and a combine rule
+and compare against a per-base vote, computed here, over blast-rs's
+single-masker masks (checked above, dust by dust.py) and the lower-case runs
+with -lcase_masking. Option errors (N > M, bad rule) are checked too.
 
-Needs the blastn built with `--features tantan,ultra` (BLASTN_FX, default
-~/rmfast-work/build/blast_rs-target-fx/release/blastn) and the reference
-binaries in ~/rmfast-work/tools/maskers (TOOLS).
+Needs blastn built with `--features tantan,ultra` (BLASTN_FX) and the
+reference binaries in TOOLS.
 """
 import argparse, importlib.util, os, re, subprocess, sys, tempfile, uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -61,10 +59,10 @@ for lab, ours, ref in [
     ("win5000", ["-ultra-window", "5000"], ["-p", "100", "-i", "3", "-d", "3", "--win_size", "5000"]),
 ]:
     PARAMS.append(("ultra", lab, ours, ref))
-    # the same at 8 threads: windows and records in parallel, same masks
+    # Same masks at 8 threads, with windows and records in parallel.
     PARAMS.append(("ultra", lab + " t8", ours + ["-num_threads", "8"], ref))
 
-# (maskers, rule, extra args); rule None = no -mask-combine (the union)
+# (maskers, rule, extra args); rule None means no -mask-combine, i.e. the union.
 COMBINE = [
     ("dust,sdust,longdust", None, []),
     ("dust,sdust,longdust", "union", []),
@@ -81,7 +79,7 @@ COMBINE = [
 for algos, rule, extra in COMBINE:
     PARAMS.append(("combine", f"{algos} {rule or '-'}{' ' + ' '.join(extra) if extra else ''}",
                    (algos, rule, extra), None))
-# (args, expected stderr text): refused before any search
+# (args, expected stderr text) for options rejected before any search
 COMBINE_ERRORS = [
     (["-mask-algo", "dust,sdust", "-mask-combine", "min:3"], "needs at least 3 maskers"),
     (["-mask-algo", "dust,sdust", "-mask-combine", "min:0"], "-mask-combine takes"),
@@ -115,8 +113,8 @@ SPLIT = {}
 
 
 def split_records(path, scratch, cap=60):
-    """The first `cap` records of `path`, as one file per record (computed
-    once per fixture, before the parallel run)."""
+    """Split the first `cap` records of `path` into one file each. Done once
+    per fixture, before the parallel run."""
     if path in SPLIT:
         return SPLIT[path]
     recs = []
@@ -144,10 +142,9 @@ def split_records(path, scratch, cap=60):
 
 def run_ref(masker, ref, path, scratch):
     if masker == "ultra":
-        # ULTRA on each record alone: its whole-file output depends on the
-        # other records (an unstable sort of all records' repeats decides
-        # joins at window boundaries; with streaming, so does the buffer's
-        # flush timing), which blast-rs does not reproduce
+        # Run ULTRA on each record alone. On a whole file its joins at window
+        # boundaries depend on the other records through an unstable sort,
+        # which blast-rs does not reproduce.
         _, files = split_records(path, scratch)
         text = ""
         for f in files:
@@ -166,11 +163,11 @@ def run_ref(masker, ref, path, scratch):
 
 
 def run_ours(masker, ours, path, subj, scratch):
-    # a fresh name per run: concurrent cases may make the same run
+    # A fresh name per run, since concurrent cases may make the same run.
     out = os.path.join(scratch, f"ours_{os.getpid()}_{uuid.uuid4().hex}.bed")
-    # hits to a scratch -out: with stdout, the run's kept result database
-    # is `<query>.vs.<subject>.parquet` in the working directory, shared by
-    # concurrent cases of one query
+    # Use a scratch -out. With stdout the kept result file would be
+    # `<query>.vs.<subject>.parquet` in the working directory, shared by
+    # concurrent cases of one query.
     hits = out + ".tsv"
     p = subprocess.run([OURS, "-outfmt", "6", "-query", path, "-subject", subj, "-mask-algo", masker,
                         "-mask-out", out, "-out", hits] + ours, capture_output=True, text=True)
@@ -185,8 +182,8 @@ def run_ours(masker, ours, path, subj, scratch):
 
 
 def vote(sets, n):
-    """The bases at least n of the interval lists cover (each list merged
-    first: one vote per list), merged."""
+    """Merged intervals covered by at least n of the lists, each list
+    merged first so it votes once."""
     ev = []
     for s in sets:
         for a, b in merge(s):
@@ -304,7 +301,8 @@ def main():
     os.makedirs(scratch, exist_ok=True)
     fx = dg.fixtures(scratch)
     files = [(n, fx[n]) for n in ["syn", "synN", "longN", "homo", "short", "nstart", "fuzz"]]
-    # several long records with N runs: ULTRA windows and joins per record
+    # Several long records with N runs, for ULTRA's per-record windows and
+    # joins.
     import random
     r = random.Random(7)
     mp = os.path.join(scratch, "multi.fa")

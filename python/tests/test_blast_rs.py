@@ -1,6 +1,5 @@
-"""Tests of the blast_rs package (run: python -m pytest python/tests, or
-python python/tests/test_blast_rs.py). Self-contained: BLAST text written
-here, imported, converted and read back."""
+"""Reading and conversion tests on BLAST text written here.
+Run with: python -m pytest python/tests"""
 
 import os
 import tempfile
@@ -40,12 +39,12 @@ def test_import_view_round_trip():
             blast_rs.convert(src, out, format=fmt)
             assert blast_rs.view(out, fmt) == TEXT
             assert blast_rs.read(out).equals(hits)
-        # a copy of one import is lossless (two imports differ in their
-        # "imported" time when a second passes between them)
+        # Compare copies of one import; two separate imports can differ in
+        # their "imported" timestamp.
         copy = os.path.join(d, "copy.sqlite")
         blast_rs.convert(os.path.join(d, "hits.parquet"), copy)
         assert blast_rs.compare(os.path.join(d, "hits.parquet"), copy) == []
-        # outfmt 6 lists queries with hits only: no queries table
+        # outfmt 6 has no queries table
         assert not blast_rs.has_queries(os.path.join(d, "hits.parquet"))
         try:
             blast_rs.queries(os.path.join(d, "hits.parquet"))

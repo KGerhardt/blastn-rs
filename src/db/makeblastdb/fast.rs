@@ -1,21 +1,17 @@
-//! The fast path of the build: records whose data lines hold nothing but
-//! residues, whitespace and characters the reader drops (no gaps, no
-//! comments, nothing that needs `CFastaReader`'s line rules). For those the
-//! residues are just the residue bytes of the record in order, so a record
-//! splits into pieces at any byte: a counting pass gives each piece its
-//! first base and its number of random draws (one per ambiguous base, from
-//! the generator seeded with the record's length), and a packing pass
-//! packs every piece on its own. Every other record goes through the full
-//! reader ([`super::Reader`]), so the database is the same either way.
+//! Fast path for records whose data lines hold only residues and bytes the
+//! reader drops, with nothing that needs `CFastaReader`'s line rules. Such a
+//! record can be split into pieces at any byte. A counting pass gives each
+//! piece its first base and its number of random draws (one per ambiguous
+//! base), so the pieces can then be packed independently. All other records
+//! go through the full reader ([`super::Reader`]) with the same result.
 
 use crate::seq::crandom::CRandom;
 
-/// A piece of a record's data the packing pass handles alone.
+/// Piece size in bytes.
 pub(super) const PIECE: usize = 4 << 20;
 
-/// Per byte: its NCBI4na code (1..=15) for a residue, 0 for a byte the
-/// reader drops (whitespace, line ends, other characters), [`SPECIAL`] for
-/// one only the full reader handles (gaps, comments, `>` and `?`).
+/// NCBI4na code (1..=15) for residues, 0 for bytes the reader drops, and
+/// [`SPECIAL`] for bytes only the full reader handles.
 pub(super) static TAB: [u8; 256] = table();
 pub(super) const SPECIAL: u8 = 0x80;
 
@@ -39,20 +35,18 @@ const fn table() -> [u8; 256] {
     t
 }
 
-/// What the counting pass finds in a piece.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Count {
-    /// residues
     pub res: usize,
-    /// ambiguous residues (one random draw each)
+    /// Ambiguous residues, one random draw each.
     pub amb: usize,
-    /// a byte only the full reader handles
+    /// The piece has a byte only the full reader handles.
     pub special: bool,
 }
 
 pub(super) fn count(d: &[u8]) -> Count {
-    // a byte histogram (four tables, so neighbouring equal bytes do not
-    // wait on each other's stores), then the classes summed from it
+    // Byte histogram in four tables, so neighbouring equal bytes do not
+    // wait on each other's stores.
     let mut h = [[0u32; 256]; 4];
     let flush = |h: &mut [[u32; 256]; 4], tot: &mut [u64; 256]| {
         for t in h.iter_mut() {
@@ -63,7 +57,7 @@ pub(super) fn count(d: &[u8]) -> Count {
         }
     };
     let mut tot = [0u64; 256];
-    // u32 counters: flushed every 2^30 bytes
+    // flush the u32 counters every 2^30 bytes
     for block in d.chunks(1 << 30) {
         let mut q = block.chunks_exact(4);
         for c in &mut q {
@@ -95,8 +89,8 @@ pub(super) fn count(d: &[u8]) -> Count {
     Count { res, amb, special }
 }
 
-/// Per byte for packing: the 2-bit base of A, C, G, T (either case), [`AMB`]
-/// for another residue, [`DROP`] for a byte the reader drops.
+/// 2-bit base for A, C, G, T in either case, [`AMB`] for other residues and
+/// [`DROP`] for bytes the reader drops.
 static V2: [u8; 256] = v2();
 const AMB: u8 = 4;
 const DROP: u8 = 5;
@@ -118,23 +112,21 @@ const fn v2() -> [u8; 256] {
     t
 }
 
-/// A packed piece: `bytes[0]` is the record's packed byte `start / 4`
-/// (bases before `start` in it left 0), and the piece's ambiguity runs
-/// `(code, start, end)`, maximal within the piece and not yet capped.
+/// A packed piece. `bytes[0]` is the record's packed byte `start / 4`, with
+/// bases before `start` left 0. `runs` are `(code, start, end)`, maximal
+/// within the piece and not yet capped.
 pub(super) struct Packed {
     pub bytes: Vec<u8>,
     pub runs: Vec<(u8, usize, usize)>,
 }
 
-/// Packs a counted piece (no special bytes) whose first residue is the
-/// record's base `start`; `rng` is the record's generator as it stands
-/// before the piece's first draw (`None` when the piece has no ambiguous
-/// residue).
+/// Packs a piece without special bytes whose first residue is base `start`
+/// of the record. `rng` is the record's generator positioned at the piece's
+/// first draw, or `None` if the piece has no ambiguous residue.
 pub(super) fn pack(d: &[u8], start: usize, mut rng: Option<CRandom>) -> Packed {
     let mut bytes = Vec::with_capacity(d.len() / 4 + 2);
     let mut runs: Vec<(u8, usize, usize)> = Vec::new();
-    // acc holds k bases (the first `start % 4` of them the zero bases
-    // before the piece in its first byte)
+    // acc holds k bases, the first `start % 4` being zeros before the piece
     let (mut acc, mut k, mut i) = (0u8, start % 4, start);
     for &b in d {
         let mut v = V2[b as usize];
@@ -164,9 +156,8 @@ pub(super) fn pack(d: &[u8], start: usize, mut rng: Option<CRandom>) -> Packed {
     Packed { bytes, runs }
 }
 
-/// The record's ambiguity runs from its pieces' runs: runs that meet at a
-/// piece boundary joined, then each cut into runs of at most 0xFFF from
-/// its start (as makeblastdb extends a run while it is shorter than 0xFFF).
+/// Joins the pieces' runs across piece boundaries, then cuts each into runs
+/// of at most 0xFFF from its start, as makeblastdb does.
 pub(super) fn cap_runs<'a>(pieces: impl Iterator<Item = &'a [(u8, usize, usize)]>) -> Vec<(u8, usize, usize)> {
     let mut whole: Vec<(u8, usize, usize)> = Vec::new();
     for p in pieces {

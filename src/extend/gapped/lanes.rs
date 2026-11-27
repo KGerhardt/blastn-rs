@@ -1,83 +1,74 @@
-//! Many gapped X-drop DPs at once, one per SIMD lane, each lane running
-//! exactly the scalar recurrence of `s_BlastAlignPackedNucl` (`gapped::align`)
-//! for its own DP, so results are identical by construction.
+//! Many gapped X-drop DPs at once, one per SIMD lane. Each lane runs the
+//! scalar recurrence of `s_BlastAlignPackedNucl` (`gapped::align`) for its
+//! own DP, so the results match the scalar code.
 //!
-//! Layout. Every sweep advances each lane by one row (one subject base). A
-//! lane's cells are indexed by diagonal: cell (row a, column b) lives at
-//! `i = b - a + c`, with `c` chosen per lane so the lanes' bands overlap.
-//! Memory is interleaved `[i][lane]`, so a sweep steps `i` over the union of
-//! the lanes' bands with contiguous vector loads and stores. Row a reads its
-//! previous row's cell b at `i + 1` and writes cell b at `i`, in place; a
-//! cell the row does not rewrite (BLAST keeps a failing cell's best_gap)
-//! is carried over from `i + 1`, since its column moved.
+//! Layout. Each sweep advances every lane by one row (one subject base).
+//! Cell (row a, column b) lives at diagonal index `i = b - a + c`, with `c`
+//! chosen per lane so the bands overlap. Memory is interleaved
+//! `[i][lane]`, so a sweep walks the union of the bands with contiguous
+//! loads and stores. Row a reads the previous row's cell b at `i + 1` and
+//! writes it at `i`, in place. A cell the row does not rewrite (BLAST keeps
+//! a failing cell's best_gap) is copied over from `i + 1`.
 //!
-//! Scores. The match score of cell (a, b) is `dp[s][q(b)]`, with s the
-//! row's subject base (0..=3) and q(b) the column's query code. Each lane
-//! keeps a stream of the 4 candidate scores per column at `p = b + k`, with
-//! `k` chosen so that `p = i + t` at sweep t for every lane; a lane picks
-//! its row's plane with masks. Subject bases are streamed the same way, in
-//! a ring over sweeps. So every access is contiguous: no gathers, and only
-//! operations every SIMD ISA has (add, sub, max, compare, blend).
+//! Scores. Cell (a, b) scores `dp[s][q(b)]`, s being the row's subject base.
+//! Each lane streams the 4 candidate scores per column at `p = b + k`, with
+//! `k` chosen so that `p = i + t` at sweep t, and picks its row's plane
+//! with masks. Subject bases are streamed the same way. This avoids
+//! gathers and needs only add, sub, max, compare and blend.
 //!
-//! Both buffers are rings (positions taken modulo a power of two), so the
-//! group can drift freely; only the width of the lanes' union matters, and
-//! all positions are shifted back toward 0 now and then (by a multiple of
-//! the ring sizes) so they stay small. Lanes whose band strays from the
-//! group's are shifted back (their cells moved); a DP whose band gets too
-//! wide for the ring is finished by the scalar code instead.
+//! Both buffers are power-of-two rings, so only the width of the union of
+//! bands matters. Positions are periodically shifted back toward 0 by a
+//! multiple of the ring sizes. A lane that strays from the group is
+//! re-centred, and a DP whose band gets too wide for the ring is finished
+//! by the scalar code.
 //!
 //! Widths. The per-cell loop runs on i32 lanes, or on saturating i16 lanes
-//! (twice as many per register) when the scores allow; the row ends always
-//! run on i32 (two i32 vectors per i16 vector). The i16 loop is exact:
-//! - a live value (one that can pass the X-drop test, or a gap derived from
-//!   a passing cell) lies in [best - x - goe, best + maxpos], with maxpos
-//!   the largest match score; the engine takes a DP in i16 only if
-//!   x + max(goe, maxpos) < 32767, and hands it to the scalar DP once its
-//!   best exceeds 32767 - maxpos - 1, so live values are never saturated;
-//! - every other value is below best - x, and 32-bit and 16-bit arithmetic
-//!   keep it there: saturation pins it at -32768, from which only a match
-//!   score is ever added (the diagonal from a MININT cell), and
-//!   -32768 + maxpos < best - x; best - cell saturates at 32767 > x. Such a
-//!   cell fails in both widths, and a failing cell stores MININT and its
-//!   carried gap, so nothing but a max with live values ever reads it;
-//! - the sentinel column's score (-2^30 in BLAST) only reaches column n + 1,
-//!   which no DP computes.
+//! when the scores allow. Row ends always run on i32. The i16 loop gives
+//! the same results as i32 because:
+//! - A live value (one that can pass the X-drop test, or a gap from such a
+//!   cell) lies in [best - x - goe, best + maxpos]. A DP runs in i16 only if
+//!   x + max(goe, maxpos) < 32767, and is handed to the scalar DP once best
+//!   exceeds 32767 - maxpos - 1, so live values never saturate.
+//! - Any other value is below best - x in both widths. Saturation pins it at
+//!   -32768, only a match score is ever added to it, and -32768 + maxpos is
+//!   still below best - x. Such a cell fails in both widths and stores
+//!   MININT, so it is only ever read through a max with live values.
+//! - BLAST's sentinel column score (-2^30) only reaches column n + 1, which
+//!   no DP computes.
 //!
-//! Traceback. The same engine runs traceback's `ALIGN_EX` DPs (rows the
-//! query, columns the subject; `run_tb`): the recurrence is the same, and
-//! each cell also yields `ALIGN_EX`'s script byte, stored per sweep as a
-//! block of bytes interleaved `[i][lane]` with each lane's row position in
-//! it. A finished lane walks back from its best cell over its bytes; blocks
-//! no active lane can still read are released. A row on an ambiguity code
-//! (the planes cover A/C/G/T rows only) evicts its DP to the scalar code.
+//! Traceback. `run_tb` runs traceback's `ALIGN_EX` DPs on the same engine,
+//! with the query as rows and the subject as columns. Each cell also yields
+//! ALIGN_EX's script byte, stored per sweep interleaved `[i][lane]`. A
+//! finished lane walks back from its best cell over its bytes, and blocks
+//! no active lane can still read are freed. The score planes cover A/C/G/T
+//! rows only, so a row on an ambiguity code sends its DP to the scalar code.
 
 use crate::extend::gapped::{DpTask, GappedParams, QSrc, SrcAt, Workspace};
 use crate::extend::edit::{OP_DEL, OP_INS, OP_SUB, Prelim, SCRIPT_EXTEND_GAP_A, SCRIPT_EXTEND_GAP_B};
 
 const MININT: i32 = i32::MIN / 2;
-/// "no position" (best_i before a row's first improvement); positions stay
-/// far from it (see REBASE)
+/// best_i before a row's first improvement. REBASE keeps real positions
+/// far from it.
 const NO_POS: i32 = -32768;
-/// cells per lane: a ring over i (a power of two; twice this for
-/// traceback, whose X-drop is larger). Stream positions are a ring over p
-/// twice as long, and a lane's band (its cells and the one past its end)
-/// may be up to half the ring less 8 wide, so the union of the lanes'
-/// bands stays below the ring size.
+/// Cells per lane, a power-of-two ring over i. Traceback uses twice this
+/// for its larger X-drop. The score stream ring is twice as long. A lane's
+/// band, plus one cell past its end, may be up to W/2 - 8 wide, which keeps
+/// the union of bands below the ring size.
 const W: usize = 256;
-/// a lane is re-centred when its band centre strays this far from the group's
+/// Re-centre a lane when its band centre is this far from the group's.
 const RECENTER: i32 = 8;
-/// subject-base stream: a ring over sweeps (a power of two)
+/// Subject-base stream ring size, in sweeps.
 const SR: usize = 32;
-/// query columns and subject rows streamed ahead, per top-up
+/// Query columns and subject rows streamed ahead per top-up.
 const AHEAD: i32 = 16;
-/// positions are shifted back once the group centre is this far from 0
+/// Shift positions back once the group centre is this far from 0.
 const REBASE: i32 = 4096;
 
-/// A cell / stream element: i32, or i16 (values clamped into range).
+/// Cell or stream element, i32 or i16. Conversion to i16 clamps.
 pub trait Elem: Copy + Default {
     fn from_i32(v: i32) -> Self;
     fn to_i32(self) -> i32;
-    /// the engine's (cells best, cells gap, score stream, subject stream)
+    /// The engine's (best, gap, score stream, subject stream) buffers.
     fn bufs(e: &mut Engine) -> (&mut Vec<Self>, &mut Vec<Self>, &mut Vec<Self>, &mut Vec<Self>);
 }
 
@@ -109,54 +100,47 @@ impl Elem for i16 {
     }
 }
 
-/// A vector of lanes and its comparison masks: what the per-cell loop
-/// needs. On i16 lanes add and sub saturate.
+/// Vector operations the per-cell loop needs. On i16 lanes, add and sub
+/// saturate.
 pub trait Lanes: Copy {
     type E: Elem;
     type M: Copy;
     const N: usize;
-    /// all lanes `v` (clamped to the element type)
+    /// Clamped to the element type.
     unsafe fn splat(v: i32) -> Self;
     unsafe fn load(p: *const Self::E) -> Self;
     unsafe fn store(self, p: *mut Self::E);
-    /// from N i32 values (clamped to the element type)
+    /// Loads N i32 values, clamped to the element type.
     unsafe fn from_i32s(p: *const i32) -> Self;
-    /// to N i32 values
     unsafe fn to_i32s(self, p: *mut i32);
     unsafe fn add(self, o: Self) -> Self;
     unsafe fn sub(self, o: Self) -> Self;
     unsafe fn max(self, o: Self) -> Self;
-    /// self > o
     unsafe fn gt(self, o: Self) -> Self::M;
     unsafe fn eq(self, o: Self) -> Self::M;
-    /// self >= o
     unsafe fn ge(self, o: Self) -> Self::M;
     unsafe fn and(a: Self::M, b: Self::M) -> Self::M;
-    /// a & !b
+    /// a & !b.
     unsafe fn andnot(a: Self::M, b: Self::M) -> Self::M;
-    /// m ? b : a, per lane
+    /// m ? b : a, per lane.
     unsafe fn blend(m: Self::M, a: Self, b: Self) -> Self;
-    /// self + 1 where m is set
     unsafe fn inc_mask(self, m: Self::M) -> Self;
-    /// (self & bits) != 0, per lane
     unsafe fn and_bits(self, bits: i32) -> Self::M;
-    /// m ? v : 0, per lane
     unsafe fn sel(m: Self::M, v: Self) -> Self;
-    /// the lanes as bytes (values in 0..=127), N bytes at `p`
+    /// Stores N bytes; values must be in 0..=127.
     unsafe fn store_bytes(self, p: *mut u8);
 }
 
-/// i32 lanes with what the row ends need as well.
+/// i32 lanes with the extra operations the row ends need.
 pub trait RowLanes: Lanes<E = i32> {
     unsafe fn or(a: Self::M, b: Self::M) -> Self::M;
-    /// bit L set when lane L of the mask is
+    /// Bit L is set when lane L of the mask is.
     unsafe fn bits(m: Self::M) -> u32;
-    /// self >> 1 (arithmetic)
+    /// Arithmetic shift right by 1.
     unsafe fn half(self) -> Self;
 }
 
-/// Two vectors used as one with twice the lanes (the i32 row ends of an
-/// i16 loop).
+/// Two i32 vectors used as one, for the row ends of an i16 loop.
 #[derive(Clone, Copy)]
 pub struct Double<V>(V, V);
 
@@ -190,18 +174,18 @@ impl<V: RowLanes> RowLanes for Double<V> {
     #[inline(always)] unsafe fn half(self) -> Self { unsafe { Double(self.0.half(), self.1.half()) } }
 }
 
-/// Per-lane state the row ends need; the values the sweep reads as vectors
-/// live in per-lane arrays.
+/// Per-lane state for the row ends. Values the sweep reads as vectors live
+/// in separate per-lane arrays.
 #[derive(Clone, Copy)]
 struct Lane {
     task: usize,
     active: bool,
-    /// cell (a, b) is at i = b - a + c; its column's scores at p = b + k
+    /// Cell (a, b) is at i = b - a + c, its column's scores at p = b + k.
     c: i32,
     k: i32,
 }
 
-/// Buffers, kept between calls.
+/// Buffers kept between calls.
 #[derive(Default)]
 pub struct Engine {
     b32: Vec<i32>,
@@ -212,37 +196,36 @@ pub struct Engine {
     g16: Vec<i16>,
     st16: Vec<i16>,
     sb16: Vec<i16>,
-    /// traceback mode: script bytes per sweep, interleaved [i][lane]
-    /// (the first `tr_dropped` released), and per lane the global index
-    /// of each row's column 0 (cell (a, b) at `rows[a - 1] + b * lanes`)
+    /// Traceback script bytes per sweep, interleaved `[i][lane]`, and per lane
+    /// the global index of each row's column 0, so cell (a, b) is at
+    /// `rows[a - 1] + b * lanes`.
     tr: Vec<u8>,
     tr_rows: Vec<Vec<i64>>,
-    /// the traceback waves' per-round results and edit scripts
-    /// (`traceback::list::traceback_waves`), reused round after round and
-    /// call after call: 36 bytes per DP of the largest round (freed when
-    /// a call's largest round is under a quarter of their room)
+    /// Per-round results and edit scripts for `traceback::list::traceback_waves`,
+    /// reused across rounds and calls. 36 bytes per DP of the largest round;
+    /// freed when a call's largest round uses under a quarter of it.
     pub(crate) tb_out: Vec<(i32, i32, i32)>,
     pub(crate) tb_edits: Vec<crate::extend::edit::Prelim>,
-    /// counters: (vector steps, sweeps, re-centrings, evictions); kept only
-    /// with the `kstats` feature (zero otherwise)
+    /// (vector steps, sweeps, re-centrings, evictions). Only counted with
+    /// the `kstats` feature.
     pub counts: (u64, u64, u64, u64),
 }
 
-/// Whether these parameters let the i16 loop run (per DP, `run_lanes` also
-/// checks x and hands DPs whose best grows too large to the scalar DP).
+/// Whether the scoring allows the i16 loop. `run_lanes` also checks x per
+/// DP and moves DPs whose best grows too large to the scalar DP.
 pub fn fits_i16(gp: &GappedParams) -> bool {
     let goe = gp.gap_open + gp.gap_extend;
     goe < 8192 && maxpos(gp) < 8192
 }
 
-/// The largest match score a cell can gain (at least 0).
+/// Largest match score, at least 0.
 fn maxpos(gp: &GappedParams) -> i32 {
     gp.dp[..4].iter().flat_map(|r| r[..15].iter()).copied().max().unwrap_or(0).max(0)
 }
 
-/// Per backend: the gapped stage's entry (`run_*`, evictions on the
-/// literal DP) and traceback's (`tb_*`, script bytes recorded and walked
-/// back into `edits`, evictions on `fallback`).
+/// Per backend, the gapped-stage entry `run_*`, which evicts to the
+/// reference DP, and the traceback entry `tb_*`, which fills `edits` and
+/// evicts to `fallback`.
 macro_rules! backends {
     ($($feat:literal: $run:ident, $tb:ident = $r:ty, $k:ty;)*) => {$(
         #[target_feature(enable = $feat)]
@@ -260,15 +243,14 @@ macro_rules! backends {
     )*};
 }
 
-/// Run `tasks`, writing `(best score, b letters, a letters)` for each into
-/// `out`, with the widest SIMD this CPU has (i16 lanes when the parameters
-/// allow), or the scalar DP where there is none.
+/// Runs `tasks` and writes (best score, b letters, a letters) to `out`,
+/// using the widest SIMD available, or the scalar DP if there is none.
 pub fn run<S: SrcAt>(eng: &mut Engine, ws: &mut Workspace, gp: &GappedParams, tasks: &[DpTask<S>],
                      out: &mut [(i32, i32, i32)]) {
     assert_eq!(tasks.len(), out.len());
     let narrow = fits_i16(gp);
-    // SAFETY: each backend runs only when its features are present; the
-    // tasks' pointers are valid by DpTask's contract
+    // SAFETY: each backend runs only when its features are detected, and the
+    // task pointers are valid per DpTask's contract.
     unsafe {
         #[cfg(target_arch = "x86_64")]
         {
@@ -293,17 +275,16 @@ pub fn run<S: SrcAt>(eng: &mut Engine, ws: &mut Workspace, gp: &GappedParams, ta
     }
 }
 
-/// Traceback's DPs (`ALIGN_EX`): as `run`, with `gp.dp` read as `m[a][b]`
-/// (A the rows, `tasks[k].s`; B the columns, `tasks[k].q`), and each DP's
-/// walk from its best cell back to the corner appended to `edits[k]`
-/// (empty on entry). A DP the lanes can't take or finish (a row on an
-/// ambiguity code, a band too wide, a score too large for i16) runs on
-/// `fallback`, which must do both.
+/// Traceback DPs (`ALIGN_EX`). Like `run`, but `gp.dp` is read as
+/// `m[a][b]` with rows from `tasks[k].s` and columns from `tasks[k].q`,
+/// and each DP's traceback is appended to the empty `edits[k]`. DPs the
+/// lanes cannot finish (ambiguity code, band too wide, score too large for
+/// i16) go to `fallback`, which must produce both score and edits.
 pub fn run_tb(eng: &mut Engine, gp: &GappedParams, tasks: &[DpTask], out: &mut [(i32, i32, i32)], edits: &mut [Prelim],
               fallback: &mut impl FnMut(&DpTask, Option<&mut Prelim>) -> (i32, i32, i32)) {
     assert!(tasks.len() == out.len() && tasks.len() == edits.len());
     let narrow = fits_i16(gp);
-    // SAFETY: as in `run`
+    // SAFETY: as in `run`.
     unsafe {
         #[cfg(target_arch = "x86_64")]
         {
@@ -332,8 +313,7 @@ pub fn run_tb(eng: &mut Engine, gp: &GappedParams, tasks: &[DpTask], out: &mut [
     }
 }
 
-/// How many DPs one register of `run`'s per-cell loop holds on this CPU
-/// with these parameters (1 without SIMD).
+/// DPs per register in `run`'s per-cell loop on this CPU, 1 without SIMD.
 pub fn lane_count(gp: &GappedParams) -> usize {
     let narrow = fits_i16(gp);
     #[cfg(target_arch = "x86_64")]
@@ -360,7 +340,7 @@ pub fn lane_count(gp: &GappedParams) -> usize {
     }
 }
 
-/// Which backend `run` uses here (for i16-capable parameters).
+/// Name of the backend `run` uses for i16-capable parameters.
 pub fn backend() -> &'static str {
     #[cfg(target_arch = "x86_64")]
     {
@@ -382,11 +362,10 @@ pub fn backend() -> &'static str {
     "scalar"
 }
 
-/// Whether the engine keeps its counters (feature `kstats`); when false the
-/// counting code compiles away.
+/// Counting code compiles away unless the `kstats` feature is on.
 pub const COUNTING: bool = cfg!(feature = "kstats");
 
-/// Set bits of a lane mask, lowest first.
+/// Calls `f` for each set bit, lowest first.
 #[inline(always)]
 fn each_bit(mut bits: u32, mut f: impl FnMut(usize)) {
     while bits != 0 {
@@ -395,19 +374,19 @@ fn each_bit(mut bits: u32, mut f: impl FnMut(usize)) {
     }
 }
 
-/// The engine: per-cell loop on `K` lanes, row ends on `R` (i32) lanes, as
-/// many of each.
+/// The engine. The per-cell loop runs on `K` lanes and the row ends on `R`
+/// (i32) lanes, with the same lane count.
 #[inline(always)]
 unsafe fn run_lanes<R: RowLanes, K: Lanes, const TB: bool, S: SrcAt>(
     eng: &mut Engine, gp: &GappedParams, tasks: &[DpTask<S>], out: &mut [(i32, i32, i32)], edits: &mut [Prelim],
     fallback: &mut impl FnMut(&DpTask<S>, Option<&mut Prelim>) -> (i32, i32, i32)) {
-    // SAFETY: cell and stream indexes are ring positions (masked to the
-    // buffer sizes); task pointers are valid by DpTask's contract
+    // SAFETY: cell and stream indexes are masked to the ring sizes, and task
+    // pointers are valid per DpTask's contract.
     unsafe {
     assert_eq!(R::N, K::N);
     assert!(!TB || edits.len() == tasks.len());
     let n_l = K::N;
-    // ring sizes: traceback's bands are wider (its X-drop is larger)
+    // Traceback has a larger X-drop, so wider bands.
     let wsz = if TB { 2 * W } else { W };
     let ssz = 2 * wsz;
     let max_band = wsz as i32 / 2 - 8;
@@ -423,7 +402,7 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes, const TB: bool, S: SrcAt>(
     let mut amb_a = vec![0i32; n_l];
     let full = if n_l == 32 { u32::MAX } else { (1u32 << n_l) - 1 };
     let (ge, goe) = (gp.gap_extend, gp.gap_open + gp.gap_extend);
-    // i16 loop: which DPs may enter, and when a best score must leave
+    // i16 limits on a DP's X-drop on entry and on its best score.
     let narrow = size_of::<K::E>() == 2;
     let mp = maxpos(gp);
     let (x_lim, best_lim) = if narrow { (32766 - goe.max(mp), 32766 - mp) } else { (i32::MAX, i32::MAX) };
@@ -444,16 +423,16 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes, const TB: bool, S: SrcAt>(
     let dp = &gp.dp;
     let idle = Lane { task: 0, active: false, c: 0, k: 0 };
     let mut lanes = vec![idle; n_l];
-    // Per-lane arrays (vectors in the sweep and row end): the row's band
-    // [lo, hi) in i ((MAX, MIN) when idle), X-drop, best, row a, off = a - c
-    // (column = i + off), nlim = n - off (b_size <= n is hi <= nlim), rows
-    // left m - a, the best cell's row and column, active (-1) or not (0),
-    // query columns streamed (below), subject rows streamed (up to)
+    // Per-lane arrays, loaded as vectors in the sweep and row end. The band
+    // is [lo, hi) in i, (MAX, MIN) when idle. off = a - c, so column = i + off.
+    // nlim = n - off, so b_size <= n becomes hi <= nlim. ml = m - a rows left.
+    // aoff/boff is the best cell. act is -1 when active. filled and srow
+    // count the query columns and subject rows streamed so far.
     let arr = || vec![0i32; n_l];
     let (mut lo_a, mut hi_a) = (vec![i32::MAX; n_l], vec![i32::MIN; n_l]);
     let (mut x_a, mut best_a, mut a_a, mut off_a, mut nlim_a, mut ml_a) = (arr(), arr(), arr(), arr(), arr(), arr());
     let (mut aoff_a, mut boff_a, mut act_a, mut filled_a, mut srow_a) = (arr(), arr(), arr(), arr(), arr());
-    // what the sweep returns: row-best position, last passing cell, gap row, first_b
+    // Sweep outputs: row-best position, last passing cell, gap row, first_b.
     let (mut bi_a, mut last_a, mut grow_a, mut first_a) = (arr(), arr(), arr(), arr());
     let (mut t1, mut t2) = (arr(), arr());
     let mut next = 0usize;
@@ -461,7 +440,7 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes, const TB: bool, S: SrcAt>(
     let (mut steps, mut sweeps, mut recenters, mut evictions) = (0u64, 0u64, 0u64, 0u64);
 
     let cell = |i: i32, l: usize| ri(i) * n_l + l;
-    // query columns [from, to) of lane li into the score stream
+    // Streams query columns [from, to) of lane li into the score stream.
     let fill = |tk: &DpTask<S>, k: i32, li: usize, from: i32, to: i32| {
         for b in from..to {
             let code = tk.q.at(b as isize) as usize;
@@ -472,8 +451,7 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes, const TB: bool, S: SrcAt>(
             *st.add(p + 3 * n_l) = e(dp[3][code]);
         }
     };
-    // subject rows [from, to) of lane li into the base stream; row `a` is
-    // computed at sweep `ta`
+    // Streams subject rows [from, to) of lane li. Row `a` runs at sweep `ta`.
     let fill_rows = |tk: &DpTask<S>, li: usize, a: i32, ta: i32, from: i32, to: i32| {
         tk.s.each(from, to, |r, c| {
             *sr.add(((ta + r - a) as usize & (SR - 1)) * n_l + li) = e(c as i32);
@@ -481,7 +459,7 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes, const TB: bool, S: SrcAt>(
     };
 
     loop {
-        // refill idle lanes (placed at the group's mean band centre)
+        // Refill idle lanes, placed at the group's mean band centre.
         let mut act_bits = full & !lanes.iter().enumerate().fold(0u32, |b, (li, l)| b | ((!l.active as u32) << li));
         if act_bits != full && next < tasks.len() {
             let (mut sum, mut cnt) = (0i64, 0i64);
@@ -498,7 +476,7 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes, const TB: bool, S: SrcAt>(
                         continue;
                     }
                     let x = tk.x.max(goe);
-                    // row 0: b_size as in align
+                    // Row 0's b_size, as in align.
                     let mut b_size = 1;
                     let mut sc = -goe;
                     while b_size <= tk.n && sc >= -x {
@@ -539,7 +517,7 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes, const TB: bool, S: SrcAt>(
         if act_bits == 0 {
             break;
         }
-        // traceback: release script blocks no active lane can read
+        // Free script blocks no active lane can still read.
         if TB {
             let mut lo = tr_dropped + tr.len() as i64;
             each_bit(act_bits, |li| {
@@ -554,8 +532,8 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes, const TB: bool, S: SrcAt>(
             }
         }
 
-        // keep positions small: shift everything by a multiple of the ring
-        // sizes (no ring slot changes)
+        // Keep positions small. Shifting by a multiple of the ring size
+        // leaves every ring slot where it is.
         if g.abs() > REBASE {
             let d = g.div_euclid(ssz as i32) * ssz as i32;
             each_bit(act_bits, |li| {
@@ -569,15 +547,14 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes, const TB: bool, S: SrcAt>(
             g -= d;
         }
 
-        // the sweep: row a of every active lane (idle lanes' bands are empty)
+        // The sweep computes row a of every active lane. Idle bands are empty.
         let (mut imin, mut imax) = (i32::MAX, i32::MIN);
         for li in 0..n_l {
             imin = imin.min(lo_a[li]);
             imax = imax.max(hi_a[li]);
         }
-        // traceback: this sweep's block of script bytes ([imin, imax) for
-        // now), each active lane's row in it, and rows on an ambiguity code
-        // (their lanes are evicted at the row end)
+        // Traceback: allocate this sweep's script block, record each lane's
+        // row in it, and flag rows on an ambiguity code for eviction.
         let blk = tr.len();
         let mut tp = std::ptr::null_mut::<u8>();
         if TB {
@@ -597,7 +574,7 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes, const TB: bool, S: SrcAt>(
         let hi_v = K::from_i32s(hi_a.as_ptr());
         let x_v = K::from_i32s(x_a.as_ptr());
         let s_v = K::load(sr.add((t as usize & (SR - 1)) * n_l));
-        // plane s = 2 * bit1 + bit0 of the row's subject base
+        // Score plane s = 2 * bit1 + bit0 of the row's subject base.
         let bit0 = s_v.and_bits(1);
         let bit1 = s_v.and_bits(2);
         let (ge_v, goe_v, minint, one) = (K::splat(ge), K::splat(goe), K::splat(MININT), K::splat(1));
@@ -619,7 +596,7 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes, const TB: bool, S: SrcAt>(
             let cb = K::load(mb.add(up1));
             let cg = K::load(mg.add(up1));
             let nxt = cb.add(sc);
-            // the cell's score; lanes outside their band keep `score` as is
+            // Lanes outside their band keep `score` unchanged.
             let cell_sc = score.max(cg).max(grow);
             let fail = best.sub(cell_sc).gt(x_v);
             let pass = K::andnot(act, fail);
@@ -632,12 +609,10 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes, const TB: bool, S: SrcAt>(
             let open = cell_sc.sub(goe_v);
             let (grm, cgm) = (grow.sub(ge_v), cg.sub(ge_v));
             if TB {
-                // the cell's script byte (ALIGN_EX): its move (ties to
-                // substitution, then gap in B, then gap in A: 3, 6, 0) and,
-                // on a passing cell, which gaps it hands on extend rather
-                // than open. Exact in i16 too: the walk reads only passing
-                // cells, whose max is live, and comparisons with a live value
-                // agree in both widths
+                // ALIGN_EX's script byte. Ties go to substitution, then gap
+                // in B, then gap in A. Passing cells also record which gaps
+                // continue by extension. This holds in i16 as well, since the
+                // walk only reads passing cells and those compare live values.
                 let to_b = cg.gt(score);
                 let to_a = grow.gt(score.max(cg));
                 K::sel(K::andnot(act, to_a), k3.add(K::sel(to_b, k3)))
@@ -647,12 +622,10 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes, const TB: bool, S: SrcAt>(
             }
             grow = K::blend(pass, grow, grm.max(open));
             let gc2 = cgm.max(open);
-            // Cells: a passing cell gets its score and gap; a failing one
-            // MININT and its column's previous gap (BLAST keeps best_gap;
-            // the column moved, so it comes from i + 1). A first-cell
-            // failure BLAST leaves as is, and cells outside a lane's band
-            // get anything: no later row reads either (a row reads only
-            // what the previous row wrote or its row end appended).
+            // A passing cell stores its score and gap. A failing one stores
+            // MININT and keeps its previous gap, read from i + 1 because the
+            // column moved (BLAST keeps best_gap). Cells outside the band may
+            // get anything, since no later row reads them.
             K::blend(pass, minint, cell_sc).store(mb.add(up));
             K::blend(pass, cg, gc2).store(mg.add(up));
             score = K::blend(act, score, nxt);
@@ -668,7 +641,7 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes, const TB: bool, S: SrcAt>(
         grow.to_i32s(grow_a.as_mut_ptr());
         locur.to_i32s(first_a.as_mut_ptr());
 
-        // row ends, all lanes at once (as in align), on i32
+        // Row ends for all lanes at once, as in align, on i32.
         let zero = R::splat(0);
         let one = R::splat(1);
         let act = zero.gt(R::load(act_a.as_ptr()));
@@ -686,12 +659,12 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes, const TB: bool, S: SrcAt>(
         R::blend(improved, R::load(aoff_a.as_ptr()), a_v).store(aoff_a.as_mut_ptr());
         R::blend(improved, R::load(boff_a.as_ptr()), best_i.add(off_v)).store(boff_a.as_mut_ptr());
         let done0 = R::and(act, locur.eq(hi_v));
-        // a row on an ambiguity code (traceback): its lane is evicted
+        // Traceback rows on an ambiguity code are evicted.
         let amb = R::and(act, zero.gt(if TB { R::load(amb_a.as_ptr()) } else { zero }));
         let live = if TB { R::andnot(act, R::or(done0, amb)) } else { R::andnot(act, done0) };
         let shrink = R::and(live, hi_v.sub(one).gt(last));
         let mut hi = R::blend(shrink, hi_v, last.add(one));
-        // extend while the gap row stays within the X-drop
+        // Extend while the gap row stays within the X-drop.
         let ext0 = R::andnot(live, shrink);
         let lim = best.sub(x_v);
         let maxb = R::splat(max_band);
@@ -713,8 +686,8 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes, const TB: bool, S: SrcAt>(
             hi = R::blend(m, hi, hi.add(one));
             ext = m;
         }
-        // stopped by the band limit rather than the X-drop, or a best score
-        // too large for i16 cells: finish in scalar
+        // Finish in scalar if the band limit, not the X-drop, stopped the
+        // extension, or the best score is too large for i16.
         let mut evict0 = R::or(R::and(ext0, R::and(gr.ge(lim), nlim_v.ge(hi))),
                                R::and(live, best.gt(R::splat(best_lim))));
         if TB {
@@ -729,15 +702,15 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes, const TB: bool, S: SrcAt>(
         });
         hi = R::blend(app, hi, hi.add(one));
         if TB {
-            // the block also covers the cells the row ends appended (their
-            // script, gap in A, is 0)
+            // Cover the cells the row end appended too. Their script byte is
+            // 0, a gap in A.
             hi.store(t1.as_mut_ptr());
             let top = t1.iter().copied().max().unwrap().max(imax);
             if top > imax {
                 tr.resize(blk + (top - imin) as usize * n_l, 0);
             }
         }
-        // the next row: a + 1, one position left
+        // Next row: a + 1, one position left.
         a_v = R::blend(adv, a_v, a_v.add(one));
         ml_v = R::blend(adv, ml_v, ml_v.sub(one));
         off_v = R::blend(adv, off_v, off_v.add(one));
@@ -748,7 +721,7 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes, const TB: bool, S: SrcAt>(
         let evict = R::or(evict0, R::and(R::andnot(adv, done), hi_n.add(one).sub(lo_n).gt(maxb)));
         let fin = R::or(done, evict);
         let cont = R::andnot(act, fin);
-        // group centre of the continuing lanes; strays and stream top-ups
+        // Group centre of the continuing lanes, then strays and top-ups.
         let cen = lo_n.add(hi_n).half();
         R::blend(cont, zero, cen).store(t1.as_mut_ptr());
         let cont_bits = R::bits(cont);
@@ -786,7 +759,7 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes, const TB: bool, S: SrcAt>(
             act_a[li] = 0;
         });
         each_bit(R::bits(stray), |li| {
-            // move the cells the next row reads, [lo + 1, hi + 1)
+            // Move the cells the next row reads, [lo + 1, hi + 1).
             let l = &mut lanes[li];
             let (lo, hi) = (lo_a[li], hi_a[li]);
             let d = g - ((lo + hi) >> 1);
@@ -805,10 +778,10 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes, const TB: bool, S: SrcAt>(
             hi_a[li] += d;
             off_a[li] -= d;
             nlim_a[li] += d;
-            filled_a[li] = lo_a[li] + off_a[li]; // refill from the band's first column
+            filled_a[li] = lo_a[li] + off_a[li]; // refill from the band start
             if COUNTING { recenters += 1; }
         });
-        // top up the query and subject streams where they run short
+        // Top up the query and subject streams where they run short.
         let hi_v2 = R::load(hi_a.as_ptr());
         let off_v2 = R::load(off_a.as_ptr());
         let need_q = R::and(cont, hi_v2.add(off_v2).gt(R::load(filled_a.as_ptr())));
@@ -837,8 +810,8 @@ unsafe fn run_lanes<R: RowLanes, K: Lanes, const TB: bool, S: SrcAt>(
     }
 }
 
-/// `ALIGN_EX`'s walk from the best cell (row `a`, column `b`) back to the
-/// corner over one lane's script bytes (row 0's are all gap in A).
+/// ALIGN_EX's traceback from the best cell (a, b) to the corner over one
+/// lane's script bytes. Row 0 is all gaps in A.
 fn walk(tr: &[u8], dropped: i64, rows: &[i64], n_l: usize, a: i32, b: i32, edit: &mut Prelim) {
     let (mut ai, mut bi) = (a, b);
     let mut script = OP_SUB;
@@ -881,7 +854,7 @@ pub mod x86 {
     #[derive(Clone, Copy)]
     pub struct Avx512W(__m512i);
 
-    /// i16 lanes from / to i32 arrays, through a small buffer
+    /// i16 lanes to and from i32 arrays via a small buffer.
     macro_rules! narrow_io {
         ($n:expr) => {
             #[inline(always)] unsafe fn from_i32s(p: *const i32) -> Self {

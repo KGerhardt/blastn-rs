@@ -1,8 +1,6 @@
-//! A result file rendered as text: `-outfmt 6/7/10/20` with any column
-//! list (each value printed as the search's text output prints it: the
-//! same number formatting, coverage and taxonomy conventions, RMBlast's
-//! column swap), or SAM / PAF through the alignment converter
-//! ([`crate::output::alnfmt`]).
+//! Renders a result file as text. Tabular -outfmt 6/7/10/20 with any
+//! column list is printed exactly as a search would print it, and SAM and
+//! PAF go through [`crate::output::alnfmt`].
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float64Type, Int32Type, Int64Type, UInt32Type};
@@ -15,14 +13,13 @@ use super::{Filter, Results};
 use crate::output::tabular::{self, Col, TaxCols};
 use crate::output::{tabular_bit_score, tabular_evalue};
 
-/// A text layout: kind (6, 7, 10, 20), delimiter, columns.
 struct Layout {
     kind: i32,
     delim: String,
     cols: Vec<Col>,
 }
 
-/// `-outfmt` text as BLAST reads it: the number, `delim=X`, the columns.
+/// Parses -outfmt text as BLAST does: the number, `delim=X`, the columns.
 fn layout(s: &str) -> Result<Layout, String> {
     let s = s.trim();
     let (choice, spec) = s.split_once(' ').unwrap_or((s, ""));
@@ -45,9 +42,8 @@ fn layout(s: &str) -> Result<Layout, String> {
     Ok(Layout { kind, delim, cols: tabular::parse_columns(&toks) })
 }
 
-/// `btop` (query on its plus strand, printed order) as a CIGAR along the
-/// subject's forward strand: the `cigar` (`eqx` false) and `cigar_eqx`
-/// columns.
+/// Converts btop to a CIGAR along the subject's forward strand. This
+/// produces the `cigar` and, with `eqx`, the `cigar_eqx` columns.
 pub(crate) fn btop_cigar(btop: &str, minus: bool, eqx: bool) -> String {
     let b = btop.as_bytes();
     let mut ops: Vec<(u8, u64)> = Vec::new();
@@ -78,16 +74,16 @@ pub(crate) fn btop_cigar(btop: &str, minus: bool, eqx: bool) -> String {
 
 type Cell<'a> = Box<dyn Fn(usize, &mut Vec<u8>) + 'a>;
 
-/// What a run's text needs from its metadata.
+/// Run metadata needed to render text.
 #[derive(Clone)]
 struct RunInfo {
     db_arg: String,
     program_line: String,
     parse_deflines: bool,
-    /// an imported run: the columns its text had (the others are null)
+    /// For imported runs, the columns the text had.
     present: Option<Vec<String>>,
-    /// the search's query records, for columns rebuilt from btop
-    /// (qseq, sseq) and SAM's SEQ ([`ViewOptions::query`])
+    /// Query records, for rebuilding qseq and sseq from btop and for SAM's
+    /// SEQ.
     query: Option<Arc<QuerySeqs>>,
 }
 
@@ -105,45 +101,38 @@ fn run_info(run: Option<&serde_json::Value>) -> RunInfo {
     }
 }
 
-/// Options of [`view_with`].
 #[derive(Clone, Debug, Default)]
 pub struct ViewOptions {
-    /// the query FASTA the search read, for `qseq`/`sseq` rebuilt from
-    /// btop when the file does not store them, and SAM's SEQ
-    /// (docs/plans/alignment_output.md §2). `None`: the path the run's
-    /// metadata records, used only when its size and modification time
-    /// still match.
+    /// The query FASTA the search read, used to rebuild qseq and sseq from
+    /// btop and for SAM's SEQ. If None, the recorded path is used when its
+    /// size and modification time still match.
     pub query: Option<String>,
-    /// `-outfmt 0`: the database (else the run's own)
+    /// Database for -outfmt 0, if not the run's own.
     pub db: Option<String>,
-    /// `-outfmt 0`: `-num_descriptions` / `-num_alignments` (else BLAST's
-    /// defaults for the run's hit-list size)
+    /// For -outfmt 0. Defaults depend on the run's hit list size.
     pub num_descriptions: Option<usize>,
     pub num_alignments: Option<usize>,
-    /// threads reading and rendering a search's own file (tabular
-    /// formats; 0 or 1: this thread alone). Output never depends on it
+    /// Threads for rendering tabular output; 0 or 1 means this thread
+    /// only. Output does not depend on it.
     pub threads: usize,
 }
 
-/// A run's query records as the search prints them (upper-case IUPAC, U
-/// as T), indexed by `query_index`, plus a slot for the first letter
-/// disagreement a printer finds (a printer cannot fail; [`view_with`]
-/// reports it afterwards).
+/// A run's query records as the search prints them (upper-case IUPAC, U as
+/// T), indexed by `query_index`. Printers cannot fail, so the first
+/// mismatch between btop and the record is stored in `error` and reported
+/// by [`view_with`] afterwards.
 pub(crate) struct QuerySeqs {
-    /// the query index of `residues[0]` (a slice of the file: [`QuerySource`])
+    /// Query index of `residues[0]` when this is a slice of the file.
     base: usize,
     residues: Vec<Arc<Vec<u8>>>,
-    /// the records' ids (a slice's; empty for the whole file, which has
-    /// `ids`)
+    /// Record ids for a slice. Empty for the whole file, which uses `ids`.
     names: Vec<String>,
-    /// id → record index; `None` for an id more than one record has
+    /// Id to record index. None for ids shared by several records.
     ids: std::collections::HashMap<String, Option<usize>>,
     error: std::sync::Mutex<Option<String>>,
 }
 
 impl QuerySeqs {
-    /// Whether query record `qi`'s id is `id` (a slice's records; the
-    /// whole file's by its id map).
     fn is_named(&self, qi: usize, id: &str) -> bool {
         match qi.checked_sub(self.base).and_then(|k| self.names.get(k)) {
             Some(n) => n == id,
@@ -151,7 +140,6 @@ impl QuerySeqs {
         }
     }
 
-    /// Query record `qi`'s letters.
     fn record(&self, qi: usize) -> Result<&Arc<Vec<u8>>, String> {
         qi.checked_sub(self.base)
             .and_then(|k| self.residues.get(k))
@@ -172,10 +160,9 @@ impl QuerySeqs {
         }
     }
 
-    /// The aligned query and subject strings of one HSP from its btop and
-    /// query start (1-based, plus strand), as the search's text prints
-    /// them: query on its plus strand, gaps as `-`. Checks btop's query
-    /// letters against the record.
+    /// Builds the aligned query and subject strings of one HSP from btop
+    /// and the 1-based plus-strand query start, as the search prints them.
+    /// Checks btop's query letters against the record.
     pub(crate) fn aligned(&self, qi: usize, qstart: u32, btop: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
         let res = self.record(qi)?;
         let b = btop.as_bytes();
@@ -215,20 +202,18 @@ impl QuerySeqs {
     }
 }
 
-/// A run's query records for the units of a view: the whole file read
-/// once (a file that can't be read again from an offset), or a seekable
-/// file's checkpoints, each unit reading only its own records.
+/// Query records for a view. Unseekable input is read whole once. For a
+/// seekable file, checkpoints let each unit read only its own records.
 enum QuerySource {
     Whole(Arc<QuerySeqs>),
     File { path: String, rmblast: bool, checks: Vec<crate::query::window::Checkpoint> },
 }
 
-/// Records between checkpoints: a unit reads at most this many records
-/// before its own.
+/// Records between checkpoints, so the most a unit reads before its own.
 const QUERY_EVERY: usize = 1024;
 
 impl QuerySource {
-    /// The query file of `run` (or `given`) as [`load_queries`] finds it.
+    /// Opens the query file as [`load_queries`] finds it.
     fn open(run: Option<&serde_json::Value>, given: Option<&str>) -> Result<QuerySource, String> {
         let r = run.cloned().unwrap_or_default();
         let path = match given {
@@ -246,7 +231,7 @@ impl QuerySource {
         Ok(QuerySource::File { path, rmblast, checks: pre.checks })
     }
 
-    /// Records `lo..=hi` (query indexes).
+    /// Records with query index `lo..=hi`.
     fn slice(&self, lo: usize, hi: usize) -> Result<Arc<QuerySeqs>, String> {
         let (path, rmblast, checks) = match self {
             QuerySource::Whole(q) => return Ok(q.clone()),
@@ -269,9 +254,9 @@ impl QuerySource {
     }
 }
 
-/// Reads the query file of `run` (or `given`), as the search's program
-/// read it. With no `given` path, the recorded file must still have the
-/// size and modification time the search saw.
+/// Reads the run's query file, or `given`, as the search read it. The
+/// recorded file must still have the size and modification time the
+/// search saw.
 fn load_queries(run: Option<&serde_json::Value>, given: Option<&str>) -> Result<Arc<QuerySeqs>, String> {
     let r = run.cloned().unwrap_or_default();
     let path = match given {
@@ -288,8 +273,8 @@ fn load_queries(run: Option<&serde_json::Value>, given: Option<&str>) -> Result<
     Ok(Arc::new(QuerySeqs::from_records(&recs)))
 }
 
-/// The query file a run recorded (its absolute path), if it still has the
-/// size and modification time the search saw.
+/// The recorded absolute query path, if the file still has the size and
+/// modification time the search saw.
 pub(crate) fn recorded_query(run: &serde_json::Value) -> Result<String, String> {
     let q = run.get("query").cloned().unwrap_or_default();
     let f = q.get("file").filter(|f| !f.is_null()).ok_or(
@@ -311,7 +296,6 @@ pub(crate) fn recorded_query(run: &serde_json::Value) -> Result<String, String> 
 }
 
 impl QuerySeqs {
-    /// The records' letters as the search prints them.
     pub(crate) fn from_records(recs: &[crate::query::layer::QueryRecord]) -> QuerySeqs {
         let mut ids = std::collections::HashMap::new();
         for (k, rec) in recs.iter().enumerate() {
@@ -320,8 +304,8 @@ impl QuerySeqs {
         QuerySeqs {
             base: 0,
             names: Vec::new(),
-            // the letters the search prints (src/output/tabular.rs, Row::new):
-            // each residue through the blastna encoding and back
+            // Round-trip each residue through blastna, as the tabular
+            // writer does.
             residues: recs
                 .iter()
                 .map(|r| {
@@ -334,9 +318,9 @@ impl QuerySeqs {
     }
 }
 
-/// The printers of `cols` over batch `b` (`csv`: a "," delimiter).
+/// Builds a printer per column of `cols` over batch `b`.
 fn cells<'a>(b: &'a RecordBatch, cols: &[Col], csv: bool, info: &RunInfo) -> Result<Vec<Cell<'a>>, String> {
-    // an imported run's columns are those its text had
+    // An imported run only has the columns its text had.
     let get = |n: &str| {
         let shadow = n.ends_with("_text");
         match &info.present {
@@ -348,8 +332,8 @@ fn cells<'a>(b: &'a RecordBatch, cols: &[Col], csv: bool, info: &RunInfo) -> Res
         format!("column {} is not stored in this file (stored: {})", tabular::name(c),
                 b.schema().fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>().join(" "))
     };
-    // a stored column printed as is: text, integers ("N/A" when null), or
-    // `fmt` for floats (the `_text` shadow when an import kept one)
+    // A stored column printed as is. Nulls print as N/A, and floats use the
+    // import's `_text` shadow when there is one.
     let plain = |name: &str, c: Col| -> Result<Cell<'a>, String> {
         let a = get(name).ok_or_else(|| missing(c))?;
         let shadow = get(&format!("{name}_text")).map(|s| s.as_string::<i32>());
@@ -412,12 +396,12 @@ fn cells<'a>(b: &'a RecordBatch, cols: &[Col], csv: bool, info: &RunInfo) -> Res
             continue;
         }
         v.push(match c {
-            // RMBlast's printed swap of the stored true counts
+            // RMBlast prints these two swapped.
             Col::Transi => plain("transversions", c)?,
             Col::Transv => plain("cpg_sites", c)?,
             Col::CpgSites => plain("transitions", c)?,
-            // percentages: as the text writer computes them when the counts
-            // are there (a zero-length row prints 0), else as stored
+            // Compute percentages as the text writer does when the counts
+            // are present (zero length prints 0), else use the stored value.
             Col::Pident | Col::Ppos => {
                 let digits = if c == Col::Pident { 3 } else { 2 };
                 match (u32c("nident"), u32c("length")) {
@@ -453,7 +437,7 @@ fn cells<'a>(b: &'a RecordBatch, cols: &[Col], csv: bool, info: &RunInfo) -> Res
                     o.extend_from_slice(btop_cigar(bt.value(i), st.value(i) == "minus", eqx).as_bytes())
                 })
             }
-            // rebuilt from btop and the query records (docs/plans/alignment_output.md §2)
+            // Rebuilt from btop and the query records.
             Col::Qseq | Col::Sseq if info.query.is_some() => {
                 let (bt, qs, qi) = (strc("btop").ok_or_else(|| missing(c))?, u32c("qstart").ok_or_else(|| missing(c))?,
                                     u32c("query_index").ok_or_else(|| missing(c))?);
@@ -464,7 +448,7 @@ fn cells<'a>(b: &'a RecordBatch, cols: &[Col], csv: bool, info: &RunInfo) -> Res
                     Err(e) => seqs.fail(e),
                 })
             }
-            // without -parse_deflines a query's ids are all its first word
+            // Without -parse_deflines all query id columns are the first word.
             Col::Qacc | Col::Qaccver if !info.parse_deflines && get("qseqid").is_some() => plain("qseqid", c)?,
             Col::Qgi if !info.parse_deflines && get("qseqid").is_some() => Box::new(|_, o: &mut Vec<u8>| o.push(b'0')),
             _ => return Err(missing(c)),
@@ -473,7 +457,7 @@ fn cells<'a>(b: &'a RecordBatch, cols: &[Col], csv: bool, info: &RunInfo) -> Res
     Ok(v)
 }
 
-/// The batch's first query id column.
+/// The first query id column present in the batch.
 fn query_ids(b: &RecordBatch) -> Option<arrow_array::StringArray> {
     ["qseqid", "qaccver", "qacc"].iter().find_map(|c| b.column_by_name(c)).map(|a| a.as_string::<i32>().clone())
 }
@@ -487,13 +471,12 @@ fn na(o: &mut Vec<u8>, v: Option<i64>) {
     }
 }
 
-/// One run's rows and queries.
 struct Run {
     hits: Vec<RecordBatch>,
     queries: Vec<RecordBatch>,
 }
 
-/// The file's runs (hits and queries split by the `run` column).
+/// Splits hits and queries by the `run` column.
 fn by_run(res: &Results) -> Result<Vec<Run>, String> {
     let hits = res.read(&Filter::default())?;
     let queries = res.queries()?;
@@ -527,18 +510,17 @@ fn by_run(res: &Results) -> Result<Vec<Run>, String> {
     Ok(runs)
 }
 
-/// Renders `res` as `outfmt`: `-outfmt` text (`"6 std"`, `"7 qseqid sseqid
-/// btop"`, `"10 delim=; std"`, …) or `sam` / `paf`.
+/// Renders `res` as `outfmt`, which is -outfmt text such as `"6 std"` or
+/// `"10 delim=; std"`, or `sam` or `paf`.
 ///
-/// `-outfmt 7` lists every searched query from the queries table
-/// (`-query-table`). A file without it gives the queries with hits only,
-/// each titled by its id (`# Query: <qseqid>`, not the definition line),
-/// and `# BLAST processed N queries` counts those; the rows are the same.
+/// -outfmt 7 lists every searched query when the file has a queries table.
+/// Without one, only queries with hits are listed, titled by their id
+/// rather than the definition line.
 pub fn view(res: &Results, outfmt: &str, out: &mut dyn Write) -> Result<(), String> {
     view_with(res, outfmt, out, &ViewOptions::default())
 }
 
-/// [`view`] with options: the query FASTA for columns rebuilt from btop.
+/// [`view`] with options.
 pub fn view_with(res: &Results, outfmt: &str, out: &mut dyn Write, o: &ViewOptions) -> Result<(), String> {
     let w = |out: &mut dyn Write, b: &[u8]| out.write_all(b).map_err(|e| e.to_string());
     match outfmt.trim() {
@@ -551,7 +533,7 @@ pub fn view_with(res: &Results, outfmt: &str, out: &mut dyn Write, o: &ViewOptio
         "0" => return super::pairwise::render(res, out, o),
         _ => {}
     }
-    // the `bb` preset, as the search reads it
+    // Expand the `bb` preset as the search does.
     let expanded;
     let outfmt = match outfmt.trim().split_once(' ').map_or((outfmt.trim(), ""), |(a, b)| (a, b)) {
         (crate::cli::frontend::BB_PRESET, rest) => {
@@ -563,10 +545,11 @@ pub fn view_with(res: &Results, outfmt: &str, out: &mut dyn Write, o: &ViewOptio
     let l = layout(outfmt)?;
     let csv = l.delim == ",";
     let runs_meta = res.runs();
-    // qseq / sseq the file does not store: rebuilt from btop and the query
+    // qseq and sseq not stored in the file are rebuilt from btop and the
+    // query.
     let rebuild = l.cols.iter().any(|&c| matches!(c, Col::Qseq | Col::Sseq) && !res.has(tabular::name(c)))
         && res.has("btop");
-    // a library session's file: sorted by run by construction, streamed
+    // Library session files are already sorted by run and can be streamed.
     if let Some(infos) = session_infos(res)? {
         return view_session(&l, res, &infos, out);
     }
@@ -580,7 +563,7 @@ pub fn view_with(res: &Results, outfmt: &str, out: &mut dyn Write, o: &ViewOptio
         }
         load_queries(runs_meta.get(k), o.query.as_deref()).map(Some)
     };
-    // a search's own file: streamed in BLAST's order by its order index
+    // A search's own file is streamed in BLAST order using its order index.
     if let Some(units) = res.ordered_hit_units()? {
         let queries = if l.kind == 7 { res.ordered_queries()? } else { None };
         let info = run_info(runs_meta.first());
@@ -596,7 +579,6 @@ pub fn view_with(res: &Results, outfmt: &str, out: &mut dyn Write, o: &ViewOptio
             buf.extend_from_slice(names.join(&l.delim).as_bytes());
             buf.push(b'\n');
         }
-        // each row's text, query by query
         let mut rows: Vec<(u32, usize, usize)> = Vec::new(); // (query_index, batch, row)
         let printers: Vec<Vec<Cell>> =
             run.hits.iter().map(|b| cells(b, &l.cols, csv, &info)).collect::<Result<_, _>>()?;
@@ -604,9 +586,9 @@ pub fn view_with(res: &Results, outfmt: &str, out: &mut dyn Write, o: &ViewOptio
             let qi = super::u32s(b, "query_index").ok_or("no query_index column")?;
             rows.extend((0..b.num_rows()).map(|i| (qi.value(i), bi, i)));
         }
-        // BLAST's order: a search writes each query's rows together and in
-        // order (subject rank, HSP rank) but the queries in the order their
-        // parts finished, so a stable sort by query index restores it
+        // A search writes each query's rows together and in order, but
+        // queries in the order their parts finished. A stable sort by
+        // query index restores BLAST's order.
         rows.sort_by_key(|r| r.0);
         let row = |buf: &mut Vec<u8>, bi: usize, i: usize| {
             for (k, p) in printers[bi].iter().enumerate() {
@@ -631,7 +613,7 @@ pub fn view_with(res: &Results, outfmt: &str, out: &mut dyn Write, o: &ViewOptio
             }
             continue;
         }
-        // -outfmt 7: every searched query (the queries table), its rows
+        // -outfmt 7 with a queries table: a block per searched query.
         let labels: Vec<&str> = l.cols.iter().map(|&c| tabular::label(c)).collect();
         let mut queries: Vec<(u32, String)> = Vec::new();
         for b in &run.queries {
@@ -641,7 +623,7 @@ pub fn view_with(res: &Results, outfmt: &str, out: &mut dyn Write, o: &ViewOptio
         }
         queries.sort_by_key(|q| q.0);
         if queries.is_empty() {
-            // no queries table: the queries with hits, titled by id
+            // No queries table: only queries with hits, titled by id.
             let ids = run.hits.iter().map(query_ids).collect::<Vec<_>>();
             for &(q, bi, i) in &rows {
                 if queries.last().is_none_or(|x| x.0 != q) {
@@ -681,16 +663,15 @@ pub fn view_with(res: &Results, outfmt: &str, out: &mut dyn Write, o: &ViewOptio
     Ok(())
 }
 
-/// Where [`view_ordered`]'s hits rows come from, in query order.
+/// Source of [`view_ordered`]'s hits, in query order.
 enum Hits<'a> {
-    /// batches, rendered as they arrive (one thread)
+    /// Batches rendered as they arrive on one thread.
     Iter(super::BatchIter),
-    /// units read and rendered on `.1` threads, written in order; `.2`:
-    /// the query records the units' rows need (each unit reads its own)
+    /// Units rendered on `.1` threads and written in order. `.2` supplies
+    /// query records, which each unit reads for itself.
     Units(&'a super::OrderedUnits, usize, Option<&'a QuerySource>),
 }
 
-/// The lowest and highest `query_index` of `batches`' rows.
 fn query_span(batches: &[RecordBatch]) -> Result<Option<(usize, usize)>, String> {
     let mut span: Option<(usize, usize)> = None;
     for b in batches {
@@ -703,8 +684,7 @@ fn query_span(batches: &[RecordBatch]) -> Result<Option<(usize, usize)>, String>
     Ok(span)
 }
 
-/// `info` for one unit: with its own slice of the query records when the
-/// view needs them.
+/// `info` for one unit, with its own slice of the query records if needed.
 fn unit_info(info: &RunInfo, q: Option<&QuerySource>, batches: &[RecordBatch]) -> Result<RunInfo, String> {
     let mut i = info.clone();
     if let (Some(q), Some((lo, hi))) = (q, query_span(batches)?) {
@@ -713,8 +693,8 @@ fn unit_info(info: &RunInfo, q: Option<&QuerySource>, batches: &[RecordBatch]) -
     Ok(i)
 }
 
-/// `f` of each hits batch, in order, to `consume`: batch by batch for
-/// [`Hits::Iter`], unit by unit on threads for [`Hits::Units`].
+/// Applies `f` to each hits batch and passes the results to `consume` in
+/// order.
 fn each_batch<T: Send, R>(hits: Hits, info: &RunInfo, f: &(dyn Fn(&RecordBatch, &RunInfo) -> Result<T, String> + Sync),
                           consume: impl FnOnce(&mut dyn Iterator<Item = Result<T, String>>) -> Result<R, String>)
                           -> Result<R, String> {
@@ -729,7 +709,7 @@ fn each_batch<T: Send, R>(hits: Hits, info: &RunInfo, f: &(dyn Fn(&RecordBatch, 
                 let batches = u.read(k)?;
                 let info = unit_info(info, q, &batches)?;
                 let v = batches.iter().map(|b| f(b, &info)).collect::<Result<Vec<T>, String>>()?;
-                // a letter disagreement a printer found (in this unit)
+                // Report a letter mismatch a printer found in this unit.
                 info.query.as_ref().map_or(Ok(()), |q| q.check())?;
                 Ok(v)
             };
@@ -745,10 +725,8 @@ fn each_batch<T: Send, R>(hits: Hits, info: &RunInfo, f: &(dyn Fn(&RecordBatch, 
     }
 }
 
-/// `f(0)`, ..., `f(n - 1)` computed on `threads` threads and handed to
-/// `consume` in order; a thread starts unit `k` only when `consume` has
-/// taken all but `2 x threads` of the units before it, so at most that
-/// many results are held.
+/// Computes `f(0)..f(n - 1)` on `threads` threads and hands the results to
+/// `consume` in order. At most 2 x threads results are held at once.
 fn ordered<T: Send, R>(n: usize, threads: usize, f: impl Fn(usize) -> Result<T, String> + Sync,
                        consume: impl FnOnce(&mut dyn Iterator<Item = Result<T, String>>) -> R) -> R {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
@@ -759,7 +737,7 @@ fn ordered<T: Send, R>(n: usize, threads: usize, f: impl Fn(usize) -> Result<T, 
     }
     let window = threads + 2;
     let next = AtomicUsize::new(0);
-    // units `consume` has taken
+    // Units consume has taken.
     let taken = Mutex::new(0usize);
     let cv = Condvar::new();
     let stop = AtomicBool::new(false);
@@ -824,7 +802,7 @@ fn ordered<T: Send, R>(n: usize, threads: usize, f: impl Fn(usize) -> Result<T, 
         drop(tx);
         let mut it = InOrder { rx, pending: Default::default(), at: 0, n, taken: &taken, cv: &cv };
         let r = consume(&mut it);
-        // an early end (an error): wake and stop the threads
+        // On an error, wake and stop the threads.
         stop.store(true, Relaxed);
         drop(it);
         let _g = taken.lock().unwrap();
@@ -833,10 +811,8 @@ fn ordered<T: Send, R>(n: usize, threads: usize, f: impl Fn(usize) -> Result<T, 
     })
 }
 
-/// [`view`] of a file with an order index: `hits` (and, for `-outfmt 7`,
-/// `queries`) arrive in query order, so the text is written as it is
-/// rendered; with [`Hits::Units`] the rows are read and rendered on
-/// threads and written in order (at most 2 x threads units held).
+/// [`view`] for a file with an order index. Rows arrive in query order, so
+/// text is written as it is rendered.
 fn view_ordered(l: &Layout, info: &RunInfo, hits: Hits, queries: Option<super::BatchIter>,
                 out: &mut dyn Write) -> Result<(), String> {
     let csv = l.delim == ",";
@@ -876,8 +852,8 @@ fn view_ordered(l: &Layout, info: &RunInfo, hits: Hits, queries: Option<super::B
             w(out, &buf)
         });
     }
-    // -outfmt 7: one block per query; its rows are rendered first (the
-    // block's "# N hits found" precedes them)
+    // -outfmt 7 has one block per query. Rows are rendered before the
+    // header because it includes "# N hits found".
     let labels: Vec<&str> = l.cols.iter().map(|&c| tabular::label(c)).collect();
     let block = |buf: &mut Vec<u8>, title: &str, n: usize, rows: &[u8]| {
         let _ = writeln!(buf, "# {}", info.program_line);
@@ -889,8 +865,8 @@ fn view_ordered(l: &Layout, info: &RunInfo, hits: Hits, queries: Option<super::B
         let _ = writeln!(buf, "# {n} hits found");
         buf.extend_from_slice(rows);
     };
-    // the hits as (query index, the row's id when it starts a query's
-    // run: titles blocks without a queries table, row text), in order
+    // (query index, id when the row starts a new query, row text). The id
+    // titles blocks when there is no queries table.
     type HitRow = (u32, Option<String>, Vec<u8>);
     let render = |b: &RecordBatch, info: &RunInfo| -> Result<Vec<HitRow>, String> {
         let qi = super::u32s(b, "query_index").ok_or("no query_index column")?;
@@ -949,7 +925,7 @@ fn view_ordered(l: &Layout, info: &RunInfo, hits: Hits, queries: Option<super::B
             }
         }
         None => {
-            // no queries table: the queries with hits, titled by id
+            // No queries table: only queries with hits, titled by id.
             let mut cur: Option<(u32, String)> = None;
             let mut n = 0;
             for x in hit_rows {
@@ -981,8 +957,8 @@ fn view_ordered(l: &Layout, info: &RunInfo, hits: Hits, queries: Option<super::B
     })
 }
 
-/// A session file's per-run text facts (`None`: not a session file), from
-/// its calls table and argument sets.
+/// Per-run info for a library session file, read from its calls table and
+/// argument sets. None if it is not a session file.
 fn session_infos(res: &Results) -> Result<Option<Vec<RunInfo>>, String> {
     let Some(meta) = res.metadata().get(crate::output::store::schema::KEY_SESSION) else { return Ok(None) };
     let v: serde_json::Value = serde_json::from_str(meta).map_err(|e| format!("session metadata: {e}"))?;
@@ -1011,9 +987,8 @@ fn session_infos(res: &Results) -> Result<Option<Vec<RunInfo>>, String> {
     Ok(Some(infos))
 }
 
-/// [`view`] of a session file: rows in file order are already in (run,
-/// query, rank) order; each run's text as [`view_ordered`] makes it
-/// (`-outfmt 6` and `10` row by row; `7` and `20` one run at a time).
+/// [`view`] for a session file, whose rows are already in run, query and
+/// rank order. Each run is rendered as in [`view_ordered`].
 fn view_session(l: &Layout, res: &Results, infos: &[RunInfo], out: &mut dyn Write) -> Result<(), String> {
     let csv = l.delim == ",";
     let w = |out: &mut dyn Write, b: &[u8]| out.write_all(b).map_err(|e| e.to_string());
@@ -1068,12 +1043,11 @@ fn view_session(l: &Layout, res: &Results, infos: &[RunInfo], out: &mut dyn Writ
     w(out, &buf)
 }
 
-/// SAM or PAF of a search's own file (its order index): unit by unit on
-/// [`ViewOptions::threads`] threads, written in order. Each unit's rows go
-/// through the tabular text of [`alignment_columns`] into records, as
-/// [`alignment_text`] does with the whole file; SAM first reads the
-/// subjects (its `@SQ` lines) in a pass of their own. A record is SAM's
-/// secondary (FLAG 256) when its query's previous row precedes it.
+/// SAM or PAF for a file with an order index, rendered per unit on
+/// [`ViewOptions::threads`] threads and written in order. Works like
+/// [`alignment_text`] per unit. SAM needs an extra pass first for the @SQ
+/// lines. A record is secondary (FLAG 256) when its query already had a
+/// row.
 fn alignment_ordered(res: &Results, units: &super::OrderedUnits, to: &str, o: &ViewOptions, out: &mut dyn Write)
                      -> Result<(), String> {
     use crate::output::alnfmt::{self, Format, paf, sam, tabular::Spec};
@@ -1085,8 +1059,8 @@ fn alignment_ordered(res: &Results, units: &super::OrderedUnits, to: &str, o: &V
     let info = run_info(runs.first());
     let threads = o.threads.max(1);
     let is_sam = to == "sam";
-    // SAM's SEQ: the records of -query, else of the search's own query
-    // file while it is as the search saw it (else no SEQ, `*`)
+    // SAM's SEQ comes from -query, else the recorded query file if it is
+    // unchanged, else it is `*`.
     let src = match (is_sam, &o.query) {
         (false, _) => None,
         (true, Some(p)) => Some(QuerySource::open(runs.first(), Some(p))?),
@@ -1111,9 +1085,8 @@ fn alignment_ordered(res: &Results, units: &super::OrderedUnits, to: &str, o: &V
         }
         Ok(recs)
     };
-    // SAM: the subjects, in first-seen order, and each unit's last query;
-    // only the subject id and length columns rendered (as the records'
-    // sname and slen read them)
+    // SAM header pass: subjects in first-seen order and each unit's last
+    // query. Only the subject id and length columns are rendered.
     let mut last: Vec<u32> = Vec::new();
     if is_sam {
         let scol = spec.split_whitespace().nth(2).ok_or("no subject id column")?;
@@ -1184,7 +1157,7 @@ fn alignment_ordered(res: &Results, units: &super::OrderedUnits, to: &str, o: &V
             _ => None,
         };
         let mut prev = k.checked_sub(1).and_then(|j| last.get(j).copied());
-        // rows to records to text a piece at a time (records are large)
+        // Convert in pieces because records are large.
         const PIECE: usize = 8192;
         let mut text = String::new();
         for b in &batches {
@@ -1222,8 +1195,8 @@ fn alignment_ordered(res: &Results, units: &super::OrderedUnits, to: &str, o: &V
     })
 }
 
-/// The columns SAM and PAF are made from (those the file has; the
-/// alignment from qseq/sseq when stored, else btop).
+/// Columns SAM and PAF are built from. The alignment comes from qseq and
+/// sseq when stored, else from btop.
 pub(crate) fn alignment_columns(res: &Results) -> Result<String, String> {
     let has = |c: &str| res.has(c);
     let q = ["qseqid", "qaccver", "qacc"].into_iter().find(|c| has(c)).ok_or("no query id column")?;
@@ -1246,9 +1219,8 @@ pub(crate) fn alignment_columns(res: &Results) -> Result<String, String> {
     Ok(format!("6 {}", v.join(" ")))
 }
 
-/// SAM or PAF: the rows as `-outfmt 6` text with [`alignment_columns`],
-/// converted by `alnfmt` (as `alnconvert --from tabular --fields <those
-/// columns> --to sam|paf` converts the search's text).
+/// SAM or PAF, made by printing the rows as -outfmt 6 with
+/// [`alignment_columns`] and converting that with alnfmt.
 fn alignment_text(res: &Results, to: &str, o: &ViewOptions) -> Result<String, String> {
     use crate::output::alnfmt::{self, Format, tabular::Spec};
     let spec = alignment_columns(res)?;
@@ -1257,9 +1229,9 @@ fn alignment_text(res: &Results, to: &str, o: &ViewOptions) -> Result<String, St
     let text = String::from_utf8(text).map_err(|e| e.to_string())?;
     let fmt = Format::Tabular(Spec::parse(&spec).map_err(|e| e.0)?);
     let (mut recs, _) = alnfmt::read(&fmt, &text).map_err(|e| e.0)?;
-    // SAM's SEQ from the query records: those -query names, else the
-    // search's own query file when it is still as the search saw it (no
-    // SEQ, `*`, otherwise); one run only (ids are matched within a run)
+    // SAM's SEQ comes from -query, else the recorded query file if it is
+    // unchanged, else it is `*`. Only for a single run, since ids are
+    // matched within a run.
     let runs = res.runs();
     if to == "sam" && runs.len() == 1 {
         let seqs = match &o.query {
@@ -1286,7 +1258,7 @@ mod tests {
     use super::*;
     use crate::output::tabular::Row;
 
-    /// The cigar columns made from btop equal the text writer's.
+    /// CIGARs built from btop match the text writer's.
     #[test]
     fn cigar_from_btop() {
         let mut x: u64 = 0x2545_f491_4f6c_dd1d;

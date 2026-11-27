@@ -1,5 +1,5 @@
-//! Hit lists (blast_hits.c): HSP and list types, the e-value orderings,
-//! and the hit-list heap (`Blast_HitListUpdate`).
+//! Hit lists, e-value orderings and the hit-list heap, following
+//! blast_hits.c.
 
 #![allow(unused_imports)]
 use super::*;
@@ -14,7 +14,7 @@ pub struct HitList {
     pub hsps: Vec<TbHsp>,
 }
 
-/// One query's results in output order, and its record.
+/// One query's results in output order.
 pub struct QueryHits {
     pub record: usize,
     pub lists: Vec<HitList>,
@@ -29,7 +29,7 @@ pub(crate) fn evalue_cmp(a: f64, b: f64) -> Ordering {
     a.partial_cmp(&b).unwrap_or(Ordering::Equal)
 }
 
-/// An HSP in a hit list: what the comparators read.
+/// What the list comparators need from an HSP.
 pub(crate) trait ListHsp {
     fn score(&self) -> i32;
     fn evalue(&self) -> f64;
@@ -40,7 +40,7 @@ pub(crate) trait ListHsp {
 pub(crate) struct PHsp {
     pub(crate) h: Hsp,
     pub(crate) evalue: f64,
-    /// ungapped searches: identities from the re-evaluation (gapped: 0)
+    /// Identities from ungapped re-evaluation. Always 0 for gapped searches.
     pub(crate) num_ident: i32,
 }
 
@@ -83,8 +83,8 @@ pub(crate) fn cmp_hsp_evalue<H: ListHsp>(a: &H, b: &H) -> Ordering {
     evalue_cmp(a.evalue(), b.evalue()).then_with(|| gapped::cmp_score(&a.coords(), &b.coords()))
 }
 
-/// `Blast_HSPListSortByEvalue`: only if not already sorted; glibc's qsort
-/// is a stable merge sort here.
+/// `Blast_HSPListSortByEvalue`. Sorts only if not already sorted. Stable,
+/// because glibc's qsort is a merge sort here.
 pub(crate) fn sort_by_evalue<H: ListHsp>(v: &mut [H]) {
     if v.windows(2).any(|w| cmp_hsp_evalue(&w[0], &w[1]) == Ordering::Greater) {
         v.sort_by(cmp_hsp_evalue);
@@ -97,13 +97,13 @@ pub(crate) struct List<H> {
     pub(crate) best_evalue: f64,
 }
 
-/// `Blast_HSPListSortByScore` (glibc's qsort is a stable merge sort here).
+/// `Blast_HSPListSortByScore`. Stable, like glibc's qsort here.
 pub(crate) fn sort_by_score<H: ListHsp>(v: &mut [H]) {
     v.sort_by(|a, b| gapped::cmp_score(&a.coords(), &b.coords()));
 }
 
-/// `s_BlastGetBestEvalue` (also as `Blast_HitListUpdate` and the culling
-/// final compute it)
+/// `s_BlastGetBestEvalue`. `Blast_HitListUpdate` and culling compute it the
+/// same way.
 pub(crate) fn best_evalue<H: ListHsp>(v: &[H]) -> f64 {
     v.iter().map(|h| h.evalue()).fold(i32::MAX as f64, f64::min)
 }
@@ -121,9 +121,9 @@ pub(crate) fn cmp_lists<H: ListHsp>(a: &List<H>, b: &List<H>) -> Ordering {
         .then(b.oid.cmp(&a.oid))
 }
 
-/// BLAST's `BlastHitList` with `Blast_HitListUpdate`: append until full,
-/// then a heap (root = worst) where a new list replaces the root unless
-/// the root is better.
+/// `BlastHitList` with `Blast_HitListUpdate`. Lists are appended until full,
+/// then kept in a heap with the worst list at the root, which a new list
+/// replaces unless the root is better.
 pub(crate) struct HitHeap<H> {
     pub(crate) max: usize,
     pub(crate) lists: Vec<List<H>>,
@@ -135,15 +135,15 @@ impl<H: ListHsp> HitHeap<H> {
         HitHeap { max, lists: Vec::new(), heapified: false }
     }
 
-    /// `s_Heapify` (ncbimisc.c) on indices: sift `base` down; `lim` is the
-    /// last index with a child, `last` the last element.
+    /// `s_Heapify` from ncbimisc.c. Sifts `base` down. `lim` is the last
+    /// index with a child and `last` the last element.
     pub(crate) fn heapify(v: &mut [List<H>], mut base: usize, lim: usize, last: usize) {
         let mut left = 2 * base + 1;
         while base <= lim {
             let large = if left == last {
                 left
             } else if cmp_lists(&v[left], &v[left + 1]) != Ordering::Less {
-                // compar(left, right) >= 0 (the larger, i.e. worse, son)
+                // Pick the worse child, as compar(left, right) >= 0 does.
                 left
             } else {
                 left + 1
@@ -192,7 +192,7 @@ impl<H: ListHsp> HitHeap<H> {
             return;
         }
         if cmp_lists(&self.lists[0], &new) == Ordering::Less {
-            return; // the root is better: discard
+            return; // root is better, discard the new list
         }
         self.lists[0] = new;
         let n = self.lists.len();

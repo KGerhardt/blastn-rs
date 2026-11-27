@@ -1,10 +1,8 @@
-//! Engine event counters for the kernel agenda's measurements
-//! (`docs/plans/kernel_agenda.md`, M1–M9), compiled in only with the
-//! `kstats` feature: without it every `bump`, `hist` and `timed` is empty
-//! and inlines away. Counts never change a result. Each thread writes its
-//! own block (plain load + store, no locked add); `report` sums the blocks.
-//! Times taken here are inflated by the counting itself: stage times come
-//! from a build without the feature (`BLAST_RS_TIMING`).
+//! Engine event counters for profiling, compiled in only with the `kstats`
+//! feature. Without it every `bump`, `hist` and `timed` is a no-op. Each
+//! thread writes its own block without locked adds, and `report` sums them.
+//! The counting slows the engine, so take stage times (BLAST_RS_TIMING) from
+//! a build without this feature.
 
 #[cfg(feature = "kstats")]
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -12,11 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 /// Whether the counters are compiled in.
 pub const ON: bool = cfg!(feature = "kstats");
 
-/// The counters: (name, agenda item).
 #[derive(Clone, Copy)]
 #[repr(usize)]
 pub enum C {
-    // M1, M3: the word finder's hits (`WordFinder::hit`)
+    // word finder hits (`WordFinder::hit`)
     Seeds,
     DiagSkip,
     WordReject,
@@ -27,9 +24,9 @@ pub enum C {
     SavedOffFound,
     UnsavedExact,
     SameRunRepeat,
-    // M2: scan-only runs (BLAST_RS_SCAN_ONLY)
+    // scan-only runs (BLAST_RS_SCAN_ONLY)
     ScanOnlyHits,
-    // M4: greedy, per side (prelim / traceback; packed / bytes subject)
+    // greedy extension sides, preliminary and traceback
     GreedyPrelimPacked,
     GreedyPrelimBytes,
     GreedyTb,
@@ -39,7 +36,7 @@ pub enum C {
     GreedyRows,
     GreedyRetry,
     GreedyPrelimDecode,
-    // M5, M6: containment trees (prelim and traceback)
+    // containment trees
     TreeContains,
     TreeContainsTrue,
     TreeMidpointWalk,
@@ -47,7 +44,7 @@ pub enum C {
     TreeContainsNs,
     AfterExtCandidates,
     AfterExtContained,
-    // M8: traceback
+    // traceback
     TbLists,
     TbHspsIn,
     TbTraced,
@@ -60,7 +57,7 @@ pub enum C {
     TbIdentNs,
     TbPurgeNs,
     TbDecodeNs,
-    // T8 measurements
+    // score-only greedy and lists reaching the output
     TbScoreOnlyNs,
     TbScoreOnlyDiffers,
     TbNeeded,
@@ -90,19 +87,18 @@ const NAMES: [&str; C::N as usize] = [
     "T8 traced in output lists", "T8 needed in output lists",
 ];
 
-/// The log2 histograms: (name).
+/// Log2 histograms.
 #[derive(Clone, Copy)]
 #[repr(usize)]
 pub enum H {
-    /// M4: matched run lengths the greedy cells find (prelim)
+    /// Matched run lengths found by greedy cells (prelim).
     GreedyRun,
-    /// M4/M8: the last distance of a greedy side (prelim)
+    /// Final distance of a greedy side (prelim).
     GreedyDistPrelim,
-    /// M8: the last distance of a greedy side (traceback)
+    /// Final distance of a greedy side (traceback).
     GreedyDistTb,
-    /// M4/M8: band width (cells / distances) of a greedy side
+    /// Band width of a greedy side, in cells per distance.
     GreedyBand,
-    /// M8: HSPs per traceback list
     TbListLen,
     N,
 }
@@ -141,7 +137,6 @@ fn add_slot(i: usize, n: u64) {
     });
 }
 
-/// Add `n` to counter `c`.
 #[inline(always)]
 pub fn bump(c: C, n: u64) {
     #[cfg(feature = "kstats")]
@@ -150,7 +145,7 @@ pub fn bump(c: C, n: u64) {
     let _ = (c, n);
 }
 
-/// Count `v` in histogram `h` (bucket = bit length of `v`: 0, 1, 2–3, 4–7, ...).
+/// Counts `v` in histogram `h`. The bucket is the bit length of `v`.
 #[inline(always)]
 pub fn hist(h: H, v: u64) {
     #[cfg(feature = "kstats")]
@@ -159,7 +154,7 @@ pub fn hist(h: H, v: u64) {
     let _ = (h, v);
 }
 
-/// Run `f`, adding its wall time (ns) to counter `c`.
+/// Runs `f` and adds its wall time in ns to counter `c`.
 #[inline(always)]
 pub fn timed<X>(c: C, f: impl FnOnce() -> X) -> X {
     #[cfg(feature = "kstats")]
@@ -181,7 +176,7 @@ static LISTS: std::sync::Mutex<Option<std::collections::HashMap<usize, (u64, u64
 #[cfg(feature = "kstats")]
 static LIST_IDS: std::sync::Mutex<Option<std::collections::HashMap<(u32, u32), usize>>> = std::sync::Mutex::new(None);
 
-/// T8: a traced list's (traced, needed), keyed by its HSP slice's address.
+/// Records a traced list's (traced, needed) counts, keyed by its HSP slice's address.
 pub fn list_note(key: usize, traced: u64, needed: u64) {
     #[cfg(feature = "kstats")]
     LISTS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(key, (traced, needed));
@@ -189,7 +184,7 @@ pub fn list_note(key: usize, traced: u64, needed: u64) {
     let _ = (key, traced, needed);
 }
 
-/// T8: the (subject, query) a list address belongs to.
+/// Maps (subject, query) to a list address.
 pub fn list_id(oid: u32, qi: u32, key: usize) {
     #[cfg(feature = "kstats")]
     LIST_IDS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert((oid, qi), key);
@@ -197,7 +192,7 @@ pub fn list_id(oid: u32, qi: u32, key: usize) {
     let _ = (oid, qi, key);
 }
 
-/// T8: a list that reached the output.
+/// Counts a list that reached the output.
 pub fn list_out(oid: u32, qi: u32) {
     #[cfg(feature = "kstats")]
     {
@@ -212,7 +207,7 @@ pub fn list_out(oid: u32, qi: u32) {
     let _ = (oid, qi);
 }
 
-/// The counters on stderr ("kstats ..." lines; nothing without the feature).
+/// Prints the counters to stderr. Does nothing without the feature.
 pub fn report() {
     #[cfg(feature = "kstats")]
     {
@@ -238,7 +233,7 @@ pub fn report() {
                 .collect();
             eprintln!("kstats hist {name} (n {total}) {}", cells.join(" "));
         }
-        // M9: ALIGN_EX DPs evicted to scalar by ambiguous query rows
+        // ALIGN_EX DPs sent to the scalar path by ambiguous query rows
         let (dps, rows) = &crate::traceback::align_ex::TB_AMB;
         eprintln!("kstats {:45} {}", "M9 ALIGN_EX DPs with ambiguous rows", dps.load(Relaxed));
         eprintln!("kstats {:45} {}", "M9 ambiguous rows", rows.load(Relaxed));

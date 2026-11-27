@@ -1,8 +1,5 @@
-//! Queries: the blastna layout BLAST searches (`layout`, re-exported here),
-//! reading and setting up a batch (`layer`: records, masks, contexts,
-//! splitting long queries), windows of records read as the run goes
-//! (`window`), the batch-size chain (`batch`), and the maskers
-//! (`mask`).
+//! Query handling: the blastna layout, batch setup and splitting of long
+//! queries, streaming windows of records, batch sizing and the maskers.
 
 pub mod batch;
 pub mod layer;
@@ -19,7 +16,7 @@ pub enum Strand {
     Minus,
 }
 
-/// A 0-based, inclusive range (`-query_loc`, `-subject_loc`).
+/// 0-based inclusive range, as given by -query_loc and -subject_loc.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Range {
     pub from: u32,

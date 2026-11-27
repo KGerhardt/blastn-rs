@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
-"""M1 step 3 gate: blast-rs's -subject database against BLAST's.
+"""Compares blast-rs's -subject database with BLAST's.
 
     python3 -I tests/gates/subject.py [--filter REGEX]
 
-For each case (a subject FASTA and options), the instrumented blastn
-(blastn.digest, with RMB_SUBJECT_NA=1) writes the D line of totals and one
-S line per subject (instrument_dbtotals.py, instrument_subjects.py: length,
-hashes of the packed 2-bit and the true-code sequences, scan ranges);
-blast-rs's `dbcheck --subject` prints the same. A case passes when the
-lines agree, or when both refuse the input.
+For each subject FASTA and option set, instrumented blastn (with
+RMB_SUBJECT_NA=1) writes a D line of totals and one S line per subject (see
+instrument_dbtotals.py and instrument_subjects.py), and `dbcheck --subject`
+prints the same. A case passes when the lines agree or both reject the input.
 
-Empty records are not covered here: the instrumented build is RMBlast,
-which stops on them, while stock BLAST skips them with a warning (blast-rs
-follows stock; docs/spec/subject_mode.md).
+Empty records are not covered because the instrumented build is RMBlast,
+which stops on them. Stock BLAST skips them with a warning, and blast-rs
+follows stock.
 """
 import os
 import random
@@ -58,7 +56,7 @@ FASTA = {
 
 
 def big_fixtures(paths):
-    """Large subjects for chunking (written once)."""
+    """Large subjects that get chunked, written once."""
     def genome(path):
         return ''.join(l.strip() for l in open(path) if not l.startswith('>'))
     p = os.path.join(SCRATCH, 'bounds.fa')
@@ -95,7 +93,7 @@ def big_fixtures(paths):
     paths['huge_lcase'] = p
 
 
-# (label, fasta name, extra blastn options)
+# (label, FASTA name, extra blastn options)
 CASES = [
     ('iupac', 'iupac', []),
     ('iupac_lcase', 'iupac', ['-lcase_masking']),

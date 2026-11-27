@@ -1,24 +1,22 @@
 //! BLAST's core option structs for a blastn search, as the C++ layer fills
-//! them before `CBlastOptionsLocal::Validate()`: extension, scoring, lookup
-//! table, initial word, hit saving, query setup, effective lengths and
-//! database options. [`CoreOptions::dump`] writes them in the format of
-//! the `O` line of the instrumented BLAST (`instrument_options.py`), so the
-//! front end can be compared with BLAST field by field.
+//! them before CBlastOptionsLocal::Validate(). [`CoreOptions::dump`] prints
+//! them in the same format as an instrumented BLAST build so the two can be
+//! compared field by field.
 
 use std::fmt::Write;
 
-/// `EBlastPrelimGapExt` / `EBlastTbackExt` values blastn uses.
+/// EBlastPrelimGapExt / EBlastTbackExt values blastn uses.
 pub const DYN_PROG: i32 = 0;
 pub const GREEDY: i32 = 1;
 
-/// `ELookupTableType`
+/// ELookupTableType
 pub const MB_LOOKUP: i32 = 0;
 pub const NA_LOOKUP: i32 = 2;
 
-/// `EBlastStage` eBoth (= ePrelimSearch | eTracebackSearch)
+/// EBlastStage eBoth (ePrelimSearch | eTracebackSearch)
 pub const STAGE_BOTH: i32 = 3;
 
-/// `eBlastTypeBlastn` (megablast and dc-megablast map to it too)
+/// eBlastTypeBlastn. megablast and dc-megablast use it too.
 pub const PROGRAM_BLASTN: i32 = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -28,7 +26,7 @@ pub struct Dust {
     pub linker: i32,
 }
 
-/// `SDustOptionsNew`
+/// Defaults from SDustOptionsNew.
 pub const DUST_DEFAULT: Dust = Dust { level: 20, window: 64, linker: 1 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -37,7 +35,7 @@ pub struct BestHit {
     pub score_edge: f64,
 }
 
-/// `kBestHit_OverhangDflt`, `kBestHit_ScoreEdgeDflt`
+/// kBestHit_OverhangDflt, kBestHit_ScoreEdgeDflt
 pub const BEST_HIT_OVERHANG_DEFAULT: f64 = 0.1;
 pub const BEST_HIT_SCORE_EDGE_DEFAULT: f64 = 0.1;
 
@@ -49,17 +47,17 @@ pub struct CoreOptions {
     pub prelim_gap_ext: i32,
     pub tback_ext: i32,
     // BlastScoringOptions
-    /// `-matrix` (blast-rs: custom matrices in blastn mode)
+    /// -matrix. blast-rs also allows custom matrices in blastn mode.
     pub matrix: Option<String>,
     pub reward: i32,
     pub penalty: i32,
     pub gapped_calculation: bool,
-    /// `-complexity_adjust` (RMBlast)
+    /// -complexity_adjust (RMBlast)
     pub complexity_adjusted_scoring: bool,
     pub gap_open: i32,
     pub gap_extend: i32,
-    /// `-matrix_lambda`, `-matrix_k`, `-matrix_alpha`, `-matrix_beta`
-    /// (RMBlast: user-supplied gapped statistics for a custom matrix)
+    /// RMBlast's -matrix_lambda, -matrix_k, -matrix_alpha and -matrix_beta,
+    /// user-supplied gapped statistics for a custom matrix.
     pub matrix_lambda: f64,
     pub matrix_k: f64,
     pub matrix_alpha: f64,
@@ -81,36 +79,35 @@ pub struct CoreOptions {
     pub hitlist_size: i32,
     pub culling_limit: i32,
     pub mask_level: i32,
-    /// `-mask_level_algo per_subject` (RMBlast)
+    /// -mask_level_algo per_subject (RMBlast)
     pub per_subject_masklevel: bool,
-    /// `-sum_stats` (rmblastn only)
+    /// -sum_stats (rmblastn only)
     pub do_sum_stats: bool,
     pub min_diag_separation: i32,
     pub query_cov_hsp_perc: f64,
     pub max_hsps_per_subject: i32,
     pub best_hit: Option<BestHit>,
-    /// culling filter's max_hits (set only for a positive limit)
+    /// Culling filter max_hits, set only for a positive limit.
     pub culling: Option<i32>,
-    /// `-culling-algo blast` (or `-warts-and-all`): BLAST's culling tree, with
-    /// its tree-shape dependence and envelopment markdown (docs/blast_bugs.md
-    /// 2.2, 2.3); otherwise the exact dominance test. blast-rs only: not
-    /// part of BLAST's option dump.
+    /// Use BLAST's culling tree (-culling-algo blast or -warts-and-all),
+    /// including its dependence on tree shape. Otherwise an exact dominance
+    /// test is used. blast-rs only, not in BLAST's option dump.
     pub culling_blast: bool,
-    /// subject best-hit filter's max_range_diff
+    /// Subject best-hit filter max_range_diff.
     pub subject_besthit: Option<u32>,
     // QuerySetUpOptions
     pub strand_option: i32,
     pub mask_at_hash: bool,
     pub dust: Option<Dust>,
-    /// an (empty) window-masker struct exists: `ClearFilterOptions`
-    /// (blastn-short) allocates one with taxid 0 and no database
+    /// Whether an empty window-masker struct exists. ClearFilterOptions
+    /// (blastn-short) allocates one with taxid 0 and no database.
     pub wmask_struct: bool,
     // BlastEffectiveLengthsOptions
     pub db_length: i64,
     pub searchsp_eff: i64,
 }
 
-/// C's `printf("%.17g", x)`.
+/// Formats like C's `printf("%.17g", x)`.
 pub fn fmt_g17(x: f64) -> String {
     if x.is_nan() {
         return if x.is_sign_negative() { "-nan".into() } else { "nan".into() };
@@ -158,9 +155,9 @@ pub fn fmt_g17(x: f64) -> String {
 }
 
 impl CoreOptions {
-    /// The `O` line (without the newline), field for field as
-    /// `instrument_options.py` prints BLAST's structs. Fields blastn never
-    /// changes print their constant values.
+    /// The `O` line without newline, field for field as the instrumented
+    /// BLAST prints its structs. Fields blastn never changes print as
+    /// constants.
     pub fn dump(&self) -> String {
         let mut s = String::from("O");
         let mut f = Fields(&mut s);
@@ -305,11 +302,12 @@ mod tests {
     }
 }
 
-// ---- the scoring parameters from the options (scoring stays independent of the front end)
+// Scoring parameters from the options. Lives here so that scoring does not
+// depend on the front end.
 
 impl<'a> crate::scoring::params::Scoring<'a> {
-    /// From the front end's resolved options; `matrix`: the `-matrix`
-    /// file's name and contents when one was given.
+    /// Builds scoring parameters from resolved options. `matrix` is the
+    /// -matrix file's name and contents, if given.
     pub fn from_core(core: &'a CoreOptions, matrix: Option<(&'a str, &'a crate::scoring::matrix::NuclMatrix)>) -> Self {
         let mode = match matrix {
             Some((name, matrix)) => {

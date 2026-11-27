@@ -1,8 +1,6 @@
-//! rmblastn's hits as typed records (docs/plans/maskeraide_hits.md): what
-//! the tabular rows of a call hold, without formatting them. A caller that
-//! parses the rows back (MaskerAide) takes these instead; every value is
-//! the one the row prints, and [`RmHits::write_tabular`] prints the rows
-//! `call` returns, byte for byte (the identity gate).
+//! rmblastn hits as typed records, for callers that would otherwise parse
+//! the tabular rows back. Every value is the one the row prints, and
+//! [`RmHits::write_tabular`] reproduces the rows `call` returns exactly.
 
 use crate::output::tabular::Col;
 use crate::seq::alphabet::BLASTNA;
@@ -10,9 +8,8 @@ use std::fmt;
 use std::io::Write as _;
 use std::sync::Arc;
 
-/// A value as `%.2f` prints it, held as hundredths: the digits
-/// `format!("{:.2}", x)` writes (read back from that text, never rounded
-/// separately, so ties round as the formatter rounds them).
+/// A value as `%.2f` prints it, held in hundredths. The digits are read
+/// back from `format!("{:.2}", x)` so ties round as the formatter does.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Dec2(pub i64);
 
@@ -30,8 +27,7 @@ impl Dec2 {
         d
     }
 
-    /// The printed text's numeric value: the double nearest the decimal
-    /// (`str::parse::<f64>` of the text gives the same).
+    /// The double nearest the printed decimal, same as parsing the text.
     pub fn value(self) -> f64 {
         self.0 as f64 / 100.0
     }
@@ -47,41 +43,35 @@ impl fmt::Display for Dec2 {
 /// One query record of a call.
 #[derive(Clone, Debug)]
 pub struct RmQuery {
-    /// the `qseqid` text
     pub id: Arc<str>,
-    /// the `qlen` column
     pub len: u32,
-    /// the record's residues as alignments print them (uppercase IUPAC, U
-    /// as T, anything else N): only when the call keeps alignments
-    /// (`qseq`, `sseq` or `btop`) and the record has hits, the letters its
-    /// alignments render from; `None` otherwise (no copy of the queries)
+    /// The residues as alignments print them (uppercase IUPAC, U as T, other
+    /// letters as N). Only kept when the call outputs alignments and the
+    /// record has hits.
     pub residues: Option<Arc<[u8]>>,
 }
 
-/// One subject with hits.
+/// A subject with hits.
 #[derive(Clone, Debug)]
 pub struct RmSubject {
     pub oid: u32,
-    /// the `sseqid` text
     pub id: Arc<str>,
-    /// the `slen` column
     pub len: u32,
 }
 
-/// One row.
+/// One output row.
 #[derive(Clone, Debug)]
 pub struct RmHit {
-    /// index into [`RmHits::queries`]
+    /// Index into [`RmHits::queries`].
     pub query: u32,
-    /// index into [`RmHits::subjects`]
+    /// Index into [`RmHits::subjects`].
     pub subject: u32,
     pub score: i32,
-    /// 1-based, plus strand, `qstart <= qend`
+    /// 1-based on the plus strand, `qstart <= qend`.
     pub qstart: u32,
     pub qend: u32,
-    /// `sstrand` is "minus"
     pub minus: bool,
-    /// as printed: `sstart > send` on the minus strand
+    /// As printed, so `sstart > send` on the minus strand.
     pub sstart: u32,
     pub send: u32,
     pub perc_sub: Dec2,
@@ -89,28 +79,25 @@ pub struct RmHit {
     pub perc_db_gap: Dec2,
     pub kdiv: Dec2,
     pub cpg_kdiv: Dec2,
-    /// True meanings. RMBlast prints them swapped: its `transi` column is
-    /// `transversions`, `transv` is `cpg_sites` and `cpg_sites` is
-    /// `transitions` (so RepeatMasker's "CpG sites = N" is the transition
-    /// count).
+    /// These hold the true counts. RMBlast prints them rotated: its `transi`
+    /// column is transversions, `transv` is CpG sites and `cpg_sites` is
+    /// transitions, so RepeatMasker's "CpG sites = N" is the transition count.
     pub transitions: u32,
     pub transversions: u32,
     pub cpg_sites: u32,
-    /// The alignment, when the call's `-outfmt` asks for `qseq`, `sseq` or
-    /// `btop`.
+    /// Present when `-outfmt` asks for `qseq`, `sseq` or `btop`.
     pub aln: Option<RmAlignment>,
 }
 
-/// An alignment in printed order (the query on its plus strand), encoded
-/// against the query's residues: one byte per op.
-/// - `00nnnnnn`: n+1 identical columns (the query's letters);
-/// - `01cccc00`: a mismatch, subject letter `BLASTNA[cccc]`, query letter
-///   the next residue;
-/// - `10cccc00`: a query gap over subject letter `BLASTNA[cccc]`;
-/// - `11nnnnnn`: n+1 subject-gap columns (the next query residues).
-#[derive(Clone, Debug)]
+/// An alignment in printed order, query on the plus strand, stored as one
+/// byte per op against the query's residues:
+/// - `00nnnnnn`: n+1 matching columns
+/// - `01cccc00`: mismatch with subject letter `BLASTNA[cccc]`
+/// - `10cccc00`: query gap over subject letter `BLASTNA[cccc]`
+/// - `11nnnnnn`: n+1 subject-gap columns
 ///
-/// Cloning is cheap: the query letters and the ops are shared.
+/// Cloning is cheap because the query letters and ops are shared.
+#[derive(Clone, Debug)]
 pub struct RmAlignment {
     query: Arc<[u8]>,
     q0: u32,
@@ -127,8 +114,7 @@ fn code(c: u8) -> u8 {
 }
 
 impl RmAlignment {
-    /// From the printed strings (`qa` over the query residues from `q0`):
-    /// the tests' reference for [`Encoder`].
+    /// Builds from the printed strings; the reference for [`Encoder`] tests.
     #[cfg(test)]
     pub(crate) fn encode(query: Arc<[u8]>, q0: u32, qa: &[u8], sa: &[u8]) -> Self {
         let mut e = Encoder::new(query, q0);
@@ -138,7 +124,7 @@ impl RmAlignment {
         e.finish()
     }
 
-    /// The (query, subject) letters of every column, in printed order.
+    /// (query, subject) letters of every column, in printed order.
     pub fn columns(&self) -> impl Iterator<Item = (u8, u8)> + '_ {
         let mut qi = self.q0 as usize;
         let q = &self.query;
@@ -164,7 +150,7 @@ impl RmAlignment {
         })
     }
 
-    /// The `qseq` and `sseq` columns, appended.
+    /// Appends the `qseq` and `sseq` columns.
     pub fn render_into(&self, qa: &mut Vec<u8>, sa: &mut Vec<u8>) {
         let mut qi = self.q0 as usize;
         for &b in self.ops.iter() {
@@ -193,20 +179,20 @@ impl RmAlignment {
         }
     }
 
-    /// (`qseq`, `sseq`).
+    /// Returns (`qseq`, `sseq`).
     pub fn render(&self) -> (String, String) {
         let (mut q, mut s) = (Vec::new(), Vec::new());
         self.render_into(&mut q, &mut s);
         (String::from_utf8(q).unwrap(), String::from_utf8(s).unwrap())
     }
 
-    /// The query letters without gaps (`qseq` with `-` removed).
+    /// `qseq` without gaps.
     pub fn query_segment(&self) -> &[u8] {
         let n: usize = self.ops.iter().filter(|&&b| b >> 6 != QGAP).map(|&b| if b >> 6 == MIS { 1 } else { (b & 63) as usize + 1 }).sum();
         &self.query[self.q0 as usize..self.q0 as usize + n]
     }
 
-    /// Alignment columns.
+    /// Number of alignment columns.
     pub fn len(&self) -> usize {
         self.ops.iter().map(|&b| if matches!(b >> 6, RUN | SGAP) { (b & 63) as usize + 1 } else { 1 }).sum()
     }
@@ -215,7 +201,7 @@ impl RmAlignment {
         self.ops.is_empty()
     }
 
-    /// The `btop` column, appended.
+    /// Appends the `btop` column.
     pub fn btop(&self, out: &mut Vec<u8>) {
         let mut run = 0usize;
         for (q, s) in self.columns() {
@@ -236,9 +222,9 @@ impl RmAlignment {
     }
 }
 
-/// [`RmAlignment::encode`] one column at a time (printed order): the
-/// typed hits push the columns as [`crate::output::render::columns`]
-/// walks them, without the letter strings.
+/// Builds an [`RmAlignment`] one column at a time, as
+/// [`crate::output::render::columns`] walks them, without building letter
+/// strings.
 pub(crate) struct Encoder {
     query: Arc<[u8]>,
     q0: u32,
@@ -302,17 +288,15 @@ impl Encoder {
 #[derive(Clone, Debug, Default)]
 pub struct RmHits {
     pub queries: Vec<RmQuery>,
-    /// the subjects with hits, in first-seen order
+    /// Subjects with hits, in first-seen order.
     pub subjects: Vec<RmSubject>,
     pub hits: Vec<RmHit>,
 }
 
 impl RmHits {
-    /// The tabular rows (`-outfmt 6`) these hits print under `cols`, as
-    /// `call` prints them. Only columns RMBlast's statistics and these
-    /// records hold: score, perc_sub, perc_query_gap, perc_db_gap, qseqid,
-    /// qstart, qend, qlen, sstrand, sseqid, sstart, send, slen, kdiv,
-    /// cpg_kdiv, transi, transv, cpg_sites, qseq, sseq, btop.
+    /// Writes the `-outfmt 6` rows for `cols` exactly as `call` prints them.
+    /// Fails on a column these records do not hold; the supported ones are
+    /// those matched below.
     pub fn write_tabular(&self, cols: &[Col], out: &mut Vec<u8>) -> Result<(), String> {
         let (mut qa, mut sa) = (Vec::new(), Vec::new());
         for h in &self.hits {
@@ -338,7 +322,7 @@ impl RmHits {
                     Col::Slen => write!(out, "{}", s.len),
                     Col::Kdiv => write!(out, "{}", h.kdiv),
                     Col::CpgKdiv => write!(out, "{}", h.cpg_kdiv),
-                    // RMBlast's swap
+                    // RMBlast's column rotation, see RmHit.
                     Col::Transi => write!(out, "{}", h.transversions),
                     Col::Transv => write!(out, "{}", h.cpg_sites),
                     Col::CpgSites => write!(out, "{}", h.transitions),
@@ -362,11 +346,11 @@ impl RmHits {
     }
 }
 
-/// The hits sink of one call: what the tabular writer's rows hold, built
-/// per HSP from the same rendered letters and statistics.
+/// Collects a call's hits per HSP from the same letters and statistics the
+/// tabular writer uses.
 pub(crate) struct HitsBuilder {
     pub(crate) out: RmHits,
-    /// whether the alignments are kept (`qseq`, `sseq` or `btop` asked for)
+    /// Set when `qseq`, `sseq` or `btop` is requested.
     pub(crate) keep_aln: bool,
     subject_of: std::collections::HashMap<u32, u32>,
 }
@@ -376,8 +360,7 @@ impl HitsBuilder {
         HitsBuilder { out: RmHits::default(), keep_aln, subject_of: Default::default() }
     }
 
-    /// A query record; `residues` (kept as alignments print them) only for
-    /// a record whose alignments are kept.
+    /// Adds a query record. Pass `residues` only when its alignments are kept.
     pub(crate) fn query(&mut self, id: &str, len: usize, residues: Option<&[u8]>) -> u32 {
         let residues: Option<Arc<[u8]>> =
             residues.map(|r| r.iter().map(|&c| crate::output::render::query_letter(c)).collect());
@@ -394,11 +377,10 @@ impl HitsBuilder {
     }
 }
 
-/// One row's hit (query and subject indices filled by the caller):
-/// `coords` as [`crate::output::render::coords`] gives them; the columns
-/// walked once ([`crate::output::render::columns`], the renderer's
-/// arguments) into the statistics and, with `query` (the record's printed
-/// letters, shared), the alignment. No letter strings are built.
+/// Builds one row's hit; the caller fills in the query and subject indices.
+/// `coords` come from [`crate::output::render::coords`]. The columns are
+/// walked once to collect the statistics and, when `query` is given, the
+/// alignment.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn hit_from(score: i32, coords: (bool, i32, i32, i32, i32), h: &crate::traceback::TbHsp, res: &[u8],
                        lf: usize, ql: usize, win: &[u8], base: i32, query: Option<&Arc<[u8]>>) -> RmHit {
@@ -470,7 +452,7 @@ mod tests {
             let q: Vec<u8> = (0..400).map(|_| BLASTNA[next(15) as usize]).collect();
             let q0 = next(20) as usize;
             let (mut qa, mut sa, mut qi) = (Vec::new(), Vec::new(), q0);
-            // runs of 0..=140 columns of one kind (crossing 64)
+            // Runs of up to 140 columns, crossing the 64-column op limit.
             for _ in 0..next(8) {
                 let n = next(141) as usize;
                 let kind = next(4);

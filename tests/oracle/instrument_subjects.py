@@ -1,26 +1,24 @@
 #!/usr/bin/env python3
-"""Add an RMB_DIGEST per-subject line to blast_engine.c (blast_rs, M1 step 3).
+"""Add an RMB_DIGEST per-subject line to blast_engine.c.
 
 Usage: instrument_subjects.py <path/to/blast_engine.c>
-       (edits in place; the first run keeps the pristine file as .orig, and
-       later runs start again from that .orig)
+       Edits in place. The first run saves the original as .orig and later
+       runs start again from it.
 
 With RMB_DIGEST=<path>, BLAST_PreliminarySearchEngine appends one line per
-subject (per query batch) just before searching it:
+subject and query batch just before searching it:
 
   S  oid  length  packed_hash  blastna_hash  mask_type  num_ranges  ranges
 
-- packed_hash: FNV-1a 64 of the packed 2-bit sequence the scan reads
-  (length/4 + 1 bytes; the last byte's low 2 bits hold length % 4);
-- blastna_hash: FNV-1a 64 of the true-code sequence the traceback reads
-  (sequence_start + 1, length bytes), only when RMB_SUBJECT_NA=1 is also
-  set (two-sequence mode, where that buffer exists); else "-";
-- ranges: the seq_ranges (scanned subject ranges under soft masking) as
-  left-right pairs joined by ",", or "-".
+- packed_hash: FNV-1a 64 of the packed 2-bit sequence the scan reads,
+  length/4 + 1 bytes, with length % 4 in the last byte's low 2 bits.
+- blastna_hash: FNV-1a 64 of the sequence the traceback reads, only with
+  RMB_SUBJECT_NA=1 in two-sequence mode where that buffer exists, else "-".
+- ranges: the scanned seq_ranges under soft masking as left-right pairs
+  joined by ",", or "-".
 
-This is the oracle for blast-rs's in-memory subject database (-subject,
--subject_loc, -lcase_masking). Writes through RMB_DgFile()
-(instrument_na_ungapped.py).
+Used to check -subject, -subject_loc and -lcase_masking handling. Writes
+through RMB_DgFile() from instrument_na_ungapped.py.
 """
 import os, shutil, sys
 

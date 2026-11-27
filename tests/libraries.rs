@@ -1,10 +1,9 @@
-//! `rmblastn::Libraries` caches opened targets per database *and* filter
-//! options: calls on one `-db` with and without `-seqidlist` must each get
-//! their own target, in either order (F10, docs/critique/memory_sharing.md).
+//! `rmblastn::Libraries` must key its cache on filter options too, so calls
+//! on one `-db` with and without `-seqidlist` get separate targets in either
+//! order.
 //!
-//! Needs the workstation corpus (`~/rmfast-work/blastn-corpus`, the
-//! `-parse_seqids` database `viral_ps`) and RepeatMasker's matrices; skips
-//! with a note when they are absent.
+//! Needs a local test corpus with a `-parse_seqids` database and
+//! RepeatMasker's matrices; skipped when they are missing.
 
 use blast_rs::rmblastn::{call, Libraries};
 use std::path::PathBuf;

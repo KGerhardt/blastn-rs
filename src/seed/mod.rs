@@ -1,6 +1,5 @@
-//! Seeding: BLAST's lookup table rules and word extension (`lookup`,
-//! re-exported here), the query table and the ordered subject scan
-//! (`scan`), and the table's sparse storage (`sparse`).
+//! Seeding: lookup table rules and word extension, the query table and
+//! subject scan, and the table's sparse storage.
 
 pub mod lookup;
 pub mod scan;

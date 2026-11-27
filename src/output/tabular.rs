@@ -1,17 +1,9 @@
-//! Tabular output, `-outfmt 6` and `7` (M7, docs/history/tabular_plan.md): BLAST's
-//! `CBlastTabularInfo` for blastn. Every column is a function of the query
-//! record, the target, the hit list and the options; nothing here changes
-//! the search.
+//! Tabular output (`-outfmt 6`, `7`, `10`, `20`), a port of BLAST's
+//! `CBlastTabularInfo` for blastn.
 //!
-//! - [`Col`], [`parse_columns`]: the 60 specifiers (BLAST's 50, RMBlast's
-//!   8, allowed in both programs, and blast-rs's `cigar` / `cigar_eqx`)
-//!   with their `# Fields` labels;
-//! - [`Row`]: one HSP's aligned strings (query on its plus strand),
-//!   counts and BTOP;
-//! - [`QueryIds`], [`SubjectInfo`]: ids, titles, lengths, taxonomy;
-//! - coverage: qcovhsp, qcovs and qcovus (BLAST's range-collection defect
-//!   reproduced under `-warts-and-all`, W1 in docs/decisions.md);
-//! - [`write`]: rows, and `-outfmt 7`'s comment blocks.
+//! Supports BLAST's 50 column specifiers, RMBlast's 8 statistics columns
+//! and two extensions, `cigar` and `cigar_eqx`. BLAST's qcovus defect is
+//! fixed by default and reproduced under `-warts-and-all`.
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write as _;
@@ -36,12 +28,12 @@ pub enum Col {
     Transi, Transv, PercSub, PercQueryGap, PercDbGap, Positive, Gapopen, Gaps, Ppos, Frames, Qframe, Sframe, Btop,
     Staxid, Ssciname, Scomname, Sblastname, Sskingdom, Staxids, Sscinames, Scomnames, Sblastnames, Sskingdoms,
     Stitle, Salltitles, Sstrand, Qcovs, Qcovhsp, Qcovus,
-    /// blast-rs extensions
+    /// Not in BLAST.
     Cigar, CigarEqx,
 }
 
-/// `sc_FormatSpecifiers` (RMBlast's format_flags.cpp) with the
-/// `PrintFieldNames` labels.
+/// `sc_FormatSpecifiers` from RMBlast's format_flags.cpp, with the labels
+/// `PrintFieldNames` uses.
 const SPECS: [(&str, &str, Col); 60] = [
     ("qseqid", "query id", Col::Qseqid),
     ("qgi", "query gi", Col::Qgi),
@@ -87,7 +79,7 @@ const SPECS: [(&str, &str, Col); 60] = [
     ("btop", "BTOP", Col::Btop),
     ("staxid", "subject tax id", Col::Staxid),
     ("ssciname", "subject sci name", Col::Ssciname),
-    // BLAST's label (plural) for the singular column
+    // BLAST uses the plural label here too.
     ("scomname", "subject com names", Col::Scomname),
     ("sblastname", "subject blast name", Col::Sblastname),
     ("sskingdom", "subject super kingdom", Col::Sskingdom),
@@ -102,7 +94,7 @@ const SPECS: [(&str, &str, Col); 60] = [
     ("qcovs", "% query coverage per subject", Col::Qcovs),
     ("qcovhsp", "% query coverage per hsp", Col::Qcovhsp),
     ("qcovus", "% query coverage per uniq subject", Col::Qcovus),
-    // blast-rs extensions (docs/decisions.md): PAF/SAM-style CIGAR
+    // Not in BLAST: PAF/SAM-style CIGAR.
     ("cigar", "CIGAR", Col::Cigar),
     ("cigar_eqx", "CIGAR (=/X)", Col::CigarEqx),
 ];
@@ -115,14 +107,13 @@ pub fn label(c: Col) -> &'static str {
     SPECS.iter().find(|s| s.2 == c).unwrap().1
 }
 
-/// The column's `-outfmt` specifier.
 pub fn name(c: Col) -> &'static str {
     SPECS.iter().find(|s| s.2 == c).unwrap().0
 }
 
-/// What a column list needs from each HSP: (a column shows sequence-derived
-/// values, `need_seq`; a column prints or compares the aligned letters,
-/// `need_letters`; a column reads the identity count, `ident_cols`).
+/// Returns (need_seq, need_letters, ident_cols). `need_seq` is set when a
+/// column shows sequence-derived values, `need_letters` when one prints or
+/// compares aligned letters, `ident_cols` when one reads the identity count.
 pub(crate) fn col_flags(cols: &[Col]) -> (bool, bool, bool) {
     let need_seq = cols.iter().any(|c| matches!(c, Col::Qseq | Col::Sseq | Col::Positive | Col::Ppos | Col::Btop));
     let need_letters = cols.iter().any(|c| {
@@ -133,9 +124,9 @@ pub(crate) fn col_flags(cols: &[Col]) -> (bool, bool, bool) {
     (need_seq, need_letters, ident_cols)
 }
 
-/// `x_SetFieldsToShow`: `std` adds the defaults, `-name` removes a column,
-/// a column is added once, unknown names are ignored; nothing → `std`.
-/// `tokens`: the spec split on spaces, empty tokens dropped.
+/// `x_SetFieldsToShow`. `std` adds the defaults, `-name` removes a column,
+/// and unknown names are ignored. An empty result falls back to `std`.
+/// `tokens` is the spec split on spaces, without empty tokens.
 pub fn parse_columns(tokens: &[String]) -> Vec<Col> {
     let find = |n: &str| SPECS.iter().find(|s| s.0 == n).map(|s| s.2);
     let mut v: Vec<Col> = Vec::new();
@@ -171,21 +162,20 @@ fn unknown(s: String) -> String {
     if s.is_empty() { "Unknown".into() } else { s }
 }
 
-/// A query's id columns and its `# Query:` text.
+/// A query's id columns and its `# Query:` line.
 pub struct QueryIds {
     pub seqid: String,
     pub acc: String,
     pub accver: String,
     pub gi: String,
-    /// `# Query:` (id and title, trimmed)
     pub header: String,
 }
 
 impl QueryIds {
-    /// Every record's ids, in order (dropped records included).
-    /// `parse`: `-parse_deflines`, where records without an id are numbered
-    /// `Query_1`, `Query_2`, … among themselves and duplicate ids are
-    /// refused (BLAST would search the first record's bases for both).
+    /// Ids for every record, including dropped ones. With `parse`
+    /// (`-parse_deflines`), records without an id are numbered `Query_1`,
+    /// `Query_2`, ... and duplicate ids are an error, because BLAST would
+    /// search the first record's bases for both.
     pub fn all(recs: &[QueryRecord], parse: bool) -> Result<Vec<QueryIds>, String> {
         if !parse {
             return Ok(recs.iter().map(QueryIds::plain).collect());
@@ -193,8 +183,8 @@ impl QueryIds {
         IdState::default().parse(recs)
     }
 
-    /// Without `-parse_deflines`: the title's first token (or `Query_<n>`)
-    /// as a local id; the reader title.
+    /// Without `-parse_deflines` the id is the title's first token, or
+    /// `Query_<n>`.
     pub fn plain(rec: &QueryRecord) -> Self {
         let t = reader_title(&rec.title);
         let tok = first_token(t);
@@ -210,31 +200,30 @@ impl QueryIds {
     }
 }
 
-/// `-parse_deflines` over a run's records, window by window in file
-/// order: the records without an id numbered among themselves, and every
-/// id seen, for the duplicate refusal, as a 128-bit hash with its record
-/// number (about 40 bytes per record with an id, for the run).
+/// `-parse_deflines` state across a run's record windows, in file order.
+/// Keeps a 128-bit hash of every id seen to catch duplicates, about 40
+/// bytes per record with an id.
 #[derive(Default)]
 pub struct IdState {
     anon: usize,
     seen: HashMap<u128, usize>,
-    /// ids already checked for duplicates (a reader resuming mid-file)
+    /// Set when resuming mid-file, where duplicates were already checked.
     checked: bool,
 }
 
 impl IdState {
-    /// Resumes after `anon` records without an id, the ids already checked
-    /// for duplicates (no hashes kept).
+    /// Resumes after `anon` records without an id. No duplicate check is
+    /// done since it already ran.
     pub fn resume(anon: usize) -> IdState {
         IdState { anon, seen: HashMap::new(), checked: true }
     }
 
-    /// The records without an id so far.
+    /// Records without an id so far.
     pub fn anon(&self) -> usize {
         self.anon
     }
 
-    /// The ids of the next records (they follow the ones given before).
+    /// Ids of the next records, continuing from the previous call.
     pub fn parse(&mut self, recs: &[QueryRecord]) -> Result<Vec<QueryIds>, String> {
         use std::hash::{Hash, Hasher};
         let mut out = Vec::with_capacity(recs.len());
@@ -286,8 +275,9 @@ impl QueryIds {
     }
 }
 
-/// The ids of a batch's records, indexed by record index: the window's
-/// (`-parse_deflines`, set by the run) or each record's own, made here.
+/// Ids of a batch's records, indexed by record index. With
+/// `-parse_deflines` they come from the window, otherwise they are made
+/// here.
 pub(crate) enum BatchIds<'w> {
     Window(&'w QueryWindow),
     Own(usize, Vec<QueryIds>),
@@ -332,8 +322,8 @@ pub struct SubjectInfo {
 }
 
 impl SubjectInfo {
-    /// `parse`: `-parse_deflines` (with `-subject`, the subjects' ids are
-    /// parsed; `anon`: the record's number among those without an id).
+    /// `parse` is `-parse_deflines`, which with `-subject` parses the
+    /// subjects' ids.
     pub fn new(tgt: &Target, oid: usize, parse: bool, warts: bool) -> Self {
         match tgt {
             Target::Subjects(s) if parse => {
@@ -342,14 +332,14 @@ impl SubjectInfo {
                     let anon = s[..=oid].iter().filter(|x| split_defline(&x.defline).0.is_empty()).count();
                     vec![SeqId::Local(crate::db::defline::ObjectId::Str(format!("Subject_{anon}")))]
                 } else {
-                    // validated when the subjects were read
+                    // Already validated when the subjects were read.
                     crate::db::defline::parse_fasta_ids(&String::from_utf8_lossy(id)).unwrap_or_default()
                 };
                 let (mut seqid, mut a, mut av, mut gi) =
                     (unknown(seqid_list(&ids)), unknown(acc(&ids, false)), unknown(acc(&ids, true)), find_gi(&ids).to_string());
-                // W3: BLAST replaces an `lcl|Subject_` id with the title's first
-                // word in these four columns (CShowBlastDefline::GetSeqIdList),
-                // not in the sall* ones
+                // Stock BLAST replaces an `lcl|Subject_` id with the title's
+                // first word in these four columns but not in the sall* ones
+                // (CShowBlastDefline::GetSeqIdList). Only under -warts-and-all.
                 if warts && ids.iter().any(|i| i.fasta().contains("lcl|Subject_")) {
                     let ct = clean_title(title);
                     if let Some(tok) = ct.split(|&c| c == b' ').find(|x| !x.is_empty()) {
@@ -365,7 +355,7 @@ impl SubjectInfo {
                 }
             }
             Target::Subjects(s) => {
-                // the first title token, uncleaned, as a local id
+                // The first title token, uncleaned, as a local id.
                 let tok = first_token(reader_title(&s[oid].defline));
                 let id = if tok.is_empty() {
                     format!("Subject_{}", oid + 1)
@@ -383,8 +373,8 @@ impl SubjectInfo {
                 let len = db.seq_len(oid);
                 let (title, alltitles) = titles(&dls);
                 let taxid = dls.iter().filter_map(|d| d.taxid).find(|&t| t != 0);
-                // CBlast_def_line::GetTaxIds per defline (taxid if set, and
-                // the links; 0 dropped when there are others), united
+                // Union of CBlast_def_line::GetTaxIds over the deflines. Each
+                // gives the taxid and the links, dropping 0 if there are others.
                 let taxids: BTreeSet<i64> = dls
                     .iter()
                     .flat_map(|d| {
@@ -400,7 +390,8 @@ impl SubjectInfo {
                         d.seqids.iter().all(|s| matches!(s, SeqId::General { db, .. } if db == "BL_ORD_ID"))
                     });
                 if plain || dls.is_empty() {
-                    // gnl|BL_ORD_ID: replaced by the cleaned title's first token
+                    // A gnl|BL_ORD_ID id is replaced by the cleaned title's
+                    // first token.
                     let t = dls.first().and_then(|d| d.title.clone()).unwrap_or_default();
                     let ct = clean_title(&t);
                     let tok = ct.split(|&c| c == b' ').find(|x| !x.is_empty()).unwrap_or(&[]);
@@ -417,8 +408,8 @@ impl SubjectInfo {
                         allgi: rep("0"), allacc: rep(&a), title, alltitles, len, taxid, taxids,
                     };
                 }
-                // the defline holding the Seq-align's id: the first with a
-                // gi, else the first
+                // The Seq-align's id comes from the first defline with a gi,
+                // else the first.
                 let k = dls.iter().position(|d| d.seqids.iter().any(|s| matches!(s, SeqId::Gi(_)))).unwrap_or(0);
                 let ids = &dls[k].seqids;
                 let join = |f: &dyn Fn(&[SeqId]) -> String| {
@@ -448,30 +439,23 @@ impl SubjectInfo {
 
 use crate::seq::alphabet::{BLASTNA as LETTER, iupac_complement as complement};
 
-/// One HSP as printed: the aligned strings with the query on its plus
-/// strand (a minus-strand HSP reversed and complemented), and per column
-/// the query and subject positions (full-sequence coordinates; `None` at a
-/// gap) in the Seq-align's column order (the HSP's own orientation).
+/// One HSP as printed, with the query on its plus strand.
 ///
-/// The reference the writer's [`crate::output::render`] functions are
-/// checked against (unit tests, `BLAST_RS_OUTPUT_CHECK`); the writer
-/// itself no longer builds it.
+/// This is the straightforward reference implementation. The writer uses
+/// [`crate::output::render`] instead, which is checked against it.
 pub struct Row {
     pub qa: Vec<u8>,
     pub sa: Vec<u8>,
     pub minus: bool,
-    /// per column in context order: (query position on the plus strand,
-    /// subject position)
+    /// Per column in context order: (plus-strand query position, subject
+    /// position), `None` at a gap.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) cols: Vec<(Option<u32>, Option<u32>)>,
 }
 
 impl Row {
-    /// `res`: the query record's residues; `lf`, `ql`: the searched range's
-    /// start and length; `s`: the subject from position `base` (blastna,
-    /// a sentinel before: position k is `s[k - base + 1]`; the HSP's own
-    /// subject range is all it reads); `so`: the searched range's offset in
-    /// the subject.
+    /// Arguments as in [`crate::output::render::Rendered::render`], plus
+    /// `so`, the searched range's offset in the subject.
     pub fn new(h: &TbHsp, res: &[u8], lf: usize, ql: usize, s: &[u8], base: i32, so: i32) -> Self {
         let minus = h.context % 2 == 1;
         let qletter = |p: i32| -> u8 {
@@ -527,8 +511,7 @@ impl Row {
         self.qa.iter().zip(&self.sa).filter(|(q, s)| **q == b'-' || **s == b'-').count() as i32
     }
 
-    /// gap openings: runs of query-gap and of subject-gap columns, counted
-    /// separately even when adjacent
+    /// Adjacent query-gap and subject-gap runs count as two openings.
     pub fn gapopen(&self) -> i32 {
         let mut prev = 0u8;
         let mut n = 0;
@@ -567,12 +550,10 @@ impl Row {
         out
     }
 
-    /// The alignment as a CIGAR, PAF/SAM style: the query is the read and
-    /// the subject the reference; operations run along the subject's
-    /// forward strand (a minus-strand HSP has the query reverse-complemented,
-    /// which is the HSP's own column order); `I` = query bases missing from
-    /// the subject, `D` = subject bases missing from the query; no clipping
-    /// (the coordinate columns give it). `eqx`: `=`/`X` instead of `M`.
+    /// PAF/SAM-style CIGAR with the query as read and the subject as
+    /// reference. Operations run along the subject's forward strand, and
+    /// there is no clipping since the coordinate columns give it. `eqx`
+    /// writes `=`/`X` instead of `M`.
     pub fn cigar(&self, eqx: bool) -> String {
         let n = self.qa.len();
         let mut out = String::new();
@@ -607,7 +588,7 @@ impl Row {
         out
     }
 
-    /// The Seq-align's query range (plus strand, inclusive).
+    /// Query range on the plus strand, inclusive.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn q_range(&self) -> (u32, u32) {
         let v = self.cols.iter().filter_map(|c| c.0);
@@ -621,9 +602,8 @@ impl Row {
         v.fold((u32::MAX, 0), |(a, b), x| (a.min(x), b.max(x)))
     }
 
-    /// `CAlnMap::GetSeqPosFromAlnPos(0, GetAlnPosFromSeqPos(1, spos))`: the
-    /// query position in the column holding subject position `spos`, or −1
-    /// at a query gap.
+    /// `CAlnMap::GetSeqPosFromAlnPos(0, GetAlnPosFromSeqPos(1, spos))`, or
+    /// -1 at a query gap.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn query_at_subject(&self, spos: u32) -> i64 {
         match self.cols.iter().find(|c| c.1 == Some(spos)) {
@@ -650,8 +630,7 @@ pub(crate) fn pct_int(covered: f64, len: f64) -> i32 {
     p as i32
 }
 
-/// qcovs: `GetMasterCoverage` over one subject's rows: the plus-strand
-/// query ranges sorted by start, merged where they intersect.
+/// qcovs, as `GetMasterCoverage` computes it over one subject's rows.
 pub(crate) fn qcovs(ranges: &[(u32, u32)], lf: usize) -> i32 {
     let mut v = ranges.to_vec();
     v.sort_by_key(|r| r.0);
@@ -666,10 +645,10 @@ pub(crate) fn qcovs(ranges: &[(u32, u32)], lf: usize) -> i32 {
     if cov == 0 { -1 } else { pct_int(cov as f64, lf as f64) }
 }
 
-/// BLAST's `CRangeCollection<TSeqPos>` as qcovus uses it, verbatim: ranges
-/// are `(from, to_open)` in `u32`, and every search is `std::lower_bound`
-/// (a binary search, which misbehaves once a bad range has unsorted the
-/// vector).
+/// BLAST's `CRangeCollection<TSeqPos>` as qcovus uses it, ported as is.
+/// Ranges are `(from, to_open)`. Lookups use `std::lower_bound`, which
+/// misbehaves once a bad range has unsorted the vector, and that is part
+/// of the behaviour being reproduced.
 mod rangecoll {
     pub type R = (u32, u32);
 
@@ -744,13 +723,13 @@ mod rangecoll {
     }
 }
 
-/// qcovus (`GetUniqSeqCoverage`): the query covered by subject ranges not
-/// covered by an earlier row of the same subject.
+/// qcovus (`GetUniqSeqCoverage`), the query covered by subject ranges not
+/// already covered by an earlier row of the same subject.
 ///
-/// `warts`: BLAST's code, where a leftover subject piece ending in a
-/// query-gap column maps to query position −1 (`0xFFFFFFFF`), which breaks
-/// the range collection's sort order. Default: each piece maps to the query
-/// residues aligned inside its columns, in a proper interval set (W1).
+/// With `warts` this follows BLAST, where a subject piece ending in a
+/// query-gap column maps to query position -1 (`0xFFFFFFFF`) and breaks the
+/// range collection's sort order. By default each piece maps to the query
+/// residues aligned inside it, kept in a proper interval set.
 pub(crate) fn qcovus(rows: &[Cols], lf: usize, warts: bool) -> i32 {
     use rangecoll::*;
     let Some(first) = rows.first() else { return -1 };
@@ -828,24 +807,24 @@ pub(crate) fn qcovus(rows: &[Cols], lf: usize, warts: bool) -> i32 {
     if covered == 0 { -1 } else { pct_int(covered as f64, lf as f64) }
 }
 
-/// The taxonomy name columns of one subject (`x_SetTaxInfo`,
-/// `x_SetTaxInfoAll`): names from taxdb; BLAST names and super kingdoms
-/// `-` or `unclassified` count as missing; a failed lookup leaves `N/A`
-/// fillers in the name lists only when `staxids` is shown too.
+/// Taxonomy name columns of one subject (`x_SetTaxInfo`,
+/// `x_SetTaxInfoAll`). BLAST names and super kingdoms of `-` or
+/// `unclassified` count as missing. A failed lookup leaves `N/A` fillers in
+/// the name lists only when `staxids` is also shown.
 pub(crate) struct TaxCols {
-    /// the singular names as BLAST holds them (empty: none)
+    /// Singular names, empty when missing.
     pub(crate) sci: String,
     pub(crate) com: String,
     pub(crate) blast: String,
     pub(crate) king: String,
-    /// the plural lists, joined with `;` (`N/A` when empty)
+    /// Plural lists joined with `;`, `N/A` when empty.
     pub(crate) scis: String,
     pub(crate) coms: String,
     pub(crate) blasts: String,
     pub(crate) kings: String,
 }
 
-/// `NStr::Quote`: double quotes, `"` and `\` escaped with `\`.
+/// `NStr::Quote`.
 fn quote(s: &str) -> String {
     let mut o = String::with_capacity(s.len() + 2);
     o.push('"');
@@ -919,7 +898,7 @@ impl TaxCols {
         }
     }
 
-    /// A singular name as printed: `N/A` when empty; quoted in CSV.
+    /// `N/A` when empty, quoted in CSV.
     pub(crate) fn one(s: &str, csv: bool) -> String {
         if s.is_empty() {
             "N/A".into()
@@ -930,7 +909,7 @@ impl TaxCols {
         }
     }
 
-    /// A plural list as printed: quoted in CSV (`"N/A"` too).
+    /// Quoted in CSV, including `"N/A"`.
     pub(crate) fn list(s: &str, csv: bool) -> String {
         if csv { quote(s) } else { s.into() }
     }
@@ -943,9 +922,9 @@ fn na_int(v: i32) -> String {
     if v < 0 { "N/A".into() } else { v.to_string() }
 }
 
-/// The `qlen` column (and the coverage columns' length): BLAST uses the
-/// -query_loc argument's length, also where it runs past the query's end
-/// (W2, -warts-and-all); by default the searched length `ql`.
+/// Length for `qlen` and the coverage columns. Stock BLAST uses the
+/// -query_loc length even where it runs past the query's end; we use the
+/// searched length `ql` unless -warts-and-all is set.
 pub(crate) fn qlen_col(r: &Resolved, rec: &QueryRecord, ql: usize) -> usize {
     match r.query_loc {
         Some(l) if r.warts_and_all => (l.to - l.from + 1) as usize,
@@ -954,9 +933,9 @@ pub(crate) fn qlen_col(r: &Resolved, rec: &QueryRecord, ql: usize) -> usize {
     }
 }
 
-/// The subject cache of one batch: exactly `oids` (sorted), new ones made
-/// in parallel (consecutive batches often share subjects; the cache never
-/// grows with the run).
+/// Makes the cache hold exactly the sorted `oids`, building missing ones in
+/// parallel. Consecutive batches often share subjects, and the cache never
+/// grows beyond one batch.
 pub(crate) fn fill_subjects(subjects: &mut HashMap<u32, SubjectInfo>, oids: &[u32], th: &crate::seq::pool::Threads, tgt: &Target,
                  r: &Resolved) {
     subjects.retain(|o, _| oids.binary_search(o).is_ok());
@@ -969,16 +948,15 @@ pub(crate) fn fill_subjects(subjects: &mut HashMap<u32, SubjectInfo>, oids: &[u3
     }
 }
 
-/// `BLAST_RS_OUTPUT_CHECK=1`: every row is also built the reference way
-/// ([`Row`], letters for every HSP) and its shape, letters and identity
-/// count asserted equal to what the writer used.
+/// With `BLAST_RS_OUTPUT_CHECK=1`, every row is also built with [`Row`] and
+/// asserted equal to what the writer used.
 fn output_check() -> bool {
     static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *C.get_or_init(|| std::env::var_os("BLAST_RS_OUTPUT_CHECK").is_some())
 }
 
-/// The tabular writer (`-outfmt 6`, `7`, `10`, `20`), fed one query batch
-/// at a time as the engine finishes it.
+/// Tabular writer (`-outfmt 6`, `7`, `10`, `20`), fed one query batch at a
+/// time as the engine finishes it.
 pub struct TabularWriter<'a> {
     r: &'a Resolved,
     cols: Vec<Col>,
@@ -986,27 +964,24 @@ pub struct TabularWriter<'a> {
     delim: String,
     csv: bool,
     need_seq: bool,
-    /// a column prints or compares the aligned letters (else rows are made
-    /// from the edit script alone)
+    /// Without it, rows are made from the edit script alone.
     need_letters: bool,
-    /// a column reads the identity count
     ident_cols: bool,
     db_arg: String,
     subjects: HashMap<u32, SubjectInfo>,
     names: HashMap<u32, TaxCols>,
     taxdb: Option<crate::db::seqdb::TaxDb>,
     processed: usize,
-    /// formatting threads (`-threads` > 1): the calling thread and helpers
-    /// from the pool the search uses; the process's pool for `-threads`,
-    /// made on the first batch unless `with_threads` gave others
+    /// Formatting threads. Defaults to the process pool, created on the
+    /// first batch, unless `with_threads` set them.
     th: Option<crate::seq::pool::Threads<'a>>,
 }
 
 impl<'a> TabularWriter<'a> {
-    /// `db_arg`: the `# Database:` text.
+    /// `db_arg` is the text for the `# Database:` line.
     pub fn new(r: &'a Resolved, db_arg: &str) -> Self {
         let cols = parse_columns(&r.outfmt.columns);
-        // -outfmt 10 and 20 are CSV (20 with a header line of column names)
+        // -outfmt 10 and 20 are CSV, 20 with a header line.
         let delim = if !r.outfmt.delim.is_empty() {
             r.outfmt.delim.clone()
         } else if matches!(r.outfmt.kind, 10 | 20) {
@@ -1039,27 +1014,26 @@ impl<'a> TabularWriter<'a> {
         }
     }
 
-    /// Before any batch: `-outfmt 20`'s header line.
-    /// Format on these threads (a library caller's pool) instead of the
-    /// process's.
+    /// Format on these threads instead of the process pool.
     pub fn with_threads(mut self, th: crate::seq::pool::Threads<'a>) -> Self {
         self.th = Some(th);
         self
     }
 
-    /// The queries written so far (`-outfmt 7`'s footer count).
+    /// Queries written so far, for the `-outfmt 7` footer.
     pub fn processed(&self) -> usize {
         self.processed
     }
 
-    /// The `-outfmt 7` footer for `n` queries (writers on several threads:
-    /// the sum of their counts).
+    /// The `-outfmt 7` footer for `n` queries. Used when several writers
+    /// split the run and their counts are summed.
     pub fn finish_n(&self, out: &mut Vec<u8>, n: usize) {
         if self.comments {
             let _ = writeln!(out, "# BLAST processed {n} queries");
         }
     }
 
+    /// Writes the `-outfmt 20` header line. Call before any batch.
     pub fn start(&self, out: &mut Vec<u8>) {
         if self.r.outfmt.kind == 20 {
             let names: Vec<&str> = self.cols.iter().map(|&c| SPECS.iter().find(|s| s.2 == c).unwrap().0).collect();
@@ -1068,15 +1042,14 @@ impl<'a> TabularWriter<'a> {
         }
     }
 
-    /// After the last batch: `-outfmt 7`'s footer.
+    /// Writes the `-outfmt 7` footer after the last batch.
     pub fn finish(&self, out: &mut Vec<u8>) {
         if self.comments {
             let _ = writeln!(out, "# BLAST processed {} queries", self.processed);
         }
     }
 
-    /// One batch: the records `range` of `recs` (a window of the run's
-    /// records, indexed by record) and their hit lists.
+    /// Writes the records `range` of the window `recs` with their hit lists.
     pub fn batch(&mut self, out: &mut Vec<u8>, tgt: &Target, recs: &QueryWindow, range: std::ops::Range<usize>,
                  hits: &[QueryHits]) -> Result<(), String> {
         let qids = BatchIds::of(recs, range.clone(), self.r.parse_deflines)?;
@@ -1087,22 +1060,20 @@ impl<'a> TabularWriter<'a> {
                             processed, th } = self;
         let th = th.as_ref().unwrap();
         let (r, comments, csv, need_seq, delim) = (*r, *comments, *csv, *need_seq, delim.as_str());
-        // identities. Default: as the search aligned them. Under
-        // -db_hard_mask the printed subject shows masked bases as N
-        // (render::MASKED, never an identity), and the letters' count then
-        // equals the traceback's, which saw the masks (blast_bugs.md 1.8).
-        // -warts-and-all reproduces stock: the real letters' count when a
-        // sequence column is shown (need_seq), else the traceback's; they
-        // differ only under -db_hard_mask, so the letters are rendered for
-        // the count only then
+        // Identities. By default they match what the search aligned: under
+        // -db_hard_mask the masked subject bases print as N and never count,
+        // which agrees with the traceback. Stock BLAST counts the real
+        // letters when a sequence column is shown and uses the traceback's
+        // count otherwise. The two differ only under -db_hard_mask, so with
+        // -warts-and-all the letters are rendered for the count only then.
         let mask_hard = !r.warts_and_all && tgt.hard_masked();
         let letter_ident = need_seq || !r.warts_and_all;
         let render = *need_letters || (r.warts_and_all && need_seq && *ident_cols && tgt.hard_masked());
         let check = output_check();
         let qids = &qids;
         let by_record: HashMap<usize, &QueryHits> = hits.iter().map(|h| (h.record, h)).collect();
-        // the batch as segments: each query's header text, then its lists
-        // (formatted on the pool, each into its own buffer), in order
+        // Output in order: each query's header text, then its hit lists,
+        // which are formatted on the pool into separate buffers.
         enum Seg {
             Text(Vec<u8>),
             Job(usize),
@@ -1131,24 +1102,19 @@ impl<'a> TabularWriter<'a> {
         segs.push(Seg::Text(std::mem::take(out)));
         let Some(qh) = qh else { continue };
         let (lf, ql) = (range.start, range.len());
-        // qlen and the coverage per subject: BLAST uses the -query_loc
-        // argument's length, also where it runs past the query's end (W2,
-        // -warts-and-all); by default the searched length, as qcovhsp
         let lf_cov = qlen_col(r, rec, ql);
         for l in &qh.lists {
             segs.push(Seg::Job(jobs.len()));
             jobs.push((rec, l, lf, ql, lf_cov));
         }
     }
-    // the batch's subjects: ids and titles, taxonomy names, the decoded
-    // sequence (new ones computed in parallel; taxonomy reads one database
-    // connection, so in order)
+    // Subject info is built in parallel. Taxonomy names go through one
+    // database connection, so they are filled in order.
     let mut oids: Vec<u32> = jobs.iter().map(|j| j.1.oid).collect();
     oids.sort_unstable();
     oids.dedup();
     let par = th.pool();
-    // the cache holds the subjects of this batch only (consecutive batches
-    // often share them; it never grows with the run)
+    // Keep only this batch's subjects.
     names.retain(|o, _| oids.binary_search(o).is_ok());
     let helpers = th.helpers();
     fill_subjects(subjects, &oids, th, tgt, r);
@@ -1174,9 +1140,8 @@ impl<'a> TabularWriter<'a> {
             -1
         };
         let covus = if cols.contains(&Col::Qcovus) { qcovus(&views, lf_cov, r.warts_and_all) } else { -1 };
-        // the subject's ambiguity runs once per list; each HSP's own
-        // subject range decoded into a reused buffer when its letters are
-        // needed (never the whole subject)
+        // Ambiguity runs are read once per list. Only each HSP's own subject
+        // range is decoded, into a reused buffer.
         let (mut runs, mut win, mut rd) = (Vec::new(), Vec::new(), Rendered::default());
         if render || check {
             tgt.amb_runs(l.oid as usize, &mut runs);
@@ -1186,7 +1151,7 @@ impl<'a> TabularWriter<'a> {
             if render || check {
                 tgt.window_into(l.oid as usize, h.s_off as usize, h.s_end as usize, &runs, &mut win);
             }
-            // the reference row reads the real letters
+            // The reference row reads the real letters.
             let row = check.then(|| Row::new(h, &rec.residues, lf, ql, &win, h.s_off, so));
             if render {
                 if mask_hard {
@@ -1204,12 +1169,10 @@ impl<'a> TabularWriter<'a> {
                     assert_eq!(h.num_ident, row.identities(), "OUTPUT_CHECK identities");
                 }
             }
-            // identities from the real letters where BLAST prints those
-            // (see letter_ident); equal to the traceback's count unless
-            // the subject is hard-masked
+            // Differs from the traceback's count only for hard-masked subjects.
             let nident = if letter_ident && render { rd.identities() } else { h.num_ident };
             let (minus, qs, qe, ss, se) = crate::output::render::coords(h, lf, ql, so);
-            // the RMBlast statistics once per row (several columns read them)
+            // Several columns share the RMBlast statistics, so compute once.
             let cell = std::cell::OnceCell::new();
             let stats = || *cell.get_or_init(|| crate::output::rmblast_stats(&rd.qa, &rd.sa));
             for (k, c) in cols.iter().enumerate() {
@@ -1289,8 +1252,7 @@ impl<'a> TabularWriter<'a> {
                             si.taxids.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(";")
                         }
                     }
-                    // BLAST quotes these in CSV (a "," delimiter), not the
-                    // super kingdoms
+                    // BLAST quotes these in CSV, but not the super kingdoms.
                     Col::Ssciname => TaxCols::one(&tx.sci, csv),
                     Col::Scomname => TaxCols::one(&tx.com, csv),
                     Col::Sblastname => TaxCols::one(&tx.blast, csv),
@@ -1301,7 +1263,8 @@ impl<'a> TabularWriter<'a> {
                     Col::Sskingdoms => tx.kings.clone(),
                     Col::Kdiv => format!("{:.2}", stats().0),
                     Col::CpgKdiv => format!("{:.2}", stats().1),
-                    // RMBlast's argument-order swap (as rmblastn's own tabular code has it)
+                    // The next three are deliberately mixed up, matching the
+                    // argument order in rmblastn's own tabular code.
                     Col::Transi => stats().3.to_string(),
                     Col::Transv => stats().4.to_string(),
                     Col::CpgSites => stats().2.to_string(),
@@ -1327,8 +1290,8 @@ impl<'a> TabularWriter<'a> {
 }
 
 impl TabularWriter<'_> {
-    /// [`Self::batch`]'s rows as typed hits into `b` (rmblastn's columns;
-    /// the same coordinates, letters and statistics the rows print).
+    /// Same rows as [`Self::batch`], written as typed hits into `b` with
+    /// rmblastn's columns.
     pub(crate) fn hits_batch(&mut self, b: &mut crate::repeatmasker::hits::HitsBuilder, tgt: &Target,
                              recs: &QueryWindow, range: std::ops::Range<usize>, hits: &[QueryHits])
                              -> Result<(), String> {
@@ -1340,8 +1303,8 @@ impl TabularWriter<'_> {
         let r = self.r;
         let th = self.th.as_ref().unwrap();
         let by_record: HashMap<usize, &QueryHits> = hits.iter().map(|h| (h.record, h)).collect();
-        // per hit list: (query index, its letters when alignments are
-        // kept, record, list, searched range start and length)
+        // Per hit list: (query index, letters if alignments are kept,
+        // record, list, searched range start, length).
         type Job<'j> = (u32, Option<std::sync::Arc<[u8]>>, &'j QueryRecord, &'j crate::hits::HitList, usize, usize);
         let mut jobs: Vec<Job> = Vec::new();
         for rec in &recs[range] {
@@ -1349,7 +1312,6 @@ impl TabularWriter<'_> {
             self.processed += 1;
             let (lf, ql) = (rg.start, rg.len());
             let qh = by_record.get(&(rec.n - 1)).filter(|qh| qh.lists.iter().any(|l| !l.hsps.is_empty()));
-            // the letters only for a record whose alignments are kept
             let keep = (b.keep_aln && qh.is_some()).then_some(&rec.residues[..]);
             let qi = b.query(&qids[rec.n - 1].seqid, qlen_col(r, rec, ql), keep);
             let letters = b.out.queries[qi as usize].residues.clone();
@@ -1416,11 +1378,11 @@ mod tests {
 
     #[test]
     fn cigars() {
-        // plus: query AC-GTA vs subject ACTG-A (a D then an I)
+        // Plus strand: a D then an I.
         let r = Row { qa: b"AC-GTA".to_vec(), sa: b"ACTG-T".to_vec(), minus: false, cols: vec![] };
         assert_eq!(r.cigar(false), "2M1D1M1I1M");
         assert_eq!(r.cigar(true), "2=1D1=1I1X");
-        // minus: printed on the query plus strand, the CIGAR runs the other way
+        // Minus strand: the CIGAR runs opposite to the printed order.
         let r = Row { qa: b"AAC-G".to_vec(), sa: b"AACTG".to_vec(), minus: true, cols: vec![] };
         assert_eq!(r.cigar(false), "1M1D3M");
         assert_eq!(r.btop(), "3-T1");

@@ -1,9 +1,8 @@
-//! SAM: the query is the read (QNAME), the subject the reference (RNAME);
-//! POS 1-based on the subject forward strand; FLAG 16 for minus; the
-//! CIGAR clipped to the whole query (docs/spec/alignment_formats.md).
+//! SAM, with the query as read (QNAME) and the subject as reference
+//! (RNAME). The CIGAR is clipped to the whole query.
 //!
-//! Stock BLAST's `-outfmt 17` uses the inverse roles (the query is the
-//! reference); it is read with `blast = true` and the roles swapped back.
+//! Stock BLAST's `-outfmt 17` uses the opposite roles. It is read with
+//! `blast = true`, which swaps them back.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -52,7 +51,7 @@ pub fn header(subjects: &[(String, u64)]) -> String {
     out
 }
 
-/// The alignment lines of `recs` (`secondary[i]`: FLAG 256 on record i).
+/// The alignment lines of `recs`. `secondary[i]` sets FLAG 256 on record i.
 pub fn body(out: &mut String, recs: &[Alignment], secondary: &[bool]) -> Result<()> {
     for (r, &sec) in recs.iter().zip(secondary) {
         let who = r.who();
@@ -99,8 +98,8 @@ pub fn body(out: &mut String, recs: &[Alignment], secondary: &[bool]) -> Result<
     Ok(())
 }
 
-/// Reads SAM. Unmapped records (FLAG 4) are skipped and counted in the
-/// notes. `blast`: stock BLAST `-outfmt 17` layout (roles swapped back).
+/// Reads SAM. Unmapped records are skipped and counted in the notes. Set
+/// `blast` for stock BLAST `-outfmt 17` input.
 pub fn read(text: &str, blast: bool) -> Result<(Vec<Alignment>, Vec<String>)> {
     let mut lens: HashMap<String, u64> = HashMap::new();
     let mut out = Vec::new();
@@ -159,7 +158,7 @@ fn read_line(line: &str, lens: &HashMap<String, u64>, blast: bool) -> Result<Opt
     if cig == "*" {
         return err("a mapped record without a CIGAR");
     }
-    // clips: [H][S] ops [S][H]
+    // Clips are [H][S] ops [S][H].
     let toks: Vec<(u64, u8)> = {
         let mut v = Vec::new();
         let mut n: u64 = 0;
@@ -226,9 +225,9 @@ fn read_line(line: &str, lens: &HashMap<String, u64>, blast: bool) -> Result<Opt
     if f[4] != "255" {
         r.extra.push(("mapq".into(), f[4].to_string()));
     }
-    // stock BLAST's NM:i counts gap columns only and its PI:f is
-    // identities over the non-gap columns: neither is the standard meaning,
-    // so they are kept under explicit names, NM_B and PI_B (zb:Z on output)
+    // Stock BLAST's NM:i counts only gap columns and its PI:f is identities
+    // over non-gap columns. Neither is the standard meaning, so they are
+    // kept as NM_B and PI_B, written to zb:Z on output.
     let mut kept: Vec<(String, String)> = Vec::new();
     let opt: Vec<&str> = f[11..]
         .iter()

@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
-"""M3 gate (steps 1-3): blast-rs's scoring matrix and Karlin-Altschul
-statistics against BLAST's own, bit for bit.
+"""Compares blast-rs's scoring matrix and Karlin-Altschul statistics with
+BLAST's, bit for bit.
 
     python3 -I tests/gates/ka.py [--quick]
 
-Oracle: ~/rmfast-work/build/ka_harness/ka, a C harness that calls BLAST's
-BlastSetup_ScoreBlkInit and Blast_GetNuclAlphaBeta from the instrumented
-build's libblast and prints the matrix, the ideal / ungapped / gapped KA
-blocks per strand, alpha and beta with %.17g (docs/spec/scoring_stats.md §6).
-blast-rs: the `kacheck` binary, same output. Every line must be identical,
-except alphabeta lines for pairs BLAST can't look up (the harness then
-prints uninitialised memory; kacheck prints "unsupported").
+The reference is a small C harness linked against BLAST's libblast that
+calls BlastSetup_ScoreBlkInit and Blast_GetNuclAlphaBeta and prints the
+matrix, the ideal, ungapped and gapped blocks per strand, and alpha and
+beta with %.17g. blast-rs's `kacheck` prints the same. Every line must
+match, except alphabeta lines for pairs BLAST cannot look up, where the
+harness prints uninitialised memory and kacheck prints "unsupported".
 """
 import os
 import random
@@ -63,9 +62,8 @@ def settings():
         gm = MAXGAP[(r // d, p // d)]
         gaps = [(o * d, e * d) for o, e in rows]
         gaps += [(gm[0] * d, gm[1] * d), (gm[0] * d + 1, gm[1] * d + 3)]   # infinite domain
-        # Gap costs BLAST refuses are not tested here: setup stops before
-        # statistics (the front end refuses them too, frontend.rs
-        # check_gapped_scoring), and the harness crashes on them.
+        # Gap costs BLAST rejects are skipped. Setup stops before statistics,
+        # blast-rs rejects them up front too, and the harness crashes on them.
         if quick:
             gaps = gaps[:2] + gaps[-2:]
         for go, ge in gaps:
@@ -104,8 +102,8 @@ def run(cmd, extra_env=None):
 
 
 def check_exact_mode(paths):
-    """Default mode: identical to BLAST where BLAST doesn't overflow, the
-    exact product where it does."""
+    """Default mode: same as BLAST where BLAST does not overflow, the exact
+    product where it does."""
     bad = 0
     path = paths['r30000_uniform_0.0']
     for env in [{}, {'DBSIZE': '5000000000'}, {'DBSIZE': '1000000000000000'}]:
@@ -141,11 +139,11 @@ def main():
     for r, p, go, ge, gapped in settings():
         supported = (r // gcd(r, -p), -p // gcd(r, -p)) in TABLE_ROWS
         for name, path in paths.items():
-            # effective lengths: database totals, -dbsize, -searchsp, overflow
+            # Effective lengths: database totals, -dbsize, -searchsp, overflow.
             db = DBS[total % len(DBS)]
             args = [str(r), str(p), str(go), str(ge), str(gapped), path, str(db[0]), str(db[1])]
-            # BLAST is the oracle, so compare in warts-and-all mode; the
-            # default (exact search space) is checked in check_exact_mode()
+            # Compare against BLAST in warts-and-all mode; the default exact
+            # search space is checked in check_exact_mode().
             a, b = run([KA] + args, db[2]), run([KACHECK] + args, {**db[2], 'WARTS': '1'})
             if not supported:
                 a = [l for l in a if not l.startswith('alphabeta')]

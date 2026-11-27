@@ -1,28 +1,26 @@
-//! blastres: blast-rs result files (Parquet, Arrow IPC, SQLite; see
-//! `blast_rs::results`) on the command line.
+//! Command-line tool for blast-rs result files (Parquet, Arrow IPC, SQLite).
 //!
+//! ```text
 //!   blastres view <file> [-outfmt "6 std" | "7 …" | "10 …" | "20 …" | bb | sam | paf] [-out <file>] [-query <fasta>] [-threads N]
-//!       render a result file as BLAST text (the search's own bytes), SAM or PAF;
-//!       qseq/sseq the file does not store are rebuilt from btop and the
-//!       query FASTA (-query, else the search's own query file when it is
-//!       unchanged), which also gives SAM its SEQ
+//!       Render as BLAST text, SAM or PAF. Missing qseq/sseq are rebuilt
+//!       from btop and the query FASTA (-query, or the search's own query
+//!       file if unchanged).
 //!   blastres view <file> -outfmt 0 [-query <fasta>] [-db <db>] [-num_descriptions N] [-num_alignments N]
-//!       a blastn search's file as BLAST's pairwise report (stock blastn
-//!       -outfmt 0 for the same search, byte for byte), from the stored rows
-//!       and the search's query file and database (recorded; -query / -db
-//!       name them when they moved). Defaults: 500 descriptions and 250
-//!       alignments for a search that kept 500 subjects per query (blastn's
-//!       default), else as many as it kept (-max_target_seqs N's report)
+//!       Render a blastn search as BLAST's pairwise report, matching stock
+//!       blastn -outfmt 0. Needs the search's query file and database; use
+//!       -query and -db if they moved. Defaults follow blastn: 500
+//!       descriptions and 250 alignments, or as many subjects as were kept.
 //!   blastres convert <in> <out> [-to parquet|arrow|sqlite] [-from "<text format>"]
 //!   blastres import  <in> <out> [-to …] [-from "<text format>"]
-//!       between database formats; BLAST text in (`-from "6 std qlen"`, "7",
-//!       "10 …", "20", sam, paf; default "6 std"; stock BLAST's too)
+//!       Convert between formats, including BLAST text ("6 std qlen", 7,
+//!       10, 20, sam, paf). The default text format is "6 std".
 //!   blastres merge <out> <in>... [-to …]
-//!       several result files as one (a run column tells them apart)
+//!       Merge result files. A run column tells them apart.
 //!   blastres info <file>
-//!       format, columns, rows, runs
+//!       Show format, columns, rows and runs.
 //!   blastres compare <a> <b>
-//!       the differences of two result files (exit 1 when any)
+//!       Show differences. Exits 1 if there are any.
+//! ```
 //!
 //! A text input to `view` needs `-from`. Output formats follow the
 //! extension (.parquet, .arrow/.feather, .sqlite/.db) unless `-to` says.
@@ -68,8 +66,8 @@ fn parse(args: &[String]) -> (Vec<String>, std::collections::HashMap<String, Str
     (pos, opt)
 }
 
-/// A database file, or text read as `from` (given, or `default` for a
-/// file that is not a database).
+/// Opens a result database, or imports text in format `from`, falling back
+/// to `default` for files that are not databases.
 fn open(path: &str, from: Option<&String>, default: Option<&str>) -> Results {
     let p = Path::new(path);
     if from.is_none() && path != "-" && Format::detect(p).is_ok() {

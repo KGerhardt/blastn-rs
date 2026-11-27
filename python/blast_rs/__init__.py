@@ -5,7 +5,7 @@ Works with the result files blast-rs writes (``blastn ... -out hits.parquet``,
 (``-outfmt 6``, ``7``, ``10``, ``20``, from blast-rs or NCBI BLAST/RMBlast),
 SAM and PAF.
 
-Searching (blastn tasks and rmblastn, in this process; threads default to 1)::
+Searching runs blastn or rmblastn in this process, on one thread by default::
 
     import blast_rs
     blast_rs.makeblastdb("genome.fa", "genomedb")
@@ -13,7 +13,7 @@ Searching (blastn tasks and rmblastn, in this process; threads default to 1)::
     df = blast_rs.search(b">q1\nACGT...\n", "genomedb", out=None)       # in memory: a DataFrame
     df = blast_rs.search([("q1", "ACGT...")], "genomedb", out=None, task="blastn", evalue=1e-5)
 
-Quick start (reading results)::
+Reading results::
 
     import blast_rs
     hits = blast_rs.read("hits.parquet")                      # a polars DataFrame
@@ -68,13 +68,13 @@ Ids = Union[str, Sequence[str], None]
 
 
 def _frame(stream) -> pl.DataFrame:
-    """A table from the Rust side (an Arrow C stream) as a polars DataFrame."""
+    """Arrow C stream from the native module to a polars DataFrame."""
     return pl.DataFrame(stream)
 
 
 def _src(data: Source):
-    """A path as text; a DataFrame as an Arrow stream, with the bookkeeping
-    columns the helpers group by added when missing."""
+    """Path to str, or a DataFrame with the ``run`` and ``query_index``
+    columns the native helpers group by added if missing."""
     if isinstance(data, pl.LazyFrame):
         data = data.collect()
     if isinstance(data, pl.DataFrame):
@@ -85,7 +85,7 @@ def _src(data: Source):
             q = next((c for c in ("qseqid", "qaccver", "qacc") if c in df.columns), None)
             if q is None:
                 raise ValueError("the DataFrame needs a query id column (qseqid, qaccver or qacc)")
-            # a new query where the id changes, as in BLAST's output order
+            # BLAST output is grouped by query, so a new id starts a new query.
             df = df.with_columns((pl.col(q) != pl.col(q).shift(1)).fill_null(True).cum_sum().cast(pl.UInt32)
                                  .sub(1).alias("query_index"))
         return df
@@ -106,21 +106,20 @@ def read(
     query_range: Optional[tuple] = None,
     subject_range: Optional[tuple] = None,
 ) -> pl.DataFrame:
-    """Read the hits (one row per alignment) as a polars DataFrame.
+    """Read the hits, one row per alignment, as a polars DataFrame.
 
     Args:
-        source: a result file (.parquet, .arrow/.feather, .sqlite/.db, detected
-            from its contents), a BLAST text file, or a DataFrame.
-        columns: only these columns (default: all). ``cigar`` and ``cigar_eqx``
-            can be asked for even when not stored (made from ``btop``).
-        format: for text files only: the BLAST format and columns, as given to
-            ``-outfmt``, e.g. ``"6 std qlen slen"``, ``"7"`` (columns read from
-            the file), ``"10 qseqid sseqid evalue"``, ``"sam"``, ``"paf"``.
-            Plain text without it is read as ``"6 std"``.
+        source: a result file (.parquet, .arrow/.feather or .sqlite/.db,
+            detected from its contents), a BLAST text file, or a DataFrame.
+        columns: columns to return, default all. ``cigar`` and ``cigar_eqx``
+            are derived from ``btop`` when not stored.
+        format: for text files, the ``-outfmt`` string, e.g.
+            ``"6 std qlen slen"``, ``"7"``, ``"10 qseqid sseqid evalue"``,
+            ``"sam"`` or ``"paf"``. Defaults to ``"6 std"``.
         query, subject: keep only these ids (one id or a list).
-        max_evalue, min_bitscore, min_pident, min_length: keep only hits this good.
-        query_range, subject_range: ``(start, end)`` (1-based, inclusive): keep
-            hits overlapping this interval.
+        max_evalue, min_bitscore, min_pident, min_length: quality thresholds.
+        query_range, subject_range: 1-based inclusive ``(start, end)``; keep
+            hits overlapping it.
 
     Example::
 
@@ -131,8 +130,8 @@ def read(
 
 
 def scan(source: Union[str, "os.PathLike[str]"], *, format: Optional[str] = None) -> pl.LazyFrame:
-    """The hits as a polars LazyFrame: nothing is read until ``.collect()``,
-    and polars reads only the columns and row groups a query needs.
+    """The hits as a polars LazyFrame. Parquet and Arrow files are scanned
+    lazily; other formats are read first.
 
     Example::
 
@@ -151,14 +150,12 @@ def scan(source: Union[str, "os.PathLike[str]"], *, format: Optional[str] = None
 
 
 def queries(source: Source, *, format: Optional[str] = None) -> pl.DataFrame:
-    """One row per searched query, with or without hits: ``query_index``,
-    ``qseqid``, ``query_title`` (the FASTA definition line), ``qlen``, and how
-    many ``subjects`` and ``hsps`` it hit.
+    """One row per searched query, including queries without hits, with
+    ``query_index``, ``qseqid``, ``query_title``, ``qlen`` and the number of
+    ``subjects`` and ``hsps`` hit.
 
-    Only files searched with ``-query-table`` (or imported from ``-outfmt 7``
-    text) have this table; for others a ValueError is raised (see
-    :func:`has_queries`). Without it, a query that has no rows had no hits,
-    as with most aligners.
+    Only files searched with ``-query-table`` or imported from ``-outfmt 7``
+    have this table; others raise ValueError (see :func:`has_queries`).
 
     Example (queries without any hit)::
 
@@ -173,11 +170,10 @@ def has_queries(source: Union[str, "os.PathLike[str]"], *, format: Optional[str]
 
 
 def metadata(source: Union[str, "os.PathLike[str]"], *, format: Optional[str] = None) -> dict:
-    """How the results were made: a dict with ``schema_version`` and ``runs``,
-    a list with one dict per search (program, version, command line, options,
-    database, query file, start and finish times; for imported text: the
-    source format and columns). Merged files have several runs; the ``run``
-    column of the hits says which row came from which.
+    """How the results were made. Returns a dict with ``schema_version`` and
+    ``runs``, one entry per search with program, version, command line,
+    options, database, query file and times. Merged files have several runs,
+    and the hits' ``run`` column says which run each row came from.
 
     Example::
 
@@ -199,15 +195,14 @@ def best_hits(
     columns: Optional[Sequence[str]] = None,
     **filters,
 ) -> pl.DataFrame:
-    """The best ``n`` hits of every query: highest bit score first, then the
-    lowest e-value, then BLAST's own order.
+    """The best ``n`` hits of each query, by bit score, then e-value, then
+    BLAST's order.
 
     Args:
-        n: how many per query.
-        per_subject: count subjects, not alignments: the best ``n`` subjects of
-            each query, each with its best alignment.
-        filters: as for :func:`read` (``max_evalue=...``, ``query=...``, ...),
-            applied first.
+        n: hits per query.
+        per_subject: return the best ``n`` subjects per query, each with its
+            best alignment.
+        filters: as for :func:`read`, applied first.
 
     Example::
 
@@ -220,10 +215,9 @@ def best_hits(
 
 
 def subject_summary(source: Source, *, format: Optional[str] = None, **filters) -> pl.DataFrame:
-    """One row per subject: how many queries and alignments hit it, the best
-    e-value and bit score, and how much of the subject the alignments cover
-    (``covered`` bases and ``coverage``, the fraction of ``slen``).
-    Sorted by best bit score. ``filters`` as for :func:`read`.
+    """One row per subject with query and alignment counts, best e-value and
+    bit score, and covered bases (``covered``, and ``coverage`` as a fraction
+    of ``slen``). Sorted by best bit score. ``filters`` as for :func:`read`.
 
     Example::
 
@@ -236,11 +230,10 @@ def subject_summary(source: Source, *, format: Optional[str] = None, **filters) 
 
 
 def query_coverage(source: Source, *, format: Optional[str] = None, **filters) -> pl.DataFrame:
-    """One row per query (also those without hits, when the file has the
-    queries table, ``-query-table``; else the queries with hits):
-    how many subjects and alignments it has, the best e-value and bit score,
-    and how much of the query the alignments cover (``covered`` bases and
-    ``coverage``, the fraction of ``qlen``). ``filters`` as for :func:`read`.
+    """One row per query with subject and alignment counts, best e-value and
+    bit score, and covered bases (``covered``, and ``coverage`` as a fraction
+    of ``qlen``). Queries without hits are included when the file has a
+    queries table. ``filters`` as for :func:`read`.
 
     Example (queries less than half covered)::
 
@@ -254,14 +247,12 @@ def query_coverage(source: Source, *, format: Optional[str] = None, **filters) -
 
 def view(source: Source, outfmt: str = "6", *, out: Optional[str] = None, format: Optional[str] = None,
          threads: int = 1) -> Optional[str]:
-    """The results as text: BLAST tabular (``"6"``, ``"6 std qlen"``, ``"7 ..."``
-    with comment lines, ``"10 ..."`` CSV, ``"20 ..."`` CSV with a header),
-    ``"sam"`` or ``"paf"``. For a blast-rs search file the text is exactly
-    what the search would have printed with that ``-outfmt``.
+    """The results as BLAST tabular text (``"6 ..."``, ``"7 ..."``,
+    ``"10 ..."``, ``"20 ..."``), SAM or PAF. For a blast-rs search file this
+    is what the search would have printed with that ``-outfmt``.
 
     Returns the text, or writes it to ``out`` and returns None. ``threads``
-    read and render a search's own file in parallel (default 1); the text
-    never depends on it.
+    does not change the output.
 
     Example::
 
@@ -272,12 +263,10 @@ def view(source: Source, outfmt: str = "6", *, out: Optional[str] = None, format
 
 def convert(source: Source, dest: Union[str, "os.PathLike[str]"], *, to: Optional[str] = None,
             format: Optional[str] = None) -> None:
-    """Write ``source`` as a result file: Parquet, Arrow (Feather v2) or
-    SQLite, chosen by ``to`` (``"parquet"``, ``"arrow"``, ``"sqlite"``) or by
-    ``dest``'s extension. Between these formats nothing is lost. From BLAST
-    text (``format="6 std ..."``, ``"7"``, ``"sam"``, ...), the values are kept
-    as printed, the columns the text lacks are empty, and the file records
-    that it was imported.
+    """Write ``source`` as Parquet, Arrow (Feather v2) or SQLite, chosen by
+    ``to`` or by ``dest``'s extension. Conversion between these formats is
+    lossless. Imported BLAST text keeps values as printed, and columns the
+    text lacks are left empty.
 
     Example::
 
@@ -287,8 +276,8 @@ def convert(source: Source, dest: Union[str, "os.PathLike[str]"], *, to: Optiona
 
 
 def merge(sources: Iterable[Source], dest: Union[str, "os.PathLike[str]"], *, to: Optional[str] = None) -> None:
-    """Combine several result files into one; the ``run`` column (and
-    ``metadata(...)["runs"]``) tells them apart.
+    """Combine several result files into one. The ``run`` column tells the
+    sources apart.
 
     Example::
 
@@ -298,8 +287,8 @@ def merge(sources: Iterable[Source], dest: Union[str, "os.PathLike[str]"], *, to
 
 
 def compare(a: Source, b: Source) -> list:
-    """The differences between two result files (an empty list: the same
-    columns, rows, queries and metadata)."""
+    """Differences between two result files; empty if they hold the same
+    columns, rows, queries and metadata."""
     return _native.compare(_src(a), _src(b))
 
 
@@ -308,17 +297,16 @@ def columns() -> dict:
     return dict(_native.columns())
 
 
-# ---------------------------------------------------------------------------
-# searches
+# Searches
 
-#: What a search's ``out`` was given when the caller gave nothing.
+#: Sentinel so a missing ``out`` can be told apart from ``out=None``.
 _MISSING = object()
 
-#: A database extension's format name (``-outfmt "<format> [columns]"``).
+#: Result file extension to ``-outfmt`` format name.
 _DB_EXT = {".parquet": "parquet", ".pq": "parquet", ".arrow": "arrow", ".feather": "arrow", ".ipc": "arrow",
            ".sqlite": "sqlite", ".sqlite3": "sqlite", ".db": "sqlite"}
 
-#: Options a search sets from its own arguments (not as ``**flags``).
+#: Options set through the search's own arguments, not ``**flags``.
 _OWN = {"query": "query", "db": "db", "out": "out", "outfmt": "columns", "num_threads": "threads",
         "task": "task", "query-table": "query_table"}
 
@@ -347,9 +335,9 @@ Example::
 
 
 def _flags(program: str, flags: dict) -> list:
-    """``**flags`` as command-line arguments: ``evalue=1e-5`` is ``-evalue 1e-5``,
-    ``ungapped=True`` is ``-ungapped``; a blast-rs option spelled with
-    hyphens may be given with underscores (``mask_algo="dust"``)."""
+    """Turn ``**flags`` into arguments. ``evalue=1e-5`` becomes
+    ``-evalue 1e-5`` and ``ungapped=True`` becomes ``-ungapped``. Hyphenated
+    options may use underscores (``mask_algo="dust"``)."""
     table = _options(program)
     argv = []
     for k, v in flags.items():
@@ -375,9 +363,8 @@ def _flags(program: str, flags: dict) -> list:
 
 
 def _query(q):
-    """(the query argument for the native search, extra command-line
-    arguments): a path becomes ``-query``; text, bytes and records go in
-    memory."""
+    """Returns (in-memory query or None, extra arguments). Paths become
+    ``-query``; text, bytes and records are passed in memory."""
     if isinstance(q, os.PathLike):
         return None, ["-query", os.fspath(q)]
     if isinstance(q, str):
@@ -442,32 +429,28 @@ def search(
     databases: Optional["Databases"] = None,
     **flags,
 ):
-    """A blastn search (any ``task``: ``megablast`` (BLAST's default),
-    ``blastn``, ``blastn-short``, ``dc-megablast``, ``rmblastn``), run in
-    this process with blastn's options and results.
+    """Run blastn in this process. ``task`` may be ``megablast`` (the
+    default, as in BLAST), ``blastn``, ``blastn-short``, ``dc-megablast`` or
+    ``rmblastn``.
 
     Args:
-        query: a FASTA/FASTQ file (a path), FASTA/FASTQ text (``str``
-            starting with ``>`` or ``@``, or ``bytes``: read in place), or
-            ``(title, sequence)`` pairs.
-        db: the BLAST database (or give ``subject="file.fa"``).
-        out: required. A result database path (``.parquet``,
-            ``.arrow``/``.feather``, ``.sqlite``): the search writes it and
-            returns a polars LazyFrame of it. ``None``: nothing is written;
-            the hits are returned as a DataFrame (in BLAST's order).
-        columns: the ``-outfmt`` columns (default ``std``), e.g.
-            ``["std", "qlen", "slen"]``.
-        query_table: also list every searched query (``-query-table``); with
+        query: a FASTA/FASTQ path, FASTA/FASTQ text (``str`` starting with
+            ``>`` or ``@``, or ``bytes``), or ``(title, sequence)`` pairs.
+        db: the BLAST database, or pass ``subject="file.fa"``.
+        out: required. A ``.parquet``, ``.arrow``/``.feather`` or ``.sqlite``
+            path to write, returning a LazyFrame of it; or ``None`` to return
+            the hits as a DataFrame without writing anything.
+        columns: ``-outfmt`` columns, default ``std``.
+        query_table: also record every query (``-query-table``). With
             ``out=None`` the result is then ``(hits, queries)``.
-        threads: search threads (``-num_threads``); default 1. The results
-            never depend on it.
-        databases: a :class:`Databases` keeping databases open across calls.
-        flags: any other blastn option, by name: ``evalue=1e-5``,
-            ``word_size=11``, ``ungapped=True``, ``mask_algo="dust"``.
+        threads: ``-num_threads``, default 1. Results do not depend on it.
+        databases: a :class:`Databases` to keep databases open across calls.
+        flags: any other blastn option by name, e.g. ``evalue=1e-5`` or
+            ``ungapped=True``.
 
-    A file's rows are in the order the search finished them; sort by
-    ``query_index``, ``subject_rank``, ``hsp_rank`` for BLAST's order
-    (:func:`view` and :func:`read` of the file give BLAST's order).
+    Rows in a written file are in completion order. Sort by
+    ``query_index``, ``subject_rank``, ``hsp_rank`` for BLAST's order;
+    :func:`read` and :func:`view` already return that order.
 
     Example::
 
@@ -490,9 +473,9 @@ def rmblastn(
     databases: Optional["Databases"] = None,
     **flags,
 ):
-    """An rmblastn search (RMBlast's program, as RepeatMasker runs it), in
-    this process. Arguments as for :func:`search`; ``matrix_dir`` is where
-    ``matrix=`` files are (default: ``$BLASTMAT``).
+    """Run rmblastn in this process. Arguments are as for :func:`search`;
+    ``matrix_dir`` is where ``matrix=`` files are found (default
+    ``$BLASTMAT``).
 
     Example::
 
@@ -505,10 +488,9 @@ def rmblastn(
 
 def makeblastdb(fasta: Union[str, "os.PathLike[str]"], out: Union[str, "os.PathLike[str]", None] = None, *,
                 title: Optional[str] = None, threads: int = 1) -> str:
-    """Builds a nucleotide BLAST database (version 5) from a FASTA file, as
-    ``makeblastdb -dbtype nucl -in FASTA -out OUT -title TITLE``; the
-    database is the same at any ``threads`` (default 1). Returns
-    makeblastdb's log text.
+    """Build a version 5 nucleotide BLAST database from a FASTA file, like
+    ``makeblastdb -dbtype nucl``. The database does not depend on
+    ``threads``. Returns makeblastdb's log text.
 
     Example::
 

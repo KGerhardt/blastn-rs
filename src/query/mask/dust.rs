@@ -1,20 +1,17 @@
-//! DUST: one SDUST-derived core, two modes (docs/history/dust_compat_plan.md).
+//! DUST masking. One core based on lh3's sdust, used in two modes.
 //!
-//! - [`DustCore::pass`] is lh3/sdust's algorithm (`sdust.c:65-127` and the
-//!   `sdust_core` loop) over 2-bit codes, with fresh state per call and the
-//!   end-of-pass flush start supplied by the caller (symdust's rule; sdust's
-//!   own rule, sdust.c:152, loses intervals). It returns the raw saved
-//!   intervals in save order.
-//! - [`NcbiDust`] is `CSymDustMasker` as blastn runs it
-//!   (`algo/dustmask/symdust.cpp`): IUPAC to 2 bits with N drawn from a
-//!   default-state `CRandom` (lazily, c1 before c2), restart passes after a
-//!   homopolymer of at least `window` codes or at the end of the range, and
-//!   the linker merge. BLAST's merge only extends the last interval
-//!   (symdust.cpp:197-198), losing the front of intervals found on restart
-//!   passes; the default here is the proper union, BLAST's merge is
-//!   [`DustMerge::BackOnly`] (`-warts-and-all`, docs/decisions.md).
-//! - [`SDust`] is the core on each A/C/G/T run (non-ACGT splits the input),
-//!   with symdust's flush rule (user decision, 2026-11-10).
+//! `DustCore::pass` is sdust's algorithm over 2-bit codes. The caller picks
+//! where the final flush starts, following symdust; sdust's own rule
+//! (sdust.c:152) loses intervals.
+//!
+//! `NcbiDust` reproduces `CSymDustMasker` (algo/dustmask/symdust.cpp): N is
+//! replaced from a default-state `CRandom`, a new pass starts after a
+//! homopolymer of `window` bases, and intervals are joined with the linker.
+//! BLAST's join only extends the last interval (symdust.cpp:197) and loses
+//! intervals from restart passes. We take the proper union by default and
+//! keep BLAST's behaviour as `DustMerge::BackOnly` for -warts-and-all.
+//!
+//! `SDust` runs the core on each A/C/G/T run, splitting at anything else.
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -42,16 +39,14 @@ pub struct DustCore {
 }
 
 impl DustCore {
-    /// `level` ≥ 2 (sdust's `T`), `window` ≥ 8 (`W`).
+    /// `level` >= 2 (sdust's T), `window` >= 8 (sdust's W).
     pub fn new(level: u32, window: u32) -> Self {
         assert!(level >= 2 && window >= 8);
         DustCore { level: level as i32, window: window as i32 }
     }
 
-    /// One pass over `codes` (each 0..=3), fresh state. Pushes the saved
-    /// intervals as inclusive `(first, last)` positions relative to
-    /// `codes`, in save order; the final flush saves from window start
-    /// `flush_start` upwards.
+    /// One pass over 2-bit `codes`. Pushes inclusive intervals in save order.
+    /// The final flush saves from window start `flush_start` upwards.
     pub fn pass(&self, codes: &[u8], flush_start: usize, out: &mut Vec<(u32, u32)>) {
         let (t_, w_) = (self.level, self.window);
         let mut win: VecDeque<u8> = VecDeque::with_capacity(self.window as usize);
@@ -126,8 +121,7 @@ fn shift_window(
     }
 }
 
-/// sdust.c `save_masked_regions`, without the merge: the back (smallest
-/// start) perfect interval is saved once it starts before the window.
+/// sdust.c `save_masked_regions` without the merge.
 #[inline]
 fn save(out: &mut Vec<(u32, u32)>, p: &mut Vec<Perf>, start: i32) {
     match p.last() {
@@ -173,16 +167,15 @@ fn find_perfect(p: &mut Vec<Perf>, w: &VecDeque<u8>, tt: i32, start: i32, l: i32
     }
 }
 
-/// How intervals from successive passes join the result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DustMerge {
-    /// BLAST: only the last interval is ever extended (symdust.cpp:194-200).
+    /// BLAST's behaviour: only the last interval is extended (symdust.cpp:194).
     BackOnly,
-    /// The union of everything saved, joined with the same linker rule.
+    /// Proper union, joined with the same linker rule.
     Union,
 }
 
-/// `CSymDustMasker` as blastn calls it.
+/// `CSymDustMasker` as blastn uses it.
 #[derive(Clone, Copy, Debug)]
 pub struct NcbiDust {
     core: DustCore,
@@ -192,8 +185,8 @@ pub struct NcbiDust {
 }
 
 impl NcbiDust {
-    /// Out-of-range values fall back to the defaults, silently, as in
-    /// symdust.cpp:172-174: level ∉ 2..=64, window ∉ 8..=64, linker ∉ 1..=32.
+    /// Out-of-range values silently fall back to the defaults, as in
+    /// symdust.cpp. Valid ranges are level 2..=64, window 8..=64, linker 1..=32.
     pub fn new(level: u32, window: u32, linker: u32, merge: DustMerge) -> Self {
         let level = if (2..=64).contains(&level) { level } else { DEFAULT_LEVEL };
         let window = if (8..=64).contains(&window) { window } else { DEFAULT_WINDOW };
@@ -201,8 +194,8 @@ impl NcbiDust {
         NcbiDust { core: DustCore::new(level, window), window: window as usize, linker, merge }
     }
 
-    /// Masks of `seq` (upper-case IUPAC, as `CSeqVector` yields it), with a
-    /// fresh default-state `CRandom` per call. Sorted, disjoint, half-open.
+    /// Masks upper-case IUPAC `seq`. Each call uses a fresh `CRandom`, as BLAST
+    /// does per query.
     pub fn mask(&self, seq: &[u8]) -> Vec<Range<u32>> {
         let raw = self.raw(seq);
         let raw = match self.merge {
@@ -223,7 +216,6 @@ impl NcbiDust {
         res.into_iter().map(|(a, b)| a..b + 1).collect()
     }
 
-    /// Every interval saved, in save order, absolute inclusive positions.
     fn raw(&self, seq: &[u8]) -> Vec<(u32, u32)> {
         let mut raw = Vec::new();
         if seq.is_empty() {
@@ -282,8 +274,8 @@ impl NcbiDust {
     }
 }
 
-/// IUPAC complement (N stays N; any other ambiguity code stays non-N, so it
-/// still converts to 0).
+/// IUPAC complement. Ambiguity codes other than N must stay non-N so they
+/// still convert to 0 rather than drawing a random base.
 fn complement(c: u8) -> u8 {
     match c {
         b'A' => b'T',
@@ -302,10 +294,8 @@ fn complement(c: u8) -> u8 {
     }
 }
 
-/// DUST over a query as blastn runs it (`Blast_FindDustFilterLoc`,
-/// dust_filter.cpp): on `seq[loc]` as its own sequence; with `minus` on the
-/// reverse complement of that range, intervals flipped back. Full-query
-/// coordinates, half-open, sorted.
+/// DUST on `seq[loc]` as blastn runs it (`Blast_FindDustFilterLoc`). With
+/// `minus` it runs on the reverse complement and maps intervals back.
 pub fn dust_query(d: &NcbiDust, seq: &[u8], loc: Range<usize>, minus: bool) -> Vec<Range<u32>> {
     let sub = &seq[loc.clone()];
     let off = loc.start as u32;
@@ -319,7 +309,6 @@ pub fn dust_query(d: &NcbiDust, seq: &[u8], loc: Range<usize>, minus: bool) -> V
     v
 }
 
-/// SDUST mode: the same core on each A/C/G/T run; anything else splits.
 #[derive(Clone, Copy, Debug)]
 pub struct SDust {
     core: DustCore,
@@ -327,7 +316,7 @@ pub struct SDust {
 }
 
 impl SDust {
-    /// sdust's defaults are T = 20, W = 64.
+    /// sdust's defaults are level 20, window 64.
     pub fn new(level: u32, window: u32) -> Self {
         SDust { core: DustCore::new(level, window), window: window as usize }
     }

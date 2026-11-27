@@ -1,7 +1,6 @@
-//! longdust (lh3/longdust 1.4-r97, MIT, vendor/longdust) through FFI: long
-//! low-complexity regions. Masks the union of both strands (`ld_dust2`, the
-//! CLI's default) unless `forward_only` (`-f`). Equals `longdust` run with
-//! the same `-k -w -t -e -g -s` on each record.
+//! FFI wrapper for lh3's longdust 1.4-r97 (MIT, vendored in vendor/longdust),
+//! which finds long low-complexity regions. Like the longdust CLI it masks
+//! both strands unless `forward_only` (-f) is set.
 
 use std::cell::RefCell;
 use std::ops::Range;
@@ -34,15 +33,14 @@ unsafe extern "C" {
     fn ld_get_intv(ld: *const c_void, n: *mut i64) -> *const LdIntv;
 }
 
-/// longdust's parameters; [`Default`] is `ld_opt_init` (k 7, w 5000,
-/// t 0.6, e 50, s 3, no GC correction).
+/// longdust parameters. The defaults come from `ld_opt_init`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LongdustParams {
     pub kmer: i32,
     pub window: i32,
     pub threshold: f64,
     pub xdrop: i32,
-    /// genome GC content for the background model; ≤ 0 or ≥ 1 disables it
+    /// Genome GC content for the background model; <= 0 or >= 1 disables it.
     pub gc: f64,
     pub min_start_cnt: i32,
     pub approx: bool,
@@ -67,7 +65,7 @@ impl Default for LongdustParams {
 }
 
 impl LongdustParams {
-    /// The ranges longdust's own code asserts or relies on.
+    /// Checks the ranges longdust itself assumes.
     pub fn validate(&self) -> Result<(), String> {
         if !(1..=15).contains(&self.kmer) {
             return Err(format!("longdust k-mer length {} must be in 1..=15", self.kmer));
@@ -92,8 +90,8 @@ impl LongdustParams {
     }
 }
 
-/// One `ld_data_t` per thread, rebuilt when the parameters change; the
-/// boxed options outlive it (`ld_data_init` keeps the pointer).
+/// Per-thread `ld_data_t`, rebuilt when the parameters change. The options
+/// are boxed because `ld_data_init` keeps a pointer to them.
 struct Buf {
     opt: Box<LdOpt>,
     ld: *mut c_void,
@@ -109,8 +107,7 @@ thread_local! {
     static BUF: RefCell<Option<Buf>> = const { RefCell::new(None) };
 }
 
-/// longdust intervals of `seq` (IUPAC; non-ACGT letters are breaks),
-/// sorted, half-open.
+/// Masks IUPAC `seq`; non-ACGT letters break regions.
 pub fn mask(p: &LongdustParams, seq: &[u8]) -> Vec<Range<u32>> {
     if seq.is_empty() {
         return Vec::new();

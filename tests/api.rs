@@ -1,5 +1,5 @@
-//! The public API other tools (MaskerAide) build against: compiles only
-//! while every item keeps its path and signature. Nothing runs.
+//! Compile-only check that the public API used by downstream tools keeps
+//! its paths and signatures.
 
 #[allow(dead_code)]
 fn pinned() {

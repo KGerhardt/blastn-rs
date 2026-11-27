@@ -1,20 +1,15 @@
-//! BLAST text read into the result tables: tabular `-outfmt 6`, `7`
-//! (columns from its `# Fields:` lines, queries and their titles from its
-//! comment blocks, zero-hit queries included), `10` and `20` (CSV, `20`
-//! with its header line), from blast-rs or stock BLAST / RMBlast; SAM and
-//! PAF through the alignment converter ([`crate::output::alnfmt`]).
+//! Imports BLAST text output into the result tables. Reads tabular
+//! -outfmt 6, 7, 10 and 20 from blast-rs, BLAST or RMBlast, and SAM and PAF
+//! through [`crate::output::alnfmt`]. Outfmt 7 also gives the column list
+//! and every searched query, including those without hits.
 //!
-//! Text is lossy: numbers are rounded as printed, and only the printed
-//! columns exist. The tables hold what the text holds: the core columns the
-//! text lacks are null (never computed from others), and each run records
-//! its source (`"source": "import"`, the format, the columns). A float
-//! whose printed text the formatter would not give back from the parsed
-//! number (e.g. a bit score between 99.9 and 100, printed as an integer)
-//! keeps that text in a `<column>_text` shadow column (null elsewhere), so
-//! [`super::view`] of the same format and columns prints the text again
-//! byte for byte. `query_index`, `subject_rank` and `hsp_rank` count the
-//! text's own order (a new query where the query id changes; subjects
-//! and HSPs in order of appearance within it).
+//! Text is lossy, so the tables only hold what was printed. Missing
+//! columns stay null rather than being derived from others. When a parsed
+//! float would not print back to the same text (for example a bit score
+//! just under 100 printed as an integer), the original text is kept in a
+//! `<column>_text` shadow column so that [`super::view()`] reproduces it.
+//! `query_index`, `subject_rank` and `hsp_rank` follow the order of the
+//! text.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -24,18 +19,18 @@ use crate::output::store::build::Builders;
 use crate::output::tabular::{self, Col};
 use crate::output::{tabular_bit_score, tabular_evalue};
 
-/// A text format to read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TextFormat {
-    /// `-outfmt` 6, 7, 10 or 20, the delimiter and the column list (as
-    /// given to BLAST; empty = `std`; 7 and 20 read theirs from the text)
+    /// -outfmt 6, 7, 10 or 20 with its delimiter and columns. Empty columns
+    /// mean `std`. Formats 7 and 20 take their columns from the text.
     Tabular { kind: i32, delim: String, columns: Vec<String> },
     Sam,
     Paf,
 }
 
 impl TextFormat {
-    /// `"6 std qlen"`, `"7"`, `"10 delim=; qseqid sseqid"`, `"sam"`, `"paf"`.
+    /// Parses strings such as `"6 std qlen"`, `"10 delim=; qseqid sseqid"`
+    /// or `"sam"`.
     pub fn parse(s: &str) -> Result<TextFormat, String> {
         let s = s.trim();
         match s {
@@ -70,8 +65,7 @@ impl TextFormat {
     }
 }
 
-/// The stored column a printed column goes to (RMBlast's printed swap
-/// undone).
+/// The stored column for a printed one, undoing RMBlast's printed swap.
 fn target(c: Col) -> &'static str {
     match c {
         Col::Transi => "transversions",
@@ -81,7 +75,6 @@ fn target(c: Col) -> &'static str {
     }
 }
 
-/// The printed text of a float, as the text writers print it.
 fn print_float(c: Col, v: f64) -> String {
     match c {
         Col::Evalue => tabular_evalue(v),
@@ -91,8 +84,8 @@ fn print_float(c: Col, v: f64) -> String {
     }
 }
 
-/// Splits a CSV line: fields in `"…"` (with `\"` and `\\` escapes, as
-/// BLAST quotes taxonomy names) unquoted; the quoted ones listed in `quoted`.
+/// Splits a CSV line, unquoting `"..."` fields (with `\"` and `\\` escapes,
+/// as BLAST quotes taxonomy names) and flagging them in `quoted`.
 fn split_csv(line: &str, delim: &str, quoted: &mut Vec<bool>) -> Vec<String> {
     quoted.clear();
     let mut out = Vec::new();
@@ -141,17 +134,15 @@ fn split_csv(line: &str, delim: &str, quoted: &mut Vec<bool>) -> Vec<String> {
     out
 }
 
-/// The tables being built.
 struct Ingest {
     hb: Builders,
     qb: Builders,
-    /// per printed column of the current layout: (column, stored index,
-    /// shadow index)
+    /// Per printed column: (column, stored index, shadow index).
     layout: Vec<(Col, usize, Option<usize>)>,
     run_q: i64,
-    /// the current query: id, title, rows, subjects seen
+    /// Current query: id, title, rows, subjects seen.
     cur: Option<(String, Option<String>, u32, Vec<String>)>,
-    /// rows of the current (query, subject)
+    /// Rows of the current query and subject.
     hsp: u32,
     qlen: Option<i64>,
     present: Vec<String>,
@@ -202,7 +193,7 @@ impl Ingest {
         Ok(())
     }
 
-    /// Ends the current query block (its queries row).
+    /// Ends the current query and writes its queries row.
     fn end_query(&mut self) {
         if let Some((id, title, rows, subjects)) = self.cur.take() {
             let q = &mut self.qb.cols;
@@ -218,15 +209,15 @@ impl Ingest {
         }
     }
 
-    /// A new query block (outfmt 7's `# Query:`).
+    /// Starts a query block (outfmt 7's `# Query:`).
     fn start_query(&mut self, title: Option<String>) {
         self.end_query();
         self.run_q += 1;
         self.cur = Some((String::new(), title, 0, Vec::new()));
     }
 
-    /// One row: the values of the layout's columns (`None`: not known;
-    /// `quoted`: CSV fields that were in quotes, whose `N/A` is text).
+    /// Adds one row. `None` values are unknown. A quoted `N/A` is text,
+    /// not a missing value.
     fn row(&mut self, vals: &[Option<&str>], quoted: &[bool], blocks: bool) -> Result<(), String> {
         if vals.len() != self.layout.len() {
             return Err(format!("{} fields, but {} columns", vals.len(), self.layout.len()));
@@ -236,7 +227,8 @@ impl Ingest {
         };
         let qid = pick(&[Col::Qseqid, Col::Qaccver, Col::Qacc]).to_string();
         let sid = pick(&[Col::Sseqid, Col::Saccver, Col::Sacc]).to_string();
-        // a new query where the id changes (outfmt 7: its blocks)
+        // A new query starts where the id changes, or at each outfmt 7
+        // block.
         let new = match &self.cur {
             None => true,
             Some(c) => !blocks && c.0 != qid,
@@ -274,7 +266,7 @@ impl Ingest {
         for (k, ((c, i, sh), v)) in self.layout.iter().zip(vals).enumerate() {
             let (c, i) = (*c, *i);
             if set[i] {
-                continue; // a column given twice: the first
+                continue; // column given twice, keep the first
             }
             set[i] = true;
             let col = &mut self.hb.cols[i];
@@ -329,8 +321,8 @@ fn columns_of(list: &[String]) -> Vec<Col> {
     tabular::parse_columns(list)
 }
 
-/// Reads BLAST text output (`path`, `-` for standard input) as `fmt` into
-/// result tables in memory; [`super::convert`] writes them to a file.
+/// Reads BLAST text output from `path` (`-` for standard input) into
+/// in-memory result tables. Use [`super::convert`] to write them out.
 pub fn import(path: &Path, fmt: &TextFormat) -> Result<Results, String> {
     let text = if path.as_os_str() == "-" {
         let mut s = String::new();
@@ -342,7 +334,7 @@ pub fn import(path: &Path, fmt: &TextFormat) -> Result<Results, String> {
     import_text(&text, fmt, &path.display().to_string())
 }
 
-/// [`import`] of text in memory (`name`: recorded as the source).
+/// Like [`import`] for text in memory. `name` is recorded as the source.
 pub fn import_text(text: &str, fmt: &TextFormat, name: &str) -> Result<Results, String> {
     use serde_json::json;
     let mut run = serde_json::Map::new();
@@ -352,8 +344,8 @@ pub fn import_text(text: &str, fmt: &TextFormat, name: &str) -> Result<Results, 
     run.insert("imported".into(), json!(crate::output::store::now()));
     run.insert("note".into(),
                json!("imported from text: values as printed (rounded); columns the text lacks are null"));
-    // only outfmt 7 lists every searched query (its comment blocks); the
-    // other formats know the queries with hits only: no queries table
+    // Only outfmt 7 lists every searched query, so only it gets a queries
+    // table.
     let with_queries = matches!(fmt, TextFormat::Tabular { kind: 7, .. });
     let ing = match fmt {
         TextFormat::Tabular { kind, delim, columns } => tabular_text(text, *kind, delim, columns, &mut run)?,
@@ -384,7 +376,8 @@ fn tabular_text(text: &str, kind: i32, delim: &str, columns: &[String], run: &mu
         }
     };
     let mut lines = text.lines().peekable();
-    // the columns: given, a `20` header, or every `# Fields:` line
+    // Columns come from the format string, a format 20 header, or the
+    // `# Fields:` lines.
     let mut cols = columns_of(columns);
     let mut all = cols.clone();
     if kind == 20 {
@@ -458,15 +451,15 @@ fn tabular_text(text: &str, kind: i32, delim: &str, columns: &[String], run: &mu
     Ok(ing)
 }
 
-/// A row with more fields than columns: BLAST prints titles unquoted, so a
-/// title holding the delimiter (a comma in CSV) splits. The extra fields go
-/// back into the title columns: all of them when there is one; with both
-/// `stitle` and `salltitles`, the split where `salltitles` (the titles
-/// joined by `<>`) starts with `stitle`.
+/// Repairs a row with more fields than columns. BLAST prints titles
+/// unquoted, so a title containing the delimiter gets split. The extra
+/// fields are joined back into the title column. With both stitle and
+/// salltitles, the split is chosen where salltitles starts with stitle.
 fn rejoin(f: Vec<String>, quoted: &mut Vec<bool>, cols: &[Col], delim: &str) -> Result<Vec<String>, String> {
     let extra = f.len() - cols.len();
     let free: Vec<usize> = cols.iter().enumerate().filter(|(_, c)| matches!(c, Col::Stitle | Col::Salltitles)).map(|x| x.0).collect();
-    // field ranges per column for a given number of extra fields per free column
+    // Field ranges per column for a given number of extra fields per title
+    // column.
     let q0 = quoted.clone();
     let build = |give: &[usize]| -> Vec<String> {
         let mut out = Vec::with_capacity(cols.len());
@@ -478,7 +471,7 @@ fn rejoin(f: Vec<String>, quoted: &mut Vec<bool>, cols: &[Col], delim: &str) -> 
         }
         out
     };
-    // the quoted flags follow the fields (a rejoined title: not quoted)
+    // Quoted flags follow the fields. A rejoined title is not quoted.
     let flags = |give: &[usize]| -> Vec<bool> {
         let mut out = Vec::with_capacity(cols.len());
         let mut at = 0;
@@ -513,7 +506,7 @@ fn rejoin(f: Vec<String>, quoted: &mut Vec<bool>, cols: &[Col], delim: &str) -> 
     }
 }
 
-/// SAM or PAF: each record's columns as the converter derives them.
+/// Reads SAM or PAF through the alignment converter.
 fn alignments(text: &str, fmt: &TextFormat) -> Result<Ingest, String> {
     use crate::output::alnfmt::{self, Format, tabular::value};
     let f = if *fmt == TextFormat::Sam { Format::Sam } else { Format::Paf };
@@ -546,8 +539,8 @@ mod tests {
 
     #[test]
     fn floats_round_trip() {
-        // %3d for 99.9 < b <= 99999: the text "99" parses back to a value
-        // that prints " 99.0"
+        // Bit scores between 99.9 and 99999 print as %3d, and "99" parsed
+        // back prints as " 99.0".
         assert_ne!(print_float(Col::Bitscore, 99.0), "99");
         assert_eq!(print_float(Col::Bitscore, 123.0), "123");
         assert_eq!(print_float(Col::Evalue, 1.23e-50), "1.23e-50");

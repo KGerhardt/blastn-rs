@@ -1,10 +1,8 @@
-//! RMBlast's alignment statistics columns (`x_fillAlignStatsRMBlast`):
-//! kdiv, cpg_kdiv, transitions, transversions, CpG sites, perc_sub and the
-//! gap percentages (the subject taken as ancestral).
+//! RMBlast's alignment statistics columns (`x_fillAlignStatsRMBlast`).
+//! The subject is treated as the ancestral sequence.
 
-/// RMBlast's alignment statistics (`x_fillAlignStatsRMBlast`), the subject
-/// taken as ancestral: (kdiv, cpg_kdiv, transi, transv, cpg_sites,
-/// perc_sub, perc_query_gap, perc_db_gap).
+/// Returns (kdiv, cpg_kdiv, transi, transv, cpg_sites, perc_sub,
+/// perc_query_gap, perc_db_gap) for two printed alignment strings.
 pub fn rmblast_stats(qseq: &[u8], sseq: &[u8]) -> (f64, f64, i32, i32, i32, f32, f32, f32) {
     let mut st = RmStats::default();
     for (&q, &s) in qseq.iter().zip(sseq) {
@@ -25,7 +23,7 @@ fn pair_type(anc: u8, der: u8) -> i32 {
             3
         };
     }
-    // IUB codes covering a base (the table's pairs, both orders)
+    // IUB codes that cover a base, checked in both orders.
     let iub = |base: u8, code: u8| match base {
         b'A' => b"DHVRWMN".contains(&code),
         b'C' => b"BHVYMSN".contains(&code),
@@ -36,12 +34,10 @@ fn pair_type(anc: u8, der: u8) -> i32 {
     if iub(anc, der) || iub(der, anc) { 4 } else { 0 }
 }
 
-/// [`rmblast_stats`] one column at a time: `push` the printed (query,
-/// subject) letters in printed order, then `finish`. The same operations in
-/// the same order as the loop over two letter strings, so the floating-point
-/// accumulators (cpg_kdiv's +1.0, -1.0, -0.9 terms) and the two-decimal
-/// values cannot drift: callers that never build the strings (the typed hits)
-/// get the same columns.
+/// [`rmblast_stats`] one column at a time, for callers that never build the
+/// letter strings. Push columns in printed order, then call `finish`. The
+/// float operations must stay in the same order as RMBlast's loop or the
+/// cpg_kdiv sums can drift.
 pub struct RmStats {
     transi: i32,
     transv: i32,
@@ -65,8 +61,7 @@ impl Default for RmStats {
 }
 
 impl RmStats {
-    /// One column: the query letter (derived) and the subject letter
-    /// (ancestral), `-` for a gap.
+    /// Adds one column. `-` marks a gap.
     #[inline]
     pub fn push(&mut self, q: u8, s: u8) {
         let acgt = |c: u8| matches!(c, b'A' | b'C' | b'G' | b'T');
@@ -112,8 +107,7 @@ impl RmStats {
         }
     }
 
-    /// (kdiv, cpg_kdiv, transi, transv, cpg_sites, perc_sub, perc_query_gap,
-    /// perc_db_gap), as [`rmblast_stats`].
+    /// Same tuple as [`rmblast_stats`].
     pub fn finish(&self) -> (f64, f64, i32, i32, i32, f32, f32, f32) {
         let (transi, transv, unambig) = (self.transi, self.transv, self.unambig);
         let (mut kimura, mut cpg_kimura) = (100.00f64, 100.00f64);

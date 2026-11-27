@@ -6,15 +6,15 @@ use crate::traceback::*;
 use crate::query::Query;
 use crate::extend::gapped::Hsp;
 
-/// `Blast_HSPReevaluateWithAmbiguitiesUngapped` + `s_UpdateReevaluatedHSP`
-/// (ungapped): rescan `[q_off, q_end)` with the full-alphabet scores; a
-/// run dropping below 0 restarts, and the best piece so far is discarded
-/// only while it is under `cutoff`. Returns the new (score, q_off, q_end,
-/// s_off, s_end), or None when the score ends below `cutoff` (deleted).
+/// `Blast_HSPReevaluateWithAmbiguitiesUngapped` and `s_UpdateReevaluatedHSP`.
+/// Rescans the HSP with full-alphabet scores. A run that drops below 0
+/// restarts, and the best piece so far is discarded only while it is under
+/// `cutoff`. Returns (score, q_off, q_end, s_off, s_end), or None if the HSP
+/// ends below `cutoff`.
 pub fn reevaluate_ungapped(m: &[[i32; 16]; 16], q: &impl Fn(i32) -> u8, s: &impl Fn(i32) -> u8, q_off: i32,
                            s_off: i32, len: i32, cutoff: i32) -> Option<(i32, i32, i32, i32, i32)> {
     let (mut sum, mut score) = (0i32, 0i32);
-    // offsets relative to the HSP start
+    // Offsets are relative to the HSP start.
     let (mut best_start, mut best_end, mut cur_start) = (0i32, 0i32, 0i32);
     for i in 0..len {
         sum += m[(q(q_off + i) & 0x0F) as usize][s(s_off + i) as usize];
@@ -39,16 +39,15 @@ pub fn reevaluate_ungapped(m: &[[i32; 16]; 16], q: &impl Fn(i32) -> u8, s: &impl
     })
 }
 
-/// `Blast_HSPListReevaluateUngapped` (blastn): each HSP re-evaluated on the
-/// (hard-masked) query against the blastna subject with its context's
-/// ungapped `cutoff`; identities on the unmasked query (`nomask`, else the
-/// query itself); `s_HSPTest`; then the survivors stably sorted by score.
-/// `sb` is the blastna subject (sentinels at each end), windowed.
+/// `Blast_HSPListReevaluateUngapped` (blastn). Re-evaluates each HSP on the
+/// hard-masked query, counts identities on the unmasked query (`nomask`) when
+/// given, applies `s_HSPTest`, and sorts the survivors by score. `sb` is the
+/// windowed blastna subject with sentinels at each end.
 pub fn reevaluate_ungapped_list(m: &[[i32; 16]; 16], cutoff: &[i32], percent_identity: f64, q: &Query,
                                 nomask: Option<&[u8]>, sb: crate::seq::packed::Subj, list: &[Hsp]) -> Vec<TbHsp> {
     let mut out: Vec<TbHsp> = Vec::with_capacity(list.len());
     for h in list {
-        // every read of h lies in its extent, inside one window
+        // All reads of h fall inside its extent, so one window suffices.
         let v = sb.view(h.s_off + 1);
         let sub = |k: i32| v.sb(k + 1);
         let cs = q.contexts[h.context as usize].start as i32;
@@ -80,7 +79,7 @@ pub fn reevaluate_ungapped_list(m: &[[i32; 16]; 16], cutoff: &[i32], percent_ide
 mod ungapped_reeval_tests {
     use super::reevaluate_ungapped;
 
-    /// +1 match, -2 mismatch on ACGT; anything with N (14) -2
+    /// +1 match, -2 mismatch on ACGT, -2 for anything with N (14).
     fn matrix() -> [[i32; 16]; 16] {
         let mut m = [[-2i32; 16]; 16];
         for (i, row) in m.iter_mut().enumerate().take(4) {
@@ -95,22 +94,22 @@ mod ungapped_reeval_tests {
 
     #[test]
     fn keeps_a_front_piece_over_the_cutoff() {
-        // 10 matches, 6 mismatches (sum < 0: restart), 3 matches
+        // 10 matches, 6 mismatches (restart), 3 matches.
         let q: Vec<u8> = [0u8, 1, 2, 3].iter().cycle().take(19).copied().collect();
         let mut s = q.clone();
         for b in &mut s[10..16] {
             *b = (*b + 1) % 4;
         }
         assert_eq!(run(&q, &s, 5), Some((10, 0, 10, 0, 10)));
-        // under a cutoff of 12 the front piece is dropped at the restart,
-        // and the tail (3) is under it too: deleted
+        // With cutoff 12 the front piece is dropped at the restart and the
+        // tail is too short as well.
         assert_eq!(run(&q, &s, 12), None);
     }
 
     #[test]
     fn ambiguity_cuts_the_alignment() {
-        // 4 matches, an N run, 8 matches: the N run restarts the sum and the
-        // 4-base front (under cutoff 6) is dropped
+        // 4 matches, an N run, 8 matches. The N run restarts the sum and the
+        // 4-base front, under cutoff 6, is dropped.
         let q = [0u8, 1, 2, 3, 14, 14, 14, 0, 1, 2, 3, 0, 1, 2, 3];
         let s = [0u8, 1, 2, 3, 0, 1, 2, 0, 1, 2, 3, 0, 1, 2, 3];
         assert_eq!(run(&q, &s, 6), Some((8, 7, 15, 7, 15)));

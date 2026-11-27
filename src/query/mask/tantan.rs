@@ -1,12 +1,11 @@
-//! tantan (gitlab.com/mcfrith/tantan 7b3a4d4, GPL-3.0-or-later,
-//! vendor/tantan) through FFI, only with `--features tantan`. Masks every
-//! position whose repeat probability is at least `min_mask_prob`, as
-//! `tantan -f 3` (BED) reports it for DNA with the same `-w -r -e -d -i -j
-//! -a -b -s`.
+//! FFI wrapper for Martin Frith's tantan (gitlab.com/mcfrith/tantan 7b3a4d4,
+//! GPL-3.0-or-later, vendored in vendor/tantan). Only built with the
+//! `tantan` feature. Masks positions with repeat probability of at least
+//! `min_mask_prob`, matching `tantan -f 3` output for DNA.
 
 use std::ops::Range;
 
-/// tantan's DNA defaults (mcf_tantan_options.cc; masking output type).
+/// tantan options; the defaults are tantan's DNA masking defaults.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TantanParams {
     /// `-w`
@@ -19,11 +18,11 @@ pub struct TantanParams {
     pub period_decay: f64,
     /// `-i`
     pub match_score: i32,
-    /// `-j` (0 = infinite)
+    /// `-j`, 0 means infinite
     pub mismatch_cost: i32,
     /// `-a`
     pub gap_existence: i32,
-    /// `-b` (0 = no gaps)
+    /// `-b`, 0 means no gaps
     pub gap_extension: i32,
     /// `-s`
     pub min_mask_prob: f64,
@@ -46,7 +45,7 @@ impl Default for TantanParams {
 }
 
 impl TantanParams {
-    /// tantan's own option checks (mcf_tantan_options.cc).
+    /// Same checks as mcf_tantan_options.cc.
     pub fn validate(&self) -> Result<(), String> {
         if self.max_period <= 0 {
             return Err("tantan maximum period must be positive".into());
@@ -90,10 +89,10 @@ mod ffi {
     }
 }
 
-/// Whether this build contains tantan.
+/// True when built with tantan.
 pub const AVAILABLE: bool = cfg!(feature = "tantan");
 
-/// tantan's masked tracts of `seq` (IUPAC), sorted, half-open.
+/// Masks IUPAC `seq`.
 #[cfg(feature = "tantan")]
 pub fn mask(p: &TantanParams, seq: &[u8]) -> Result<Vec<Range<u32>>, String> {
     let mut prob = vec![0f32; seq.len()];
@@ -116,7 +115,7 @@ pub fn mask(p: &TantanParams, seq: &[u8]) -> Result<Vec<Range<u32>>, String> {
     if rc != 0 {
         return Err("tantan can't calculate probabilities for this score matrix".into());
     }
-    // tantan_app.cc writeBed: runs of probability >= -s
+    // same as writeBed in tantan_app.cc
     let mut out = Vec::new();
     let mut beg: Option<usize> = None;
     for (i, &x) in prob.iter().enumerate() {

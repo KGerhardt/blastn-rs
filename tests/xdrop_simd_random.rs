@@ -1,7 +1,6 @@
-//! The SIMD X-drop kernel, every backend this CPU runs, against the
-//! reference `extend_exact` on random
-//! matrices (with walls), sequences (with ambiguity codes and several
-//! contexts), X-drops and seed positions.
+//! Every SIMD X-drop backend this CPU supports against the reference
+//! `extend_exact`, on random matrices with walls, multi-context queries with
+//! ambiguity codes, X-drops and seed positions.
 
 use blast_rs::{query::Query, extend::ungapped, extend::xdrop_simd::{Kernel, SimdQuery}};
 
@@ -44,8 +43,8 @@ fn simd_matches_reference_on_random_inputs() {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let mut checked = 0;
     for round in 0..2000 {
-        // matrix: mostly real scores in [-127, 127], match-heavy diagonal,
-        // some walls; sentinel column and row as walls
+        // Scores in [-127, 127] with a positive diagonal, some walls, and
+        // walls on the sentinel row and column.
         let max_x = [0, 5, 34, 150, 450, 1600, 2400, 30000][round % 8];
         let wall = -(max_x as i64) - rng.range(1, 2_000_000_000.min(1 << 30));
         let mut m = [[0i32; 16]; 16];
@@ -55,15 +54,15 @@ fn simd_matches_reference_on_random_inputs() {
                 *v = if qc == 15 || sc == 15 || rng.below(20) == 0 {
                     wall as i32
                 } else if qc == sc && qc < 4 {
-                    // every 4th round: a same-base score that doesn't help
-                    // (like identity.matrix's T:T = -3), so the run jump is off
+                    // Every 4th round has a non-positive T:T score, like
+                    // identity.matrix, which disables the run jump.
                     if round % 4 == 3 && qc == 3 { rng.range(-5, 0) as i32 } else { rng.range(1, pos) as i32 }
                 } else {
                     rng.range(-127, 127.min(pos / 2)) as i32
                 };
             }
         }
-        // query: 1-3 sequences, some ambiguity codes, repeats to get long walks
+        // 1-3 query sequences with some ambiguity codes.
         let nq = rng.range(1, 3) as usize;
         let seqs: Vec<Vec<u8>> = (0..nq)
             .map(|_| {
@@ -75,7 +74,7 @@ fn simd_matches_reference_on_random_inputs() {
         let s_len0 = rng.range(1, 400) as usize;
         let (padded, s0, packed) = subject(&mut rng, s_len0);
         let s_len = padded.len() - 128;
-        // make the subject share stretches with the query, so extensions run
+        // Copy query stretches into the subject so extensions run long.
         let mut padded = padded;
         let mut packed = packed;
         if rng.below(2) == 0 {

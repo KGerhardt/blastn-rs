@@ -1,11 +1,10 @@
-//! blastn: blast-rs's blastn (docs/plan.md): BLAST 2.17's command line,
-//! task defaults and option checks with BLAST's verdicts and exit codes,
-//! the search, and tabular output (`-outfmt 6/7/10/20`; 6 std by default).
+//! blastn with BLAST 2.17's command line, task defaults, option checks and
+//! exit codes, writing tabular output (`-outfmt 6/7/10/20`, default 6 std).
 //!
-//! With `BLAST_RS_DIGEST=<path>`, appends the resolved options in the
-//! format of the instrumented BLAST's `O` line (when BLAST would reach its
-//! option dump) and a verdict line `V <class> <message>`;
-//! `tests/gates/frontend.sh` compares them with BLAST.
+//! With `BLAST_RS_DIGEST=<path>` it appends the resolved options as an `O`
+//! line and a verdict line `V <class> <message>`, then exits without
+//! searching. This is for comparing the front end with an instrumented
+//! BLAST.
 
 use blast_rs::engine::{self, RunOptions};
 use blast_rs::{cli, cli::frontend::{Program, Resolved, Target}, query::layer as query_layer, output::tabular};
@@ -14,17 +13,16 @@ use rayon::prelude::*;
 use std::io::Write;
 use std::{env, process::exit};
 
-/// `-mask-out FILE`: one BED line per final mask interval of every query
-/// (the `-mask-algo` maskers combined by `-mask-combine`, by default their
-/// union, and, with `-lcase_masking`, the lower-case runs), 0-based half-open, full-query coordinates, within
-/// `-query_loc`. The name column is the defline's first word.
+/// Writes `-mask-out FILE`, one BED line per final mask interval of each
+/// query in full-query coordinates. The masks are the `-mask-algo` maskers
+/// combined by `-mask-combine`, plus lower-case runs with `-lcase_masking`.
 fn write_masks(r: &Resolved, path: &str) -> Result<(), String> {
     let (recs, _rep) = query_layer::read(&r.query, r.query_loc)?;
     let lo = query_layer::LayerOptions::from_resolved(r);
     let f = std::fs::File::create(path).map_err(|e| format!("{path}: {e}"))?;
     let mut out = std::io::BufWriter::new(f);
-    // records in parallel on the run's pool (and, inside ULTRA, windows);
-    // serial at one thread (never rayon's global pool); input order
+    // Records run in parallel on the run's pool, or serially at one thread.
+    // Never use rayon's global pool.
     let one = |rec| query_layer::query_masks(rec, &lo);
     let masks: Vec<Vec<(u32, u32)>> = if blast_rs::seq::pool::join_ok() {
         recs.par_iter().map(one).collect::<Result<_, String>>()?
@@ -46,11 +44,10 @@ blast_rs::binary_allocator!();
 fn main() {
     blast_rs::alloc::startup();
     let given: Vec<String> = env::args().skip(1).collect();
-    // -stream (blast-rs): text to stdout during the run (`-out` then names
-    // the run's result database); `-outfmt parquet|arrow|sqlite [columns]`
-    // or a database `-out` extension: a result database instead of text;
-    // -store PATH: where text output's result database goes
-    // (blast_rs::output::store::split_search_args)
+    // Our own flags. -stream writes text to stdout during the run, and `-out`
+    // then names the result database. `-outfmt parquet|arrow|sqlite` or a
+    // database `-out` extension writes a result database instead of text.
+    // -store PATH sets where the result database behind text output goes.
     #[cfg(feature = "store")]
     let blast_rs::output::store::SearchArgs { argv, stream, stream_out, store, store_arg } =
         blast_rs::output::store::split_search_args(&given).unwrap_or_else(|e| {
@@ -93,8 +90,8 @@ fn main() {
     }
     blast_rs::seq::pool::pin_global();
     let res = cli::resolve_or_exit(Program::Blastn, &argv);
-    // a -procs worker (engine::procs): the search alone, its batches to
-    // the parent process, which did everything else
+    // A -procs worker runs only the search and sends its batches to the
+    // parent process.
     #[cfg(feature = "store")]
     if engine::procs::is_worker() {
         if let Err(e) = blast_rs::output::store::drain::worker(res, None) {
@@ -107,8 +104,8 @@ fn main() {
         eprintln!("Warning: [blastn] {w}");
     }
     if let Some(path) = &res.mask_out {
-        // masking work (e.g. ULTRA's windows) runs on -num_threads threads;
-        // the masks never depend on the count
+        // Masking runs on -num_threads threads. The masks do not depend on
+        // the thread count.
         let r = match blast_rs::seq::pool::get(res.threads) {
             Ok(Some(pool)) => pool.install(|| write_masks(&res, path)),
             Ok(None) => write_masks(&res, path),
@@ -119,7 +116,7 @@ fn main() {
             exit(1);
         }
     }
-    // the front-end gate (BLAST_RS_DIGEST) only needs the resolved options
+    // With BLAST_RS_DIGEST only the resolved options are needed.
     if env::var_os("BLAST_RS_DIGEST").is_some() {
         exit(1);
     }
@@ -138,7 +135,7 @@ fn main() {
         finish(search(&res, Box::new(std::io::stdout()), None));
         return;
     }
-    // -out is opened before the search, as BLAST's argument check does
+    // Open -out before the search, as BLAST's argument check does.
     let out: Box<dyn Write + Send> = if res.out == "-" {
         Box::new(std::io::stdout())
     } else {
@@ -202,8 +199,8 @@ fn db_arg(res: &Resolved) -> String {
     }
 }
 
-/// The search into a result database (Parquet, Arrow IPC or SQLite), the
-/// writer on a thread of its own fed in completion order.
+/// Searches into a result database (Parquet, Arrow IPC or SQLite). The
+/// writer runs on its own thread, fed in completion order.
 #[cfg(feature = "store")]
 fn search_store(res: &Resolved, spec: &blast_rs::output::store::StoreSpec, argv: &[String]) -> Result<(), String> {
     use blast_rs::output::store;
@@ -216,10 +213,9 @@ fn search_store(res: &Resolved, spec: &blast_rs::output::store::StoreSpec, argv:
     store::drain::search(res, None, sw, spec)
 }
 
-/// The default text output (docs/plans/output_spill.md): the search
-/// writes the run's result database (`kept`, Parquet) in completion
-/// order; the text (`-outfmt 6/7/10/20`) is rendered from it into `out`
-/// once the search ends, in BLAST's order by the file's order index.
+/// Default text output. The search writes a Parquet result database
+/// (`kept`) in completion order, and the text is rendered from it in BLAST's
+/// order once the search ends.
 #[cfg(feature = "store")]
 fn search_final(res: &Resolved, mut out: Box<dyn Write + Send>, kept: &str, argv: &[String]) -> Result<(), String> {
     use blast_rs::output::store;
@@ -235,8 +231,8 @@ fn search_final(res: &Resolved, mut out: Box<dyn Write + Send>, kept: &str, argv
     out.flush().map_err(|e| e.to_string())
 }
 
-/// Row builders for a result file, one per search thread at a time (made
-/// up front: the writer they belong to is on the writer thread).
+/// Row builders for a result file, one per search thread. They are made up
+/// front because their writer lives on the writer thread.
 #[cfg(feature = "store")]
 struct StoreBuilders<'a> {
     free: std::sync::Mutex<Vec<blast_rs::output::store::writer::StoreRows<'a>>>,
@@ -245,7 +241,7 @@ struct StoreBuilders<'a> {
 #[cfg(feature = "store")]
 impl<'a> StoreBuilders<'a> {
     fn new(sw: &blast_rs::output::store::StoreWriter<'a>, res: &Resolved) -> Result<Self, String> {
-        // the search threads and the caller
+        // One per search thread, plus the caller.
         let n = res.threads.max(1) + 1;
         let free = (0..n).map(|_| sw.rows()).collect::<Result<Vec<_>, String>>()?;
         Ok(StoreBuilders { free: std::sync::Mutex::new(free) })
@@ -260,21 +256,21 @@ impl<'a> StoreBuilders<'a> {
     }
 }
 
-/// What a search thread hands the writer thread: the result database's
-/// rows for the batch.
+/// A batch's result database rows, passed from a search thread to the
+/// writer thread.
 #[cfg(feature = "store")]
 type Built = Option<blast_rs::output::store::writer::StoreBatch>;
 #[cfg(not(feature = "store"))]
 type Built = Option<()>;
 
-/// Batches queued for the writer thread at most (a full queue holds the
-/// search thread handing over).
+/// Maximum batches queued for the writer thread. A full queue blocks the
+/// search thread handing over.
 fn drain_cap(res: &Resolved) -> usize {
     2 * res.threads.max(1)
 }
 
-/// The run's work directory beside the output (the working directory for
-/// stdout; never /tmp), removed when dropped, on success and on failure.
+/// Work directory next to the output, or in the working directory for
+/// stdout. Never /tmp. Removed on drop, whether the run succeeded or not.
 struct WorkDir(std::path::PathBuf);
 
 impl WorkDir {
@@ -295,21 +291,19 @@ impl Drop for WorkDir {
     }
 }
 
-/// A rendered batch for the streamer: its records, its text (a file in the
-/// work directory; `None`: no text), and its queries for `-outfmt 7`'s
-/// count.
+/// A rendered batch for the streamer. `text` is a file in the work
+/// directory, or `None` if the batch has no text. `processed` counts queries
+/// for the `-outfmt 7` footer.
 struct Rendered {
     range: std::ops::Range<usize>,
     text: Option<std::path::PathBuf>,
     processed: usize,
 }
 
-/// Writes the rendered batches to `w` in record order as they become
-/// contiguous, deleting each file once copied: the batches tile the
-/// records, so the next one to write starts where the last ended.
-/// `head`/`foot`: the format's header, and its footer given the query
-/// count. Returns where the written records end and the batches left
-/// unwritten (none once every record's batch came).
+/// Writes rendered batches to `w` in record order as they become
+/// contiguous, deleting each file once copied. Batches tile the records, so
+/// the next one starts where the last ended. Returns where the written
+/// records end and how many batches were left unwritten.
 fn stream(rx: std::sync::mpsc::Receiver<Rendered>, w: &mut dyn Write, head: &[u8],
           foot: &dyn Fn(usize) -> Vec<u8>) -> Result<(usize, usize), String> {
     let io = |e: std::io::Error| e.to_string();
@@ -336,23 +330,21 @@ fn stream(rx: std::sync::mpsc::Receiver<Rendered>, w: &mut dyn Write, head: &[u8
     Ok((next, 0))
 }
 
-/// The search and its tabular output (`-outfmt 6/7/10/20`), drained
-/// (docs/plans/output_spill.md): each finished batch is rendered on the
-/// thread that ran it into a file in the work directory, and a streamer
-/// thread writes the files to the output in query order as they become
-/// contiguous; the run's result database (`store`) is written on the
-/// engine's writer thread in completion order.
+/// Search with streamed tabular output. Each finished batch is rendered
+/// into a file in the work directory by the thread that ran it, and a
+/// streamer thread copies the files to the output in query order. The
+/// result database (`store`), if any, is written in completion order on the
+/// engine's writer thread.
 fn search(res: &Resolved, w: Box<dyn Write + Send>, store: Option<(String, &[String])>) -> Result<(), String> {
     let db_arg = db_arg(res);
     let work = WorkDir::beside(&res.out)?;
     let proto = tabular::TabularWriter::new(res, &db_arg);
     let mut head = Vec::new();
     proto.start(&mut head);
-    // the writers rendering on the search threads (one per concurrent
-    // batch)
+    // One writer per concurrent batch.
     let writers: std::sync::Mutex<Vec<tabular::TabularWriter>> = Default::default();
     let (tx, rx) = std::sync::mpsc::channel::<Rendered>();
-    // taken (closing the stream) when the search ends
+    // Taken when the search ends, which closes the stream.
     let tx = std::sync::Mutex::new(Some(tx));
     #[cfg(feature = "store")]
     let mut sw = match &store {
@@ -380,8 +372,8 @@ fn search(res: &Resolved, w: Box<dyn Write + Send>, store: Option<(String, &[Str
                 .with_threads(blast_rs::seq::pool::Threads::process(1)?),
         };
         let before = tw.processed();
-        // formatted in slices of about 64k rows, so a large batch's text is
-        // never held whole (hits are in record order)
+        // Format in slices of about 64k rows so a large batch's text is
+        // never held in memory whole.
         const ROWS: usize = 1 << 16;
         let mut file: Option<(std::path::PathBuf, std::io::BufWriter<std::fs::File>)> = None;
         let mut buf = Vec::new();
@@ -427,7 +419,7 @@ fn search(res: &Resolved, w: Box<dyn Write + Send>, store: Option<(String, &[Str
             let tx = tx.lock().unwrap_or_else(|e| e.into_inner());
             tx.as_ref().map_or(Err(()), |t| t.send(msg).map_err(|_| ())).map_err(|_| "the output streamer stopped".to_string())?;
         }
-        // the result database's rows, built here too
+        // Build the result database rows here as well.
         #[cfg(feature = "store")]
         if let Some(b) = &builders {
             return b.build(tgt, recs, range, hits).map(Some);

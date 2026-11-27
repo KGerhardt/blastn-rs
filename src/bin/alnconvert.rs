@@ -1,14 +1,15 @@
-//! alnconvert: converts alignments between BLAST tabular, PAF and SAM
-//! (docs/spec/alignment_formats.md).
+//! Converts alignments between BLAST tabular, PAF and SAM.
 //!
+//! ```text
 //! alnconvert --from <fmt> --to <fmt> [--fields "<spec>"] [--out-fields "<spec>"]
 //!            [--query-fasta f] [--subject-fasta f] [--keep-case] [--strict] < in > out
+//! ```
 //!
-//! Formats: tabular (6), tabular7 (7, comment lines), paf, sam, blast-sam
-//! (stock BLAST -outfmt 17, input only); output only: cigar, cigar_eqx,
-//! btop (one string per alignment). What the target cannot carry is
-//! listed on stderr (with --strict it is an error). FASTA letters are
-//! upper-cased (as BLAST prints them) unless --keep-case.
+//! Formats are tabular (6), tabular7 (7), paf, sam and blast-sam (BLAST
+//! -outfmt 17, input only). cigar, cigar_eqx and btop are output only, one
+//! string per alignment. Fields the target cannot hold are listed on stderr,
+//! or rejected with --strict. FASTA letters are upper-cased, as BLAST prints
+//! them, unless --keep-case.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -28,8 +29,7 @@ fn die(m: impl std::fmt::Display) -> ! {
     exit(1)
 }
 
-/// FASTA records by id (first word of the defline); upper case unless
-/// `keep_case` (soft-masking kept).
+/// Loads FASTA records keyed by the first word of the defline.
 fn load(path: &str, keep_case: bool) -> HashMap<String, Arc<Vec<u8>>> {
     let recs = fasta::read_file(Path::new(path)).unwrap_or_else(|e| die(e));
     let mut m = HashMap::new();
@@ -44,7 +44,7 @@ fn load(path: &str, keep_case: bool) -> HashMap<String, Arc<Vec<u8>>> {
     m
 }
 
-/// Looks a name up as is, then without a `lcl|` prefix.
+/// Looks a name up as is, then with the `lcl|` prefix removed or added.
 fn find<'a>(m: &'a HashMap<String, Arc<Vec<u8>>>, name: &str) -> Option<&'a Arc<Vec<u8>>> {
     m.get(name).or_else(|| m.get(name.strip_prefix("lcl|")?)).or_else(|| m.get(&format!("lcl|{name}")))
 }
@@ -124,7 +124,7 @@ fn main() {
         t => {
             let out_fmt = match t {
                 "tabular" | "6" | "tabular7" | "7" => {
-                    // --out-fields, else the input's own columns, else std
+                    // --out-fields, else the input's columns, else std.
                     let mut s = match (opt.get("--out-fields"), &in_fmt) {
                         (Some(s), _) => tabular(Some(s), false),
                         (None, Format::Tabular(s)) => {

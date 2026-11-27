@@ -1,23 +1,22 @@
 #!/usr/bin/env python3
-"""winmask.py: blast-rs WindowMasker (src/mask/winmask.rs, via the
-winmaskcheck bin) vs BLAST 2.17 (docs/spec/mask_ultra_windowmasker.md §2).
+"""Compares blast-rs WindowMasker (via the winmaskcheck binary) with BLAST 2.17.
 
     winmask.py [--filter REGEX] [--jobs N]
 
-Oracles:
-  (a) windowmasker -ustat COUNTS -in Q -outfmt interval: every counts format,
-      exact interval lists;
-  (b) blastn -query Q -subject tiny -window_masker_db COUNTS -outfmt 11: the
-      formats blastn accepts, with -query_loc / -strand / -dust /
-      -lcase_masking (blastn's masks are WindowMasker's alone: it replaces DUST
-      and lower case, the wart blast-rs reproduces under -warts-and-all; this
-      gate checks the masker, which equals that set).
-  Plus the refusal of ascii/oascii counts by blastn and the taxid path lookup.
+References:
+  (a) windowmasker -ustat COUNTS -in Q -outfmt interval, for every counts
+      format.
+  (b) blastn -query Q -subject tiny -window_masker_db COUNTS -outfmt 11, for
+      the formats blastn accepts, with -query_loc / -strand / -dust /
+      -lcase_masking. blastn's masks here are WindowMasker's alone, since it
+      replaces DUST and lower-case masks; blast-rs reproduces that only
+      under -warts-and-all.
+  Also checked: blastn's rejection of ascii/oascii counts, and the taxid
+  path lookup.
 
-Counts files live in $WMDIR (default ~/rmfast-work/winmask-oracle; built by
-stock `windowmasker -mk_counts`/-convert, see that directory's README);
-derived variants (header-less, obinary v1, no bit array) are made here.
-Every case must be identical.
+Counts files live in $WMDIR, built with stock `windowmasker -mk_counts` and
+-convert. Derived variants (no header, obinary v1, no bit array) are made
+here. Every case must match exactly.
 """
 import argparse, os, random, re, shutil, struct, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -68,7 +67,7 @@ def fixtures(d):
     w("salm500k", [("salm500k", salm[:500_000])])
     paeru = read_fa(f"{BCORPUS}/q/paeru_6M.fa")[0][1]
     w("paeru300k", [("paeru300k", paeru[1_000_000:1_300_000])])
-    # chr21 pieces with N runs, IUPAC codes, lower case, U
+    # chr21 pieces with N runs, IUPAC codes, lower case and U.
     syn = []
     for i in range(60):
         a = r.randint(0, len(chr21) - 6000)
@@ -85,7 +84,7 @@ def fixtures(d):
                 s[j] = s[j].lower()
         syn.append((f"syn{i}", "".join(s)))
     w("syn", syn)
-    # short records around the window size (unit 9..10 -> window 13..14)
+    # Short records around the window size (unit 9..10, window 13..14).
     short = []
     for i in range(120):
         a = r.randint(0, len(chr21) - 100)
@@ -123,7 +122,7 @@ def variants(d):
         p = os.path.join(d, f"{g}_nohdr.binary")
         strip_header(f"{WMDIR}/{g}.binary", p)
         c[f"{g}_nohdr.binary"] = p
-        # obinary v1 (no divisor word, no bit array) and v2 with divisor 0
+        # obinary v1 (no divisor word, no bit array) and v2 with divisor 0.
         b = open(f"{WMDIR}/{g}.obinary", "rb").read()
         n = struct.unpack_from("<I", b, 4)[0]
         o = 8 + n
@@ -200,12 +199,12 @@ def oracle_blastn(fx, fq, counts, extra):
 def cases(fx, counts):
     out = []
     qs = ["chr21_2M", "contigs", "salm500k", "paeru300k", "syn", "short"]
-    # (a) windowmasker, every counts file
+    # (a) windowmasker, every counts file.
     for c in counts:
         for q in (qs if c.startswith(("chr21", "ecoli_like", "paeru")) and "_" not in c.split(".")[0]
                   else ["contigs", "syn", "short"]):
             out.append(("wm", q, c, []))
-    # (b) blastn, accepted formats, modifiers
+    # (b) blastn, accepted formats and modifiers.
     for c in ["chr21.obinary", "chr21.binary", "ecoli_like.obinary", "small_u6_meta.obinary",
               "chr21_nohdr.obinary", "chr21_v1.obinary", "small_u4_smem.obinary",
               "small_u1.obinary", "small_u2.binary", "small_u3.obinary", "small_u12.obinary"]:
@@ -227,7 +226,7 @@ def run_case(fx, counts, c):
         w, err2 = ours(fx[q], cf, [])
     else:
         o, err = oracle_blastn(fx, fx[q], cf, extra)
-        # blastn's -strand minus masks are mirrored (a wart): reproduce them
+        # blastn mirrors -strand minus masks, a BLAST defect we reproduce here.
         ex = [x for x in extra if x not in ("-dust", "no", "-lcase_masking")] + ["-warts-and-all"]
         w, err2 = ours(fx[q], cf, ex, any_format=False)
         if w is not None:

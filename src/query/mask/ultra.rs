@@ -1,17 +1,14 @@
-//! ULTRA (github.com/TravisWheelerLab/ULTRA 99418b9, 1.2.2, BSD-3,
-//! vendor/ULTRA) through FFI, only with `--features ultra`
-//! (docs/spec/mask_ultra_windowmasker.md §1). ULTRA's windows are analysed in
-//! parallel on the run's rayon pool when called from one of its workers
-//! (each window on a single-threaded ULTRA model taken from a shared idle
-//! list, freed at the end of a run) and joined in window order as the single-threaded run
-//! does, so the result equals `ultra -t 1 --disable_streaming_out` with the same settings and never
-//! depends on the thread count (ULTRA's own `-t` > 1 output does).
+//! FFI wrapper for ULTRA 1.2.2 (github.com/TravisWheelerLab/ULTRA 99418b9,
+//! BSD-3, vendored in vendor/ULTRA). Only built with the `ultra` feature.
+//!
+//! Windows are analysed in parallel on the run's rayon pool and joined in
+//! window order, so the output matches `ultra -t 1 --disable_streaming_out`
+//! for any thread count. ULTRA's own multi-threaded output does not.
 
 use std::ops::Range;
 
-/// ULTRA settings blast-rs exposes. [`Default`] is the masking default of
-/// mask_ultra_windowmasker.md §1.4: period 100, indels 3 (README's faster
-/// configuration), ULTRA's min score −100, min units 2, automatic window.
+/// ULTRA settings we expose. The defaults use ULTRA's faster configuration
+/// from its README (period 100, indels 3).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct UltraParams {
     /// `-p`
@@ -22,8 +19,8 @@ pub struct UltraParams {
     pub min_score: f32,
     /// `--min_unit`
     pub min_units: u32,
-    /// `--win_size`; -1 = ULTRA's automatic value (output depends on it, so
-    /// it is never derived from memory or threads)
+    /// `--win_size`, -1 for ULTRA's automatic value. Output depends on it,
+    /// so it must never be derived from memory or thread count.
     pub window: i64,
 }
 
@@ -45,7 +42,7 @@ impl UltraParams {
     }
 }
 
-/// Whether this build contains ULTRA.
+/// True when built with ULTRA.
 pub const AVAILABLE: bool = cfg!(feature = "ultra");
 
 #[cfg(feature = "ultra")]
@@ -90,13 +87,11 @@ mod imp {
         fn blastrs_ultra_free(h: *mut c_void);
     }
 
-    /// Idle ULTRA models (each large: its DP matrix), by parameter set. A
-    /// window takes one (or makes one) and returns it, so there are never
-    /// more than the threads that ran ULTRA at once; [`release`] frees them
-    /// (the engine calls it at the end of a run).
+    /// Idle ULTRA models keyed by parameters. Each holds a large DP matrix,
+    /// so they are reused and there are never more than the threads running
+    /// ULTRA at once. `release` frees them at the end of a run.
     static IDLE: std::sync::Mutex<Vec<(UltraParams, usize)>> = std::sync::Mutex::new(Vec::new());
 
-    /// A model for `p`, idle or new.
     fn take(p: &UltraParams) -> Result<*mut c_void, String> {
         {
             let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
@@ -122,12 +117,10 @@ mod imp {
         Ok(h)
     }
 
-    /// Return a model taken with [`take`].
     fn give(p: &UltraParams, h: *mut c_void) {
         IDLE.lock().unwrap_or_else(|e| e.into_inner()).push((*p, h as usize));
     }
 
-    /// Free every idle model.
     pub fn release() {
         let all = std::mem::take(&mut *IDLE.lock().unwrap_or_else(|e| e.into_inner()));
         for (_, h) in all {
@@ -135,10 +128,9 @@ mod imp {
         }
     }
 
-    /// ULTRA's windows over a sequence of `n` symbols, as its FASTA reader
-    /// cuts them: `(new_start, new_len, overlap_len)`. Window k holds
-    /// symbols [kW, kW+W); once kW ≥ overlap, the `min(overlap, W)` symbols
-    /// before it are prepended.
+    /// Windows as ULTRA's FASTA reader cuts them, as (start, len, overlap).
+    /// Once the start reaches `ov`, min(ov, w) preceding symbols are
+    /// prepended.
     pub(super) fn windows(n: u64, w: u64, ov: u64) -> Vec<(u64, u64, u64)> {
         let mut v = Vec::new();
         let mut pos = 0;
@@ -151,16 +143,12 @@ mod imp {
         v
     }
 
-    /// ULTRA's repeats of `seq`, equal to `ultra -t 1 --disable_streaming_out`
-    /// on that record alone: the windows are analysed (in parallel when
-    /// called on a worker of the run's pool, one handle per worker; else on
-    /// this thread), then joined on this thread in window order.
+    /// Same result as `ultra -t 1 --disable_streaming_out` on this record.
     pub fn mask(p: &UltraParams, seq: &[u8]) -> Result<Vec<Range<u32>>, String> {
         use rayon::prelude::*;
         if seq.is_empty() {
             return Ok(Vec::new());
         }
-        // ULTRA's alphabet: A/C/G/T, everything else unknown
         let ascii: Vec<u8> = seq
             .iter()
             .map(|&c| match c {
@@ -169,9 +157,9 @@ mod imp {
                 _ => b'N',
             })
             .collect();
-        // a model for the geometry, returned while windows run in parallel
-        // (each takes its own), taken again to join: never more models than
-        // threads running ULTRA
+        // The master model is returned to the pool while windows run in
+        // parallel and taken back for the join, so we never hold more models
+        // than threads.
         let par = crate::seq::pool::join_ok();
         let mut master = take(p)?;
         let (mut w, mut ov) = (0i64, 0i64);
@@ -185,12 +173,8 @@ mod imp {
             if l.is_null() { Err("ULTRA failed".to_string()) } else { Ok(l as usize) }
         };
         let master_u = master as usize;
-        // windows in parallel only inside the run's pool: one handle per
-        // worker, so memory is bounded by the run's threads. Outside a pool
-        // (one thread) rayon would fall back to its global pool, one thread
-        // and one handle per CPU.
-        // in parallel each window takes a model; serially they all run on
-        // the master's
+        // Only go parallel inside the run's pool. Outside it rayon would use
+        // its global pool and allocate one model per CPU.
         let lists: Result<Vec<usize>, String> = if par {
             wins.par_iter()
                 .enumerate()
@@ -236,7 +220,7 @@ mod imp {
 #[cfg(feature = "ultra")]
 pub use imp::{mask, release};
 
-/// Free the idle ULTRA models (none without the `ultra` feature).
+/// Frees idle ULTRA models.
 #[cfg(not(feature = "ultra"))]
 pub fn release() {}
 

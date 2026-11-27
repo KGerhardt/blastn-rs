@@ -1,30 +1,15 @@
-//! `makeblastdb -dbtype nucl` (BLAST 2.17, database version 5), ported so
-//! that the database it writes is byte-identical to makeblastdb's: the same
-//! eight files with the same bytes, except the build time (`.nin`'s date,
-//! `.njs`'s "last-updated"), which makeblastdb itself never repeats.
+//! Port of `makeblastdb -dbtype nucl` from BLAST 2.17 (database version 5).
+//! The eight files it writes match makeblastdb's byte for byte, apart from
+//! the build time in .nin and .njs.
 //!
-//! What the port follows (NCBI C++ 2.17 sources):
-//! - FASTA reading as `CFastaReader` does with makeblastdb's flags
-//!   (`fForceType | fAssumeNuc | fParseGaps | fNoParseID | fQuickIDCheck |
-//!   fDisableNoResidues`): comment and blank lines, the "plausible data"
-//!   check on a record's first data lines, residues (lower case read as
-//!   upper, U kept as U, invalid characters dropped), `;` comments within a
-//!   line, hyphens as gaps (Ns), empty records skipped.
-//! - Titles: the defline after `>` verbatim, a tab as three spaces, ^A as a
-//!   space, any other byte below 0x20 or from 0x7F up as `#` (what the
-//!   escape round trip and the ASN.1 VisibleString writer do to them).
-//! - Sequence data (`WriteDB_Ncbi4naToBinary`): 2 bits per base, each
-//!   ambiguous base replaced by a base it stands for, drawn from NCBI's
-//!   `CRandom` seeded with the sequence length; ambiguity runs recorded in
-//!   the old or new encoding.
-//! - The index (`.nin`), headers (`.nhr`, `Blast-def-line-set` in BER with
-//!   the ID `gnl|BL_ORD_ID|<oid>` and taxid 0), the taxonomy files (`.not`,
-//!   `.nto`, `.ntf`), the LMDB volume file (`.ndb`) and the JSON metadata
-//!   (`.njs`).
+//! FASTA is read as `CFastaReader` reads it with makeblastdb's flags
+//! (`fForceType | fAssumeNuc | fParseGaps | fNoParseID | fQuickIDCheck |
+//! fDisableNoResidues`). Sequence data follows `WriteDB_Ncbi4naToBinary`,
+//! where each ambiguous base is replaced by a base drawn from NCBI's `CRandom`
+//! seeded with the sequence length.
 //!
-//! Not ported (refused with an error rather than written differently):
-//! `-parse_seqids`, protein, gap lines (`>?`), masking data, taxids, more
-//! than one volume.
+//! Refused with an error: -parse_seqids, protein, gap lines (`>?`), masking
+//! data, taxids and more than one volume.
 
 use std::{io, path::Path};
 
@@ -45,13 +30,12 @@ pub struct DbFiles {
 }
 
 impl DbFiles {
-    /// (extension, bytes) of every file.
     pub fn files(&self) -> [(&'static str, &[u8]); 8] {
         [("ndb", &self.ndb), ("nhr", &self.nhr), ("nin", &self.nin), ("njs", &self.njs), ("not", &self.not),
          ("nsq", &self.nsq), ("ntf", &self.ntf), ("nto", &self.nto)]
     }
 
-    /// Write `<prefix>.<ext>` for every file.
+    /// Writes `<prefix>.<ext>` for every file.
     pub fn write(&self, prefix: &Path) -> io::Result<()> {
         for (ext, bytes) in self.files() {
             let mut p = prefix.as_os_str().to_owned();
@@ -63,7 +47,7 @@ impl DbFiles {
     }
 }
 
-/// The build time as makeblastdb records it (local time, to the minute).
+/// Build time in local time, to the minute, as makeblastdb records it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BuildTime {
     pub year: i32,
@@ -74,22 +58,21 @@ pub struct BuildTime {
 }
 
 impl BuildTime {
-    /// Now, in local time.
     pub fn now() -> Self {
         use chrono::{Datelike, Timelike};
         let t = chrono::Local::now();
         BuildTime { year: t.year(), month: t.month(), day: t.day(), hour: t.hour(), minute: t.minute() }
     }
 
-    /// From "YYYY-MM-DDTHH:MM" (as `.njs` writes it, seconds optional).
+    /// Parses "YYYY-MM-DDTHH:MM" as .njs writes it. Seconds are optional.
     pub fn parse(s: &str) -> Option<Self> {
         let n = |a: usize, b: usize| s.get(a..b)?.parse::<u32>().ok();
         let t = BuildTime { year: n(0, 4)? as i32, month: n(5, 7)?, day: n(8, 10)?, hour: n(11, 13)?, minute: n(14, 16)? };
         ((1..=12).contains(&t.month) && t.hour < 24 && t.minute < 60).then_some(t)
     }
 
-    /// `.nin`'s date: CTime "b d, Y  " then "H:m P" with a leading 0 removed
-    /// ("Oct 1, 2026  3:36 PM").
+    /// CTime format "b d, Y  H:m P" without the hour's leading 0, e.g.
+    /// "Oct 1, 2026  3:36 PM".
     fn nin_date(&self) -> String {
         const MON: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
         let h12 = if self.hour % 12 == 0 { 12 } else { self.hour % 12 };
@@ -98,14 +81,12 @@ impl BuildTime {
         format!("{} {}, {}  {t}", MON[(self.month - 1) as usize], self.day, self.year)
     }
 
-    /// `.njs`'s "last-updated" (the date above, read back: seconds 0).
+    /// The .nin date read back, so seconds are always 0.
     fn njs_date(&self) -> String {
         format!("{:04}-{:02}-{:02}T{:02}:{:02}:00", self.year, self.month, self.day, self.hour, self.minute)
     }
 }
 
-/// NCBI4na code (A 1, C 2, G 4, T 8, others the bit sets) of an upper-case
-/// IUPAC letter; `None` for anything else.
 fn ncbi4na(c: u8) -> Option<u8> {
     Some(match c {
         b'A' => 1,
@@ -127,25 +108,22 @@ fn ncbi4na(c: u8) -> Option<u8> {
     })
 }
 
-/// One record as `CFastaReader` reads it.
 struct Record {
-    /// the defline as `ParseDefLine` sees it (starting with `>`)
+    /// Starts with `>`, as `ParseDefLine` sees it.
     defline: Vec<u8>,
-    /// residues (upper case IUPAC) with gaps filled in as `N`
+    /// Upper-case IUPAC with gaps filled in as N.
     seq: Vec<u8>,
 }
 
-/// What reading a record gives makeblastdb.
 enum Read {
     Record(Record),
-    /// no sequence data: skipped, as makeblastdb skips it
+    /// No sequence data. makeblastdb skips the record.
     Empty,
-    /// gaps and no residues: makeblastdb fails on it
+    /// Gaps but no residues. makeblastdb fails on it.
     GapsOnly,
 }
 
-/// `CFastaReader::CheckDataLine`: a record's data lines before its first
-/// residue must look like sequence.
+/// `CFastaReader::CheckDataLine`, applied to data lines before the first residue.
 fn plausible(s: &[u8]) -> bool {
     let (mut good, mut bad) = (0usize, 0usize);
     let n = s.len().min(70);
@@ -167,11 +145,10 @@ fn is_space(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
 }
 
-/// The FASTA reader: records one at a time.
 struct Reader<'a> {
     lines: Vec<&'a [u8]>,
     at: usize,
-    /// lines before `text` in the file (for the line numbers in errors)
+    /// Lines before `text` in the file, for line numbers in errors.
     base: usize,
 }
 
@@ -203,7 +180,7 @@ impl<'a> Reader<'a> {
         Reader { lines, at: 0, base: 0 }
     }
 
-    /// The next record (`ReadOneSeq` + `AssembleSeq`), or `None` at the end.
+    /// `ReadOneSeq` and `AssembleSeq`. Returns `None` at the end.
     fn next(&mut self) -> Result<Option<Read>, String> {
         if self.at >= self.lines.len() {
             return Ok(None);
@@ -294,8 +271,7 @@ impl<'a> Reader<'a> {
                 } else if c == b';' {
                     break;
                 }
-                // whitespace: skipped; anything else: an invalid residue,
-                // ignored (with a warning)
+                // whitespace and invalid residues are skipped
                 pos += 1;
             }
             seqdata_len = seq.len();
@@ -303,15 +279,14 @@ impl<'a> Reader<'a> {
         let Some(defline) = defline else {
             return Err(format!("Expected defline around line {}", self.base + self.at));
         };
-        // AssembleSeq: a gap still open ends the sequence
+        // AssembleSeq closes a gap still open at the end
         let p = seq.len();
         close_gap(&mut gap_len, &mut gaps, p, seqdata_len, raw_len, false);
         if gaps.is_empty() {
             return Ok(Some(if seq.is_empty() { Read::Empty } else { Read::Record(Record { defline, seq }) }));
         }
-        // an unknown-size gap at the start leaves makeblastdb no sequence
-        // data for the record (it is skipped); a sequence of gaps alone
-        // makes makeblastdb fail
+        // An unknown-size gap at the start leaves makeblastdb no sequence
+        // data, so the record is skipped. Gaps alone make makeblastdb fail.
         if gaps[0].0 == 0 && gaps[0].2 {
             return Ok(Some(Read::Empty));
         }
@@ -436,7 +411,6 @@ fn parse_escapes(s: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Replace every occurrence of `from` (left to right, non-overlapping).
 fn replace(s: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len());
     let mut i = 0;
@@ -452,17 +426,16 @@ fn replace(s: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A record's title (`x_GetFastaReaderDeflines`): the defline through
-/// `PrintableString`, "\\t" replaced by three spaces, `ParseEscapes`, the
-/// `>` dropped, ^A as a space and a tab as three spaces; then, as the
-/// ASN.1 VisibleString writer does, any byte outside 0x20..0x7E as `#`.
+/// A record's title as `x_GetFastaReaderDeflines` derives it from the
+/// defline. Bytes outside 0x20..0x7E become `#`, as the ASN.1 VisibleString
+/// writer writes them.
 fn title_of(defline: &[u8]) -> Vec<u8> {
     let fasta = parse_escapes(&replace(&printable_string(defline), b"\\t", b"   "));
     let t = replace(&replace(&fasta[1.min(fasta.len())..], b"\x01", b" "), b"\t", b"   ");
     t.into_iter().map(|c| if (0x20..0x7f).contains(&c) { c } else { b'#' }).collect()
 }
 
-/// `.nsq` data of one sequence: (packed bases, ambiguity block).
+/// One sequence's .nsq data as (packed bases, ambiguity block).
 fn pack(seq: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let n = seq.len();
     let mut out = vec![0u8; n / 4 + 1];
@@ -491,8 +464,8 @@ fn pack(seq: &[u8]) -> (Vec<u8>, Vec<u8>) {
     (out, amb_block(n, &runs))
 }
 
-/// The base an ambiguous NCBI4na code is stored as: one draw from the
-/// sequence's generator.
+/// Picks the stored base for an ambiguous NCBI4na code with one draw from
+/// the sequence's generator.
 fn resolve(amb: u8, r: &mut CRandom) -> u8 {
     if amb == 15 {
         return (r.get() & 3) as u8;
@@ -511,14 +484,14 @@ fn resolve(amb: u8, r: &mut CRandom) -> u8 {
     0
 }
 
-/// The `.nsq` ambiguity block of a sequence of `n` bases with ambiguity
-/// runs `(code, start, end)` (each at most 0xFFF long).
+/// The .nsq ambiguity block for runs `(code, start, end)`, each at most
+/// 0xFFF long.
 fn amb_block(n: usize, runs: &[(u8, usize, usize)]) -> Vec<u8> {
     let mut amb = Vec::new();
     if runs.is_empty() && n <= 2 {
-        // CFastaReader packs a clean sequence of 1 or 2 bases as NCBI4na
-        // (no smaller than NCBI2na), and makeblastdb writes the ambiguity
-        // count of every NCBI4na sequence, here 0
+        // CFastaReader packs a clean sequence of 1 or 2 bases as NCBI4na,
+        // since NCBI2na is no smaller, and makeblastdb writes an ambiguity
+        // count (0) for every NCBI4na sequence.
         amb.extend_from_slice(&0u32.to_be_bytes());
     } else if !runs.is_empty() {
         let new_format = n > 0xFFFFFF || runs.iter().any(|r| r.2 - r.1 > 0xF);
@@ -538,7 +511,7 @@ fn amb_block(n: usize, runs: &[(u8, usize, usize)]) -> Vec<u8> {
     amb
 }
 
-/// BER INTEGER contents (minimal two's complement).
+/// BER INTEGER in minimal two's complement.
 fn ber_int(out: &mut Vec<u8>, v: i64) {
     let b = v.to_be_bytes();
     let mut i = 0;
@@ -565,8 +538,7 @@ fn ber_string(out: &mut Vec<u8>, s: &[u8]) {
     out.extend_from_slice(s);
 }
 
-/// One `.nhr` entry: Blast-def-line-set { { title, seqid { general {
-/// db "BL_ORD_ID", tag id <oid> } }, taxid 0 } }.
+/// One .nhr entry with the title, id `gnl|BL_ORD_ID|<oid>` and taxid 0.
 fn header(title: &[u8], oid: usize) -> Vec<u8> {
     let mut h = vec![0x30, 0x80, 0x30, 0x80, 0xa0, 0x80];
     ber_string(&mut h, title);
@@ -583,7 +555,7 @@ fn header(title: &[u8], oid: usize) -> Vec<u8> {
 
 include!("consts.rs");
 
-/// An LMDB leaf page holding one node: key = u32 0, `data`.
+/// An LMDB leaf page holding one node with key u32 0.
 fn lmdb_leaf(pgno: u64, data: &[u8]) -> Vec<u8> {
     let mut p = vec![0u8; 4096];
     let size = (8 + 4 + data.len() + 1) & !1;
@@ -607,7 +579,6 @@ fn sparse(len: usize, runs: &[(usize, &[u8])]) -> Vec<u8> {
     v
 }
 
-/// JSON string contents.
 fn json_str(s: &str) -> String {
     let mut o = String::new();
     for c in s.chars() {
@@ -624,16 +595,16 @@ fn json_str(s: &str) -> String {
     o
 }
 
-/// What a build reports (makeblastdb's log lines).
+/// What makeblastdb's log lines report.
 pub struct BuildLog {
     pub added: usize,
-    /// records skipped for having no sequence data (1-based record numbers)
+    /// 1-based numbers of records skipped for having no sequence data.
     pub skipped: Vec<usize>,
 }
 
-/// Build the database for `fasta`: `title` is makeblastdb's `-title` (by
-/// default the `-in` argument as given), `dbname` the base name of `-out`
-/// (by default of `-in`). One thread; [`run`] streams to files.
+/// Builds the database for `fasta` in memory on one thread. `title` is
+/// makeblastdb's -title and `dbname` the base name of -out. [`run`] streams
+/// to files instead.
 pub fn build(fasta: &[u8], title: &str, dbname: &str, time: BuildTime) -> Result<(DbFiles, BuildLog), String> {
     let (mut nsq, mut nhr) = (Vec::new(), Vec::new());
     let body = build_into(fasta, 1, &mut nsq, &mut nhr, &|_, _| {})?;
@@ -655,17 +626,15 @@ struct Body {
     log: BuildLog,
 }
 
-/// The input read per step of the streaming build (the records that end
-/// in it are built and written; by default 16 MB per thread, at least
-/// 64 MB), and the size of a fast-path piece; `BLAST_RS_MKDB_WINDOW` / `BLAST_RS_MKDB_PIECE`
-/// override them (tests).
+/// Input window per step of the streaming build and fast-path piece size.
+/// BLAST_RS_MKDB_WINDOW and BLAST_RS_MKDB_PIECE override them for tests.
 fn window_piece() -> (usize, usize) {
     let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).filter(|&v| v > 0).unwrap_or(d);
     (env("BLAST_RS_MKDB_WINDOW", 0), env("BLAST_RS_MKDB_PIECE", fast::PIECE))
 }
 
-/// One record's text (`[start, end)`, from a line starting with `>`, or
-/// for the first record from the start of the input) and its plan.
+/// One record's text `[start, end)` and its plan. The first record starts
+/// at the start of the input, the others at a line starting with `>`.
 struct Slice {
     start: usize,
     end: usize,
@@ -673,25 +642,23 @@ struct Slice {
 }
 
 enum Plan {
-    /// the full reader
+    /// Use the full reader.
     Slow,
-    /// the fast path: the defline (as the reader sees it) and the data's
-    /// pieces `(from, to)` with their counts
+    /// Pieces are `(from, to)` with their counts.
     Fast { defline: Vec<u8>, pieces: Vec<(usize, usize, fast::Count)> },
 }
 
-/// A record's results from the parallel pass.
 enum Done {
     Skip,
     GapsOnly,
     TooLong,
     Seq { title: Vec<u8>, len: usize, packed: Vec<u8>, amb: Vec<u8> },
-    /// the full reader failed (the message is rebuilt with the right line
-    /// numbers when it is reported)
+    /// The full reader failed. The message is rebuilt with correct line
+    /// numbers when reported.
     Failed,
 }
 
-/// The record starts (`>` at the start of a line, not at 0) in `[a, b)`.
+/// Record starts in `[a, b)`, i.e. `>` at a line start other than 0.
 fn starts_in(text: &[u8], a: usize, b: usize, release: &(dyn Fn(usize, usize) + Sync)) -> Vec<usize> {
     use rayon::prelude::*;
     let step = 4 << 20;
@@ -710,7 +677,7 @@ fn starts_in(text: &[u8], a: usize, b: usize, release: &(dyn Fn(usize, usize) + 
         .concat()
 }
 
-/// The end of the line starting at `p` and the start of the next.
+/// (end of the line starting at `p`, start of the next line).
 fn line_at(text: &[u8], p: usize) -> (usize, usize) {
     match text[p..].iter().position(|&c| c == b'\n' || c == b'\r') {
         None => (text.len(), text.len()),
@@ -721,10 +688,9 @@ fn line_at(text: &[u8], p: usize) -> (usize, usize) {
     }
 }
 
-/// The fast path's plan for a record's text, or `Slow`.
 fn plan(text: &[u8], start: usize, end: usize, piece: usize) -> Plan {
     let s = &text[..end];
-    // blank lines before the first defline
+    // skip blank lines before the first defline
     let mut p = start;
     loop {
         if p >= end {
@@ -753,8 +719,8 @@ fn plan(text: &[u8], start: usize, end: usize, piece: usize) -> Plan {
     Plan::Fast { defline, pieces }
 }
 
-/// `CFastaReader::CheckDataLine` on the record's data lines up to the
-/// first one with a residue (the fast path has no comment lines).
+/// `CFastaReader::CheckDataLine` on data lines up to the first with a
+/// residue. Fast-path records have no comment lines.
 fn plausible_start(text: &[u8], mut p: usize, end: usize) -> bool {
     let s = &text[..end];
     while p < end {
@@ -785,10 +751,9 @@ fn lines_before(text: &[u8], p: usize) -> usize {
     t.iter().enumerate().filter(|&(i, &c)| c == b'\n' || (c == b'\r' && t.get(i + 1) != Some(&b'\n'))).count()
 }
 
-/// The sequence pass: reads `text`, writes `.nsq` and `.nhr` as they
-/// grow, and calls `release(a, b)` for input it is done with (for now:
-/// the build reads a piece once to count it and once to pack it, and the
-/// pages read back from the page cache).
+/// The sequence pass. Reads `text`, writes .nsq and .nhr as they grow, and
+/// calls `release(a, b)` for input it is done with. Each piece is read twice,
+/// to count and to pack, so released pages are read back from the page cache.
 fn build_into(text: &[u8], threads: usize, nsq: &mut dyn io::Write, nhr: &mut dyn io::Write,
               release: &(dyn Fn(usize, usize) + Sync)) -> Result<Body, String> {
     use rayon::prelude::*;
@@ -799,7 +764,7 @@ fn build_into(text: &[u8], threads: usize, nsq: &mut dyn io::Write, nhr: &mut dy
     nsq.write_all(&[0]).map_err(werr)?;
     let mut rec = 0;
     let (window, piece) = window_piece();
-    // enough pieces for every thread, little held: 16 MB per thread, at least 64 MB
+    // 16 MB per thread, at least 64 MB, so every thread has pieces
     let window = if window > 0 { window } else { (16usize << 20) * threads.max(4) };
     let (mut first, mut scanned) = (0usize, 0usize);
     let mut prefix = text.first().is_some_and(|&c| c != b'>');
@@ -808,8 +773,8 @@ fn build_into(text: &[u8], threads: usize, nsq: &mut dyn io::Write, nhr: &mut dy
         let mut bounds = vec![first];
         let mut found = pool.install(|| starts_in(text, scanned, to, release));
         if prefix && !found.is_empty() {
-            // lines before the first defline belong to the first record
-            // (the reader skips blank and comment lines there, or fails)
+            // Lines before the first defline belong to the first record. The
+            // reader skips blank and comment lines there or fails.
             found.remove(0);
             prefix = false;
         }
@@ -871,7 +836,7 @@ fn build_into(text: &[u8], threads: usize, nsq: &mut dyn io::Write, nhr: &mut dy
                 start += c.res;
             }
         }
-        // packing pass: the fast path's pieces, the full reader's records
+        // packing pass over fast-path pieces and full-reader records
         let packed: Vec<fast::Packed> =
             pool.install(|| {
                 jobs.par_iter()
@@ -905,7 +870,7 @@ fn build_into(text: &[u8], threads: usize, nsq: &mut dyn io::Write, nhr: &mut dy
                 })
                 .collect()
         });
-        // the fast records' ambiguity blocks, and their pieces
+        // ambiguity blocks of the fast-path records
         let mut packed = packed;
         let mut ranges: Vec<Option<(usize, usize)>> = vec![None; slices.len()];
         let mut at = 0;
@@ -943,8 +908,8 @@ fn build_into(text: &[u8], threads: usize, nsq: &mut dyn io::Write, nhr: &mut dy
                 Done::Seq { title, len, packed, amb } => (title, len, packed, amb),
             };
             let seq_bytes = match ranges[k] {
-                // the pieces in order: a piece starting inside a byte shares
-                // it with the piece before (the bases of each OR together)
+                // A piece starting inside a byte shares it with the piece
+                // before, and their bases are ORed together.
                 Some((j0, j1)) => {
                     let mut carry: Option<u8> = None;
                     let mut wrote = 0u64;
@@ -968,7 +933,7 @@ fn build_into(text: &[u8], threads: usize, nsq: &mut dyn io::Write, nhr: &mut dy
                             }
                             continue;
                         }
-                        // the piece goes past the shared byte: it is complete
+                        // the piece goes past the shared byte, so that byte is complete
                         if let Some(c) = carry.take() {
                             nsq.write_all(&[c]).map_err(werr)?;
                             wrote += 1;
@@ -980,7 +945,7 @@ fn build_into(text: &[u8], threads: usize, nsq: &mut dyn io::Write, nhr: &mut dy
                             carry = Some(p);
                         }
                     }
-                    // the last byte: the bases left over, then n mod 4
+                    // last byte holds the leftover bases and n mod 4
                     let last = (carry.unwrap_or(0) & !3) | (len & 3) as u8;
                     nsq.write_all(&[last]).map_err(werr)?;
                     wrote += 1;
@@ -1011,7 +976,7 @@ fn build_into(text: &[u8], threads: usize, nsq: &mut dyn io::Write, nhr: &mut dy
         }
         release(0, first);
     }
-    // (an input without a defline failed in the full reader above)
+    // input without a defline already failed in the full reader
     if b.log.added == 0 {
         return Err("No sequences added".into());
     }
@@ -1088,12 +1053,10 @@ fn finish(b: &Body, title: &str, dbname: &str, time: BuildTime) -> Rest {
     Rest { ndb, nin, njs: njs.into_bytes(), not, ntf, nto }
 }
 
-/// makeblastdb's command line, as RepeatMasker uses it: `-dbtype nucl -in
+/// Runs makeblastdb with the options RepeatMasker uses: `-dbtype nucl -in
 /// <fasta> [-out <prefix>] [-title <title>] [-blastdb_version 5]`, plus
-/// blast-rs's `-num_threads N` (default 1; the database is the same at
-/// any N). Streams the input (memory-mapped, its pages released as the
-/// build passes them) into the database files; returns makeblastdb's log
-/// text. On an error no database file is left behind.
+/// `-num_threads N` (default 1). The output does not depend on N. Returns
+/// makeblastdb's log text. On error no database file is left behind.
 pub fn run(args: &[String], time: BuildTime) -> Result<String, String> {
     let mut opt: std::collections::BTreeMap<&str, &str> = Default::default();
     let mut i = 0;
@@ -1132,12 +1095,10 @@ pub fn run(args: &[String], time: BuildTime) -> Result<String, String> {
     Ok(text)
 }
 
-/// The database of the FASTA file `fasta` at `out` (its files `out.nsq`,
-/// `out.nhr`, ...), titled `title`, built on `threads` threads (the same
-/// files at any count): what [`run`] does for `-dbtype nucl -in fasta -out
-/// out -title title -num_threads threads`, for a library caller. Streams
-/// the input (memory-mapped, its pages released as the build passes them);
-/// on an error no database file is left behind.
+/// Builds the database for the FASTA file `fasta` as `out.nsq`, `out.nhr`
+/// and so on. Same as [`run`] with -in, -out, -title and -num_threads.
+/// The input is memory-mapped and its pages released as the build passes
+/// them. On error no database file is left behind.
 pub fn build_path(fasta: &Path, out: &Path, title: &str, threads: usize, time: BuildTime) -> Result<BuildLog, String> {
     let input = fasta.to_str().ok_or("the FASTA path is not UTF-8")?;
     let out = out.to_str().ok_or("the database path is not UTF-8")?;
@@ -1145,8 +1106,8 @@ pub fn build_path(fasta: &Path, out: &Path, title: &str, threads: usize, time: B
     let dbname = Path::new(out).file_name().and_then(|f| f.to_str()).ok_or("bad -out")?;
     let f = std::fs::File::open(input).map_err(|e| format!("cannot read {input}: {e}"))?;
     let len = f.metadata().map_err(|e| format!("cannot read {input}: {e}"))?.len();
-    // SAFETY: the input is read only; a file changed during the build
-    // gives a wrong database, as it would for makeblastdb
+    // SAFETY: the input is only read. A file changed during the build gives
+    // a wrong database, as it would for makeblastdb.
     let map = if len == 0 { None } else { Some(unsafe { memmap2::Mmap::map(&f) }.map_err(|e| format!("cannot read {input}: {e}"))?) };
     let text: &[u8] = map.as_deref().unwrap_or(&[]);
     let path = |ext: &str| {
@@ -1155,8 +1116,7 @@ pub fn build_path(fasta: &Path, out: &Path, title: &str, threads: usize, time: B
         p.push(ext);
         std::path::PathBuf::from(p)
     };
-    // .nsq and .nhr are written as the build goes, under temporary names
-    // until it has succeeded
+    // .nsq and .nhr are streamed to temporary names until the build succeeds
     let tmp = |ext: &str| {
         let mut p = path(ext).into_os_string();
         p.push(format!(".blast-rs-tmp.{}", std::process::id()));
@@ -1168,8 +1128,8 @@ pub fn build_path(fasta: &Path, out: &Path, title: &str, threads: usize, time: B
     let (tsq, thr) = (tmp("nsq"), tmp("nhr"));
     let result = (|| {
         let (mut nsq, mut nhr) = (open(&tsq)?, open(&thr)?);
-        // whole pages inside [a, b) dropped from this process (a read-only
-        // file mapping: they read back from the page cache or the file)
+        // Drop whole pages inside [a, b) from this process. The mapping is
+        // read-only, so they read back from the page cache or the file.
         let release = |a: usize, b: usize| {
             const PAGE: usize = 1 << 16;
             let (a, b) = (a.div_ceil(PAGE) * PAGE, b / PAGE * PAGE);
@@ -1177,7 +1137,7 @@ pub fn build_path(fasta: &Path, out: &Path, title: &str, threads: usize, time: B
             if let Some(m) = &map
                 && a < b
             {
-                // SAFETY: see above; DONTNEED only drops the pages of this mapping
+                // SAFETY: DONTNEED only drops this read-only mapping's pages.
                 let _ = unsafe { m.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, a, b - a) };
             }
         };
@@ -1229,7 +1189,7 @@ mod build_path_tests {
         }
         std::fs::write(&fa, text).unwrap();
         let time = || BuildTime::parse("2026-11-25T12:00").expect("a build time");
-        // the same base name in separate directories: byte-comparable files
+        // same base name in separate directories, so the files are comparable
         let db = |d: &str| {
             std::fs::create_dir_all(dir.join(d)).unwrap();
             dir.join(d).join("db")

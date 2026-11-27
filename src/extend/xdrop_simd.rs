@@ -1,41 +1,30 @@
-//! SIMD version of `s_NuclUngappedExtendExact`, 16 steps of one extension at
-//! a time, with the same result as the scalar kernel. Written once over a
-//! small block-of-16 trait (`B16`) with SSE4.1, AVX2 and NEON backends,
-//! chosen at runtime. On x86 the SSE4.1 form (two 128-bit halves) is
-//! preferred: it avoids AVX2's cross-lane shuffles and measured faster on
-//! an Alder Lake core (median EDTA call: 0.52 s vs 0.58 s). The same code
-//! built with AVX's three-operand encoding was slower (0.545 s, with 25%
-//! more instructions), so there is no such backend. AVX-512 would not
-//! help either: most extensions end in their first block or two.
+//! SIMD version of `s_NuclUngappedExtendExact`, processing 16 steps of one
+//! extension at a time with the same result as the scalar kernel. Written
+//! once over the `B16` trait with SSE4.1, AVX2 and NEON backends chosen at
+//! runtime. On x86 the SSE4.1 form (two 128-bit halves) is preferred because
+//! it avoids AVX2's cross-lane shuffles and was faster in our tests. AVX-512
+//! would not help, since most extensions end in their first block or two.
 //!
 //! The serial loop keeps `score` (best total) and `sum` (change since the
-//! last improvement): step k improves when the running total `P_k` exceeds
-//! the best so far `B_{k-1}` (strictly; ties don't move the end), and stops
-//! when `P_k - B_{k-1} < threshold`. Over a block of 16 steps that is:
-//! prefix sums `p`, prefix maxima `b` (with the carried best), `b` shifted
-//! by one step, a compare, and the first set bit of the mask. The HSP end is
-//! the first step that reaches the final best.
+//! last improvement). Step k improves when the running total `P_k` strictly
+//! exceeds the best so far `B_{k-1}`, and stops when `P_k - B_{k-1} <
+//! threshold`. Over a block of 16 steps this becomes prefix sums, prefix
+//! maxima with the carried best, a one-step shift, a compare and the first
+//! set bit of the mask. The HSP end is the first step reaching the final
+//! best.
 //!
-//! Scores are 16-bit. A batch qualifies when every matrix entry either fits
-//! in [-127, 127] or is a *wall*: below minus the largest X-drop, so that
-//! scoring it stops the walk on that step whatever came before (with
-//! `sum <= 0` before any step, `sum + m < X`). Walls are stored as -128 and
-//! scored as -32768 with saturating arithmetic: a wall stops the walk at
-//! its own step, and before the first wall only real scores are summed, so
-//! saturation never changes a decision (nor does the order of the
-//! saturating additions in a prefix sum: lanes before the first wall are
-//! exact, lanes from it on stay below -30000). X-drops over 30000 (where
-//! the carried best might not fit) fall back to the scalar kernel.
+//! Scores are 16-bit. A batch qualifies when every matrix entry fits in
+//! [-127, 127] or is a wall, meaning it is below minus the largest X-drop
+//! and so always stops the walk at that step. Walls are stored as -128 and
+//! scored as -32768 with saturating arithmetic. Lanes before the first wall
+//! are exact and lanes from it on stay below -30000, so saturation never
+//! changes a decision. X-drops over 30000 use the scalar kernel.
 //!
 //! The right pass's threshold is `X` until its first improvement, then
 //! `max(X, -(total score))` (BLAST's `X_current`).
-//!
-//! Operations used: a 16-byte table lookup (pshufb / tbl), byte compares,
-//! i16 add/sub (wrapping and saturating), max, compare, blend, in-register
-//! lane shifts, horizontal min/max, and mask-to-bits.
 
-/// Block path counters (feature `kstats`): [left quiet, left fast stop, left
-/// exact, right quiet, right fast stop, right exact, extensions].
+/// kstats counters: left quiet, left fast stop, left exact, right quiet,
+/// right fast stop, right exact, extensions.
 #[cfg(feature = "kstats")]
 pub static KSTATS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
@@ -45,10 +34,9 @@ fn kstat(_i: usize) {
     KSTATS[_i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Bytes of padding (sentinel codes) around the query codes.
+/// Bytes of sentinel padding around the query codes.
 const QPAD: usize = 32;
 
-/// The kernel backends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kernel {
     Avx2,
@@ -57,7 +45,7 @@ pub enum Kernel {
 }
 
 impl Kernel {
-    /// The backends this CPU runs, preferred first.
+    /// Backends this CPU supports, preferred first.
     pub fn available() -> Vec<Kernel> {
         #[allow(unused_mut)]
         let mut v = Vec::new();
@@ -79,35 +67,36 @@ impl Kernel {
 /// Per-batch data for the SIMD kernel.
 pub struct SimdQuery {
     kernel: Kernel,
-    /// the query buffer's blastna codes with QPAD sentinels on both sides;
-    /// q_off k is `codes[QPAD + k + 1]`
+    /// Query blastna codes with QPAD sentinels on both sides. q_off k is
+    /// `codes[QPAD + k + 1]`.
     codes: Vec<u8>,
-    /// per subject base, the 16 query codes' scores as i8 (-128 = wall)
+    /// Per subject base, the scores of the 16 query codes as i8 (-128 is a
+    /// wall).
     tables: [[i8; 16]; 4],
-    /// the A/C/G/T scores by pair code `q * 4 + s`, when none is a wall
+    /// A/C/G/T scores by pair code `q * 4 + s`, if none is a wall.
     pair: Option<[i8; 16]>,
     qlen: usize,
     max_x: i32,
-    /// when every same-base score (A:A .. T:T) is positive: `self_sum[k]` is
-    /// the sum of the query's same-base scores over q_off 0..k, used to jump
-    /// the exact-match run around a seed (see `extend_blocks`)
+    /// Prefix sums of the query's same-base scores, present when every
+    /// same-base score is positive. Used to skip the exact-match run around
+    /// a seed in `extend_blocks`.
     self_sum: Option<Vec<i32>>,
 }
 
 impl SimdQuery {
-    /// With the best backend here; None when there is none or the
-    /// matrix/X-drops don't qualify.
+    /// Uses the best backend. None if there is none or the matrix or
+    /// X-drops do not qualify.
     pub fn new(buf: &[u8], qlen: usize, m: &[[i32; 16]; 16], x_dropoffs: &[i32]) -> Option<Self> {
         Self::new_with(*Kernel::available().first()?, buf, qlen, m, x_dropoffs)
     }
 
-    /// With a given backend (which must be in `Kernel::available()`).
+    /// `kernel` must be in `Kernel::available()`.
     pub fn new_with(kernel: Kernel, buf: &[u8], qlen: usize, m: &[[i32; 16]; 16], x_dropoffs: &[i32]) -> Option<Self> {
         Self::new_in(kernel, buf, qlen, m, x_dropoffs, &mut crate::seq::keep::Keep::default())
     }
 
-    /// [`Self::new_with`] in buffers from `keep` ([`Self::recycle`] hands
-    /// them back).
+    /// [`Self::new_with`] using buffers from `keep`. [`Self::recycle`]
+    /// returns them.
     pub fn new_in(kernel: Kernel, buf: &[u8], qlen: usize, m: &[[i32; 16]; 16], x_dropoffs: &[i32],
                   keep: &mut crate::seq::keep::Keep) -> Option<Self> {
         assert!(Kernel::available().contains(&kernel), "{kernel:?} is not available on this CPU");
@@ -144,7 +133,7 @@ impl SimdQuery {
             let mut v = keep.take(qlen + 1, Vec::with_capacity);
             v.push(0);
             for &c in &buf[1..=qlen] {
-                // runs never include ambiguity codes or sentinels
+                // Runs never include ambiguity codes or sentinels.
                 acc += if c < 4 { m[c as usize][c as usize] } else { 0 };
                 v.push(acc);
             }
@@ -153,7 +142,7 @@ impl SimdQuery {
         Some(SimdQuery { kernel, codes, tables, pair, qlen, max_x, self_sum })
     }
 
-    /// Hand the query copies to `keep`.
+    /// Returns the query copies to `keep`.
     pub fn recycle(self, keep: &mut crate::seq::keep::Keep) {
         keep.give(self.codes);
         if let Some(v) = self.self_sum {
@@ -174,8 +163,8 @@ impl SimdQuery {
     #[inline]
     pub fn extend(&self, bases: &[u8], s0: usize, s_len: usize, q_off: usize, s_off: usize, x: i32) -> (i32, i32, i32, i32) {
         debug_assert!(s0 >= 16 && s0 + s_len + 16 <= bases.len());
-        // SAFETY: a kernel is only chosen when this CPU has it; all loads
-        // stay within the QPAD / packed::PAD padding (checked above)
+        // SAFETY: the kernel was checked against this CPU, and all loads
+        // stay within the QPAD and packed::PAD padding checked above.
         unsafe {
             match self.kernel {
                 #[cfg(target_arch = "x86_64")]
@@ -192,8 +181,8 @@ impl SimdQuery {
 }
 
 impl SimdQuery {
-    /// [`SimdQuery::extend`] reading the subject's 2-bit packed bases
-    /// (`packed[0]` holds bases 0..4; readable to its end, nothing padded).
+    /// [`SimdQuery::extend`] on 2-bit packed subject bases, which have no
+    /// padding.
     #[inline]
     pub fn extend_packed(&self, packed: &[u8], s_len: usize, q_off: usize, s_off: usize, x: i32) -> (i32, i32, i32, i32) {
         unsafe {
@@ -211,71 +200,65 @@ impl SimdQuery {
     }
 }
 
-/// 16 i16 steps in one or two registers, and the byte vectors they come
-/// from. Masks are vectors with all bits of a lane set.
+/// 16 i16 steps in one or two registers, plus the byte vectors they come
+/// from. Masks have all bits of a lane set.
 pub trait B16: Copy {
     type Bytes: Copy;
     unsafe fn load_bytes(p: *const u8) -> Self::Bytes;
-    /// bytes in reverse order
     unsafe fn rev_bytes(b: Self::Bytes) -> Self::Bytes;
-    /// 16 bases from a 32-bit window of packed bases (base 0 in bits
-    /// 31:30), one per byte; `expand_rev`: the same in reverse order
+    /// Unpacks 16 bases from a 32-bit window, base 0 in bits 31:30, one per
+    /// byte. `expand_rev` returns them reversed.
     unsafe fn expand(x: u32) -> Self::Bytes;
     unsafe fn expand_rev(x: u32) -> Self::Bytes;
-    /// bit j set when byte j of a and b are equal
+    /// Bit j is set when byte j of a and b are equal.
     unsafe fn eq_bytes(a: Self::Bytes, b: Self::Bytes) -> u32;
-    /// The i8 scores of 16 steps from their query codes and subject bases
-    /// (in step order), by table lookup per subject base (`t[s]`, -128 =
-    /// wall).
+    /// i8 scores of 16 steps by table lookup per subject base. -128 is a
+    /// wall.
     unsafe fn lookup(t: &[Self::Bytes; 4], qc: Self::Bytes, sc: Self::Bytes) -> Self::Bytes;
-    /// whether every query code is A/C/G/T (0..=3)
+    /// Whether every query code is A/C/G/T.
     unsafe fn all_acgt(qc: Self::Bytes) -> bool;
-    /// The i8 scores of 16 steps whose query codes are all A/C/G/T, from one
-    /// table indexed by the pair code `q * 4 + s` (no walls among them).
+    /// i8 scores of 16 A/C/G/T steps from one table indexed by `q * 4 + s`.
     unsafe fn lookup_pair(t: Self::Bytes, qc: Self::Bytes, sc: Self::Bytes) -> Self::Bytes;
-    /// whether any byte is a wall (-128)
+    /// Whether any byte is a wall (-128).
     unsafe fn has_wall(r: Self::Bytes) -> bool;
-    /// the scores as i16
     unsafe fn widen(r: Self::Bytes) -> Self;
-    /// the scores as i16, walls as -32768
+    /// Widens to i16 with walls as -32768.
     unsafe fn widen_walls(r: Self::Bytes) -> Self;
-    /// lanes from `n` on set to 0 (no improvement, never a stop)
+    /// Sets lanes from `n` on to 0, which neither improves nor stops.
     unsafe fn keep_first(self, n: usize) -> Self;
     unsafe fn splat(v: i16) -> Self;
-    /// wrapping
+    /// Wrapping.
     unsafe fn add(self, o: Self) -> Self;
     unsafe fn sub(self, o: Self) -> Self;
-    /// saturating
+    /// Saturating.
     unsafe fn subs(self, o: Self) -> Self;
     unsafe fn max(self, o: Self) -> Self;
     unsafe fn gt(self, o: Self) -> Self;
     unsafe fn eq(self, o: Self) -> Self;
-    /// m ? b : a, per lane
+    /// m ? b : a, per lane.
     unsafe fn blend(m: Self, a: Self, b: Self) -> Self;
-    /// saturating prefix sums over the 16 lanes
+    /// Saturating prefix sums over the 16 lanes.
     unsafe fn prefix_sum(self) -> Self;
-    /// prefix maxima (lanes before the first see 0 as well; callers max
-    /// with a carried best >= 0)
+    /// Prefix maxima, including 0. Callers max with a carried best >= 0.
     unsafe fn prefix_max(self) -> Self;
-    /// the value one lane earlier (lane 0 gets 0)
+    /// Shifts by one lane; lane 0 gets 0.
     unsafe fn shift_one(self) -> Self;
     unsafe fn hmin(self) -> i32;
     unsafe fn hmax(self) -> i32;
-    /// lane 15
+    /// Lane 15.
     unsafe fn last(self) -> i32;
     unsafe fn lanes(self) -> [i16; 16];
-    /// bit j set when lane j of the mask is
+    /// Bit j is set when lane j of the mask is.
     unsafe fn bits(m: Self) -> u32;
 }
 
-/// Scores of 16 steps: walls as -32768, steps from `n` on as 0. The wall
-/// fix-up and the end mask are skipped when they would change nothing
-/// (walls come only from sentinels and ambiguity codes; only a pass's last
-/// block is partial).
+/// Scores of 16 steps, walls as -32768 and steps from `n` on as 0. Walls
+/// only come from sentinels and ambiguity codes, so all-A/C/G/T blocks skip
+/// the wall fix-up.
 #[inline(always)]
 unsafe fn score<B: B16>(t: &[B::Bytes; 4], tp: Option<B::Bytes>, qc: B::Bytes, sc: B::Bytes, n: usize) -> B {
     unsafe {
-        // all A/C/G/T: one lookup by pair code, and no walls to fix up
+        // All A/C/G/T: one lookup by pair code and no walls.
         if let Some(tp) = tp {
             if B::all_acgt(qc) {
                 let v = B::widen(B::lookup_pair(tp, qc, sc));
@@ -288,8 +271,8 @@ unsafe fn score<B: B16>(t: &[B::Bytes; 4], tp: Option<B::Bytes>, qc: B::Bytes, s
     }
 }
 
-/// Bases pos..pos+16 of packed bytes `p` (`nb` readable) as a u32, base
-/// `pos` in bits 31:30; bytes outside 0..nb read as 0.
+/// Bases pos..pos+16 of packed bytes `p` as a u32, base `pos` in bits
+/// 31:30. Bytes outside 0..nb read as 0.
 #[inline(always)]
 unsafe fn window32(p: *const u8, nb: usize, pos: isize) -> u32 {
     let b = pos >> 2;
@@ -307,7 +290,7 @@ unsafe fn window32(p: *const u8, nb: usize, pos: isize) -> u32 {
     ((w << (2 * (pos & 3))) >> 32) as u32
 }
 
-/// The subject's 16 bases from `pos` (bytes: `sp[pos..]`; packed: expanded).
+/// The subject's 16 bases from `pos`.
 #[inline(always)]
 unsafe fn s_fwd<B: B16, const PK: bool>(sp: *const u8, nb: usize, pos: isize) -> B::Bytes {
     unsafe { if PK { B::expand(window32(sp, nb, pos)) } else { B::load_bytes(sp.offset(pos)) } }
@@ -319,9 +302,8 @@ unsafe fn s_rev<B: B16, const PK: bool>(sp: *const u8, nb: usize, end: isize) ->
     unsafe { if PK { B::expand_rev(window32(sp, nb, end - 16)) } else { B::rev_bytes(B::load_bytes(sp.offset(end - 16))) } }
 }
 
-/// Length of the exact-match run forward from `q[0]` / `s[0]`, at most `n`:
-/// steps where the query code equals the subject base (codes above 3, i.e.
-/// ambiguity codes and sentinels, never equal a 2-bit base).
+/// Length of the exact-match run forward from `q[0]` / `s[0]`, at most `n`.
+/// Codes above 3 never equal a 2-bit base.
 #[inline(always)]
 unsafe fn run_fwd<B: B16, const PK: bool>(q: *const u8, sp: *const u8, nb: usize, s: isize, n: usize) -> usize {
     let mut r = 0;
@@ -340,7 +322,7 @@ unsafe fn run_fwd<B: B16, const PK: bool>(q: *const u8, sp: *const u8, nb: usize
 unsafe fn run_back<B: B16, const PK: bool>(q: *const u8, sp: *const u8, nb: usize, s: isize, n: usize) -> usize {
     let mut r = 0;
     while r < n {
-        // bit 15 is the position just before the ones already checked
+        // Bit 15 is the position just before those already checked.
         let ne = unsafe { !B::eq_bytes(B::load_bytes(q.sub(r + 16)), s_fwd::<B, PK>(sp, nb, s - r as isize - 16)) } & 0xFFFF;
         if ne != 0 {
             return (r + (ne << 16).leading_zeros() as usize).min(n);
@@ -350,9 +332,8 @@ unsafe fn run_back<B: B16, const PK: bool>(q: *const u8, sp: *const u8, nb: usiz
     n
 }
 
-/// A block's total, maximum prefix and minimum prefix (over its 16 steps,
-/// relative to its start). With a wall the prefixes saturate low, so the
-/// block is never quiet.
+/// A block's total, maximum prefix and minimum prefix, relative to its
+/// start. A wall saturates the prefixes low, so the block is never quiet.
 #[inline(always)]
 unsafe fn summary<B: B16>(v: B) -> (i32, i32, i32) {
     unsafe {
@@ -362,25 +343,24 @@ unsafe fn summary<B: B16>(v: B) -> (i32, i32, i32) {
 }
 
 struct Block {
-    /// first step (lane) that stops, or 16
+    /// First lane that stops, or 16.
     stop: usize,
-    /// best total before the stop (or at the block's end), relative to the
-    /// block's starting total
+    /// Best total before the stop or block end, relative to the block start.
     best_rel: i32,
-    /// first lane reaching `best_rel`, when it beats the carried best
+    /// First lane reaching `best_rel`, when it beats the carried best.
     first_best: usize,
-    /// total after the block, relative to its start
+    /// Total after the block, relative to its start.
     last_p: i32,
 }
 
 enum Threshold {
     Const(i32),
-    /// max(xs, -(base + b_prev)) once `b_prev > improved_above`, else xs
+    /// max(xs, -(base + b_prev)) once `b_prev > improved_above`, else xs.
     Right { xs: i32, base: i32, improved_above: i32 },
 }
 
-/// A left-pass block: constant threshold `thr`, carried best `bc_rel`
-/// (relative to the block's starting total, 0..=X-drop).
+/// A block with constant threshold `thr`. `bc_rel` is the carried best
+/// relative to the block start, in 0..=X-drop.
 #[inline(always)]
 unsafe fn block<B: B16>(v: B, bc_rel: i32, thr: B, n: usize) -> Block {
     unsafe {
@@ -404,7 +384,7 @@ unsafe fn block_right<B: B16>(v: B, bc_rel: i32, thr: Threshold, n: usize) -> Bl
                 let b = p.prefix_max().max(bcv);
                 let b_prev = b.shift_one().max(bcv);
                 let xv = B::splat(xs as i16);
-                // total before the step = base + b_prev (fits: base + best < X-drop here)
+                // Total before the step is base + b_prev, which fits in i16 here.
                 let total = B::splat(base as i16).add(b_prev);
                 let t_imp = xv.max(B::splat(0).sub(total));
                 let improved = b_prev.gt(B::splat(improved_above as i16));
@@ -422,7 +402,7 @@ unsafe fn finish<B: B16>(p: B, b: B, b_prev: B, stop_mask: B, bc_rel: i32, n: us
         let valid = (1u32 << n) - 1;
         let bits = B::bits(stop_mask) & valid;
         let (stop, best_rel, last_p) = if bits == 0 && n == 16 {
-            // the common case: a full block that doesn't stop
+            // Common case: a full block that does not stop.
             (16, b.last(), p.last())
         } else {
             let stop = if bits == 0 { 16 } else { bits.trailing_zeros() as usize };
@@ -432,7 +412,7 @@ unsafe fn finish<B: B16>(p: B, b: B, b_prev: B, stop_mask: B, bc_rel: i32, n: us
         };
         let mut first_best = 0;
         if best_rel > bc_rel {
-            // first step reaching the best, before the stop
+            // First step reaching the best, before the stop.
             let lim = stop.min(n);
             let eq = B::bits(p.eq(B::splat(best_rel as i16))) & ((1u32 << lim) - 1);
             first_best = eq.trailing_zeros() as usize;
@@ -450,16 +430,14 @@ unsafe fn extend_blocks<B: B16, const PK: bool>(sq: &SimdQuery, bases: &[u8], s0
         let t = sq.tables.map(|t| B::load_bytes(t.as_ptr() as *const u8));
         let tp = sq.pair.as_ref().map(|p| B::load_bytes(p.as_ptr() as *const u8));
         let qp = sq.codes.as_ptr().add(QPAD + 1); // q_off k at qp[k]
-        // bytes: s0 is the first base's index; packed: s0 is 0
+        // For bytes, s0 is the first base's index; for packed it is 0.
         let sp = bases.as_ptr().add(s0);
         let nb = bases.len() - s0;
 
         kstat(6);
-        // Exact-match run around the seed: where the query base (A/C/G/T)
-        // equals the subject base and every same-base score is positive,
-        // each step improves, so neither pass can stop inside the run and
-        // both endpoints reach its edges. Apply it in one step (its score
-        // from the query's same-base prefix sums) and walk on from there.
+        // Exact-match run around the seed. When every same-base score is
+        // positive, each step of the run improves, so neither pass can stop
+        // inside it. Add its score from the prefix sums in one step.
         let nl = s_off.min(q_off);
         let nr = (sq.qlen - q_off).min(s_len - s_off);
         let (run_left, run_right) = match &sq.self_sum {
@@ -469,7 +447,7 @@ unsafe fn extend_blocks<B: B16, const PK: bool>(sq: &SimdQuery, bases: &[u8], s0
         };
         let run_score = |a: usize, b: usize| sq.self_sum.as_ref().map_or(0, |v| v[b] - v[a]);
 
-        // ---- left pass: steps k = 1..=nl, query q_off-k, subject s_off-k
+        // Left pass: steps k = 1..=nl, query q_off-k, subject s_off-k.
         let left_run = run_score(q_off - run_left, q_off);
         let (mut pc, mut bc) = (left_run, left_run); // total and best before the block
         let mut beg_step = run_left; // step of the last improvement (0: none)
@@ -479,12 +457,10 @@ unsafe fn extend_blocks<B: B16, const PK: bool>(sq: &SimdQuery, bases: &[u8], s0
             let qc = B::rev_bytes(B::load_bytes(qp.offset(q_off as isize - k0 as isize - 16)));
             let sc = s_rev::<B, PK>(sp, nb, s_off as isize - k0 as isize);
             let v = score::<B>(&t, tp, qc, sc, n);
-            // Fast path: when nothing in the block can improve (sum + max
-            // prefix <= 0), the best and the threshold stay fixed, so the
-            // block is either quiet (sum + min prefix >= X: add its total)
-            // or the pass stops in it with the best unchanged. The summary
-            // doesn't depend on the carried state. Steps past the end
-            // score 0, which leaves the prefix extremes alone.
+            // Fast path. If nothing in the block can improve (sum + max
+            // prefix <= 0), the best and threshold stay fixed. Then the
+            // block is either quiet and its total is added, or the pass
+            // stops in it with the best unchanged.
             let (tot, pmax, pmin) = summary(v);
             let sum = pc - bc;
             if sum + pmax <= 0 {
@@ -513,7 +489,7 @@ unsafe fn extend_blocks<B: B16, const PK: bool>(sq: &SimdQuery, bases: &[u8], s0
         let q_start = (q_off - beg_step) as i32;
         let s_start = s_off as i32 - beg_step as i32;
 
-        // ---- right pass: steps i = 0..nr, query q_off+i, subject s_off+i
+        // Right pass: steps i = 0..nr, query q_off+i, subject s_off+i.
         let right_run = run_score(q_off, q_off + run_right);
         let (mut pc, mut bc) = (right_run, right_run);
         let mut end_step = run_right;
@@ -521,9 +497,9 @@ unsafe fn extend_blocks<B: B16, const PK: bool>(sq: &SimdQuery, bases: &[u8], s0
         while k0 < nr {
             let n = (nr - k0).min(16);
             let v = score::<B>(&t, tp, B::load_bytes(qp.add(q_off + k0)), s_fwd::<B, PK>(sp, nb, (s_off + k0) as isize), n);
-            // fast path as in the left pass; with no improvement in the
-            // block the threshold is fixed: X before the pass's first
-            // improvement, else max(X, -(left + best))
+            // Fast path as in the left pass. Without improvement the
+            // threshold is fixed: X before the first improvement, else
+            // max(X, -(left + best)).
             let (tot, pmax, pmin) = summary(v);
             let sum = pc - bc;
             if sum + pmax <= 0 {
@@ -538,10 +514,8 @@ unsafe fn extend_blocks<B: B16, const PK: bool>(sq: &SimdQuery, bases: &[u8], s0
                 break;
             }
             kstat(5);
-            // threshold per step: X before the pass's first improvement,
-            // then max(X, -(left + best)). Once left + best reaches the
-            // X-drop it is X either way (the total only grows), and the
-            // per-lane form below would not fit in 16 bits
+            // Per-step threshold. Once left + best reaches the X-drop it is
+            // X from then on, and the per-lane form would not fit in 16 bits.
             let thr = if score_left + bc >= -xs {
                 Threshold::Const(xs)
             } else {
@@ -580,7 +554,7 @@ mod x86 {
         unsafe { _mm_shuffle_epi8(b, _mm_setr_epi8(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0)) }
     }
 
-    /// The i8 scores of 16 steps: t[s][qc] for each step's subject base s.
+    /// The i8 scores of 16 steps: `t[s][qc]` for each step's subject base s.
     #[inline(always)]
     unsafe fn lookup128(t: &[__m128i; 4], qc: __m128i, sc: __m128i) -> __m128i {
         unsafe {

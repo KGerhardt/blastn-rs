@@ -1,4 +1,5 @@
-//! Per setup: the lookup table, and the gapped stage's parameters.
+//! Per-setup lookup table and gapped parameters, and the state shared by
+//! all setups of a run.
 
 #![allow(unused_imports)]
 use super::*;
@@ -9,8 +10,8 @@ pub(crate) struct GapSetup {
 }
 
 
-/// The setup's lookup table; `forced`: a contiguous table's type and `lut`
-/// chosen for the run (the default mode's seed rule), else the setup's own.
+/// Builds the setup's lookup table. `forced` fixes a contiguous table's type
+/// and size for the whole run; otherwise the setup chooses its own.
 pub(crate) fn build_lookup(q: &crate::query::Query, o: &crate::cli::options::CoreOptions, segs: &[(i64, i64)],
                            forced: Option<(LutType, usize)>, keep: &mut crate::seq::keep::Keep)
                            -> Result<Lookup, String> {
@@ -28,8 +29,8 @@ pub(crate) fn build_lookup(q: &crate::query::Query, o: &crate::cli::options::Cor
     })
 }
 
-/// The search space the statistics read: the target's totals and the
-/// `-dbsize` / `-searchsp` options.
+/// Search space for the statistics, from the target totals and the
+/// -dbsize and -searchsp options.
 pub(crate) fn search_space(r: &Resolved, totals: &crate::db::seqdb::Totals) -> params::SearchSpace {
     params::SearchSpace {
         avg_subject_len: totals.avg_len as i64,
@@ -40,9 +41,7 @@ pub(crate) fn search_space(r: &Resolved, totals: &crate::db::seqdb::Totals) -> p
     }
 }
 
-/// What every setup of a run shares: the query layer's options, the
-/// target's totals and search space, the scoring matrix (a `-matrix` file's
-/// or reward/penalty's), and the batch and chunk sizes.
+/// State shared by every setup of a run.
 pub(crate) struct Run<'p> {
     pub(crate) lo: LayerOptions,
     pub(crate) space: params::SearchSpace,
@@ -52,23 +51,19 @@ pub(crate) struct Run<'p> {
     pub(crate) db_total: i64,
     pub(crate) chunk: i64,
     pub(crate) overlap: i64,
-    /// the calling thread and its helpers (`-threads`, and the process's
-    /// pool or a library caller's)
+    /// The calling thread plus its helpers from the pool.
     pub(crate) th: crate::seq::pool::Threads<'p>,
-    /// `th.count()`: unit and group sizes
+    /// `th.count()`, used for unit and group sizes.
     pub(crate) threads: usize,
-    /// the gapped and traceback DP buffers (query-independent), reused by
-    /// every setup, unit and traceback group of the run
+    /// Gapped and traceback DP buffers. They do not depend on the query, so
+    /// every setup and traceback group reuses them.
     scratch: std::sync::Mutex<Vec<super::prelim::Scratch>>,
-    /// the run's one-time costs, left out of the part-size measurement
-    /// ([`super::sizing`])
+    /// One-time costs, excluded from the part-size measurement.
     pub(crate) once: super::sizing::Once,
-    /// decoded subjects for the traceback, shared by its groups and the
-    /// run's parts while held ([`super::subjcache`])
+    /// Decoded subjects for the traceback, shared across groups and parts.
     pub(crate) subjects: super::subjcache::SubjCache,
-    /// per thread, the big per-setup buffers (lookup words and chains, the
-    /// query kernels' copies) the next setup on that thread reuses
-    /// ([`crate::seq::keep`]); freed with the run
+    /// Per-thread large buffers (lookup words and chains, query kernel
+    /// copies) that the next setup on the same thread reuses.
     pub(crate) keep: crate::seq::keep::Slots,
 }
 
@@ -117,7 +112,7 @@ impl<'p> Run<'p> {
             None => RpMatrix::new(o.reward, o.penalty).m,
         };
         let mega = matches!(r.task, Task::Megablast | Task::DcMegablast);
-        // GetDbTotalLength: the -subject set's is cast to int
+        // BLAST's GetDbTotalLength casts the -subject total to int.
         let db_total = match tgt {
             Target::Db(_) => totals.total_length,
             Target::Subjects(_) => totals.total_length as i32 as i64,
@@ -130,14 +125,14 @@ impl<'p> Run<'p> {
                  once: Default::default(), subjects: super::subjcache::SubjCache::new(tgt, threads, r.subject_memory), keep })
     }
 
-    /// Scratch buffers from the run's stack (or new ones).
+    /// Takes scratch buffers from the run's pool, or allocates new ones.
     pub(crate) fn scratch(&self) -> ScratchGuard<'_> {
         let s = self.scratch.lock().ok().and_then(|mut v| v.pop()).unwrap_or_default();
         ScratchGuard { run: self, s: Some(s) }
     }
 
-    /// `f` of `q`'s statistics contexts ([`params::query_contexts`]), in a
-    /// buffer kept for this thread's next setup.
+    /// Calls `f` with `q`'s statistics contexts, in a buffer reused by this
+    /// thread's next setup.
     pub(crate) fn with_contexts<R>(&self, q: &crate::query::Query, f: impl FnOnce(&[params::ContextIn]) -> R) -> R {
         let mut v = self.keep.get().take(q.contexts.len(), Vec::with_capacity);
         params::query_contexts_into(q, &mut v);
@@ -146,12 +141,11 @@ impl<'p> Run<'p> {
         r
     }
 
-    /// `f` over `items` in order, the calling thread and the pool's helpers.
+    /// Maps `f` over `items` in order on the calling thread and its helpers.
     pub(crate) fn map<T: Sync, R: Send>(&self, items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
         crate::seq::sched::fill(self.th.pool(), self.th.helpers(), items.len(), |i| f(&items[i]))
     }
 
-    /// The scoring parameters (they borrow the matrix).
     pub(crate) fn scoring<'a>(&'a self, o: &'a crate::cli::options::CoreOptions) -> params::Scoring<'a> {
         params::Scoring::from_core(o, self.user_matrix.as_ref().map(|(n, m)| (n.as_str(), m)))
     }

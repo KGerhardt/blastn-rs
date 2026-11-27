@@ -1,27 +1,22 @@
-//! Scoring and Karlin-Altschul statistics for reward/penalty blastn (M3),
-//! a literal port of BLAST 2.17's `blast_stat.c` (docs/spec/scoring_stats.md).
-//! The ungapped statistics depend on floating-point operation order, so
-//! the loops, operation order and the helpers (`BLAST_Expm1`, `BLAST_Powi`,
-//! `BLAST_Nint`) follow the C code exactly; libm's `exp` / `log` are the
-//! same glibc functions BLAST calls.
+//! Reward/penalty scoring and Karlin-Altschul statistics, ported literally
+//! from BLAST 2.17's blast_stat.c. The ungapped statistics depend on
+//! floating-point operation order, so loops and helpers (`BLAST_Expm1`,
+//! `BLAST_Powi`, `BLAST_Nint`) follow the C code exactly.
 
 use crate::scoring::nucl_ka;
 
-/// blastna code count; code 15 is the gap / strand sentinel.
+/// Code 15 is the gap and strand sentinel.
 pub const BLASTNA_SIZE: usize = 16;
-/// `BLASTNA_TO_NCBI4NA`
 const BLASTNA_TO_NCBI4NA: [u8; 16] = [1, 2, 4, 8, 5, 10, 3, 12, 9, 6, 14, 13, 11, 7, 15, 0];
-/// `BLAST_SCORE_MIN` / `BLAST_SCORE_MAX`
 const SCORE_MIN: i32 = i16::MIN as i32;
 const SCORE_MAX: i32 = i16::MAX as i32;
-/// `BLAST_SCORE_RANGE_MAX`
 const SCORE_RANGE_MAX: i32 = SCORE_MAX - SCORE_MIN;
 
 pub use crate::seq::cmath::{expm1, gcd, nint, powi};
 
 
-/// The reward/penalty scoring matrix over blastna codes
-/// (`BlastScoreBlkNuclMatrixCreate`) with `loscore` / `hiscore`.
+/// Reward/penalty matrix over blastna codes, as built by
+/// `BlastScoreBlkNuclMatrixCreate`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RpMatrix {
     pub m: [[i32; BLASTNA_SIZE]; BLASTNA_SIZE],
@@ -73,12 +68,11 @@ impl RpMatrix {
     }
 }
 
-/// Score frequencies (`Blast_ScoreFreq`): `sprob[s]` for `s` in
-/// `loscore..=hiscore`, the observed range and the average score.
+/// `Blast_ScoreFreq`.
 #[derive(Clone, Debug)]
 pub struct ScoreFreq {
-    /// probabilities for scores `score_min..=score_max`, with zero padding
-    /// on both sides (`PAD`) so out-of-range reads see 0
+    /// Probabilities for `score_min..=score_max`, zero-padded by `PAD` on
+    /// both sides so out-of-range reads see 0.
     sprob: Vec<f64>,
     score_min: i32,
     pub obs_min: i32,
@@ -98,13 +92,12 @@ impl ScoreFreq {
     }
 }
 
-/// `Blast_ResFreqString` + `Blast_ResFreqResComp` for a blastna context:
-/// counts with N and gap zeroed, then `count / sum`.
+/// `Blast_ResFreqString` + `Blast_ResFreqResComp` for a blastna context. N
+/// and gap are not counted.
 pub fn residue_freqs(residues: &[u8]) -> [f64; BLASTNA_SIZE] {
     residue_freqs_counts(&crate::scoring::params::residue_counts(residues))
 }
 
-/// `residue_freqs` from the context's residue counts.
 pub fn residue_freqs_counts(counts: &[u64; BLASTNA_SIZE]) -> [f64; BLASTNA_SIZE] {
     let mut comp = *counts;
     comp[14] = 0; // N
@@ -123,8 +116,8 @@ pub fn residue_freqs_counts(counts: &[u64; BLASTNA_SIZE]) -> [f64; BLASTNA_SIZE]
     p
 }
 
-/// `Blast_ResFreqStdComp` for nucleotides: A, C, G, T at 25 each, then
-/// normalised to 1.
+/// `Blast_ResFreqStdComp` for nucleotides. The redundant arithmetic mirrors
+/// the C code.
 pub fn std_freqs() -> [f64; BLASTNA_SIZE] {
     let mut p = [0.0f64; BLASTNA_SIZE];
     p[..4].fill(25.0);
@@ -275,7 +268,7 @@ pub fn lambda_to_h(sf: &ScoreFreq, lambda: f64) -> f64 {
     if scale > 0.0 { lambda * sum / scale } else { lambda * (lambda * high as f64 + sum.ln()).exp() }
 }
 
-/// `BlastKarlinLHtoK`, including its reading of the unscaled score array
+/// `BlastKarlinLHtoK`. Like the C code, it reads the unscaled score array
 /// with scaled offsets when the scores share a divisor.
 pub fn lh_to_k(sf: &ScoreFreq, lambda: f64, h: f64) -> f64 {
     if lambda <= 0.0 || h <= 0.0 || sf.score_avg >= 0.0 {
@@ -325,7 +318,7 @@ pub fn lh_to_k(sf: &ScoreFreq, lambda: f64, h: f64) -> f64 {
         let mut last = range;
         low_as += low;
         high_as += high;
-        // dynamic program: ptrP from (high_as - low_as) down to 0
+        // Dynamic program, ptrP from (high_as - low_as) down to 0.
         let mut ptr_p = (high_as - low_as) as isize;
         while ptr_p >= 0 {
             let mut ptr1 = ptr_p - first as isize;
@@ -369,7 +362,7 @@ pub fn lh_to_k(sf: &ScoreFreq, lambda: f64, h: f64) -> f64 {
     -(-2.0 * outer_sum).exp() / (first_term * expm1(-lambda))
 }
 
-/// Karlin-Altschul block of a context (`Blast_KarlinBlk`, gapped).
+/// `Blast_KarlinBlk`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Karlin {
     pub lambda: f64,
@@ -378,8 +371,8 @@ pub struct Karlin {
     pub h: f64,
 }
 
-/// `Blast_KarlinBlkUngappedCalc`: `None` where BLAST fails (the context
-/// becomes invalid).
+/// `Blast_KarlinBlkUngappedCalc`. `None` where BLAST fails, which makes the
+/// context invalid.
 pub fn ungapped(sf: &ScoreFreq) -> Option<Karlin> {
     let lambda = lambda_nr(sf, 0.5);
     if lambda < 0.0 {
@@ -396,11 +389,10 @@ pub fn ungapped(sf: &ScoreFreq) -> Option<Karlin> {
     Some(Karlin { lambda, k, log_k: k.ln(), h })
 }
 
-/// The `blastn_values_*` table for a reward/penalty pair after gcd
-/// scaling (`s_GetNuclValuesArray` + `s_SplitArrayOf8` +
-/// `s_AdjustGapParametersByGcd`).
+/// The `blastn_values_*` table for a reward/penalty pair after gcd scaling
+/// (`s_GetNuclValuesArray`, `s_SplitArrayOf8`, `s_AdjustGapParametersByGcd`).
 pub struct NuclTable {
-    /// the non-affine (0/0) row, if any
+    /// The non-affine (0/0) row, if any.
     pub linear: Option<[f64; 8]>,
     pub normal: Vec<[f64; 8]>,
     pub gap_open_max: i32,
@@ -408,7 +400,7 @@ pub struct NuclTable {
     pub round_down: bool,
 }
 
-/// `Err` with BLAST's message for an unsupported pair.
+/// Errors with BLAST's message for an unsupported pair.
 pub fn nucl_table(reward: i32, penalty: i32) -> Result<NuclTable, String> {
     let divisor = gcd(reward, penalty);
     let (r, p) = if divisor != 1 { (reward / divisor, penalty / divisor) } else { (reward, penalty) };
@@ -454,8 +446,8 @@ pub fn gapped(t: &NuclTable, gap_open: i32, gap_extend: i32, ungapped: &Karlin, 
     ))
 }
 
-/// `Blast_GetNuclAlphaBeta`: `None` for an unsupported pair (BLAST then
-/// leaves α and β at their initial 0).
+/// `Blast_GetNuclAlphaBeta`. `None` for an unsupported pair, where BLAST
+/// leaves alpha and beta at 0.
 pub fn alpha_beta(reward: i32, penalty: i32, gap_open: i32, gap_extend: i32, kbp: &Karlin, gapped: bool)
     -> Option<(f64, f64)> {
     let t = nucl_table(reward, penalty).ok()?;
@@ -495,39 +487,31 @@ mod tests {
     }
 }
 
-/// One context's effective lengths.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EffLen {
     pub length_adjustment: i32,
-    /// The effective search space. By default the exact product. Under
-    /// `-warts-and-all`, BLAST's `Int8` multiply, which wraps (and can go
-    /// negative) for huge databases. Where BLAST does not overflow, the
-    /// two are equal.
+    /// The exact product by default. Under `-warts-and-all` it is BLAST's
+    /// `Int8` multiply, which wraps for huge databases.
     pub searchsp: i128,
 }
 
 /// One context as `BLAST_CalcEffLengths` sees it.
 pub struct EffLenContext<'a> {
     pub query_length: i32,
-    /// the block the lengths use (`kbp_gap_std` for gapped searches,
-    /// `kbp_std` otherwise); `None`: invalid context
+    /// `kbp_gap_std` for gapped searches, `kbp_std` otherwise. `None` marks
+    /// an invalid context.
     pub kbp: Option<&'a Karlin>,
-    /// (alpha, beta) for this context (`Blast_GetNuclAlphaBeta`, or
-    /// RMBlast's matrix modes); `None`: BLAST leaves the previous values
+    /// `None` means BLAST keeps the previous context's values.
     pub alpha_beta: Option<(f64, f64)>,
 }
 
-/// `BLAST_CalcEffLengths` for blastn. `db_length` / `num_seqs`: the
-/// totals the search uses (`seqdb::Totals::used_*`); `dbsize` (`-dbsize`)
-/// overrides the length, `searchsp` (`-searchsp`, 0 = unset) replaces
-/// every context's space. A block with lambda <= 0 (RMBlast's mode-3
-/// sentinel) gets no adjustment. `warts_and_all`: reproduce BLAST's 64-bit
-/// wrap of the search space (docs/decisions.md, "Warts-and-all mode").
+/// `BLAST_CalcEffLengths` for blastn. A nonzero `dbsize` replaces the
+/// database length and a nonzero `searchsp` replaces every context's search
+/// space. A block with lambda <= 0 gets no adjustment.
 pub fn eff_lengths(contexts: &[EffLenContext], db_length: i64, num_seqs: i32, dbsize: i64, searchsp: i64,
                    per_context: &[i64], warts_and_all: bool) -> Vec<EffLen> {
     let db_length = if dbsize > 0 { dbsize } else { db_length };
-    // s_GetEffectiveSearchSpaceForContext: one value for all, or one per
-    // context index
+    // s_GetEffectiveSearchSpaceForContext
     let sp_for = |c: usize| if per_context.is_empty() { searchsp } else { per_context[c] };
     let mut out: Vec<EffLen> =
         (0..contexts.len()).map(|c| EffLen { length_adjustment: 0, searchsp: sp_for(c) as i128 }).collect();

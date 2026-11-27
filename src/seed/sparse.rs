@@ -1,10 +1,7 @@
-//! The lookup table's storage: sparse chains over the word codes.
+//! Sparse storage for the lookup table chains, plus cache helpers.
 
-/// Prefetch the cache line holding `p` into L1: `prefetcht0` on x86_64,
-/// `prfm pldl1keep` on aarch64, nothing elsewhere. Never dereferences
-/// and never faults on either (both are hints), so `p` may point
-/// anywhere and callers may use wrapping pointer arithmetic for addresses
-/// that could fall outside a buffer.
+/// Prefetches the line holding `p` into L1. It is only a hint and never
+/// faults, so `p` may point outside any buffer.
 #[inline(always)]
 pub(crate) fn prefetch<T>(p: *const T) {
     #[cfg(target_arch = "x86_64")]
@@ -21,9 +18,7 @@ pub(crate) fn prefetch<T>(p: *const T) {
     let _ = p;
 }
 
-/// This core's L2 cache size in bytes, read once at run time: Linux sysfs
-/// (the level-2 data or unified cache of cpu0), else x86 CPUID leaf
-/// 0x8000_0006 (Intel and AMD); `None` when neither says.
+/// L2 cache size in bytes from Linux sysfs or x86 CPUID, cached.
 pub(crate) fn l2_bytes() -> Option<usize> {
     static L2: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *L2.get_or_init(|| sysfs_l2().or_else(cpuid_l2))
@@ -54,8 +49,8 @@ fn cpuid_l2() -> Option<usize> {
     #[cfg(target_arch = "x86_64")]
     {
         use core::arch::x86_64::__cpuid;
-        // `__cpuid` is safe on recent Rust but unsafe on older toolchains
-        // (Anvil's); the block keeps both compiling.
+        // `__cpuid` is safe on recent Rust but unsafe on older toolchains;
+        // this compiles on both.
         // SAFETY: CPUID is always available on x86_64.
         #[allow(unused_unsafe)]
         let max_ext = unsafe { __cpuid(0x8000_0000) }.eax;
@@ -70,8 +65,7 @@ fn cpuid_l2() -> Option<usize> {
     None
 }
 
-/// The transparent huge page size (Linux: `hpage_pmd_size`, read once);
-/// `None` elsewhere or when THP is unavailable.
+/// Transparent huge page size on Linux, `None` when THP is unavailable.
 fn huge_page_bytes() -> Option<usize> {
     static HP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *HP.get_or_init(|| {
@@ -91,12 +85,10 @@ unsafe extern "C" {
     fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
 }
 
-/// An empty vector with room for `n` elements whose pages are advised as
-/// huge (`MADV_HUGEPAGE`) before anything touches them, when it spans at
-/// least two huge pages: the scan's random reads into big tables then
-/// miss the TLB far less. One huge page of extra capacity makes sure a
-/// whole aligned run lies inside; untouched capacity costs no memory.
-/// Elsewhere (or for small vectors) a plain `Vec::with_capacity`.
+/// `Vec::with_capacity` that asks for huge pages (MADV_HUGEPAGE) when the
+/// vector spans at least two of them, which cuts TLB misses on random table
+/// reads. One extra huge page of capacity ensures an aligned run fits;
+/// untouched capacity costs no memory.
 pub(crate) fn huge_vec<T>(n: usize) -> Vec<T> {
     let size = std::mem::size_of::<T>().max(1);
     let Some(hp) = huge_page_bytes().filter(|&hp| n * size >= 2 * hp) else {
@@ -116,12 +108,12 @@ pub(crate) fn huge_vec<T>(n: usize) -> Vec<T> {
 }
 
 
-/// Sparse CSR over the word codes: only codes with a non-empty chain have
-/// a head, so building costs the query's words plus one bit per code.
-/// `pv` has one bit per code, set when its chain is not empty (BLAST's PV
-/// array, exact here; it keeps the probe in cache); `rank[w]` counts the
-/// set bits before word `w` of `pv`, so a present code's head index is
-/// `rank[w]` plus the set bits below it in its word, and its chain is
+/// Sparse CSR over word codes. Only codes with a chain get a head, so the
+/// cost is the query's words plus one bit per code.
+///
+/// `pv` has one bit per present code, like BLAST's PV array. `rank[w]`
+/// counts set bits before word `w`, so a code's head index is `rank[w]` plus
+/// the set bits below it in its word, and its chain is
 /// `offs[heads[i]..heads[i + 1]]`.
 pub(crate) struct Chains {
     pub(crate) pv: Vec<u64>,
@@ -131,9 +123,8 @@ pub(crate) struct Chains {
 }
 
 impl Chains {
-    /// From sorted `code << 32 | q_off` words over `bits`-bit codes: each
-    /// chain's offsets ascending, or descending when `newest_first`.
-    /// The arrays come from `keep` ([`Self::recycle`] hands them back).
+    /// Builds from sorted `code << 32 | q_off` words. Chains are ascending, or
+    /// descending with `newest_first` (megablast order).
     pub(crate) fn new_in(words: &[u64], bits: usize, newest_first: bool, keep: &mut crate::seq::keep::Keep) -> Self {
         let n = 1usize << bits;
         let mut pv = keep.take(n.div_ceil(64), huge_vec::<u64>);
@@ -165,7 +156,6 @@ impl Chains {
         Chains { pv, rank, heads, offs }
     }
 
-    /// The chains' offsets.
     #[inline(always)]
     pub(crate) fn offs(&self) -> &[u32] {
         &self.offs
@@ -181,15 +171,14 @@ impl Chains {
         self.pv[code >> 6] >> (code & 63) & 1 != 0
     }
 
-    /// The chain of a code `present` says is listed.
+    /// Only valid for a code that is `present`.
     #[inline(always)]
     pub(crate) fn chain(&self, code: usize) -> &[u32] {
         let (a, b) = self.range(self.head_index(code));
         &self.offs()[a..b]
     }
 
-    /// The head index of a code `present` says is listed: its chain is
-    /// `offs[range(i)]`.
+    /// Only valid for a code that is `present`.
     #[inline(always)]
     pub(crate) fn head_index(&self, code: usize) -> usize {
         let w = code >> 6;
@@ -197,40 +186,33 @@ impl Chains {
         self.rank[w] as usize + below.count_ones() as usize
     }
 
-    /// The chain bounds of head index `i` (`offs[a..b]`).
     #[inline(always)]
     pub(crate) fn range(&self, i: usize) -> (usize, usize) {
         let h = self.heads();
         (h[i] as usize, h[i + 1] as usize)
     }
 
-    /// Prefetch the PV word of `code`.
     #[inline(always)]
     pub(crate) fn pf_pv(&self, code: usize) {
         prefetch(self.pv.as_ptr().wrapping_add(code >> 6));
     }
 
-    /// Prefetch the rank word of `code` (read with its PV word by
-    /// `head_index`).
     #[inline(always)]
     pub(crate) fn pf_rank(&self, code: usize) {
         prefetch(self.rank.as_ptr().wrapping_add(code >> 6));
     }
 
-    /// Prefetch head `i` (its chain's start; the end, head `i + 1`, is
-    /// nearly always on the same line).
+    /// Head `i + 1` is nearly always on the same cache line.
     #[inline(always)]
     pub(crate) fn pf_head(&self, i: usize) {
         prefetch(self.heads().as_ptr().wrapping_add(i));
     }
 
-    /// Prefetch chain entry `a`.
     #[inline(always)]
     pub(crate) fn pf_offs(&self, a: usize) {
         prefetch(self.offs().as_ptr().wrapping_add(a));
     }
 
-    /// Hand the arrays to `keep`.
     pub(crate) fn recycle(self, keep: &mut crate::seq::keep::Keep) {
         keep.give(self.pv);
         keep.give(self.rank);
@@ -238,20 +220,17 @@ impl Chains {
         keep.give(self.offs);
     }
 
-    /// Bytes the table occupies (PV, rank, heads, offsets): what a scan
-    /// probe can touch.
+    /// Bytes a scan probe can touch.
     pub(crate) fn footprint(&self) -> usize {
         8 * self.pv.len() + 4 * (self.rank.len() + self.heads.len() + self.offs.len())
     }
 
-    /// Any code's chain (empty when not listed).
+    /// Empty when the code is not present.
     pub(crate) fn get(&self, code: usize) -> &[u32] {
         if self.present(code) { self.chain(code) } else { &[] }
     }
 
-    /// The raw arrays (pv, rank, heads, offs), for scans that pipeline
-    /// the chain lookup (`chain` = offs[heads[i]..heads[i + 1]] with
-    /// i = rank[code >> 6] + set bits of pv[code >> 6] below the code).
+    /// (pv, rank, heads, offs), for scans that pipeline the chain lookup.
     #[inline(always)]
     pub(crate) fn parts(&self) -> (&[u64], &[u32], &[u32], &[u32]) {
         (&self.pv, &self.rank, self.heads(), self.offs())

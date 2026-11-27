@@ -1,10 +1,10 @@
-//! What the engine reports while it runs: per-stage outputs for the digest
-//! gates (`Observer`), and the hash they fold with.
+//! Hooks for observing each engine stage, used by tests to compare stage
+//! outputs, and the hash they are folded with.
 
 #![allow(unused_imports)]
 use super::*;
 
-/// One fold: `h = mix(h ^ v)`, mix being the splitmix64 finalizer.
+/// Folds `v` into `h` with the splitmix64 finalizer.
 #[inline]
 pub fn mix(h: u64, v: u32) -> u64 {
     let mut h = h ^ v as u64;
@@ -15,7 +15,7 @@ pub fn mix(h: u64, v: u32) -> u64 {
     h ^ (h >> 31)
 }
 
-/// One subject chunk's word-finder digest (the RMB_DIGEST subject line).
+/// Seed and ungapped extension digest of one subject chunk.
 #[derive(Clone, Debug)]
 pub struct ChunkDigest {
     pub batch: i64,
@@ -28,28 +28,25 @@ pub struct ChunkDigest {
     pub saved: u64,
 }
 
-/// Stage outputs for the digest gates.
+/// Per-stage callbacks. All default to no-ops.
 #[allow(unused_variables)]
 pub trait Observer {
-    /// whether this observer reads the per-chunk seed/extension digests
-    /// (`chunk`); when false the engine doesn't compute them
+    /// When false, the engine skips computing the per-chunk digests.
     const DIGESTS: bool = false;
-    /// a setup's lookup table (per batch, or per chunk of a split batch)
     fn lookup(&mut self, plan: &crate::seed::scan::Plan) {}
     fn chunk(&mut self, d: &ChunkDigest) {}
-    /// the prelim gapped stage of one subject chunk: inits sorted, tries,
-    /// HSPs, and the parameters
+    /// Prelim gapped stage of one subject chunk.
     fn gapped(&mut self, oid: usize, inits: &[InitHsp], tries: &[gapped::Try], hsps: &[Hsp], gp: &GappedParams,
               cut: (i32, i32, u64)) {
     }
-    /// a subject's prelim list as written to the hit-list stream (`U`)
+    /// A subject's prelim HSP list as written to the hit-list stream.
     fn prelim(&mut self, oid: u32, list: &[Hsp]) {}
     fn traced(&mut self, oid: u32, query: u32, tries: &[TbTry], hsps: &[TbHsp]) {}
 }
 
 impl Observer for () {}
 
-/// `O::DIGESTS` for an `impl Observer` argument (constant per instantiation).
+/// `O::DIGESTS` for an `impl Observer` argument.
 pub(crate) fn digests<O: Observer>(_: &O) -> bool {
     O::DIGESTS
 }

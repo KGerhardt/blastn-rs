@@ -1,23 +1,15 @@
-//! `blastres view <store> -outfmt 0`: a search's result database as
-//! BLAST's pairwise report (docs/plans/alignment_output.md §3), byte for
-//! byte what stock `blastn -outfmt 0` writes for the same search.
+//! `blastres view <store> -outfmt 0` renders a result file as BLAST's
+//! pairwise report, matching what blastn -outfmt 0 writes for the same
+//! search.
 //!
-//! Nothing beyond the default store is read from the file: the rows (in
-//! BLAST's order, by the order index) give the HSPs and btop the
-//! alignments; everything else is recomputed from the run's metadata by
-//! the search's own code:
-//! - the options: the recorded command line, resolved again by the front
-//!   end (relative paths taken from the recorded working directory);
-//! - the query records (titles, lengths, letters) from the query file;
-//! - the masks the report shows in lower case: `stored_masks`, the masks
-//!   the search stores for each query (DUST and the other maskers, lower
-//!   case under `-lcase_masking`);
-//! - the per-query Karlin blocks and effective search space: the
-//!   engine's `derive_batch` on the query laid out alone, which gives
-//!   every query the values its search used (they depend only on the
-//!   query, the options and the database totals, not on the batch);
-//! - subject definition lines and lengths, the database's title, size and
-//!   date from the database.
+//! The stored rows give the HSPs in BLAST order and btop gives the
+//! alignments. Everything else is recomputed from the run's metadata: the
+//! recorded command line is resolved again, query records and masks come
+//! from the query file, and subject deflines and database details come
+//! from the database. Karlin blocks and search space are derived per query
+//! with the query laid out alone. This gives the values the search used,
+//! because they depend only on the query, the options and the database
+//! totals.
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float64Type, Int32Type, UInt32Type};
@@ -32,7 +24,7 @@ use crate::output::pairwise::{self as pw, Hsp, Ka, QueryStats, RunFacts, Subject
 use crate::query::layer as ql;
 use crate::scoring::params;
 
-/// Options that change the report's layout, refused (not ported).
+/// Layout options that are not ported and are refused.
 const LAYOUT_OPTIONS: &[&str] = &["-html", "-show_gis", "-sorthits", "-sorthsps"];
 /// Options naming files, read relative to the search's working directory.
 const PATH_OPTIONS: &[&str] = &["-gilist", "-seqidlist", "-negative_gilist", "-negative_seqidlist", "-taxidlist",
@@ -42,8 +34,8 @@ fn s(v: &serde_json::Value, k: &str) -> Option<String> {
     v.get(k).and_then(|x| x.as_str()).map(String::from)
 }
 
-/// The value of `-name` in `argv` (both `-name v` and `-name=v`) replaced
-/// by `f(value)`.
+/// Replaces the value of `-name` in `argv` with `f(value)`. Handles both
+/// `-name v` and `-name=v`.
 fn rewrite(argv: &mut [String], name: &str, mut f: impl FnMut(&str) -> String) {
     let eq = format!("{name}=");
     let mut i = 0;
@@ -58,9 +50,8 @@ fn rewrite(argv: &mut [String], name: &str, mut f: impl FnMut(&str) -> String) {
     }
 }
 
-/// The run's options, resolved again from its recorded command line, with
-/// the query file and database located for the view, and its
-/// `-line_length` (alignment columns per line; tabular output ignores it).
+/// Re-resolves the run's recorded command line, locating the query file
+/// and database for the view. Also returns -line_length.
 fn resolve_run(run: &serde_json::Value, o: &ViewOptions) -> Result<(Resolved, usize), String> {
     if s(run, "source").as_deref() != Some("search") || s(run, "program").as_deref() != Some("blastn") {
         return Err("-outfmt 0 needs a blastn search's own result file (not an import, a merge or an rmblastn run)".into());
@@ -103,7 +94,6 @@ fn resolve_run(run: &serde_json::Value, o: &ViewOptions) -> Result<(Resolved, us
             let name = s(&d, "db").ok_or("-outfmt 0 needs a database search (not -subject)")?;
             let first = d.get("files").and_then(|f| f.as_array()).and_then(|f| f.first()).and_then(|f| s(f, "abs"));
             match first {
-                // the database's files as the search found them
                 Some(abs) => {
                     let mut p = abs.clone();
                     for ext in [".00.nin", ".00.nsq", ".nal", ".nin", ".nsq"] {
@@ -135,7 +125,7 @@ fn resolve_run(run: &serde_json::Value, o: &ViewOptions) -> Result<(Resolved, us
     Ok((r, line))
 }
 
-/// `CSeqDB::GetDate`: the volumes' dates, the latest when they differ.
+/// As CSeqDB::GetDate, the latest of the volumes' dates.
 fn db_date(db: &crate::db::seqdb::SeqDb) -> String {
     let parse = |d: &str| chrono::NaiveDateTime::parse_from_str(&d.split_whitespace().collect::<Vec<_>>().join(" "),
                                                                   "%b %d, %Y %I:%M %p").ok();
@@ -155,7 +145,6 @@ fn db_date(db: &crate::db::seqdb::SeqDb) -> String {
     date
 }
 
-/// One stored row.
 struct Row {
     qi: u32,
     oid: u32,
@@ -191,12 +180,12 @@ fn rows(b: &RecordBatch) -> Result<Vec<Row>, String> {
         .collect()
 }
 
-/// BLAST's `-num_descriptions` / `-num_alignments` for a report of a run
-/// whose hit list kept `hitlist` subjects per query: the options given,
-/// else blastn's defaults (500 / 250) when those give this hit list, else
-/// `-max_target_seqs hitlist`'s (both `hitlist`). Stock blastn searches
-/// with a hit list of the larger of the two, and a different hit list can
-/// find other subjects, so the larger must be the run's.
+/// -num_descriptions and -num_alignments for a run that kept `hitlist`
+/// subjects per query. Uses the given options, else blastn's defaults
+/// (500/250) if they imply this hit list, else `hitlist` for both. blastn
+/// searches with the larger of the two as its hit list size, and a
+/// different size can find other subjects, so the larger must match the
+/// run.
 fn shown(o: &ViewOptions, hitlist: usize) -> Result<(usize, usize), String> {
     let (nd, na) = match (o.num_descriptions, o.num_alignments) {
         (None, None) if hitlist == 500 => (500, 250),
@@ -232,7 +221,7 @@ pub(crate) fn render(res: &Results, out: &mut dyn Write, o: &ViewOptions) -> Res
     let space = crate::engine::search_space(&r, &tgt.totals());
     let scoring = params::Scoring::from_core(&r.core, None);
     let lo = ql::LayerOptions::from_resolved(&r);
-    // the report's database lines read the database unfiltered
+    // The report's database lines describe the unfiltered database.
     let CliTarget::Db(name) = &r.target else { unreachable!() };
     let info = crate::db::seqdb::SeqDb::open(name.trim()).map_err(|e| format!("{name}: {e}"))?;
     let f = RunFacts {
@@ -270,7 +259,6 @@ pub(crate) fn render(res: &Results, out: &mut dyn Write, o: &ViewOptions) -> Res
             continue;
         }
         pw::query_head(&mut buf, ids[i].header.as_bytes(), rec.residues.len());
-        // the query's rows, by subject
         let mut subjects: Vec<Subject> = Vec::new();
         let mut last_oid = None;
         while let Some(x) = stream.peek() {
@@ -292,7 +280,6 @@ pub(crate) fn render(res: &Results, out: &mut dyn Write, o: &ViewOptions) -> Res
                 score: row.score, bits: row.bits, evalue: row.evalue, qa, sa,
             });
         }
-        // the masks and statistics the search used for this query
         let masks = ql::stored_masks(rec, &lo)?;
         let qb = ql::build_masked(&[rec], std::slice::from_ref(&masks), &lo)?;
         let bp = params::derive_batch(&scoring, &params::query_contexts(&qb.query), &space)?;

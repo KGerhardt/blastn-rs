@@ -1,5 +1,5 @@
-// Random lane tasks for gapped_random.rs (include!; in a subdirectory so
-// Cargo does not build it as a test of its own).
+// Random lane tasks for gapped_random.rs, pulled in with include!. It lives
+// in a subdirectory so Cargo does not build it as a separate test.
 
 pub struct Rng(pub u64);
 impl Rng {
@@ -35,8 +35,8 @@ pub fn matrix(rng: &mut Rng) -> [[i32; 16]; 16] {
     m
 }
 
-/// One round of random lane tasks: parameters, query, subject, tasks (the
-/// tasks point into the returned query and subject).
+/// One round of random lane tasks. The tasks point into the returned query
+/// and subject.
 pub fn gen_round(rng: &mut Rng, round: usize)
                  -> (GappedParams, Box<Query>, Box<Vec<u8>>, Vec<DpTask>, Box<Vec<u8>>, Vec<DpTask<PackedSrc>>) {
     let m = matrix(rng);
@@ -68,7 +68,7 @@ pub fn gen_round(rng: &mut Rng, round: usize)
     }
     seqs.push((0..rng.range(12, 500)).map(|_| rng.below(4) as u8).collect());
     let q = Box::new(Query::from_seqs(&seqs));
-    // the subject 2-bit packed too: the same tasks read from it
+    // Packed copy of the subject for the same tasks.
     let mut packed: Box<Vec<u8>> = Box::new(vec![0u8; s_len.div_ceil(4)]);
     for (k, &c) in sb.iter().enumerate() {
         packed[k / 4] |= c << (6 - 2 * (k % 4));

@@ -1,13 +1,12 @@
-//! BLAST tabular (`-outfmt 6`, `7` with comment lines, `10` comma
-//! separated): 1-based inclusive coordinates, qstart < qend, a minus
-//! strand hit has sstart > send; qseq/sseq/btop on the query plus strand.
+//! BLAST tabular (`-outfmt 6`, `7` and `10`). Coordinates are 1-based
+//! inclusive with qstart < qend; a minus-strand hit has sstart > send.
+//! qseq, sseq and btop are on the query's plus strand.
 
 use super::strings;
 use super::{err, Alignment, Result, Strand};
 
-/// Column names and `# Fields:` labels. Copied from blast-rs
-/// src/blastn/tabular.rs `SPECS` (itself BLAST's `sc_FieldNames` /
-/// descriptions); keep in step.
+/// Column names and `# Fields:` labels. Copied from `SPECS` in
+/// src/output/tabular.rs; keep the two in step.
 pub const COLUMNS: [(&str, &str); 63] = [
     ("qseqid", "query id"),
     ("qgi", "query gi"),
@@ -53,7 +52,7 @@ pub const COLUMNS: [(&str, &str); 63] = [
     ("btop", "BTOP"),
     ("staxid", "subject tax id"),
     ("ssciname", "subject sci name"),
-    // BLAST's label (plural) for the singular column
+    // BLAST uses the plural label here too.
     ("scomname", "subject com names"),
     ("sblastname", "subject blast name"),
     ("sskingdom", "subject super kingdom"),
@@ -68,11 +67,11 @@ pub const COLUMNS: [(&str, &str); 63] = [
     ("qcovs", "% query coverage per subject"),
     ("qcovhsp", "% query coverage per hsp"),
     ("qcovus", "% query coverage per uniq subject"),
-    // blast-rs extensions: PAF/SAM-style CIGAR
+    // Not in BLAST: PAF/SAM-style CIGAR.
     ("cigar", "CIGAR"),
     ("cigar_eqx", "CIGAR (=/X)"),
-    // converter columns (not blastn's; docs/spec/alignment_formats.md): edit
-    // distances and identity under explicit names
+    // Converter-only columns: edit distances and identity under explicit
+    // names.
     ("NM_S", "NM_S"),
     ("NM_B", "NM_B"),
     ("PI_B", "PI_B"),
@@ -102,10 +101,10 @@ pub struct Spec {
 }
 
 impl Spec {
-    /// Parses an `-outfmt` value: an optional format number (6, 7 or 10
-    /// for comma separated), `delim=X`, then column names; `std` adds the
-    /// default twelve, `-name` removes a column, a column is added once.
-    /// Unlike BLAST, an unknown name is an error. No names → `std`.
+    /// Parses an `-outfmt` value: an optional format number (6, 7 or 10),
+    /// `delim=X`, then column names. `std` adds the default twelve and
+    /// `-name` removes a column, and no names means `std`. Unlike BLAST, an
+    /// unknown name is an error.
     pub fn parse(s: &str) -> Result<Spec> {
         let mut spec = Spec { columns: Vec::new(), comments: false, delim: "\t".into() };
         let mut toks = s.split_whitespace().peekable();
@@ -152,9 +151,9 @@ impl Spec {
         Ok(spec)
     }
 
-    /// The columns of a `# Fields: ` line (labels joined by ", "). The
-    /// label "subject com names" is BLAST's for both scomname and
-    /// scomnames: the first is read as scomname, a second as scomnames.
+    /// The columns of a `# Fields: ` line. BLAST labels both scomname and
+    /// scomnames "subject com names", so the first is read as scomname and
+    /// a second as scomnames.
     pub fn from_fields_line(line: &str) -> Result<Vec<&'static str>> {
         let body = line.strip_prefix("# Fields: ").unwrap_or(line);
         let mut v: Vec<&'static str> = Vec::new();
@@ -174,7 +173,7 @@ impl Spec {
     }
 }
 
-/// `pct_int` of blast-rs tabular.rs (BLAST's coverage rounding).
+/// BLAST's coverage rounding, as `pct_int` in src/output/tabular.rs.
 fn pct_int(covered: f64, len: f64) -> i64 {
     let mut p = 100.0 * covered / len;
     if p < 99.0 {
@@ -183,8 +182,8 @@ fn pct_int(covered: f64, len: f64) -> i64 {
     p as i64
 }
 
-/// A column's value computed from the record's core fields (`None` when
-/// they do not determine it). Extra fields are not consulted.
+/// A column's value computed from the record's core fields only, or
+/// `None` if they do not determine it.
 pub fn derive(r: &Alignment, col: &str) -> Option<String> {
     let minus = r.minus();
     let pct = |digits: usize| {
@@ -220,11 +219,11 @@ pub fn derive(r: &Alignment, col: &str) -> Option<String> {
         "btop" => strings::btop(r).ok()?,
         "cigar" => strings::cigar(r, false).ok()?,
         "cigar_eqx" => strings::cigar(r, true).ok()?,
-        // SAM's NM: mismatches + gap bases
+        // SAM's NM: mismatches plus gap bases.
         "NM_S" => (r.mismatches()? + r.gaps()?).to_string(),
-        // stock BLAST -outfmt 17's NM: gap columns only
+        // Stock BLAST -outfmt 17's NM: gap columns only.
         "NM_B" => r.gaps()?.to_string(),
-        // stock BLAST -outfmt 17's PI: identities over non-gap columns
+        // Stock BLAST -outfmt 17's PI: identities over non-gap columns.
         "PI_B" => {
             let (n, a) = (r.identities()?, r.length()? - r.gaps()?);
             if a > 0 { format!("{:.2}", n as f64 / a as f64 * 100.0) } else { "0".into() }
@@ -233,7 +232,7 @@ pub fn derive(r: &Alignment, col: &str) -> Option<String> {
     })
 }
 
-/// A column's value: a kept extra field, else derived.
+/// A column's value from the extra fields, else derived.
 pub fn value(r: &Alignment, col: &str) -> Option<String> {
     r.extra(col).map(str::to_string).or_else(|| derive(r, col))
 }
@@ -323,7 +322,7 @@ fn read_row(cols: &[&'static str], f: &[&str]) -> Result<Alignment> {
     r.qlen = num("qlen")?;
     r.slen = num("slen")?;
     let srev = if ss == se {
-        // one subject base: the strand columns say which way
+        // A single subject base, so only the strand columns tell the strand.
         match (get("sstrand"), get("sframe"), get("frames")) {
             (Some("minus"), _, _) | (_, Some("-1"), _) => true,
             (_, _, Some(fr)) => fr.ends_with("/-1"),
@@ -349,7 +348,8 @@ fn read_row(cols: &[&'static str], f: &[&str]) -> Result<Alignment> {
             *slot = Some(v.to_string());
         }
     }
-    // the alignment: the richest source, the others checked against it
+    // Take the alignment from the richest source and check the others
+    // against it.
     let source = if let (Some(q), Some(s)) = (get("qseq"), get("sseq")) {
         Some(("qseq/sseq", strings::parse_aligned(q, s, minus)?))
     } else if let Some(b) = get("btop") {
@@ -382,10 +382,9 @@ fn read_row(cols: &[&'static str], f: &[&str]) -> Result<Alignment> {
     Ok(r)
 }
 
-/// Writes tabular text. With comment lines (`-outfmt 7`), each run of one
-/// query's rows gets `# Query:`, `# Fields:` and `# N hits found` lines
-/// (BLAST's program, database and summary lines are not reproduced: the
-/// record does not carry them).
+/// Writes tabular text. With `-outfmt 7`, each query's rows get `# Query:`,
+/// `# Fields:` and `# N hits found` lines. BLAST's program, database and
+/// summary lines are left out because the record does not carry them.
 pub fn write(spec: &Spec, recs: &[Alignment]) -> Result<String> {
     let mut out = String::new();
     let mut i = 0;

@@ -1,14 +1,13 @@
-//! `-subject` sequences as BLAST 2.17 builds them into an in-memory
-//! database (docs/spec/subject_mode.md): NCBI's FASTA rules for nucleotide
-//! input applied to [`crate::seq::fasta`] records, `-subject_loc` cutting,
-//! lower-case masks as scan ranges, the 2-bit sequence the scan reads
-//! (ambiguous bases resolved by `CRandom` seeded with the length) and the
-//! true-code (blastna) sequence the traceback reads, and the totals.
+//! -subject sequences, built into an in-memory database as BLAST 2.17 does
+//! (see docs/spec/subject_mode.md). Covers NCBI's nucleotide FASTA rules,
+//! -subject_loc, lower-case masks, and the 2-bit and blastna encodings. In
+//! the 2-bit sequence, ambiguous bases are resolved by `CRandom` seeded with
+//! the length.
 
 use crate::seq::fasta::RawRecord;
 use crate::seq::crandom::CRandom;
 
-/// ncbi4na code of an upper-case IUPAC letter (A 1, C 2, G 4, T 8).
+/// ncbi4na code of an upper-case IUPAC letter.
 fn ncbi4na(c: u8) -> u8 {
     match c {
         b'A' => 1, b'C' => 2, b'M' => 3, b'G' => 4, b'R' => 5, b'S' => 6, b'V' => 7, b'T' | b'U' => 8,
@@ -18,27 +17,24 @@ fn ncbi4na(c: u8) -> u8 {
 
 use crate::seq::alphabet::NCBI4NA_TO_BLASTNA;
 
-/// One sequence after NCBI's nucleotide FASTA rules.
+/// One sequence after NCBI's nucleotide FASTA rules are applied.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NuclRecord {
-    /// the definition line (the title, ids not parsed)
+    /// Ids are not parsed.
     pub defline: Vec<u8>,
-    /// upper-case IUPAC residues
+    /// Upper-case IUPAC.
     pub residues: Vec<u8>,
-    /// lower-case runs, inclusive `[from, to]`
+    /// Lower-case runs as inclusive `[from, to]`.
     pub masks: Vec<(u32, u32)>,
 }
 
-/// Warnings and the fatal error NCBI's reader produces.
+/// Warnings and the fatal error as NCBI's reader produces them.
 #[derive(Debug, Default)]
 pub struct ReadReport {
     pub warnings: Vec<String>,
 }
 
-/// `CFastaReader::CheckDataLine`, applied to data lines while the record
-/// has no residues yet: letters and `*` are good; hyphens (ignored),
-/// whitespace and digits are neutral; `;` ends the check; anything else is
-/// bad.
+/// `CFastaReader::CheckDataLine`, applied while the record has no residues yet.
 fn plausible(line: &[u8]) -> bool {
     let (mut good, mut bad) = (0usize, 0usize);
     let check = &line[..line.len().min(70)];
@@ -55,7 +51,7 @@ fn plausible(line: &[u8]) -> bool {
     !(bad >= good / 3 && (check.len() > 3 || good == 0 || bad > good))
 }
 
-/// The upper-case letters [`NuclReader`] keeps as they are.
+/// Upper-case letters that [`NuclReader`] keeps unchanged.
 static UPPER_RESIDUE: [bool; 256] = {
     let mut t = [false; 256];
     let s = b"ABCDGHKMNRSTUVWY";
@@ -67,7 +63,7 @@ static UPPER_RESIDUE: [bool; 256] = {
     t
 };
 
-/// A `>?N` / `>?unkN` gap line: the number of N residues it stands for.
+/// Number of Ns a `>?N` or `>?unkN` gap line stands for.
 fn gap_line(defline: &[u8]) -> Option<usize> {
     let rest = defline.strip_prefix(b"?")?;
     let rest = rest.strip_prefix(b"unk").unwrap_or(rest);
@@ -76,8 +72,8 @@ fn gap_line(defline: &[u8]) -> Option<usize> {
 }
 
 /// NCBI's nucleotide FASTA rules (`CFastaReader` with `fAssumeNuc |
-/// fHyphensIgnoreAndWarn | fNoSplit`, ids not parsed): records in file
-/// order, `>?N` gap lines merged into the record before them.
+/// fHyphensIgnoreAndWarn | fNoSplit`, ids not parsed). Gap lines are merged
+/// into the preceding record.
 pub fn ncbi_nucleotide(raw: &[RawRecord], report: &mut ReadReport) -> Result<Vec<NuclRecord>, String> {
     let mut rd = NuclReader::default();
     let mut out = Vec::new();
@@ -88,9 +84,8 @@ pub fn ncbi_nucleotide(raw: &[RawRecord], report: &mut ReadReport) -> Result<Vec
     Ok(out)
 }
 
-/// [`ncbi_nucleotide`] one raw record at a time (a streamed file): a
-/// record is complete once the next one that is not a gap line starts, or
-/// at the end. Holds the record being read.
+/// [`ncbi_nucleotide`] for streamed input, one raw record at a time. A
+/// record is complete when the next non-gap record starts or input ends.
 #[derive(Default)]
 pub struct NuclReader {
     line_no: usize,
@@ -98,21 +93,21 @@ pub struct NuclReader {
 }
 
 impl NuclReader {
-    /// The next raw record: the record it completes, if any.
+    /// Feeds the next raw record and returns the record it completes, if any.
     pub fn push(&mut self, r: &RawRecord, report: &mut ReadReport) -> Result<Option<NuclRecord>, String> {
         self.push_parts(&r.defline, r.lines.iter().map(|l| l.as_slice()), 0, Some(report))
     }
 
-    /// [`Self::push`] on a record as the parser holds it: its definition
-    /// line and its sequence lines (`hint`: about the residues they hold).
-    /// Without a `report` the warnings are not made.
+    /// [`Self::push`] on a record given as defline and sequence lines.
+    /// `hint` is the approximate residue count. Without a `report` no
+    /// warnings are made.
     pub fn push_parts<'l>(&mut self, defline: &[u8], lines: impl Iterator<Item = &'l [u8]>, hint: usize,
                           mut report: Option<&mut ReadReport>) -> Result<Option<NuclRecord>, String> {
         let line_no = &mut self.line_no;
         let mut done = None;
         *line_no += 1;
         if let (Some(n), Some(cur)) = (gap_line(defline), self.cur.as_mut()) {
-            // a gap inside the current record
+            // gap inside the current record
             cur.residues.extend(std::iter::repeat_n(b'N', n));
         } else {
             done = self.cur.replace(NuclRecord { defline: defline.to_vec(), residues: Vec::with_capacity(hint),
@@ -131,7 +126,7 @@ impl NuclReader {
                      not marked as defline or comment."
                 ));
             }
-            // the common line: upper-case residues only
+            // fast path for lines of upper-case residues only
             if open_mask.is_none() && line.iter().all(|&c| UPPER_RESIDUE[c as usize]) {
                 cur.residues.extend_from_slice(line);
                 continue;
@@ -177,35 +172,31 @@ impl NuclReader {
         Ok(done)
     }
 
-    /// Whether a raw record with this definition line starts a record (else
-    /// it is a gap line merged into the current one).
+    /// False for a gap line that will be merged into the current record.
     pub fn starts_record(&self, defline: &[u8]) -> bool {
         self.cur.is_none() || gap_line(defline).is_none()
     }
 
-    /// The end of the input: the last record, if any.
+    /// Call at end of input to get the last record.
     pub fn finish(&mut self) -> Option<NuclRecord> {
         self.cur.take()
     }
 }
 
-/// One subject as the engine sees it.
 #[derive(Clone, Debug)]
 pub struct Subject {
     pub defline: Vec<u8>,
-    /// the full sequence's length (before `-subject_loc`)
+    /// Length before -subject_loc.
     pub full_len: u32,
-    /// the searched range's start in the full sequence (0 without
-    /// `-subject_loc`)
+    /// Start of the searched range in the full sequence.
     pub offset: u32,
-    /// true codes, one blastna byte per base of the searched range
+    /// One byte per base of the searched range.
     pub blastna: Vec<u8>,
-    /// the 2-bit sequence the scan reads: four bases per byte, first base
-    /// in the high bits, `len/4 + 1` bytes, the last byte's low two bits
-    /// holding `len % 4`
+    /// Four bases per byte, first base in the high bits. There are
+    /// `len/4 + 1` bytes and the last byte's low two bits hold `len % 4`.
     pub packed: Vec<u8>,
-    /// the scan ranges BLAST derives from lower-case masks
-    /// (`-lcase_masking`); empty: the whole subject
+    /// Scan ranges from lower-case masks (-lcase_masking). Empty means the
+    /// whole subject.
     pub seq_ranges: Vec<(i32, i32)>,
 }
 
@@ -218,10 +209,9 @@ impl Subject {
     }
 }
 
-/// `CBlastSeqVectorOM::GetCompressedPlusStrand` (`s_Ncbi4naToNcbi2na`):
-/// A, C, G, T map to 0..3; N or gap draws `GetRand() & 3`; a 2- or 3-base
-/// code draws `GetRand() % bitcount` and takes that set bit in A, C, G, T
-/// order. One generator per subject, seeded with its (range) length.
+/// `CBlastSeqVectorOM::GetCompressedPlusStrand` (`s_Ncbi4naToNcbi2na`).
+/// Ambiguous bases are replaced by random choices from a generator seeded
+/// with the subject's (range) length, so the draw order matters.
 fn pack(codes4: &[u8]) -> Vec<u8> {
     let n = codes4.len();
     let mut rng = CRandom::new(n as u32);
@@ -245,9 +235,9 @@ fn pack(codes4: &[u8]) -> Vec<u8> {
     packed
 }
 
-/// The scan ranges `BlastSeqBlkSetSeqRanges` makes of a subject's masks:
-/// BLAST's mask list holds every lower-case run twice, and its pairs are
-/// read shifted by one position, so for runs `[a_i, b_i]` the ranges are
+/// Scan ranges as `BlastSeqBlkSetSeqRanges` makes them from a subject's
+/// masks. BLAST's mask list holds every lower-case run twice and its pairs
+/// are read shifted by one, so for runs `[a_i, b_i]` the ranges are
 /// `(0, a0), (b0, a0), (b0, a1), (b1, a1), …, (b_{n-1}, len)`.
 fn mask_ranges(masks: &[(u32, u32)], len: usize) -> Vec<(i32, i32)> {
     if masks.is_empty() {
@@ -262,8 +252,8 @@ fn mask_ranges(masks: &[(u32, u32)], len: usize) -> Vec<(i32, i32)> {
     r
 }
 
-/// Build the subjects: `-subject_loc` (0-based inclusive range) cuts every
-/// subject; with `lcase_masking`, lower-case runs become scan ranges.
+/// Builds the subjects. `loc` is the -subject_loc range, 0-based and
+/// inclusive, applied to every subject.
 pub fn build(recs: &[NuclRecord], loc: Option<(u32, u32)>, lcase_masking: bool) -> Result<Vec<Subject>, String> {
     let mut out = Vec::with_capacity(recs.len());
     for r in recs {
@@ -283,7 +273,7 @@ pub fn build(recs: &[NuclRecord], loc: Option<(u32, u32)>, lcase_masking: bool) 
         let packed = pack(&codes4);
         let len = range.len();
         let seq_ranges = if lcase_masking {
-            // masks clipped to the range and shifted (s_SeqLoc2MaskedSubjRanges)
+            // clip and shift masks to the range (s_SeqLoc2MaskedSubjRanges)
             let m: Vec<(u32, u32)> = r
                 .masks
                 .iter()
@@ -300,8 +290,7 @@ pub fn build(recs: &[NuclRecord], loc: Option<(u32, u32)>, lcase_masking: bool) 
     Ok(out)
 }
 
-/// The totals the search reads from the subjects' sequence source
-/// (`seqsrc_multiseq.cpp`); see [`crate::db::seqdb::Totals`].
+/// Database totals for a subject set, as seqsrc_multiseq.cpp reports them.
 pub fn totals(subjects: &[Subject]) -> crate::db::seqdb::Totals {
     let total_length: i64 = subjects.iter().map(|s| s.len() as i64).sum();
     let num_seqs = subjects.len() as i32;
@@ -320,7 +309,7 @@ pub fn totals(subjects: &[Subject]) -> crate::db::seqdb::Totals {
     }
 }
 
-/// FNV-1a 64, as instrument_subjects.py hashes the subject buffers.
+/// FNV-1a 64, matching the hash in tests/oracle/instrument_subjects.py.
 pub fn fnv1a(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in bytes {

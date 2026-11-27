@@ -1,6 +1,8 @@
 // Generated from makeblastdb 2.17 output (constant parts of .ndb and .ntf).
 
-/// `.ndb` pages 0-2 (LMDB meta pages and the main database naming `volinfo` and `volname`), the same for every database: non-zero runs (offset, bytes)
+/// Non-zero runs (offset, bytes) of .ndb pages 0-2, which are the same for
+/// every database. They hold the LMDB meta pages and the main database
+/// naming `volinfo` and `volname`.
 const NDB_HEAD: &[(usize, &[u8])] = &[
     (0x000a, &[0x08]),
     (0x0010, &[0xde, 0xc0, 0xef, 0xbe, 0x01]),
@@ -36,7 +38,8 @@ const NDB_HEAD: &[(usize, &[u8])] = &[
     (0x2ff7, &[0x04]),
 ];
 const NTF_LEN: usize = 16384;
-/// `.ntf` (LMDB `taxid2offset`: taxid 0 -> offset 0 of `.nto`), the same for every database without taxids: non-zero runs
+/// Non-zero runs of .ntf, the same for every database without taxids. It
+/// maps taxid 0 to offset 0 of .nto.
 const NTF: &[(usize, &[u8])] = &[
     (0x000a, &[0x08]),
     (0x0010, &[0xde, 0xc0, 0xef, 0xbe, 0x01]),

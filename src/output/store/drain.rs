@@ -1,10 +1,9 @@
-//! A search into a result database, drained (docs/plans/output_spill.md):
-//! the rows built on the search threads, written in completion order (the
-//! file's order index puts them back in query order). The `blastn` and
-//! `rmblastn` programs' result database and text output (rendered from the
-//! kept database) both run here, in one process or, with `-procs`, in
-//! worker processes ([`crate::engine::procs`]) whose batches this
-//! process's writer takes in.
+//! Runs a search into a result file. Rows are built on the search threads
+//! and written in completion order; the file's order index restores query
+//! order. Used by `blastn` and `rmblastn` both for result files and for
+//! text output, which is rendered from the kept file. With `-procs`, the
+//! search runs in worker processes ([`crate::engine::procs`]) and this
+//! process writes their batches.
 
 use std::sync::Mutex;
 
@@ -14,8 +13,8 @@ use crate::cli::frontend::Resolved;
 use crate::engine::{self, QueryHits, RunOptions, Target};
 use crate::query::window::QueryWindow;
 
-/// Row builders for a result file, one per search thread at a time (made
-/// up front: the writer they belong to is on the writer thread).
+/// A pool of row builders, one per search thread. They are made up front
+/// because the writer that creates them lives on the writer thread.
 pub(crate) struct Builders<'a> {
     free: Mutex<Vec<StoreRows<'a>>>,
 }
@@ -36,9 +35,8 @@ impl<'a> Builders<'a> {
     }
 }
 
-/// The search of `r.query` into `sw` (`spec`: its request). `tgt`: the
-/// target already opened (the rmblastn program's libraries), else opened
-/// here. With `-procs`, in worker processes.
+/// Searches `r.query` into `sw`. Pass `tgt` if the target is already open,
+/// as rmblastn does for its libraries; otherwise it is opened here.
 pub fn search(r: &Resolved, tgt: Option<&Target>, mut sw: StoreWriter, spec: &StoreSpec) -> Result<(), String> {
     let cap = 2 * r.threads.max(1);
     if let Some(procs) = engine::procs::plan(r)? {
@@ -69,9 +67,9 @@ pub fn search(r: &Resolved, tgt: Option<&Target>, mut sw: StoreWriter, spec: &St
     sw.finish()
 }
 
-/// [`search`] on query text from `src` (a library caller's in-memory
-/// FASTA/FASTQ, read as the query file would be; `size`: its length when
-/// known) instead of `r.query`. One process (`-procs` is the programs').
+/// [`search`] with queries read from `src` instead of `r.query`, for
+/// library callers with in-memory FASTA/FASTQ. `size` is its length if
+/// known. Always runs in one process.
 pub fn search_reader(r: &Resolved, tgt: Option<&Target>, mut sw: StoreWriter, src: Box<dyn std::io::Read + Send>,
                      size: Option<u64>) -> Result<(), String> {
     engine::procs::in_process(r)?;
@@ -94,11 +92,10 @@ pub fn search_reader(r: &Resolved, tgt: Option<&Target>, mut sw: StoreWriter, sr
     sw.finish()
 }
 
-/// A `-procs` worker process ([`crate::engine::procs`]): `r` as the
-/// parent resolved it, its threads and subject budget then set by the
-/// parent; `tgt` as in [`search`]. Its batches go to the parent.
+/// Body of a `-procs` worker process. The parent sets its threads and
+/// subject memory budget, and receives its batches.
 pub fn worker(mut r: Resolved, tgt: Option<&Target>) -> Result<(), String> {
-    // the target opens while the parent reads the input's start
+    // Open the target while the parent reads the start of the input.
     let opened;
     let tgt = match tgt {
         Some(t) => t,
@@ -122,9 +119,8 @@ pub fn worker(mut r: Resolved, tgt: Option<&Target>) -> Result<(), String> {
     engine::procs::run_worker(&r, tgt, &init, &each)
 }
 
-/// What a worker needs of the parent's request: the columns, whether the
-/// queries table is written, and the format (Parquet: the worker sends
-/// encoded row groups; the file is the parent's).
+/// The part of the request a worker needs. For Parquet the worker sends
+/// encoded row groups, and the parent writes the file.
 fn encode_spec(spec: &StoreSpec) -> Vec<u8> {
     let f = [super::Format::Parquet, super::Format::Arrow, super::Format::Sqlite].iter().position(|f| *f == spec.format);
     let mut v = vec![u8::from(spec.queries), f.unwrap() as u8];

@@ -1,9 +1,7 @@
-//! `blast_rs._native`: the Rust side of the `blast_rs` Python package.
-//! Tables cross into Python through the Arrow C stream interface (an
-//! object with `__arrow_c_stream__`, which polars, pyarrow, DuckDB and
-//! pandas read without copying), so the package depends on no particular
-//! polars or pyarrow version. The Python layer (`blast_rs/__init__.py`)
-//! turns them into polars DataFrames.
+//! `blast_rs._native`, the Rust side of the `blast_rs` Python package.
+//! Tables are handed to Python through the Arrow C stream interface, so the
+//! package does not depend on a particular polars or pyarrow version. The
+//! Python layer turns them into polars DataFrames.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -17,10 +15,9 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyDict};
 
-/// jemalloc for this extension's Rust allocations (Python's own and other
-/// extensions' keep theirs): blast-rs's programs' allocator
-/// (`blast_rs::alloc`). Arrow buffers handed to Python are freed through
-/// their release callbacks, so by this allocator.
+/// jemalloc for this extension's own allocations, matching the blast-rs
+/// programs. Arrow buffers handed to Python are freed through their release
+/// callbacks, so they come back to this allocator.
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
@@ -28,7 +25,7 @@ fn err(e: impl std::fmt::Display) -> PyErr {
     PyRuntimeError::new_err(e.to_string())
 }
 
-/// A table on its way to Python: read once through `__arrow_c_stream__`.
+/// A table for Python, readable once through `__arrow_c_stream__`.
 #[pyclass(module = "blast_rs._native")]
 struct ArrowStream {
     schema: SchemaRef,
@@ -47,7 +44,6 @@ impl ArrowStream {
         PyCapsule::new_with_value(py, stream, c"arrow_array_stream")
     }
 
-    /// Rows in the table.
     fn __len__(&self) -> usize {
         self.batches.as_ref().map_or(0, |b| b.iter().map(|b| b.num_rows()).sum())
     }
@@ -62,8 +58,8 @@ fn stream_of(batches: Vec<RecordBatch>, fallback: SchemaRef) -> ArrowStream {
     stream(s, batches)
 }
 
-/// Arrow types from other writers (polars' string views, large strings,
-/// other integer widths) as the result schema has them.
+/// Casts columns from other writers (string views, large strings, other
+/// integer widths) to the result schema's types.
 fn normalize(b: &RecordBatch) -> Result<RecordBatch, String> {
     let mut fields = Vec::new();
     let mut cols = Vec::new();
@@ -82,14 +78,15 @@ fn normalize(b: &RecordBatch) -> Result<RecordBatch, String> {
     RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).map_err(|e| e.to_string())
 }
 
-/// A file (database, or text read as `fmt`), or an object exporting an
-/// Arrow stream (a polars DataFrame), as [`Results`].
+/// Opens a result file (database, or text in format `fmt`) or any object
+/// exporting an Arrow stream.
 fn source(src: &Bound<'_, PyAny>, fmt: Option<&str>) -> PyResult<Results> {
     if src.hasattr("__arrow_c_stream__")? {
         let cap = src.call_method0("__arrow_c_stream__")?;
         let cap = cap.cast::<PyCapsule>().map_err(|_| PyValueError::new_err("__arrow_c_stream__ did not return a capsule"))?;
         let ptr = cap.pointer_checked(Some(c"arrow_array_stream"))?.as_ptr() as *mut FFI_ArrowArrayStream;
-        // the capsule's stream is moved out (released in the capsule)
+        // SAFETY: the capsule holds a valid stream; from_raw moves it out and
+        // leaves a released one behind.
         let reader = unsafe { RecordBatchStreamReader::from_raw(ptr) }.map_err(err)?;
         let batches: Vec<RecordBatch> =
             reader.map(|b| normalize(&b.map_err(err)?).map_err(err)).collect::<PyResult<_>>()?;
@@ -97,7 +94,7 @@ fn source(src: &Bound<'_, PyAny>, fmt: Option<&str>) -> PyResult<Results> {
         return Ok(Results::from_batches(s, batches, None, HashMap::new()));
     }
     let path: std::path::PathBuf = src.extract()?;
-    // opening may parse a whole text file: without the GIL
+    // Opening may parse a whole text file, so release the GIL.
     src.py().detach(|| open(&path, fmt))
 }
 
@@ -112,7 +109,7 @@ fn open(path: &Path, fmt: Option<&str>) -> PyResult<Results> {
                 return Err(pyo3::exceptions::PyFileNotFoundError::new_err(path.display().to_string()));
             }
             if Format::detect(path).is_err() {
-                // text: BLAST's default tabular layout
+                // Not a database, so read it as tabular text.
                 let tf = TextFormat::parse("6").unwrap();
                 return results::import(path, &tf).map_err(err);
             }
@@ -147,7 +144,7 @@ fn filter(columns: Option<Vec<String>>, query: Option<Bound<'_, PyAny>>, subject
     })
 }
 
-/// The hits rows passing the filters.
+/// Hit rows passing the filters.
 #[pyfunction]
 #[pyo3(signature = (src, format = None, columns = None, query = None, subject = None, max_evalue = None,
                     min_bitscore = None, min_pident = None, min_length = None, query_range = None, subject_range = None))]
@@ -163,7 +160,7 @@ fn read(src: &Bound<'_, PyAny>, format: Option<&str>, columns: Option<Vec<String
     Ok(stream_of(b, r.schema()))
 }
 
-/// The queries table (a ValueError when the file has none).
+/// The queries table. Raises ValueError when the file has none.
 #[pyfunction]
 #[pyo3(signature = (src, format = None))]
 fn queries(src: &Bound<'_, PyAny>, format: Option<&str>) -> PyResult<ArrowStream> {
@@ -180,7 +177,7 @@ fn queries(src: &Bound<'_, PyAny>, format: Option<&str>) -> PyResult<ArrowStream
     Ok(stream_of(q, s))
 }
 
-/// The file-level metadata (values as stored: JSON text for the runs).
+/// File-level metadata as stored; run records are JSON text.
 #[pyfunction]
 #[pyo3(signature = (src, format = None))]
 fn metadata(src: &Bound<'_, PyAny>, format: Option<&str>) -> PyResult<HashMap<String, String>> {
@@ -188,14 +185,14 @@ fn metadata(src: &Bound<'_, PyAny>, format: Option<&str>) -> PyResult<HashMap<St
     Ok(r.metadata().iter().filter(|(k, _)| k.starts_with("blast_rs.")).map(|(k, v)| (k.clone(), v.clone())).collect())
 }
 
-/// Whether the file has the queries table (`-query-table`).
+/// Whether the file has a queries table (written with `-query-table`).
 #[pyfunction]
 #[pyo3(signature = (src, format = None))]
 fn has_queries(src: &Bound<'_, PyAny>, format: Option<&str>) -> PyResult<bool> {
     Ok(source(src, format)?.has_queries())
 }
 
-/// The file's format: parquet, arrow, sqlite, or text.
+/// The file's format: parquet, arrow, sqlite or text.
 #[pyfunction]
 fn detect(path: std::path::PathBuf) -> String {
     Format::detect(&path).map_or("text".into(), |f| f.name().into())
@@ -240,8 +237,8 @@ fn query_coverage(src: &Bound<'_, PyAny>, format: Option<&str>, query: Option<Bo
     Ok(stream(b.schema(), vec![b]))
 }
 
-/// Text: `-outfmt 6/7/10/20 [columns]`, `sam` or `paf`, rendered on
-/// `threads` threads (the output never depends on it).
+/// Renders as text (`-outfmt 6/7/10/20 [columns]`, `sam` or `paf`). The
+/// output does not depend on `threads`.
 #[pyfunction]
 #[pyo3(signature = (src, outfmt = "6", format = None, out = None, threads = 1))]
 fn view(src: &Bound<'_, PyAny>, outfmt: &str, format: Option<&str>, out: Option<std::path::PathBuf>, threads: usize)
@@ -285,21 +282,18 @@ fn merge(py: Python<'_>, srcs: Vec<Bound<'_, PyAny>>, dst: std::path::PathBuf, t
     py.detach(|| results::merge(&rs, &dst, to)).map_err(err)
 }
 
-/// Differences between two result files (empty: lossless copies).
+/// Differences between two result files; empty when they hold the same data.
 #[pyfunction]
 fn compare(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
     let (ra, rb) = (source(a, None)?, source(b, None)?);
     a.py().detach(|| results::differences(&ra, &rb)).map_err(err)
 }
 
-// ---------------------------------------------------------------------------
-// searches and databases
+// Searches and databases.
 
-/// Databases kept open across searches (`blast_rs.Databases`): a search
-/// given this handle opens each database (with its filters) once and
-/// reuses it while its files are unchanged. Memory: what an open database
-/// holds (its index and the filters' oid lists; the sequence files are
-/// memory-mapped), for as long as the handle lives.
+/// Databases kept open across searches. Each database (with its filters) is
+/// opened once and reused while its files are unchanged. The handle holds
+/// each database's index and filter lists; sequence files are memory-mapped.
 #[pyclass(module = "blast_rs._native", frozen)]
 struct Databases(blast_rs::search::Libraries);
 
@@ -311,8 +305,8 @@ impl Databases {
     }
 }
 
-/// Query text in a Python `bytes` object, read in place (no copy): the
-/// object is held for the reader's life, and `bytes` never changes.
+/// Reads query text from a Python `bytes` object in place. The object is
+/// kept alive by the reader and is immutable.
 struct PyBytesReader {
     _obj: Py<pyo3::types::PyBytes>,
     ptr: *const u8,
@@ -320,22 +314,21 @@ struct PyBytesReader {
     at: usize,
 }
 
-// SAFETY: the bytes object is immutable and kept alive by `_obj`; the
-// pointer is only read
+// SAFETY: the bytes object is immutable and kept alive by `_obj`, and the
+// pointer is only read.
 unsafe impl Send for PyBytesReader {}
 
 impl std::io::Read for PyBytesReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = buf.len().min(self.len - self.at);
-        // SAFETY: at + n <= len, inside the live bytes object
+        // SAFETY: at + n <= len, inside the live bytes object.
         buf[..n].copy_from_slice(unsafe { std::slice::from_raw_parts(self.ptr.add(self.at), n) });
         self.at += n;
         Ok(n)
     }
 }
 
-/// Records `(title, sequence)` as FASTA text, made a record at a time as
-/// the search reads (the records themselves are held, not their text).
+/// Serves `(title, sequence)` records as FASTA text, one record at a time.
 struct RecordsReader {
     recs: std::vec::IntoIter<(Vec<u8>, Vec<u8>)>,
     cur: Vec<u8>,
@@ -368,9 +361,9 @@ fn text_of(x: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
     Ok(x.extract::<String>()?.into_bytes())
 }
 
-/// The query of a search: `None` (the arguments' -query), `bytes` (read in
-/// place), `str` (FASTA text, copied once), or a sequence of `(title,
-/// sequence)` pairs (copied once; FASTA made a record at a time).
+/// Search input: `None` uses `-query` from the arguments, `bytes` is read in
+/// place, `str` is FASTA text, and anything else is an iterable of
+/// `(title, sequence)` pairs.
 fn query_input(q: Option<&Bound<'_, PyAny>>) -> PyResult<blast_rs::search::Input> {
     use blast_rs::search::Input;
     let Some(q) = q else { return Ok(Input::Args) };
@@ -400,10 +393,9 @@ fn query_input(q: Option<&Bound<'_, PyAny>>) -> PyResult<blast_rs::search::Input
     Ok(Input::Reader { src: Box::new(RecordsReader { recs: recs.into_iter(), cur: Vec::new(), at: 0 }), size: Some(size) })
 }
 
-/// A search (blast_rs.search / blast_rs.rmblastn): `program` "blastn" or
-/// "rmblastn" with `args` as its command line. `memory`: the tables in
-/// memory (returned: hits, queries or None, metadata), else the database
-/// the arguments name (returns None).
+/// Runs blastn or rmblastn with `args` as the command line. With `memory`,
+/// returns (hits, queries or None, metadata); otherwise output goes where the
+/// arguments say and None is returned.
 #[pyfunction]
 #[pyo3(signature = (program, args, query = None, memory = false, matrix_dir = None, databases = None))]
 #[allow(clippy::type_complexity)]
@@ -435,8 +427,7 @@ fn search(py: Python<'_>, program: &str, args: Vec<String>, query: Option<Bound<
     Ok(Some((stream_of(hits, r.schema()), q, meta)))
 }
 
-/// A program's options: (name, takes a value) for each (`blastn` or
-/// `rmblastn`), as its command line spells them.
+/// The program's options as (name, takes a value) pairs.
 #[pyfunction]
 fn options(program: &str) -> PyResult<Vec<(String, bool)>> {
     let t = match program {
@@ -447,15 +438,15 @@ fn options(program: &str) -> PyResult<Vec<(String, bool)>> {
     Ok(t.iter().map(|d| (d.name.to_string(), d.ty.is_some())).collect())
 }
 
-/// makeblastdb's command line (`-dbtype nucl -in FASTA [-out PREFIX]
-/// [-title T] [-num_threads N]`); returns its log text.
+/// Runs makeblastdb with `args` (`-dbtype nucl -in FASTA [-out PREFIX]
+/// [-title T] [-num_threads N]`) and returns its log text.
 #[pyfunction]
 fn makeblastdb(py: Python<'_>, args: Vec<String>) -> PyResult<String> {
     let time = blast_rs::makeblastdb::BuildTime::now();
     py.detach(|| blast_rs::makeblastdb::run(&args, time)).map_err(err)
 }
 
-/// Every known column and its type (the schema reference).
+/// Every known column and its Arrow type.
 #[pyfunction]
 fn columns(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     let d = PyDict::new(py);

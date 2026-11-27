@@ -1,17 +1,12 @@
-//! Query (and later database) maskers. Each masker yields sorted, disjoint,
-//! half-open ranges per sequence; [`MaskConfig::query_masks`] combines the
-//! selected ones (`-mask-algo`, docs/decisions.md "Query masking modes"):
-//! their union by default, or the bases at least N of them mask
-//! (`-mask-combine`, [`vote`]), and the query layer adds the lower-case
-//! masks.
+//! Query maskers. Each returns sorted, disjoint, half-open ranges. The
+//! selected maskers (-mask-algo) are combined by union, or by a vote with
+//! -mask-combine.
 //!
-//! - [`dust`]: BLAST's DUST (`CSymDustMasker`) as an SDUST-derived core plus
-//!   the NCBI compatibility layer (`dust`, the default), and the SDUST mode
-//!   on the same core (`sdust`) (docs/history/dust_compat_plan.md).
-//! - [`longdust`]: lh3's longdust, FFI (MIT), always built.
-//! - [`tantan`]: Frith's tantan, FFI (GPL-3), `--features tantan`.
-//! - [`ultra`]: ULTRA, FFI (BSD-3, C++), `--features ultra`.
-//! - [`winmask`]: BLAST's WindowMasker, ported (`-window_masker_db/_taxid`).
+//! - `dust`: BLAST's DUST (`CSymDustMasker`) and plain SDUST on a shared core.
+//! - `longdust`: lh3's longdust via FFI (MIT).
+//! - `tantan`: Martin Frith's tantan via FFI (GPL-3), behind the `tantan` feature.
+//! - `ultra`: ULTRA via FFI (BSD-3), behind the `ultra` feature.
+//! - `winmask`: Rust port of BLAST's WindowMasker.
 
 pub mod dust;
 pub mod longdust;
@@ -21,8 +16,7 @@ pub mod winmask;
 
 use std::ops::Range;
 
-/// Merge sorted-by-start half-open ranges that overlap or abut
-/// (`fMerge_All`, the rule BLAST uses to combine mask lists).
+/// Sorts and merges overlapping or abutting ranges, like BLAST's `fMerge_All`.
 pub fn merge_abutting(mut v: Vec<Range<u32>>) -> Vec<Range<u32>> {
     v.sort_by_key(|r| (r.start, r.end));
     let mut out: Vec<Range<u32>> = Vec::with_capacity(v.len());
@@ -35,7 +29,7 @@ pub fn merge_abutting(mut v: Vec<Range<u32>>) -> Vec<Range<u32>> {
     out
 }
 
-/// One `-mask-algo` entry.
+/// A -mask-algo entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Algo {
     Dust,
@@ -66,8 +60,8 @@ impl Algo {
     }
 }
 
-/// `-mask-algo LIST`: comma-separated names, duplicates ignored, order
-/// irrelevant (the result is a union or a vote, both symmetric). `none` (alone) selects nothing.
+/// Parses the comma-separated -mask-algo list. Duplicates are ignored and
+/// "none" selects nothing.
 pub fn parse_algos(s: &str) -> Result<Vec<Algo>, String> {
     if s == "none" {
         return Ok(Vec::new());
@@ -83,19 +77,17 @@ pub fn parse_algos(s: &str) -> Result<Vec<Algo>, String> {
     Ok(v)
 }
 
-/// `-mask-combine RULE`: how the listed maskers' intervals become one mask.
+/// -mask-combine rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Combine {
-    /// every base any masker masks (the default)
     Union,
-    /// every base all listed maskers mask (`min:M`)
     All,
-    /// every base at least N of the listed maskers mask (`min:1` = union)
+    /// At least N maskers must agree.
     Min(u32),
 }
 
 impl Combine {
-    /// `union`, `all` or `min:N` (N >= 1).
+    /// Accepts union, all or min:N with N >= 1.
     pub fn parse(s: &str) -> Result<Self, String> {
         let bad = || format!("-mask-combine takes union, all or min:N with N >= 1, got \"{s}\"");
         Ok(match s {
@@ -108,9 +100,7 @@ impl Combine {
         })
     }
 
-    /// The minimum number of votes a base needs among `m` maskers (1 =
-    /// union). `min:N` with N > M is an error; `all` of no maskers is 1
-    /// (nothing is masked either way).
+    /// Votes a base needs among `m` maskers. min:N with N > m is an error.
     pub fn min_votes(self, m: usize) -> Result<usize, String> {
         match self {
             Combine::Union => Ok(1),
@@ -123,11 +113,8 @@ impl Combine {
     }
 }
 
-/// The bases at least `n` (>= 1) of the interval `sets` cover, as sorted,
-/// merged (overlapping and abutting) half-open ranges. Each set is merged
-/// first, so a masker votes at most once per base however its own ranges
-/// overlap; ranges of different sets that only touch share no base. `n` = 1
-/// is the union, `n` = `sets.len()` the intersection.
+/// Bases covered by at least `n` of the sets, merged. Each set is merged
+/// first so a masker votes only once per base.
 pub fn vote(sets: &[Vec<Range<u32>>], n: usize) -> Vec<Range<u32>> {
     let n = n.max(1) as i64;
     let mut ev: Vec<(u32, i64)> = Vec::new();
@@ -161,24 +148,21 @@ pub fn vote(sets: &[Vec<Range<u32>>], n: usize) -> Vec<Range<u32>> {
     out
 }
 
-/// The query maskers of one search and their parameters.
 #[derive(Clone, Debug)]
 pub struct MaskConfig {
     pub algos: Vec<Algo>,
-    /// `-mask-combine`: the votes (of `algos`) a base needs to be masked;
-    /// 1 (the default) is the union
+    /// Votes needed to mask a base; 1 means union.
     pub min_votes: usize,
-    /// `dust`: BLAST's `-dust` level, window, linker
     pub dust: dust::NcbiDust,
-    /// `sdust`: level and window (from `-dust` when it gives numbers)
+    /// Taken from -dust when it gives numbers.
     pub sdust: dust::SDust,
     pub longdust: longdust::LongdustParams,
     pub tantan: tantan::TantanParams,
     pub ultra: ultra::UltraParams,
-    /// the counts of `-window_masker_db` / `-window_masker_taxid`
+    /// Counts from -window_masker_db or -window_masker_taxid.
     pub winmask: Option<std::sync::Arc<winmask::WindowMasker>>,
-    /// `-warts-and-all`: BLAST's WindowMasker defects (replacement of every
-    /// other mask, mirrored minus-strand masks; docs/decisions.md)
+    /// Reproduce BLAST's WindowMasker defects: its masks replace all others,
+    /// and minus-strand masks are mirrored.
     pub warts_and_all: bool,
 }
 
@@ -199,12 +183,10 @@ impl Default for MaskConfig {
 }
 
 impl MaskConfig {
-    /// The union of every selected masker over `seq[loc]` (upper-case
-    /// IUPAC), or with `min_votes` > 1 their [`vote`], full-query
-    /// coordinates, sorted, merged (overlapping and abutting). `minus`: the query is searched on the minus strand only,
-    /// so BLAST's DUST runs on the reverse complement (dust_compat_plan.md
-    /// §4.3); the other maskers are strand-symmetric or (longdust) union
-    /// both strands, and run on the plus strand.
+    /// Combined masks of the selected maskers over `seq[loc]`, in whole-query
+    /// coordinates. With `minus` (minus strand only) BLAST runs DUST on the
+    /// reverse complement, so we do too. The other maskers are strand
+    /// symmetric and run on the plus strand.
     pub fn query_masks(&self, seq: &[u8], loc: Range<usize>, minus: bool) -> Result<Vec<Range<u32>>, String> {
         let mut sets: Vec<Vec<Range<u32>>> = Vec::with_capacity(self.algos.len());
         let sub = &seq[loc.clone()];
@@ -231,12 +213,10 @@ impl MaskConfig {
         Ok(merge_abutting(sets.concat()))
     }
 
-    /// A query's final masks: [`query_masks`](Self::query_masks) plus, when
-    /// `lcase` is given (`-lcase_masking`), the lower-case runs (inclusive
-    /// pairs) within `loc`, unioned after any vote (lower case is the
-    /// user's own mask, not a voter). Under `-warts-and-all` with WindowMasker on,
-    /// BLAST's replacement: WindowMasker's masks alone, even when empty
-    /// (`SetMaskedRegions`, mask_ultra_windowmasker.md §2.1).
+    /// `query_masks` plus lower-case runs when `lcase` is given. Lower case is
+    /// added after any vote since it is the user's own mask. Under
+    /// -warts-and-all, WindowMasker's masks alone are used, even when empty,
+    /// as BLAST's `SetMaskedRegions` does.
     pub fn final_masks(
         &self,
         seq: &[u8],
@@ -316,8 +296,7 @@ mod tests {
 
     #[test]
     fn final_masks_vote_then_lower_case() {
-        // sdust and longdust on a sequence with one tandem repeat region:
-        // the vote of both, then lower case as its own union
+        // vote of sdust and longdust, then lower case unioned on top
         let mut seq = b"ACGTTGCAAGCTTGCATGCCTGCAGGTCGACTCTAGAGGATCCCCGGGTACCGAGCTCGAATTC".to_vec();
         seq.extend(std::iter::repeat(b"CA").take(200).flatten());
         seq.extend_from_slice(b"GATTACAGGCATGAGCCACCGCGCCCGGCCTAAGCTTGGCACTGGCCGTCGTTTTACAACGTCG");

@@ -1,5 +1,5 @@
-//! Wall time per engine phase (`BLAST_RS_TIMING=1`): where a run's time goes,
-//! to find what stays serial under threads (docs/plan.md M9).
+//! Per-phase timing and memory diagnostics, printed to stderr when
+//! BLAST_RS_TIMING is set.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
@@ -10,14 +10,13 @@ static NS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 static FLT: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
-/// Result-database output work on the threads that build the rows, summed
-/// over threads: building the Arrow rows, encoding and compressing them
-/// (Parquet row groups), and the batches encoded; the `output` phase is
-/// the writer thread's.
+/// Output work done on the row-building threads, summed over threads:
+/// build ns, encode ns, batches encoded. The `output` phase covers only the
+/// writer thread.
 static OUT_NS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Add the time since `t0` to output work `i` (0 build, 1 encode, which
-/// also counts a batch); returns now.
+/// Adds the time since `t0` to output work `i` (0 build, 1 encode) and
+/// returns now.
 pub fn add_output(i: usize, t0: Instant) -> Instant {
     let now = Instant::now();
     OUT_NS[i].fetch_add((now - t0).as_nanos() as u64, Relaxed);
@@ -28,11 +27,11 @@ pub fn add_output(i: usize, t0: Instant) -> Instant {
 }
 
 thread_local! {
-    /// this thread's minor faults at its last [`add`]
+    /// This thread's minor fault count at its last [`add`].
     static LAST_FLT: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
 }
 
-/// This thread's minor page faults so far (Linux; 0 elsewhere).
+/// This thread's minor page faults so far, or 0 off Linux.
 pub(crate) fn thread_faults() -> u64 {
     #[cfg(target_os = "linux")]
     {
@@ -45,8 +44,8 @@ pub(crate) fn thread_faults() -> u64 {
     0
 }
 
-/// Add the time since `t0` to phase `i`; returns now. With timing on, the
-/// thread's minor page faults since its previous `add` go to phase `i`.
+/// Adds the time since `t0` to phase `i` and returns now. With timing on,
+/// the thread's minor faults since its previous call are charged to `i`.
 pub(crate) fn add(i: usize, t0: Instant) -> Instant {
     let now = Instant::now();
     let ns = (now - t0).as_nanos() as u64;
@@ -64,17 +63,14 @@ pub(crate) fn add(i: usize, t0: Instant) -> Instant {
     now
 }
 
-/// The scheduler's counts so far: items the caller ran, items helpers ran
-/// (of those run by a waiting caller), waits, helper jobs spawned, items
-/// merged into a preceding caller run (measurement tools).
+/// Scheduler counters so far, for measurement tools.
 pub fn sched_counts() -> [u64; 6] {
     let c = crate::seq::sched::recorded();
     std::array::from_fn(|i| c[i])
 }
 
-/// The run-wide counters a worker process hands its parent
-/// ([`super::procs`]): phase times and faults (the total aside), prelim
-/// stage times and counts, the scheduler's counts, the shared subjects'.
+/// Counters a worker process sends to its parent. The layout must match
+/// [`absorb`].
 pub(crate) fn snapshot() -> Vec<u64> {
     let mut v: Vec<u64> = NS[..7].iter().chain(&FLT).chain(&STAGE_NS).chain(&STAGE_COUNTS)
         .chain(super::subjcache::COUNTS.iter()).map(|x| x.load(Relaxed)).collect();
@@ -83,8 +79,8 @@ pub(crate) fn snapshot() -> Vec<u64> {
     v
 }
 
-/// Adds a worker's [`snapshot`] to this process's counters (the subjects'
-/// peak held: the sum of the workers' peaks).
+/// Adds a worker's [`snapshot`] to this process's counters. Peak held
+/// subject bytes become the sum of the workers' peaks.
 pub(crate) fn absorb(v: &[u64]) {
     let all = NS[..7].iter().chain(&FLT).chain(&STAGE_NS).chain(&STAGE_COUNTS).chain(super::subjcache::COUNTS.iter());
     let mut n = 0;
@@ -100,19 +96,19 @@ pub(crate) fn absorb(v: &[u64]) {
     }
 }
 
-/// Zero the phase times (measurement tools timing one part of a process).
+/// Zeroes the phase times.
 pub fn reset() {
     for x in &NS {
         x.store(0, Relaxed);
     }
 }
 
-/// The phases on stderr when `BLAST_RS_TIMING` is set.
+/// Prints the timing report to stderr when BLAST_RS_TIMING is set.
 pub fn report() {
     if std::env::var_os("BLAST_RS_TIMING").is_none() {
         return;
     }
-    // the library API (run_on) records no total: the phases' sum stands in
+    // The library API records no total, so use the sum of the phases.
     let sum: u64 = NS[..7].iter().map(|x| x.load(Relaxed)).sum();
     let total = (if NS[7].load(Relaxed) == 0 { sum } else { NS[7].load(Relaxed) }).max(1) as f64;
     for (i, name) in PHASES.iter().enumerate() {
@@ -138,14 +134,12 @@ pub fn report() {
     eprintln!("timing allocator {}", crate::alloc::name());
 }
 
-/// Whether `BLAST_RS_TIMING` is set (read once).
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("BLAST_RS_TIMING").is_some())
 }
 
-/// The process's (VmHWM, VmRSS) in kB from /proc/self/status (0 where
-/// unreadable).
+/// (VmHWM, VmRSS) in kB from /proc/self/status, 0 where unreadable.
 pub(crate) fn rss_kb() -> (u64, u64) {
     let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     let get = |k: &str| {
@@ -159,12 +153,12 @@ pub(crate) fn rss_kb() -> (u64, u64) {
 }
 
 thread_local! {
-    /// The largest preliminary hit lists (bytes) a batch on this thread
-    /// handed to the traceback since the last [`take_prelim_peak`].
+    /// Largest prelim hit lists in bytes handed to the traceback on this
+    /// thread since the last [`take_prelim_peak`].
     static PRELIM_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Note a batch's preliminary hit lists before the traceback (`BLAST_RS_TIMING`).
+/// Records the size of a batch's prelim hit lists before the traceback.
 pub(crate) fn note_prelim<H>(lists: &[Vec<crate::hits::list::List<H>>]) {
     if !on() {
         return;
@@ -181,13 +175,13 @@ fn take_prelim_peak() -> usize {
     PRELIM_PEAK.with(|c| c.replace(0))
 }
 
-/// The heap glibc has handed out and not had back (bytes; 0 elsewhere):
-/// against RSS, what free memory the arenas keep.
+/// Bytes of glibc heap in use, or 0 elsewhere. Compared with RSS this shows
+/// how much free memory the arenas keep.
 fn heap_in_use() -> u64 {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
-        // mallinfo2 is glibc 2.33+ (Anvil's is older): looked up at run
-        // time, so the binary never needs the symbol; else malloc_info
+        // mallinfo2 needs glibc 2.33+, so look it up at run time and fall
+        // back to malloc_info on older systems.
         type MallInfo2 = unsafe extern "C" fn() -> libc::mallinfo2;
         static MI2: std::sync::OnceLock<Option<MallInfo2>> = std::sync::OnceLock::new();
         let f = MI2.get_or_init(|| {
@@ -214,9 +208,8 @@ fn heap_in_use() -> u64 {
     }
 }
 
-/// The heap in use from `malloc_info`'s totals (any glibc): the arenas'
-/// current system bytes less their free chunks (fast and rest), plus the
-/// mmapped chunks.
+/// Heap in use from malloc_info, for any glibc version: current system
+/// bytes minus free chunks, plus mmapped chunks.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn heap_in_use_xml() -> Option<u64> {
     let mut buf: *mut libc::c_char = std::ptr::null_mut();
@@ -240,8 +233,7 @@ fn heap_in_use_xml() -> Option<u64> {
     xml_in_use(&text)
 }
 
-/// [`heap_in_use_xml`]'s arithmetic on `malloc_info` text: the totals
-/// after the last `</heap>`.
+/// Parses the totals after the last `</heap>` in malloc_info output.
 #[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), allow(dead_code))]
 fn xml_in_use(text: &str) -> Option<u64> {
     let tail = &text[text.rfind("</heap>")?..];
@@ -255,10 +247,7 @@ fn xml_in_use(text: &str) -> Option<u64> {
     Some(current.saturating_sub(free) + size("<total type=\"mmap\"").unwrap_or(0))
 }
 
-/// Per-part diagnostics of the default mode's parts (`BLAST_RS_TIMING`;
-/// stderr only, for retuning the partition rule): each part's size, when
-/// and on which thread it ran, its wall time and the RSS after it, and the
-/// peak number of parts (each its own lookup table) in flight.
+/// Per-part record for the BLAST_RS_TIMING diagnostics.
 type PartRec = (f64, f64, bool, u64, usize, u64, [u64; 6]);
 
 pub(crate) struct PartDiag {
@@ -266,8 +255,8 @@ pub(crate) struct PartDiag {
     caller: std::thread::ThreadId,
     in_flight: std::sync::atomic::AtomicUsize,
     peak: std::sync::atomic::AtomicUsize,
-    /// per part: (start s, wall s, run by a helper, VmRSS kB after, its
-    /// largest preliminary hit lists, heap in use after; bytes)
+    /// Per part: start s, wall s, run by a helper, VmRSS kB after, largest
+    /// prelim hit list bytes, heap bytes in use after, per-thread stage ns.
     rec: std::sync::Mutex<Vec<Option<PartRec>>>,
 }
 
@@ -282,7 +271,7 @@ impl PartDiag {
         }
     }
 
-    /// Run part `k` with `f`, recording it.
+    /// Runs part `k` with `f` and records it.
     pub(crate) fn part<X>(&self, k: usize, f: impl FnOnce() -> X) -> X {
         let now = self.in_flight.fetch_add(1, Relaxed) + 1;
         self.peak.fetch_max(now, Relaxed);
@@ -298,15 +287,15 @@ impl PartDiag {
         let rec = ((t - self.t0).as_secs_f64(), secs, helper, rss, take_prelim_peak(), heap_in_use(), th);
         let mut all = self.rec.lock().unwrap_or_else(|e| e.into_inner());
         if all.len() <= k {
-            // a stream's parts, numbered as they come
+            // streamed parts are numbered as they arrive
             all.resize(k + 1, None);
         }
         all[k] = Some(rec);
         x
     }
 
-    /// The per-part lines and a summary; `sizes[k]` = (first record, records,
-    /// bases, unmasked bases, split).
+    /// Prints per-part lines and a summary. `sizes[k]` is (first record,
+    /// records, bases, unmasked bases, split).
     pub(crate) fn report(&self, sizes: &[(usize, usize, usize, usize, bool)]) {
         let rec = self.rec.lock().unwrap_or_else(|e| e.into_inner());
         let mut secs: Vec<f64> = Vec::new();
@@ -329,12 +318,12 @@ impl PartDiag {
 }
 
 static STAGE_NS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-/// Counts: seeds (hit calls), ungapped extensions saved (initial HSPs).
+/// Seeds and initial HSPs.
 static STAGE_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 thread_local! {
-    /// This thread's stage ns and phase ns (units, traceback) since the
-    /// last [`take_thread`]: a part's own share when it runs on one thread.
+    /// This thread's stage and phase ns since the last [`take_thread`], i.e.
+    /// a part's own share when it runs on one thread.
     static THREAD_NS: std::cell::Cell<[u64; 6]> = const { std::cell::Cell::new([0; 6]) };
 }
 
@@ -346,14 +335,14 @@ fn bump_thread(i: usize, ns: u64) {
     });
 }
 
-/// Add the time since `t0` to prelim stage `i`.
+/// Adds the time since `t0` to prelim stage `i`.
 pub(crate) fn stage(i: usize, t0: Instant) {
     let ns = t0.elapsed().as_nanos() as u64;
     STAGE_NS[i].fetch_add(ns, Relaxed);
     bump_thread(i, ns);
 }
 
-/// Seeds (hit calls) and initial HSPs of one chunk.
+/// Adds one chunk's seed and initial HSP counts.
 pub(crate) fn stage_counts(seeds: u64, inits: u64) {
     STAGE_COUNTS[0].fetch_add(seeds, Relaxed);
     STAGE_COUNTS[1].fetch_add(inits, Relaxed);
@@ -363,7 +352,6 @@ fn take_thread() -> [u64; 6] {
     THREAD_NS.with(|c| c.replace([0; 6]))
 }
 
-/// The prelim stage lines.
 fn report_stages() {
     let ns: Vec<f64> = STAGE_NS.iter().map(|x| x.load(Relaxed) as f64 / 1e9).collect();
     let tb = NS[5].load(Relaxed) as f64 / 1e9;

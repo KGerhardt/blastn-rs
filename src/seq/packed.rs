@@ -1,18 +1,16 @@
-//! 2-bit packed bases as BLAST databases store them (4 per byte, the first
-//! base in the high bits), and the padding contract of unpacked subjects.
+//! 2-bit packed bases as BLAST databases store them (4 per byte, first base
+//! in the high bits), unpacking, and decoded subject windows.
 
-/// Padding around each unpacked sequence, in bytes (readable on both sides:
-/// the SIMD ungapped kernel and the gapped lanes read past the ends).
+/// Readable padding on both sides of each unpacked sequence, in bytes. The
+/// SIMD ungapped kernel and the gapped lanes read past the ends.
 pub const PAD: usize = 64;
 
-/// Base `pos` (0..=3) of a 2-bit packed sequence (4 bases per byte, first
-/// base in the high bits).
 #[inline]
 pub fn base_at(packed: &[u8], pos: usize) -> u8 {
     (packed[pos / 4] >> (6 - 2 * (pos % 4))) & 3
 }
 
-/// Byte `b` of a packed sequence as its four bases (blastna 0..=3).
+/// Packed byte to its four bases.
 static LUT: [[u8; 4]; 256] = {
     let mut t = [[0u8; 4]; 256];
     let mut b = 0;
@@ -23,13 +21,12 @@ static LUT: [[u8; 4]; 256] = {
     t
 };
 
-/// Bases `pos..pos + 8` of a packed sequence as eight bytes, base `pos` in
-/// the low byte: `u64::from_le_bytes` over the same bases unpacked.
+/// Bases `pos..pos + 8` unpacked into a u64, base `pos` in the low byte.
 /// Needs `pos + 8 <= 4 * p.len()`.
 #[inline(always)]
 pub fn bytes8(p: &[u8], pos: usize) -> u64 {
     let b = pos >> 2;
-    // 16 bases from byte b; the 8 wanted start at base pos & 3 of them
+    // Load 16 bases from byte b. The 8 we want start at base pos & 3.
     let w = match p.get(b..b + 4) {
         Some(x) => u32::from_be_bytes(x.try_into().unwrap()),
         None => (0..4).fold(0u32, |w, k| w << 8 | *p.get(b + k).unwrap_or(&0) as u32),
@@ -38,13 +35,11 @@ pub fn bytes8(p: &[u8], pos: usize) -> u64 {
     u32::from_le_bytes(LUT[(v >> 8) as usize]) as u64 | (u32::from_le_bytes(LUT[(v & 0xff) as usize]) as u64) << 32
 }
 
-/// Appends the four bases of every byte of `src` to `out` (blastna
-/// 0..=3, first base from the high bits): the widest SIMD path the CPU has
-/// (AVX-512BW, AVX2, SSE4.1 on x86-64; NEON on aarch64), 16 packed bytes to
-/// 64 bases per step, else the table. Every path equals [`unpack_lut`].
+/// Unpacks every byte of `src` onto `out`, using the widest SIMD path the
+/// CPU supports. All paths give the same result as [`unpack_lut`].
 pub fn unpack_bytes(src: &[u8], out: &mut Vec<u8>) {
     if src.len() >= 16 {
-        // SAFETY: each path runs only when its features are present
+        // SAFETY: each path runs only when its features are present.
         #[cfg(target_arch = "x86_64")]
         unsafe {
             if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw") {
@@ -58,7 +53,7 @@ pub fn unpack_bytes(src: &[u8], out: &mut Vec<u8>) {
             }
         }
         #[cfg(target_arch = "aarch64")]
-        // SAFETY: NEON is part of the aarch64 baseline
+        // SAFETY: NEON is part of the aarch64 baseline.
         unsafe {
             return simd::unpack_neon(src, out);
         }
@@ -67,7 +62,7 @@ pub fn unpack_bytes(src: &[u8], out: &mut Vec<u8>) {
     unpack_lut(src, out)
 }
 
-/// The table path: every byte to its four bases.
+/// Scalar table-based unpacking.
 pub fn unpack_lut(src: &[u8], out: &mut Vec<u8>) {
     out.reserve(4 * src.len());
     for &b in src {
@@ -75,12 +70,11 @@ pub fn unpack_lut(src: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-/// The SIMD decoders. All use one scheme: each packed byte is copied to its
-/// four output positions; positions 0, 1 read its high nibble and 2, 3 its
-/// low one; a 16-entry shuffle then turns a nibble into its first base
-/// (`>> 2`, even positions) or its second (`& 3`, odd positions). NEON
-/// shifts per byte instead. Each handles whole 16-byte steps and leaves the
-/// rest to the table.
+/// SIMD unpackers. Each packed byte is copied to its four output positions.
+/// Positions 0 and 1 take the high nibble, 2 and 3 the low one, and a
+/// 16-entry shuffle turns the nibble into its first (`>> 2`) or second
+/// (`& 3`) base. NEON shifts per byte instead. Whole 16-byte steps are done
+/// in SIMD and the tail goes through the table.
 #[allow(clippy::missing_safety_doc)]
 pub mod simd {
     use super::unpack_lut;
@@ -96,8 +90,8 @@ pub mod simd {
         }
         t
     };
-    /// The same, per 128-bit lane: lane `l` takes input bytes `4l..4l + 4`
-    /// of a 16-byte block broadcast to every lane (index within the lane).
+    /// Per 128-bit lane version: lane `l` takes input bytes `4l..4l + 4` of
+    /// a 16-byte block broadcast to every lane.
     #[allow(dead_code)]
     static REP_LANE: [u8; 64] = {
         let mut t = [0u8; 64];
@@ -129,7 +123,7 @@ pub mod simd {
         t
     };
 
-    /// Room for `64 * steps` more bytes; returns (steps, write start).
+    /// Reserves room for `64 * steps` bytes and returns (steps, write start).
     #[inline(always)]
     fn prepare(src: &[u8], out: &mut Vec<u8>) -> (usize, usize) {
         out.reserve(4 * src.len());
@@ -141,7 +135,7 @@ pub mod simd {
     pub unsafe fn unpack_avx512(src: &[u8], out: &mut Vec<u8>) {
         use std::arch::x86_64::*;
         let (steps, base) = prepare(src, out);
-        // SAFETY: `prepare` reserved 64 bytes per step; loads stay in `src`
+        // SAFETY: prepare reserved 64 bytes per step and loads stay in src.
         unsafe {
             let dst = out.as_mut_ptr().add(base);
             let rep = _mm512_loadu_si512(REP_LANE.as_ptr() as *const _);
@@ -231,7 +225,8 @@ pub mod simd {
         unsafe {
             let dst = out.as_mut_ptr().add(base);
             let rep: [uint8x16_t; 4] = std::array::from_fn(|q| vld1q_u8(REP.as_ptr().add(16 * q)));
-            // position k of a byte: right shift by 6 - 2k (negative = right)
+            // Position k of a byte is a right shift by 6 - 2k (negative
+            // shift counts shift right).
             let shifts = vld1q_s8([-6i8, -4, -2, 0, -6, -4, -2, 0, -6, -4, -2, 0, -6, -4, -2, 0].as_ptr());
             let three = vdupq_n_u8(3);
             for i in 0..steps {
@@ -247,8 +242,7 @@ pub mod simd {
     }
 }
 
-/// Appends bases `from..to` of a packed sequence to `out` (blastna 0..=3;
-/// whole bytes through a 256-entry table).
+/// Appends bases `from..to` of a packed sequence to `out`.
 pub fn unpack_into(p: &[u8], from: usize, to: usize, out: &mut Vec<u8>) {
     let mut k = from;
     while k < to && k & 3 != 0 {
@@ -266,9 +260,9 @@ pub fn unpack_into(p: &[u8], from: usize, to: usize, out: &mut Vec<u8>) {
     }
 }
 
-/// Paint `code` over `[a, b)` on `runs` (sorted, disjoint): what overlaps
-/// is trimmed or split, so later paints win, as writing them in order into
-/// a decoded buffer would.
+/// Paints `code` over `[a, b)` in a sorted, disjoint run list. Overlapped
+/// runs are trimmed or split, so later paints win as they would when
+/// written into a buffer in order.
 pub fn paint(runs: &mut Vec<(u32, u32, u8)>, a: u32, b: u32, code: u8) {
     if a >= b {
         return;
@@ -278,7 +272,7 @@ pub fn paint(runs: &mut Vec<(u32, u32, u8)>, a: u32, b: u32, code: u8) {
     while j < runs.len() && runs[j].0 < b {
         j += 1;
     }
-    // at most three pieces: no heap allocation per call
+    // At most three pieces, so no heap allocation.
     let mut put = [(0u32, 0u32, 0u8); 3];
     let mut n = 0;
     if i < j && runs[i].0 < a {
@@ -292,24 +286,22 @@ pub fn paint(runs: &mut Vec<(u32, u32, u8)>, a: u32, b: u32, code: u8) {
         n += 1;
     }
     if i == runs.len() {
-        runs.extend_from_slice(&put[..n]); // the usual case: runs come in order
+        runs.extend_from_slice(&put[..n]); // usual case, runs come in order
     } else {
         runs.splice(i..j, put[..n].iter().copied());
     }
 }
 
-/// One subject as the traceback and the ungapped re-evaluation read it:
-/// the decoded subject between sentinels (`sb`: index `x` is position
-/// `x - 1`, `sb[0]` and `sb[len + 1]` are 15), but held only as windows,
-/// sorted and disjoint, each one contiguous buffer. Every read of one HSP
-/// lies inside one window (decode_ranges.md §2.2), which
-/// [`Subj::win_at`] selects by any sb index the HSP reads.
+/// A decoded subject as traceback reads it, held as sorted disjoint
+/// windows rather than whole. Indices are into `sb`, the subject between
+/// sentinels, so sb index `x` is position `x - 1` and `sb[0]` and
+/// `sb[len + 1]` are 15. All reads for one HSP fall inside one window,
+/// which [`Subj::win_at`] finds from any index the HSP reads.
 #[derive(Clone, Copy, Debug)]
 pub struct Subj<'a> {
-    /// the subject's length
     pub s_len: i32,
-    /// per window: (first sb index, start in `buf`); a window ends where
-    /// the next one starts in `buf`
+    /// Per window, its first sb index and its start in `buf`. A window ends
+    /// where the next one starts.
     wins: &'a [(i32, u32)],
     buf: &'a [u8],
 }
@@ -322,13 +314,13 @@ pub struct SubjView<'a> {
 }
 
 impl<'a> Subj<'a> {
-    /// The whole decoded subject `sb` (between sentinels) as one window.
+    /// The whole decoded subject, sentinels included, as one window.
     pub fn whole(sb: &'a [u8]) -> Self {
         Subj { s_len: sb.len() as i32 - 2, wins: &[(0, 0)], buf: sb }
     }
 
-    /// The index of the window holding sb index `x` (the last one starting
-    /// at or before it; the first when none does).
+    /// The window holding sb index `x`: the last one starting at or before
+    /// it, or the first.
     #[inline]
     pub fn win_at(&self, x: i32) -> usize {
         self.wins.partition_point(|w| w.0 <= x).saturating_sub(1)
@@ -345,7 +337,6 @@ impl<'a> Subj<'a> {
         self.wins.len()
     }
 
-    /// [`Self::win`] of [`Self::win_at`].
     #[inline]
     pub fn view(&self, x: i32) -> SubjView<'a> {
         self.win(self.win_at(x))
@@ -353,33 +344,29 @@ impl<'a> Subj<'a> {
 }
 
 impl SubjView<'_> {
-    /// sb index `x` (bounds-checked: a read outside the window panics).
+    /// Reads sb index `x`. Panics outside the window.
     #[inline]
     pub fn sb(&self, x: i32) -> u8 {
         self.buf[(x - self.lo) as usize]
     }
 
-    /// Whether sb indices `x0..x1` all lie in the window.
     #[inline]
     pub fn covers(&self, x0: i32, x1: i32) -> bool {
         self.lo <= x0 && x1 <= self.lo + self.buf.len() as i32
     }
 }
 
-/// Reusable storage for the decoded windows of a group's subjects (one
-/// per worker): [`SubjArena::clear`], one [`SubjArena::push`] per subject
-/// (windows appended through [`SubjArena::window`]), then
-/// [`SubjArena::subj`].
+/// Reusable per-worker storage for the decoded windows of a group of
+/// subjects. Call `clear`, then `push` per subject followed by its
+/// `window`s, then read them back with `subj`.
 #[derive(Default, Debug)]
 pub struct SubjArena {
     pub buf: Vec<u8>,
     wins: Vec<(i32, u32)>,
-    /// per subject: (length, first window, first byte); the bytes of a
-    /// group's subjects can pass 4 GiB (long queries' windows on a 2 Gb
-    /// genome), so the byte offset is a usize
+    /// Per subject: length, first window, first byte. The byte offset is a
+    /// usize because a group's windows can exceed 4 GiB on large genomes.
     subj: Vec<(i32, u32, usize)>,
-    /// scratch for the window list (the override runs are shared per
-    /// subject: `Target::runs_shared`)
+    /// Scratch for building the window list.
     pub ranges: Vec<(usize, usize)>,
 }
 
@@ -390,19 +377,18 @@ impl SubjArena {
         self.subj.clear();
     }
 
-    /// Starts a subject of length `s_len`; its windows follow.
+    /// Starts a subject of length `s_len`. Its windows follow.
     pub fn push(&mut self, s_len: usize) {
         self.subj.push((s_len as i32, self.wins.len() as u32, self.buf.len()));
     }
 
-    /// Starts a window of the current subject at sb index `lo`; its bytes
-    /// are appended to `buf` next.
+    /// Starts a window of the current subject at sb index `lo`. Append its
+    /// bytes to `buf` next.
     pub fn window(&mut self, lo: usize) {
         let b0 = self.subj.last().unwrap().2;
         self.wins.push((lo as i32, (self.buf.len() - b0) as u32));
     }
 
-    /// Subject `i` (in push order).
     pub fn subj(&self, i: usize) -> Subj<'_> {
         let (s_len, w0, b0) = self.subj[i];
         let (w1, b1) = self.subj.get(i + 1).map_or((self.wins.len(), self.buf.len()), |s| (s.1 as usize, s.2));
@@ -410,10 +396,9 @@ impl SubjArena {
     }
 }
 
-/// Merges sorted-or-not subject ranges `[a, b)` (clamped to `0..len`) into
-/// sorted disjoint sb windows: each range `[a, b)` becomes sb `[a, b + 2)`
-/// (positions `a - 1 ..= b`, sentinels included at the ends), and windows
-/// closer than `gap` merge.
+/// Merges subject ranges `[a, b)`, clamped to `0..len`, into sorted
+/// disjoint sb windows. Each range becomes sb `[a, b + 2)`, which adds one
+/// base or sentinel on each side, and windows closer than `gap` merge.
 pub fn sb_windows(ranges: &mut [(usize, usize)], len: usize, gap: usize, out: &mut Vec<(usize, usize)>) {
     out.clear();
     ranges.sort_unstable();
@@ -481,7 +466,7 @@ mod unpack_tests {
 
     type Path = (&'static str, fn(&[u8], &mut Vec<u8>));
 
-    /// Every path this CPU can run (the dispatcher included).
+    /// Every path this CPU can run, plus the dispatcher.
     fn paths() -> Vec<Path> {
         #[allow(unused_mut)]
         let mut v: Vec<Path> = vec![("table", unpack_lut), ("dispatch", unpack_bytes)];
@@ -548,7 +533,7 @@ mod unpack_tests {
             }
             eprintln!("{name:>8}: {:6.2} GB/s of bases", out.len() as f64 / best / 1e9);
         }
-        // a window-sized call (2 kb of bases), as traceback makes them
+        // Window-sized calls (2 kb of bases), as traceback makes them.
         let w = &p[..512];
         for (name, f) in paths() {
             let t = std::time::Instant::now();

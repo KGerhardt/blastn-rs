@@ -1,4 +1,4 @@
-//! BLAST's interval tree (`blast_itree.c`), node for node: containment and
+//! Port of BLAST's interval tree (blast_itree.c), used for containment and
 //! common-endpoint tests over a subject's gapped HSPs.
 
 #![allow(unused_imports)]
@@ -6,17 +6,15 @@ use super::*;
 use crate::query::Query;
 use std::cmp::Ordering;
 
-// ---- the interval tree (blast_itree.c), node for node ----
-
 #[derive(Clone, Copy)]
 pub(crate) struct Node {
     leftend: i32,
     rightend: i32,
-    /// for leaves: the query strand offset of the HSP
+    /// For leaves, the HSP's query strand offset.
     leftptr: i32,
     midptr: i32,
     rightptr: i32,
-    /// index into the HSP list, for leaves
+    /// For leaves, the index into the HSP list.
     hsp: Option<u32>,
 }
 
@@ -180,9 +178,9 @@ impl Tree {
         is_contained(h, q_start, &hsps[n.hsp.unwrap() as usize], n.leftptr, sep)
     }
 
-    /// `s_MidpointTreeHasHSPEndpoint`. Its list walk keeps `list_node` on a
-    /// node it just unlinked, so of two consecutive worse HSPs in a
-    /// midpoint list only the first is unlinked; kept as is.
+    /// `s_MidpointTreeHasHSPEndpoint`. BLAST's list walk leaves `list_node`
+    /// on a node it just unlinked, so of two consecutive worse HSPs only the
+    /// first is unlinked. We keep that behaviour.
     fn midpoint_has_endpoint(&mut self, hsps: &[Hsp], root: usize, h: &Hsp, q_start: i32, which: Dir) -> bool {
         let target = match which { Dir::Left => h.s_off, Dir::Right => h.s_end } as i64;
         let mut root_node = root;
@@ -313,7 +311,7 @@ impl Tree {
                 (rs, re) = (h.s_off, h.s_end);
                 continue;
             }
-            // two leaves in one subtree: split
+            // Two leaves would share a subtree, so split it.
             let m = self.child(root, which);
             match which {
                 Dir::Left => self.nodes[root].leftptr = m as i32,

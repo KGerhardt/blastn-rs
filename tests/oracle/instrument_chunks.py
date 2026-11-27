@@ -1,20 +1,19 @@
 #!/usr/bin/env python3
-"""Add an RMB_DIGEST per-chunk line to blast_engine.c (blast_rs, M1 step 4).
+"""Add an RMB_DIGEST per-chunk line to blast_engine.c.
 
 Usage: instrument_chunks.py <path/to/blast_engine.c>
-       Run AFTER instrument_subjects.py on the same file: it edits the file
-       in place as it is (it does not restart from .orig), and refuses to
-       run twice.
+       Run after instrument_subjects.py on the same file. It edits the file
+       in place without restoring .orig, and refuses to run twice.
 
 With RMB_DIGEST=<path>, s_BlastSearchEngineOneContext appends one line per
 subject chunk it scans (after s_GetNextSubjectChunk returns OK):
 
   K  oid  chunk  offset  length  num_ranges  ranges
 
-offset/length: the chunk in subject coordinates; ranges: the chunk's
-seq_ranges (chunk coordinates) as left-right pairs joined by ",". Chunks
-that s_GetNextSubjectChunk reports as wholly masked are skipped by BLAST
-and not printed (their chunk index is still used).
+offset and length are in subject coordinates; ranges are the chunk's
+seq_ranges in chunk coordinates, as left-right pairs joined by ",". Chunks
+that are wholly masked are skipped by BLAST and not printed, but still use
+up a chunk index.
 """
 import sys
 

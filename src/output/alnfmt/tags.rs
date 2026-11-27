@@ -1,9 +1,8 @@
-//! SAM/PAF optional fields shared by both formats (docs/spec/alignment_formats.md).
-//! Two-letter tags keep their standard meanings only: `NM:i` (mismatches +
-//! gap bases), `AS:i`, `cg:Z` (PAF), `cs:Z`, `MD:Z` (SAM), plus `EV:f` and
-//! `BS:f` (as in stock BLAST's own SAM). Everything else, percent identity
-//! included, goes in `zb:Z` under its explicit column name; unknown tags
-//! are kept verbatim.
+//! Optional fields shared by SAM and PAF. Two-letter tags are only used
+//! with their standard meanings: `NM:i`, `AS:i`, `cg:Z` (PAF), `cs:Z`,
+//! `MD:Z` (SAM), and `EV:f` and `BS:f` as in stock BLAST's SAM. Everything
+//! else, including percent identity, goes in `zb:Z` by column name.
+//! Unknown tags are kept verbatim.
 
 use super::strings;
 use super::tabular::{derive, value};
@@ -16,7 +15,7 @@ pub struct Want {
     pub md: bool,
 }
 
-/// `zb:Z` escaping: `%`, `;`, `=` and bytes outside printable ASCII as
+/// `zb:Z` escaping. `%`, `;`, `=` and bytes outside printable ASCII become
 /// `%XX`.
 fn esc(s: &str) -> String {
     let mut o = String::new();
@@ -47,13 +46,13 @@ fn unesc(s: &str) -> Result<String> {
     String::from_utf8(o).map_err(|_| super::Error(format!("zb tag: '{s}' is not UTF-8")))
 }
 
-/// Extra fields carried in `zb:Z`: everything but raw tags and mapq.
+/// Extra fields carried in `zb:Z`, which is all but raw tags and mapq.
 fn zb_key(k: &str) -> bool {
     !k.starts_with("tag:") && k != "mapq"
 }
 
-/// The optional fields for `r`. `consumed`: tabular columns the caller
-/// already wrote in a standard field (left out of `zb`).
+/// The optional fields for `r`. `consumed` lists tabular columns the
+/// caller already wrote elsewhere, which are left out of `zb`.
 pub fn write(r: &Alignment, want: &Want, consumed: &[&str]) -> Vec<String> {
     let mut t = Vec::new();
     let mut used: Vec<&str> = consumed.to_vec();
@@ -80,7 +79,7 @@ pub fn write(r: &Alignment, want: &Want, consumed: &[&str]) -> Vec<String> {
     if want.cs && let Some(c) = strings::cs(r) {
         t.push(format!("cs:Z:{c}"));
     }
-    // percent identity: always explicit, by its column name
+    // Percent identity is always written explicitly, by column name.
     let mut zb: Vec<String> = Vec::new();
     if r.extra("pident").is_none() && let Some(p) = derive(r, "pident") {
         zb.push(format!("pident={}", esc(&p)));
@@ -102,8 +101,8 @@ pub fn write(r: &Alignment, want: &Want, consumed: &[&str]) -> Vec<String> {
     t
 }
 
-/// Columns a CIGAR-derived script (`a`, may hold `M`) and a letter-bearing
-/// one (`b`) both describe, or an error.
+/// Checks that a CIGAR-derived script `a`, which may hold `M`, agrees with
+/// a script `b` that has letters, and returns `b`.
 fn merge(a: &[Column], b: &[Column], what: &str) -> Result<Vec<Column>> {
     if a.len() != b.len() {
         return err(format!("{what} and the CIGAR differ in length"));
@@ -117,9 +116,8 @@ fn merge(a: &[Column], b: &[Column], what: &str) -> Result<Vec<Column>> {
     Ok(b.to_vec())
 }
 
-/// Reads optional fields into `r`, whose edit script (from the CIGAR or
-/// `cg:Z`) is already set when there is one. Returns the `cg:Z` value for
-/// PAF.
+/// Reads optional fields into `r`. Any edit script from the CIGAR must
+/// already be set. Returns the `cg:Z` value for PAF.
 pub fn read(r: &mut Alignment, fields: &[&str], sam: bool) -> Result<Option<String>> {
     let mut map: Vec<(&str, &str, &str)> = Vec::new();
     for f in fields {
@@ -140,7 +138,7 @@ pub fn read(r: &mut Alignment, fields: &[&str], sam: bool) -> Result<Option<Stri
         let cs_cols = Alignment { edits: Some(e), ..Alignment::new("", "") }.columns();
         let cols = match &r.edits {
             Some(_) => {
-                // letters already set (SAM SEQ) are kept when cs agrees
+                // Letters already set from SAM SEQ are kept if cs agrees.
                 let mine = r.columns();
                 let mut m = merge(&mine, &cs_cols, "the cs tag")?;
                 for (x, y) in m.iter_mut().zip(&mine) {
@@ -165,7 +163,7 @@ pub fn read(r: &mut Alignment, fields: &[&str], sam: bool) -> Result<Option<Stri
         for kv in z.split(';').filter(|s| !s.is_empty()) {
             let (k, v) = kv.split_once('=').ok_or_else(|| super::Error(format!("zb tag: '{kv}' is not name=value")))?;
             let v = unesc(v)?;
-            // a value the record reproduces is not kept twice
+            // Don't store a value the record can already derive.
             if derive(r, k).as_deref() != Some(v.as_str()) && r.extra(k).is_none() {
                 r.extra.push((k.to_string(), v));
             }
@@ -182,7 +180,7 @@ pub fn read(r: &mut Alignment, fields: &[&str], sam: bool) -> Result<Option<Stri
     }
     if let Some(v) = get("NM") {
         let nm: u64 = v.parse().map_err(|_| super::Error(format!("NM:i:{v} is not a number")))?;
-        // NM = mismatches + gap columns; kept as the mismatch column
+        // NM is mismatches plus gap columns. Stored as the mismatch column.
         if let Some(g) = value(r, "gaps").and_then(|g| g.parse::<u64>().ok()) {
             let m = nm.checked_sub(g).ok_or_else(|| super::Error(format!("NM:i:{nm} is less than the gaps ({g})")))?;
             let m = m.to_string();

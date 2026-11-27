@@ -1,5 +1,5 @@
-"""Searches through the package (run: python -m pytest python/tests).
-Self-contained: a small random database built here, queries cut from it."""
+"""Search tests. Builds a small random database and cuts queries from it.
+Run with: python -m pytest python/tests"""
 
 import os
 import random

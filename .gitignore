@@ -1,4 +1,4 @@
-# build output lives outside on the dev machine (a local, untracked .cargo/config.toml); ignore any local one
+# local build settings (.cargo/config.toml) are not tracked
 /target/
 /.cargo/config.toml
 __pycache__/

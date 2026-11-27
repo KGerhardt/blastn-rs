@@ -1,12 +1,11 @@
-//! PAF (minimap2): twelve columns (0-based half-open, target coordinates
-//! on the forward strand) then SAM-style tags (docs/spec/alignment_formats.md).
+//! PAF as minimap2 writes it: twelve columns, then SAM-style tags.
 
 use super::tabular::{derive, value};
 use super::tags::{self, Want};
 use super::{err, Alignment, Result, Strand};
 
-/// PAF column 10 (residue matches): identities, from the edit script, a
-/// kept nident, length − mismatches − gaps, or (when exact) pident × length.
+/// PAF column 10, residue matches. Taken from nident if kept, else
+/// length - mismatches - gaps, else pident x length when that is exact.
 fn matches_of(r: &Alignment) -> Option<(String, Option<&'static str>)> {
     if let Some(v) = value(r, "nident") {
         return Some((v, Some("nident")));
@@ -16,7 +15,7 @@ fn matches_of(r: &Alignment) -> Option<(String, Option<&'static str>)> {
     if let (Some(l), Some(m), Some(g)) = (l, m, g) {
         return Some((format!("{}", l - m - g), None));
     }
-    // pident is printed to 3 decimals: exact while length < 100000
+    // pident has 3 decimals, so this is exact while length < 100000.
     if let (Some(l), Some(p)) = (l, num("pident")) && l < 100000.0 {
         return Some((format!("{}", (p * l / 100.0).round()), None));
     }

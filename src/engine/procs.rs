@@ -1,54 +1,43 @@
-//! `-procs K` (docs/decisions.md, "Worker processes"): the run's threads
-//! shared among K worker processes of about T/K threads each, so each
-//! process's address-space lock (page faults, the allocator's
-//! mmap/munmap/madvise) is shared by its own threads only, and its hot
-//! data stays near them (8 threads: one AMD CCX and its L3).
+//! `-procs K` splits the run's threads over K worker processes. Each
+//! process then has its own address-space lock for page faults and
+//! mmap/munmap, shared only by its own threads, and its hot data stays
+//! close to them.
 //!
-//! The parent process (the `blastn` or `rmblastn` program as run) starts K
-//! copies of its own executable with the same command line and
-//! `BLAST_RS_PROCS_WORKER` set; each is the ordinary engine on its share
-//! of the threads. Through each worker's standard input and output (a
-//! framed binary protocol, [`write_frame`]):
+//! The parent starts K copies of its own executable with the same command
+//! line and BLAST_RS_PROCS_WORKER set. Each worker runs the normal engine
+//! on its share of the threads and talks to the parent over stdin/stdout
+//! with a framed binary protocol:
 //!
-//! - the parent sends an init frame: the worker's threads, its share of
-//!   the decoded-subject budget (the run's total unchanged), and what only
-//!   the whole input decides: the default mode's contiguous table choice
-//!   ([`seed_rule`], as the one-process run makes it), or under
-//!   `-warts-and-all` the file's partitions ([`LazyParts`]; the parent
-//!   reads the file once, as one process does) and the worker's share of
-//!   them (contiguous, by threads);
-//! - default mode: a worker's query reader asks the parent for the next
-//!   unit when it runs out (a byte range of the query file cut at record
-//!   starts, about the window size it wants, with its first record's
-//!   index and `-parse_deflines` count), so workers pull work as they go;
-//!   the parent cuts the file as it is asked ([`Starts`]; ids checked
-//!   there, before any of them is searched);
-//! - each finished batch goes back as the caller's encoded result rows
-//!   (the result database's batches, tagged with their record range); the
-//!   parent decodes them and hands them to the run's own sink (the result
-//!   database writer: any order, its order index puts them back), so every
-//!   output is the one-process run's;
-//! - at the end, the worker's run-wide counters (`BLAST_RS_TIMING`) and
-//!   peak RSS, summed or listed by the parent.
+//! - The parent sends an init frame with the worker's threads, its share
+//!   of the decoded-subject budget, and decisions that depend on the whole
+//!   input: the default mode's lookup table choice, or under
+//!   -warts-and-all the file's partitions and the worker's share of them.
+//! - In default mode, workers ask the parent for the next unit (a byte
+//!   range of the query file cut at record starts) whenever they run out.
+//!   The parent cuts the file on demand and checks ids there.
+//! - Each finished batch is sent back as encoded result rows tagged with
+//!   its record range. The parent passes them to its own sink, which
+//!   restores the order, so the output matches a one-process run.
+//! - At the end each worker sends its timing counters and peak RSS.
 //!
-//! The database is opened by each worker (memory-mapped: shared through
-//! the page cache). A worker that fails, or ends without its summary,
-//! fails the run; the others are stopped.
+//! Each worker maps the database itself, so pages are shared through the
+//! page cache. If any worker fails or ends without its summary, the run
+//! fails and the others are stopped.
 
 use super::*;
 use crate::query::window::{Checkpoint, Starts};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// The environment variable marking a worker process (its index).
+/// Set to the worker's index in worker processes.
 const ENV_WORKER: &str = "BLAST_RS_PROCS_WORKER";
 
-/// The command line a binary was given (its workers get the same); set
-/// only by the `blastn` and `rmblastn` programs.
+/// The program's command line, passed on to workers. Set only by the
+/// blastn and rmblastn binaries.
 static ARGV: OnceLock<Vec<String>> = OnceLock::new();
 
-/// Called by the `blastn` and `rmblastn` programs with their command
-/// line: worker processes may be started (a library caller never does).
+/// Registers the command line so that worker processes can be started.
+/// Only the blastn and rmblastn binaries call this.
 pub fn binary(argv: &[String]) {
     let _ = ARGV.set(argv.to_vec());
 }
@@ -58,12 +47,12 @@ pub fn is_worker() -> bool {
     std::env::var_os(ENV_WORKER).is_some()
 }
 
-/// A worker's error when its parent closed the protocol (the parent then
-/// reports the run's error; the worker leaves quietly).
+/// Error when the parent closed the protocol. The parent reports the real
+/// error, so the worker exits quietly.
 const PARENT_GONE: &str = "worker: the parent process stopped";
 
-/// A worker's failure: its message on standard error (none when the
-/// parent stopped first: the parent's says why), exit code 3.
+/// Exits a failed worker with code 3, printing the error unless the parent
+/// stopped first.
 pub fn worker_exit(e: &str) -> ! {
     if !e.starts_with(PARENT_GONE) && !e.starts_with("worker: the parent process:") {
         eprintln!("BLAST engine error: {e}");
@@ -71,24 +60,22 @@ pub fn worker_exit(e: &str) -> ! {
     std::process::exit(3)
 }
 
-/// A `-procs` run's workers: the threads of each (T/K, the remainder
-/// spread over the first ones).
+/// Threads per worker process.
 #[derive(Clone, Debug)]
 pub struct Procs {
     pub threads: Vec<usize>,
 }
 
-/// Prints why a `-procs` run runs as one process.
+/// Prints why a -procs run falls back to one process.
 pub fn note(r: &Resolved, why: &str) {
     if r.procs > 1 && !is_worker() {
         eprintln!("Note: -procs {}: {why}; running as one process", r.procs);
     }
 }
 
-/// Refuses `-procs` outside the `blastn` and `rmblastn` programs: worker
-/// processes are copies of the running executable, which for a library
-/// caller is its own program (for Python, the interpreter). A library
-/// caller uses `-num_threads`.
+/// Refuses -procs outside the blastn and rmblastn binaries. Workers are
+/// copies of the running executable, which for a library caller (or
+/// Python) is the wrong program.
 pub fn in_process(r: &Resolved) -> Result<(), String> {
     if r.procs > 1 && ARGV.get().is_none() && !is_worker() {
         return Err(format!(
@@ -100,9 +87,8 @@ pub fn in_process(r: &Resolved) -> Result<(), String> {
     Ok(())
 }
 
-/// The run's worker processes (`None`: the run is one process, as by
-/// default; with `-procs` given, a one-line note says why). A library
-/// caller's `-procs` is refused ([`in_process`]).
+/// Plans the worker processes, or returns None for a one-process run. If
+/// -procs was given but cannot be used, a note says why.
 pub fn plan(r: &Resolved) -> Result<Option<Procs>, String> {
     in_process(r)?;
     if r.procs <= 1 || is_worker() {
@@ -125,15 +111,14 @@ pub fn plan(r: &Resolved) -> Result<Option<Procs>, String> {
     Ok(Some(Procs { threads: split(r.threads, r.procs) }))
 }
 
-/// `t` threads over `k` processes: t/k each, the remainder one each to the
-/// first ones.
+/// Splits `t` threads over `k` processes, the remainder going to the first.
 fn split(t: usize, k: usize) -> Vec<usize> {
     let k = k.clamp(1, t.max(1));
     (0..k).map(|i| t / k + usize::from(i < t % k)).collect()
 }
 
 // ---------------------------------------------------------------------------
-// frames: a tag byte, a little-endian u64 length, the payload
+// Frames are a tag byte, a little-endian u64 length, then the payload.
 
 fn write_frame(w: &mut impl Write, tag: u8, payload: &[u8]) -> std::io::Result<()> {
     w.write_all(&[tag])?;
@@ -142,7 +127,7 @@ fn write_frame(w: &mut impl Write, tag: u8, payload: &[u8]) -> std::io::Result<(
     w.flush()
 }
 
-/// The next frame, or `None` at the end of the input.
+/// Reads the next frame, or None at end of input.
 fn read_frame(r: &mut impl Read) -> std::io::Result<Option<(u8, Vec<u8>)>> {
     let mut tag = [0u8; 1];
     match r.read(&mut tag)? {
@@ -156,7 +141,6 @@ fn read_frame(r: &mut impl Read) -> std::io::Result<Option<(u8, Vec<u8>)>> {
     Ok(Some((tag[0], p)))
 }
 
-/// A payload being written.
 #[derive(Default)]
 struct Enc(Vec<u8>);
 
@@ -172,7 +156,6 @@ impl Enc {
     }
 }
 
-/// A payload being read.
 struct Dec<'a>(&'a [u8]);
 
 impl<'a> Dec<'a> {
@@ -209,12 +192,11 @@ fn lut_type(c: u64) -> Result<LutType, String> {
 }
 
 // ---------------------------------------------------------------------------
-// what the parent decides for the whole input
+// Decisions the parent makes for the whole input.
 
-/// The default mode's contiguous table choice ([`run_seed_rule`]) as the
-/// one-process run makes it: on the records from the start until the
-/// choice can't change ([`seed_settled`]), else on every record. `None`:
-/// no rule (a discontiguous template, or `-warts-and-all`).
+/// The default mode's contiguous table choice, made exactly as a
+/// one-process run makes it: read records until the choice is settled.
+/// None for discontiguous templates and -warts-and-all.
 fn seed_rule(r: &Resolved) -> Result<Option<(LutType, usize)>, String> {
     if !per_query(r) || r.core.mb_template_length != 0 {
         return Ok(None);
@@ -240,8 +222,7 @@ fn seed_rule(r: &Resolved) -> Result<Option<(LutType, usize)>, String> {
     Ok(Some(run_seed_rule(&recs, &stored, &lo, ws)?))
 }
 
-/// `-warts-and-all`'s partitions of the query file ([`LazyParts::scan`]:
-/// the file read once, `-parse_deflines` ids checked).
+/// The -warts-and-all partitions of the query file, read once by the parent.
 fn warts_parts(r: &Resolved) -> Result<LazyParts, String> {
     LazyParts { path: r.query.clone(), loc: r.query_loc, parse: r.parse_deflines,
                 rmblast: r.program == crate::cli::frontend::Program::Rmblastn, p: r.query_parts.max(1), records: 0,
@@ -249,8 +230,8 @@ fn warts_parts(r: &Resolved) -> Result<LazyParts, String> {
         .scan(r)
 }
 
-/// `-warts-and-all`'s P partitions over the workers: contiguous, in
-/// proportion to their threads.
+/// Assigns the P partitions to workers contiguously, in proportion to
+/// their threads.
 fn warts_shares(p: usize, threads: &[usize]) -> Vec<std::ops::Range<usize>> {
     let total: usize = threads.iter().sum::<usize>().max(1);
     let mut upto = 0usize;
@@ -288,9 +269,8 @@ fn get_lazy(d: &mut Dec, r: &Resolved) -> Result<LazyParts, String> {
 }
 
 // ---------------------------------------------------------------------------
-// the parent
+// Parent side.
 
-/// A worker's end: its counters and peak RSS (kB) once it sent them.
 struct Summary {
     hwm_kb: u64,
 }
@@ -302,10 +282,10 @@ enum Msg<X> {
     Fail(String),
 }
 
-/// Runs the search in the worker processes of `procs`: their batches,
-/// decoded by `decode` (on a thread per worker), go to `sink` (on this
-/// thread) in completion order. `extra`: the caller's payload for its
-/// workers ([`Init::extra`]). Returns the number of query records.
+/// Runs the search in worker processes. Batches are decoded by `decode` on
+/// one thread per worker and passed to `sink` on this thread in completion
+/// order. `extra` is passed to the workers as [`Init::extra`]. Returns the
+/// number of query records.
 pub fn run_parent<X: Send>(r: &Resolved, tgt: &Target, procs: &Procs, extra: &[u8],
                            decode: &(dyn Fn(&[u8]) -> Result<X, String> + Sync), sink: &mut SendSink<X>)
                            -> Result<usize, String> {
@@ -352,7 +332,7 @@ fn parent_inner<X: Send>(r: &Resolved, tgt: &Target, procs: &Procs, extra: &[u8]
     let k = kids.len();
     let total_threads: usize = procs.threads.iter().sum();
     let rmblast = r.program == crate::cli::frontend::Program::Rmblastn;
-    // the whole input's facts, while the workers open the database
+    // Work out the whole-input decisions while the workers open the database.
     let t = std::time::Instant::now();
     let lazy = if per_query(r) { None } else { Some(warts_parts(r)?) };
     let seed = seed_rule(r)?;
@@ -391,17 +371,16 @@ fn parent_inner<X: Send>(r: &Resolved, tgt: &Target, procs: &Procs, extra: &[u8]
     let records = std::sync::atomic::AtomicUsize::new(0);
     let mut summaries: Vec<Option<Summary>> = (0..k).map(|_| None).collect();
     let result = std::thread::scope(|s| -> Result<(), String> {
-        // the dispatcher: units as the workers ask, cut from the file as it
-        // goes
+        // Dispatcher: cuts the next unit from the file whenever a worker asks.
         let (main_tx, main_rx) = std::sync::mpsc::sync_channel::<Msg<X>>(4 * k);
         let (want_tx, want_rx) = std::sync::mpsc::channel::<(usize, u64)>();
         {
             let main_tx = main_tx.clone();
             let (units, unit_counts, records) = (&units, &unit_counts, &records);
             let default_mode = lazy.is_none();
-            // a unit: the window the worker asks for, at most an even share
-            // of the file (an input of fewer windows than workers still
-            // reaches them all)
+            // A unit is the size the worker asks for, capped at an even
+            // share of the file so that small inputs still reach every
+            // worker.
             let share = size.map_or(u64::MAX, |n| n.div_ceil(k as u64).max(1));
             s.spawn(move || {
                 let mut stdins = stdins;
@@ -457,14 +436,14 @@ fn parent_inner<X: Send>(r: &Resolved, tgt: &Target, procs: &Procs, extra: &[u8]
                         Ok(None) => (b'X', Vec::new()),
                         Err(e) => {
                             failed = true;
-                            // the workers' next asks find their input closed
+                            // Close all inputs so the workers stop.
                             stdins.iter_mut().for_each(|x| drop(x.take()));
                             let _ = main_tx.send(Msg::Fail(e));
                             continue;
                         }
                     };
                     if let Some(w) = stdins[i].as_mut() {
-                        // a worker gone: its reader reports it
+                        // If the worker is gone, its reader thread reports it.
                         if write_frame(w, frame.0, &frame.1).is_err() {
                             stdins[i] = None;
                         }
@@ -596,23 +575,22 @@ fn parent_inner<X: Send>(r: &Resolved, tgt: &Target, procs: &Procs, extra: &[u8]
 }
 
 // ---------------------------------------------------------------------------
-// a worker
+// Worker side.
 
-/// What a worker is told before it searches.
+/// Settings a worker receives before it searches.
 pub struct Init {
     pub index: usize,
-    /// its threads
     pub threads: usize,
-    /// its share of the decoded-subject budget, bytes
+    /// Share of the decoded-subject budget in bytes.
     pub subject_bytes: usize,
     size: Option<u64>,
     seed: Option<(LutType, usize)>,
     lazy: Option<Vec<u8>>,
-    /// the caller's payload ([`run_parent`]'s `extra`)
+    /// The `extra` payload given to [`run_parent`].
     pub extra: Vec<u8>,
 }
 
-/// A worker's init frame from the parent (on standard input).
+/// Reads the init frame from the parent on stdin.
 pub fn worker_init() -> Result<Init, String> {
     let f = read_frame(&mut std::io::stdin().lock()).map_err(|e| format!("worker: {e}"))?;
     let Some((b'I', p)) = f else { return Err("worker: no init frame from the parent process".into()) };
@@ -627,7 +605,7 @@ pub fn worker_init() -> Result<Init, String> {
         _ => None,
     };
     let extra = d.bytes()?.to_vec();
-    // the partitions are read once the worker's options are set
+    // Partitions are decoded later, once the worker's options are set.
     let lazy = match d.u64()? {
         1 => Some(d.0.to_vec()),
         _ => None,
@@ -635,7 +613,7 @@ pub fn worker_init() -> Result<Init, String> {
     Ok(Init { index, threads, subject_bytes, size, seed, lazy, extra })
 }
 
-/// A worker's units of the query file, asked of the parent.
+/// Source of query file units, requested from the parent.
 pub(crate) struct Units {
     out: Arc<Mutex<BufWriter<std::fs::File>>>,
     path: String,
@@ -645,8 +623,8 @@ pub(crate) struct Units {
 }
 
 impl Units {
-    /// The next unit, about `want` bytes: its reader and (`-parse_deflines`)
-    /// id numbering; `None`: no more.
+    /// Requests the next unit of about `want` bytes. Returns its reader and,
+    /// under -parse_deflines, the id numbering to resume from.
     pub(crate) fn next(&mut self, want: usize)
                        -> Result<Option<(QueryReader, Option<crate::output::tabular::IdState>)>, String> {
         let lost = |e: std::io::Error| format!("worker: the parent process: {e}");
@@ -675,10 +653,8 @@ impl Units {
     }
 }
 
-/// A worker's search: `r` (its threads and subject budget set from
-/// `init`) on its units or partitions, each finished batch encoded by
-/// `each` (on the thread that ran it) and sent to the parent; then its
-/// counters.
+/// Runs a worker's search. Each finished batch is encoded by `each` on the
+/// thread that ran it and sent to the parent, followed by the counters.
 pub fn run_worker(r: &Resolved, tgt: &Target, init: &Init, each: &EachHook<Vec<u8>>) -> Result<(), String> {
     let fd = std::io::stdout().lock();
     let file = std::os::fd::AsFd::as_fd(&fd).try_clone_to_owned().map_err(|e| format!("worker: {e}"))?;
@@ -734,7 +710,7 @@ mod tests {
 
     #[test]
     fn library_callers_cannot_start_workers() {
-        // no binary() here: the test harness is a library caller
+        // binary() is not called, so the test harness is a library caller
         let q = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"); // any readable file
         let res = |a: &[&str]| crate::cli::frontend::resolve_program(crate::cli::frontend::Program::Blastn, a).unwrap();
         let one = res(&["-query", q, "-db", "d", "-num_threads", "2"]);

@@ -1,7 +1,5 @@
-//! Output: tabular `-outfmt 6/7/10/20` (`tabular`: every column, comment
-//! blocks, taxonomy), RMBlast's statistics columns (`rmblast`), BLAST's
-//! number formatting (`text`), and the alignment-format converter
-//! (`alnfmt`: SAM, PAF, CIGAR).
+//! Output writers: BLAST tabular and pairwise text, RMBlast's statistics
+//! columns, database result files, and conversion to SAM, PAF and CIGAR.
 
 pub mod alnfmt;
 mod html_entities;

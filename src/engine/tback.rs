@@ -1,13 +1,13 @@
-//! One batch's traceback: the (subject, query) lists in BLAST's order (OID
-//! ascending, queries descending), aligned in SIMD waves over groups of
-//! lists, the second hit-list heap, the traceback pipes and filters, then
-//! each query's final sort and prune.
+//! Traceback for one batch. Lists are processed in BLAST's order (OID
+//! ascending, then query descending) and aligned in SIMD waves over groups
+//! of lists. The results go through the second hit-list heap, the
+//! traceback filters, and each query's final sort and prune.
 
 #![allow(unused_imports)]
 use super::*;
 
-/// The traceback of one batch's preliminary lists (`global`, per query of
-/// the batch; `idx`: those queries' record numbers).
+/// Runs the traceback on a batch's prelim lists. `global` holds one entry
+/// per query and `idx` their record numbers.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &QueryBatch, bp: &BatchParams,
                               global: Vec<Vec<List<PHsp>>>, idx: &[usize], obs: &mut impl Observer)
@@ -17,7 +17,7 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
     let mut results: Vec<QueryHits> = Vec::new();
     let nq = global.len();
     let q = &setup.query;
-    // traceback in BLAST's order: OID ascending, then query descending
+    // BLAST's order: OID ascending, then query descending.
     let mut jobs: Vec<(u32, usize, Vec<PHsp>)> = Vec::with_capacity(global.iter().map(|h| h.len()).sum());
     for (qi, h) in global.into_iter().enumerate() {
         for l in h {
@@ -32,8 +32,8 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
         x_dropoff: bp.gap_x_dropoff_final,
         cutoff: bp.hit_cutoff.clone(),
         min_diag_separation: o.min_diag_separation,
-        // -complexity_adjust (task rmblastn): the matrix's lambda and
-        // base frequencies
+        // rmblastn -complexity_adjust uses the matrix's lambda and base
+        // frequencies.
         complexity: if o.complexity_adjusted_scoring {
             user_matrix.as_ref().map(|(_, m)| (traceback::complexity_lambda(&m.m, &m.freqs), m.freqs))
         } else {
@@ -57,7 +57,8 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
     let mut fin: Vec<HitHeap<TbHsp>> = (0..nq).map(|_| HitHeap::new(o.hitlist_size.max(1) as usize)).collect();
     if !o.gapped_calculation {
         for (oid, qi, list) in jobs {
-            // BLAST_ComputeTraceback without traceback: bit scores only
+            // Ungapped search: as in BLAST_ComputeTraceback, only bit scores
+            // are computed.
             let hsps: Vec<TbHsp> = list
                 .into_iter()
                 .map(|p| {
@@ -74,11 +75,10 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
             fin[qi].update(oid, hsps);
         }
     } else {
-        // the lists in groups (in BLAST's order), each group's
-        // alignments in waves (traceback::traceback_waves), then each
-        // list's result taken in order
-        // groups are smaller with threads (about sixteen per thread), so the
-        // pool has work to spread; their results are applied in order
+        // Lists are cut into groups in BLAST's order and each group is
+        // aligned in waves. With threads, groups are smaller (about sixteen
+        // per thread) so the pool has work to spread. Results are always
+        // applied in order.
         const TB_GROUP_BYTES: usize = 64 << 20;
         const TB_GROUP_LISTS: usize = 4096;
         let t = run.threads;
@@ -88,29 +88,25 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
         } else {
             (TB_GROUP_BYTES, TB_GROUP_LISTS)
         };
-        // a group: its subjects (decoded by the worker that traces it, so
-        // only the groups in flight hold subjects) and its lists
+        // Subjects are decoded by the worker that traces the group, so only
+        // groups in flight hold decoded subjects.
         struct Group {
             oids: Vec<u32>,
-            /// per subject: how it is read (`Run::subjects`: shared whole or
-            /// in a partition, if it fits when the group runs; else windows
-            /// decoded by the group's worker)
+            /// How each subject is read.
             shared: Vec<Kind>,
             lists: Vec<(usize, u32, usize, Vec<Hsp>)>,
         }
         let ctx_len = |h: &Hsp| q.contexts[h.context as usize].len;
-        // the subjects decoded only where the traceback can read
-        // ([`tb_ranges`]), into compact windows in the worker's arena
-        // (packed bytes unpacked, the override runs laid over them)
+        // Subjects are decoded only where the traceback can read
+        // ([`tb_ranges`]), into compact windows in the worker's arena.
+        // BLAST_RS_WINDOW_CHECK verifies windows against whole subjects.
         let check = std::env::var_os("BLAST_RS_WINDOW_CHECK").is_some();
-        // subjects' windows (sb ranges) from their lists
         let windows = |oid: u32, hsps: &[&[Hsp]], r: &mut Vec<(usize, usize)>, w: &mut Vec<(usize, usize)>| {
             tb_ranges(tgt.len(oid as usize), hsps.iter().flat_map(|l| l.iter()).map(|h| (h.s_off, h.s_end, ctx_len(h))), r, w);
         };
-        // a group's decoded bytes when traced alone, plus one merge gap per
-        // window: a piece of several groups decodes at most their sum (a
-        // shared subject once, its groups' windows merged, each merge
-        // bridging less than a gap)
+        // A group's decoded bytes when traced alone, plus one merge gap per
+        // window. A piece of several groups decodes at most the sum, since
+        // each merge bridges less than a gap.
         let group_bytes = |g: &Group| {
             let mut per: Vec<Vec<&[Hsp]>> = vec![Vec::new(); g.oids.len()];
             for (si, _, _, l) in &g.lists {
@@ -122,25 +118,22 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
                 w.iter().map(|&(a, b)| b - a + WINDOW_GAP).sum::<usize>()
             }).sum::<usize>()
         };
-        // each list cut to -max_hsps as soon as it is traced (what `apply`
-        // does before the hit-list heap; the cut depends on the list
-        // alone), so the dropped HSPs' edit scripts are freed while the
-        // rest of the piece is still traced. The digest observers see
-        // every traced HSP: then the lists stay whole until `apply`.
+        // Cut each list to -max_hsps as soon as it is traced, so dropped
+        // edit scripts are freed early. `apply` makes the same cut, which
+        // depends only on the list. Observers that want every traced HSP
+        // get the whole lists.
         let keep_all = tp.tries;
         let done = |h: &mut Vec<TbHsp>| {
             if !keep_all {
                 trim_for_max_hsps(h, o);
             }
         };
-        // groups `gs` (consecutive) traced as one: a subject that ends one
-        // group and starts the next is decoded once (the union of its
-        // lists' windows); the results in list order
+        // Traces consecutive groups `gs` as one piece. A subject spanning
+        // two groups is decoded once. Results come back in list order.
         let trace = |gs: &[Group], sc: &mut crate::engine::prelim::Scratch| {
             let (ar, eng) = (&mut sc.wins, &mut sc.lanes);
             ar.clear();
-            // each group's subjects' arena numbers, then each arena
-            // subject's lists
+            // Number the piece's subjects, then collect each one's lists.
             let mut oids: Vec<u32> = Vec::new();
             let mut sh: Vec<Kind> = Vec::new();
             let map: Vec<Vec<usize>> = gs.iter().map(|g| {
@@ -152,10 +145,10 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
                     oids.len() - 1
                 }).collect()
             }).collect();
-            // shared subjects read whole (decoded by the first group to
-            // need them), held by this piece until it is traced; the others,
-            // and those that do not fit in the budget now, in windows in
-            // this worker's arena
+            // Shared subjects are read whole, decoded by the first group
+            // that needs them and held until this piece is done. Others,
+            // and shared ones that do not fit the budget now, are read in
+            // windows in this worker's arena.
             let held: Vec<Option<std::sync::Arc<Entry>>> = oids.iter().zip(&sh).map(|(&oid, &k)| run.subjects.get(tgt, oid, k)).collect();
             let whole_of: Vec<Option<&[u8]>> = oids.iter().zip(&sh).zip(&held)
                 .map(|((&oid, &k), e)| e.as_ref().map(|e| match k {
@@ -167,7 +160,6 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
                 }))
                 .collect();
             if check {
-                // a shared subject is the whole subject
                 for (&oid, w) in oids.iter().zip(&whole_of) {
                     if let Some(w) = w {
                         assert!(*w == &tgt.blastna_search(oid as usize)[..], "BLAST_RS_WINDOW_CHECK: shared subject differs");
@@ -186,8 +178,7 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
                     per[m[*si]].push(&l[..]);
                 }
             }
-            // every subject's windows first, the arena sized once to
-            // their bytes (no growth copies), then the decode
+            // Compute all windows first so the arena is sized once.
             let mut r = Vec::new();
             let wins: Vec<(u32, Vec<(usize, usize)>)> = oids.iter().zip(&per).zip(&whole_of).filter(|(_, w)| w.is_none())
                 .map(|((&oid, l), _)| {
@@ -197,8 +188,8 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
                 }).collect();
             let need: usize = wins.iter().flat_map(|(_, w)| w).map(|&(a, b)| b - a).sum();
             if ar.buf.capacity() < need {
-                // a fresh exact allocation: no copy of the old one, no
-                // doubling (the arena is empty here)
+                // The arena is empty here, so allocate exactly instead of
+                // growing.
                 ar.buf = Vec::with_capacity(need);
             }
             for (oid, w) in wins {
@@ -213,7 +204,7 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
                 .collect();
             let r = traceback::traceback_waves(eng, &tp, q, setup.nomask.as_deref(), &refs, &done);
             if check {
-                // the same groups traced on whole subjects must agree
+                // Tracing on whole subjects must give the same result.
                 let whole: Vec<Vec<u8>> = oids.iter().map(|&oid| tgt.blastna_search(oid as usize)).collect();
                 let wrefs: Vec<(crate::seq::packed::Subj, &[Hsp])> = gs.iter().zip(&map)
                     .flat_map(|(g, m)| g.lists.iter().map(move |(si, _, _, l)| (m[*si], &l[..])))
@@ -221,15 +212,15 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
                     .collect();
                 let r2 = traceback::traceback_waves(eng, &tp, q, setup.nomask.as_deref(), &wrefs, &done);
                 assert!(r.iter().zip(&r2).all(|(a, b)| a.0 == b.0), "BLAST_RS_WINDOW_CHECK: windowed traceback differs");
-                // and every window byte equals the whole subject's, within
-                // the bound
+                // Every window byte must match the whole subject, and the
+                // total must stay within the group bound.
                 let mut bytes = 0usize;
                 for (si, w) in whole.iter().enumerate().filter(|(si, _)| whole_of[*si].is_none()) {
                     let s = ar.subj(aidx[si]);
                     for k in 0..s.n_wins() {
                         let v = s.win(k);
-                        // (a shared subject that did not fit: windows the
-                        // group sizes did not count)
+                        // Shared subjects that did not fit are not counted
+                        // in the group sizes.
                         if sh[si] == Kind::Win {
                             bytes += v.buf.len();
                         }
@@ -239,16 +230,14 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
                 }
                 assert!(bytes <= gs.iter().map(group_bytes).sum::<usize>(), "BLAST_RS_WINDOW_CHECK: piece bytes exceed its groups'");
             }
-            // a piece's windows can be large (a long subject's lists in
-            // windows, e.g. when it did not fit in the budget): the arena
-            // keeps at most ARENA_KEEP between pieces
+            // A piece's windows can be large, e.g. a long subject that did
+            // not fit the budget, so do not keep more than ARENA_KEEP.
             if sc.wins.buf.capacity() > ARENA_KEEP {
                 sc.wins = Default::default();
             }
             run.subjects.release(oids.iter().zip(&sh).zip(held).filter_map(|((&oid, &k), e)| e.map(|e| (SubjCache::key(oid, k), e))));
             r
         };
-        // the groups, in BLAST's order
         let mut groups: Vec<Group> = Vec::new();
         let mut jobs = jobs.into_iter().peekable();
         while jobs.peek().is_some() {
@@ -257,9 +246,9 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
             while bytes < max_bytes && g.lists.len() < max_lists {
                 let Some((oid, qi, list)) = jobs.next() else { break };
                 if g.oids.last() != Some(&oid) {
-                    // a shared subject costs the group no decode: its
-                    // lists group by count alone. BLAST_RS_WINDOW_CHECK:
-                    // long subjects in windows, so the windows are checked
+                    // Shared subjects cost the group no decode bytes. Under
+                    // BLAST_RS_WINDOW_CHECK long subjects use windows so
+                    // that the windows get checked.
                     let mut s = run.subjects.kind(tgt, oid);
                     if check && s == Kind::Whole {
                         s = Kind::Win;
@@ -285,21 +274,18 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
                 }
             }
         };
-        // caller-first (no validation: a group's traceback is a pure
-        // function of the group); applied in BLAST's order
+        // Caller-first scheduling. A group's traceback depends only on the
+        // group, so no validation is needed. Results are applied in order.
         let mut sc = run.scratch();
         let st = crate::seq::sched::caller_first(run.th.pool(), run.th.helpers(), groups.len(), 4 * t,
                                      |k| trace(&groups[k..k + 1], &mut run.scratch()), |ks, traced| {
             match traced {
                 Some(t) => apply(&groups[ks.start], t),
                 None => {
-                    // one group, or a merged run: its groups traced
-                    // together (full SIMD waves, as at one thread) in
-                    // pieces whose decoded windows stay within the cap,
-                    // the results applied per group in order
-                    // each piece: whole groups, its decoded windows within
-                    // a thread's share of the memory left, measured before
-                    // the piece (a piece holds at least one group)
+                    // A merged run of groups is traced together, for full
+                    // SIMD waves, in pieces of whole groups whose decoded
+                    // windows fit a thread's share of the remaining memory.
+                    // A piece holds at least one group.
                     let gs = &groups[ks];
                     let b: Vec<usize> = if gs.len() > 1 { gs.iter().map(group_bytes).collect() } else { vec![0] };
                     let mut k = 0;
@@ -317,8 +303,8 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
         })?;
         crate::seq::sched::record(&st);
     }
-    // the traceback pipes, s_FilterBlastResults, then the final sort,
-    // prune, and each list by e-value
+    // Traceback pipes, s_FilterBlastResults, then the final sort, prune
+    // and per-list e-value sort.
     let qlen = |c: i32| q.contexts[c as usize].len as i32;
     let traced = tback_pipe(o, r.warts_and_all, fin.into_iter().map(|h| h.lists).collect(), &qlen);
     for (qi, mut lists) in traced.into_iter().enumerate() {
@@ -349,27 +335,26 @@ pub(crate) fn traceback_batch(r: &Resolved, run: &Run, tgt: &Target, setup: &Que
 
 use super::subjcache::{Entry, Kind, SubjCache};
 
-/// Subjects shorter than this are decoded whole (BLAST's
-/// MAX_SUBJECT_OFFSET; decode_ranges.md §2.2).
+/// Subjects shorter than this are decoded whole. Matches BLAST's
+/// MAX_SUBJECT_OFFSET, below which the traceback may read the whole subject.
 pub(crate) const WHOLE_BELOW: usize = 90_000;
-/// MAX_TOTAL_GAPS (blast_gapalign.c), part of the read margin.
+/// MAX_TOTAL_GAPS from blast_gapalign.c, part of the read margin.
 const MAX_TOTAL_GAPS: usize = 3000;
-/// The window arena bytes a worker keeps between traced pieces.
+/// Window arena bytes a worker keeps between traced pieces.
 const ARENA_KEEP: usize = 64 << 20;
-/// Window merge gap ([`crate::seq::packed::sb_windows`]).
+/// Windows closer than this are merged.
 const WINDOW_GAP: usize = 1024;
 
-/// The read margin of an HSP's traceback on a context of `ctx_len`
-/// (decode_ranges.md §2.2: every read lies in `[s_off - P, s_end + P)`,
-/// `P = 2 * context length + MAX_TOTAL_GAPS + 2`).
+/// Read margin of an HSP's traceback. Every subject read lies within
+/// `[s_off - P, s_end + P)` with `P = 2 * ctx_len + MAX_TOTAL_GAPS + 2`.
 fn margin(ctx_len: usize) -> usize {
     2 * ctx_len + MAX_TOTAL_GAPS + 2
 }
 
-/// The sb windows the traceback of `hsps` (`(s_off, s_end, context
-/// length)`) reads on a subject of length `n`, into `out` (`r`: scratch):
-/// subjects below [`WHOLE_BELOW`] whole, others the HSPs' ranges widened
-/// by [`margin`], merged.
+/// Windows the traceback of `hsps` reads on a subject of length `n`, given
+/// as `(s_off, s_end, context length)`. Subjects below [`WHOLE_BELOW`] are
+/// read whole; otherwise the HSP ranges are widened by [`margin`] and
+/// merged. `r` is scratch.
 pub(crate) fn tb_ranges(n: usize, hsps: impl Iterator<Item = (i32, i32, usize)>, r: &mut Vec<(usize, usize)>,
                         out: &mut Vec<(usize, usize)>) {
     out.clear();
@@ -385,13 +370,10 @@ pub(crate) fn tb_ranges(n: usize, hsps: impl Iterator<Item = (i32, i32, usize)>,
     crate::seq::packed::sb_windows(r, n, WINDOW_GAP, out);
 }
 
-/// The decoded-window bytes the next traced piece may take with `threads`
-/// working threads: a thread's share of what the memory rule
-/// ([`super::bigdb::mem_per_thread`] per thread) leaves above the resident set now
-/// (VmRSS, read per piece; where it is unreadable, the whole rule), the
-/// caller's arena (`reused` bytes, which the piece overwrites) not counted
-/// as used. `BLAST_RS_TB_BYTES` overrides it (tests: 1 = every group
-/// alone).
+/// Decoded-window bytes the next piece may use: a thread's share of the
+/// budget left above the current RSS. The caller's arena (`reused` bytes)
+/// is overwritten by the piece, so it does not count as used.
+/// BLAST_RS_TB_BYTES overrides this; 1 traces every group alone.
 fn tb_piece_bytes(threads: usize, reused: usize) -> usize {
     let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<usize>().ok());
     static B: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
@@ -403,8 +385,8 @@ fn tb_piece_bytes(threads: usize, reused: usize) -> usize {
     (super::bigdb::budget(t) as usize).saturating_sub(rss) / t
 }
 
-/// The end of the piece that starts at item `start` of items with bounds
-/// `b`: the most items whose bounds sum to at most `cap` (at least one).
+/// End of the piece starting at `start`: as many items as fit in `cap`,
+/// and at least one.
 pub(crate) fn piece_end(b: &[usize], start: usize, cap: usize) -> usize {
     let mut sum = b[start];
     let mut k = start + 1;
@@ -431,16 +413,14 @@ mod tests {
 
     #[test]
     fn windows_cover_every_read_and_merge_per_subject() {
-        // the windows of a piece's subject (all its lists together) cover
-        // each HSP's reads, and take no more bytes than its lists' windows
-        // decoded separately (the old per-group decode) plus one merge gap
-        // per window (the piece cap's bound)
+        // A subject's merged windows cover every HSP read and take no more
+        // bytes than its lists' separate windows plus one gap per window.
         let mut rnd = rng(0x9e37_79b9_7f4a_7c15);
         let (mut r, mut w, mut wl) = (Vec::new(), Vec::new(), Vec::new());
         let mut bridged = 0;
         for it in 0..4000 {
             // half wide (long contexts, megabase subjects), half dense
-            // (short contexts just above WHOLE_BELOW: windows a gap apart)
+            // (short contexts just above WHOLE_BELOW)
             let dense = it % 2 == 1;
             let n = if dense { WHOLE_BELOW - 10 + rnd(40_000) as usize } else { rnd(3_000_000) as usize };
             let (span, ctx) = if dense { (300, 50) } else { (30_000, 30_000) };
@@ -463,8 +443,7 @@ mod tests {
             assert!(merged <= sep || lists.iter().all(|l| l.is_empty()), "n {n} merged {merged} separate {sep}");
             // sorted, disjoint, within the sb range
             assert!(w.windows(2).all(|p| p[0].1 < p[1].0) && w.iter().all(|&(a, b)| a <= b && b <= n + 2));
-            // every read: sb [s_off - P, s_end + P + 2) clamped (whole below
-            // WHOLE_BELOW)
+            // every read [s_off - P, s_end + P + 2), clamped
             for &(a, b, c) in lists.iter().flatten() {
                 let (lo, hi) = if n < WHOLE_BELOW {
                     (0, n + 2)
@@ -475,8 +454,8 @@ mod tests {
                 assert!(lo >= hi || w.iter().any(|&(x, y)| x <= lo && hi <= y), "n {n} read {lo}..{hi} not in {w:?}");
             }
         }
-        // the gap term is needed: windows of two lists less than a gap
-        // apart merge, bridging bytes neither list decodes
+        // the gap term is needed: close windows of two lists merge and
+        // bridge bytes neither list decodes
         assert!(bridged > 0);
     }
 

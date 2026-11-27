@@ -1,20 +1,19 @@
 #!/usr/bin/env python3
-"""Seeding gate (track A, docs/research/seed_scan_findings.md): BLAST's seeds for
-blastn command lines, from blast-rs's port of BLAST's own scan
-(`seedscan`, src/scan.rs), against the instrumented blastn's RMB_DIGEST.
+"""Compares blast-rs's seeds (the `seedscan` binary) with the RMB_DIGEST
+output of instrumented blastn for a range of command lines.
 
     python3 -I tests/gates/seed_scan.py [--filter REGEX] [--list]
 
-For each case, blastn.digest (-num_threads 1, BATCH_SIZE large so the query
-file is one batch) writes one line per word-finder call with seeds:
-`batch qlen oid seeds seed_hash ...`; seedscan prints the same first five
-columns. A case passes when the line lists are identical. The cases cover
-every row of docs/spec/seed_order.md's "Reachable combinations" table (each
-table kind, width, stride, scanner and extender), plus ambiguous query
+Instrumented blastn runs with -num_threads 1 and a large BATCH_SIZE so the
+query file is one batch, and writes one line per word-finder call with
+seeds (`batch qlen oid seeds seed_hash ...`). seedscan prints the same
+first five columns, and a case passes when the line lists are identical.
+The cases cover every lookup table kind, width, stride, scanner and
+extender BLAST can reach (docs/spec/seed_order.md), plus ambiguous query
 bases, multi-query batches, the SmallNa overflow fallback, short subjects,
--subject, and subjects over 5 Mb (two chunks) from a database and from
--subject. The coverage of (table, lut, step, scanner, extender) is printed
-at the end, and checked against EXPECTED.
+and subjects over 5 Mb from both a database and -subject. Coverage of
+(table, lut, step, scanner, extender) is printed at the end and checked
+against EXPECTED.
 
 Environment: CORPUS (blastn corpus), SEEDSCAN (binary), SCRATCH (work dir).
 """
@@ -276,8 +275,8 @@ CASES = [
     ('shorts_mb', 'megablast', 12, 'e100000', 'subjfx:shorts', ['-ungapped']),
 ]
 
-# phase 2: discontiguous megablast, every template (weight 11/12, length
-# 16/18/21, coding / optimal / both), dc-megablast and megablast -template_*
+# Discontiguous megablast, every template (weight 11/12, length 16/18/21,
+# coding / optimal / both), dc-megablast and megablast -template_*.
 DISC_CASES = []
 for _w in (11, 12):
     for _l in (16, 18, 21):
@@ -294,8 +293,8 @@ DISC_CASES += [
 ]
 CASES += DISC_CASES
 
-# beyond phase 2: query lower-case masks (lookup segments), -strand, and
-# -subject soft masking (scan ranges, generic scanners and extenders)
+# Query lower-case masks (lookup segments), -strand, and -subject soft
+# masking (scan ranges, generic scanners and extenders).
 LC = ['-lcase_masking']
 MASK_CASES = [
     ('lc_sn', 'blastn', None, 'c3000@100000', 'chr21', LC),
@@ -336,8 +335,8 @@ MASK_CASES = [
 ]
 CASES += MASK_CASES
 
-# the query layer (src/blastn/query_layer.rs): DUST, -query_loc, hard
-# masking, with -strand and lower case
+# Query preparation: DUST, -query_loc and hard masking, with -strand and
+# lower case.
 D = ['-dust', 'yes']
 QL_CASES = [
     ('ql_dust_sn', 'blastn', None, 'c3000@100000', 'chr21', D),
@@ -364,9 +363,9 @@ QL_CASES = [
 ]
 CASES += QL_CASES
 
-# query splitting (src/blastn/query_layer.rs plan_chunks / build_chunk):
-# chunk layout, per-chunk DUST, BLAST's chunk mask restriction (our side runs
-# -warts-and-all); the 7th field is extra environment
+# Query splitting: chunk layout, per-chunk DUST and BLAST's chunk mask
+# restriction (our side runs -warts-and-all). The 7th field is extra
+# environment.
 SPLIT_CASES = [
     ('sp_basic', 'blastn', None, 'e9000', 'viral', [], {'CHUNK_SIZE': '3300'}),
     ('sp_dust', 'blastn', None, 'trN', 'chr21', D, {'CHUNK_SIZE': '5000'}),
@@ -389,9 +388,9 @@ SPLIT_CASES = [
 ]
 CASES += SPLIT_CASES
 
-# -matrix: scoring matrices belong to task rmblastn (blast-rs refuses them
-# elsewhere; user decision 2026-11-10). RMBlast's rmblastn program is the
-# oracle (SEEDSCAN_PROGRAM=rmblastn); word sizes cover the table kinds.
+# -matrix is only accepted for task rmblastn, so RMBlast's rmblastn is the
+# reference here (SEEDSCAN_PROGRAM=rmblastn). Word sizes cover the table
+# kinds.
 MX = ['-matrix', '25p41g.matrix', '-gapopen', '25', '-gapextend', '5']
 RMB = {'PROGRAM': 'rmblastn'}
 MATRIX_CASES = [
@@ -408,8 +407,8 @@ MATRIX_CASES = [
 ]
 CASES += MATRIX_CASES
 
-# the prelim gapped stage, DP (G lines): megablast -no_greedy, subjects over
-# 5 Mb (one G line per chunk)
+# Preliminary gapped stage with DP (G lines): megablast -no_greedy, and
+# subjects over 5 Mb with one G line per chunk.
 GAP_CASES = [
     ('gp_nogreedy', 'megablast', None, 'e30000', 'bact', ['-no_greedy', '-gapopen', '2', '-gapextend', '1']),
     ('gp_nogreedy_mb', 'megablast', 16, 'trN', 'chr21', ['-no_greedy', '-gapopen', '4', '-gapextend', '2',
@@ -418,7 +417,8 @@ GAP_CASES = [
     ('gp_dc_big', 'dc-megablast', None, 'e30000', 'bact', []),
 ]
 GAP_CASES += [
-    # greedy (megablast's prelim): non-affine default, affine, odd/even reward
+    # Greedy (megablast's preliminary stage): non-affine default, affine,
+    # odd and even reward.
     ('gr_mega', 'megablast', None, 'c100000@350000', 'chr21', []),
     ('gr_mega_ecoli', 'megablast', None, 'e100000', 'bact', []),
     ('gr_affine', 'megablast', None, 'c100000@350000', 'chr21', ['-gapopen', '2', '-gapextend', '1']),
@@ -432,7 +432,7 @@ GAP_CASES += [
 ]
 CASES += GAP_CASES
 
-# scale: NCBI's 16S database (27,618 subjects)
+# Scale: NCBI's 16S database (27,618 subjects).
 CASES += [
     ('db16S_bn', 'blastn', None, '16S', '16S', []),
     ('db16S_mb', 'megablast', None, '16S', '16S', []),
@@ -441,8 +441,8 @@ CASES += [
 
 EXTRA_Q = {'16S': f'{C}/q/16S_q.fa', 'reads': f'{C}/q/reads_short.fa'}
 
-# docs/spec/seed_order.md, "Reachable combinations" (contiguous rows):
-# (table, lut, step, scanner, extender)
+# Reachable (table, lut, step, scanner, extender) combinations, from
+# docs/spec/seed_order.md.
 EXPECTED = {
     ('SmallNa', 4, 1, 'SmallNa_4_1', 'Direct'), ('SmallNa', 5, 1, 'SmallNa_5_1', 'Direct'),
     ('SmallNa', 6, 1, 'SmallNa_6_1', 'Direct'), ('Na', 6, 1, 'Na_Any', 'Direct'),
@@ -502,7 +502,7 @@ def blast(args, extra_env=None):
     if r.returncode != 0:
         return None, f'blastn exit {r.returncode}: {r.stderr.strip()[:300]}', el
     lines = [l.split('\t')[:8] for l in open(dg).read().splitlines() if l and not l[0].isalpha()]
-    # the prelim gapped stage (G lines), DP and greedy
+    # Preliminary gapped stage (G lines), DP and greedy.
     lines += [l.split('\t') for l in open(dg).read().splitlines() if l.startswith('G\t')]
     batches = {int(l.split('\t')[1]) for l in open(dg).read().splitlines() if l.startswith('P\t')}
     return lines, batches, el
@@ -514,8 +514,8 @@ def ours(args, extra_env=None):
     rmb = extra_env.pop('PROGRAM', None) == 'rmblastn'
     if rmb:
         extra_env.update(SEEDSCAN_PROGRAM='rmblastn', BLASTMAT=MATDIR)
-    # -warts-and-all: BLAST's own DUST merge and chunk mask restriction
-    # (blast-rs corrects them by default)
+    # -warts-and-all reproduces BLAST's DUST merge and chunk mask
+    # restriction, which blast-rs corrects by default.
     r = subprocess.run([SEEDSCAN] + args + ['-warts-and-all'], capture_output=True, text=True,
                        env=dict(os.environ, BATCH_SIZE='100000000', **(extra_env or {})))
     el = time.time() - t

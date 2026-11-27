@@ -1,33 +1,25 @@
-//! WindowMasker as blastn runs it (`-window_masker_db`, `-window_masker_taxid`),
-//! ported from BLAST 2.17's `algo/winmask` (public domain), see
-//! docs/spec/mask_ultra_windowmasker.md §2.
+//! WindowMasker as blastn runs it, ported from BLAST 2.17 `algo/winmask`
+//! (public domain).
 //!
-//! - [`WmStats`]: a unit-counts file in any of the four formats
-//!   (`seq_masker_istat_{obinary,bin,ascii,oascii}.cpp`, format discovery as
-//!   `seq_masker_istat_factory.cpp`). blastn itself accepts only `obinary`
-//!   and `binary` ([`StatFormat::blastn_accepts`]); the text formats are the
-//!   superset extra (the `windowmasker` application reads them).
-//! - [`WindowMasker::mask`]: `CSeqMasker::DoMask` with blastn's parameters
-//!   (`winmask_filter.cpp` `s_BuildSeqMasker`): window = unit + 4, window and
-//!   unit step 1, thresholds from the file, mean trigger, no merge pass, no
-//!   discontiguous units. The cache-boost bit array is a pure speed-up and is
-//!   not used (the skipped windows all score below `t_extend`, so the
-//!   interval logic gives the same result).
-//! - [`WindowMasker::mask_query`]: the masks of a query: the plus strand of
-//!   the `-query_loc` range, offset back (blastn for `-strand plus/both`).
-//!   [`WindowMasker::mask_query_blast`] adds blastn's `-strand minus`
-//!   behaviour: reverse complement, coordinates not flipped back (a wart
-//!   candidate, docs/spec/mask_ultra_windowmasker.md §2.6).
+//! `WmStats` reads all four unit-counts formats. blastn itself only accepts
+//! the binary ones; the text formats are read by the windowmasker tool and
+//! supported here as an extra.
 //!
-//! The masks blastn derives from these replace DUST and lower-case masks
-//! (`CBlastSearchQuery::SetMaskedRegions`); blast-rs unions them by default
-//! and replaces only under `-warts-and-all` (docs/decisions.md). That rule
-//! lives with the masker composition, not here.
+//! `WindowMasker::mask` is `CSeqMasker::DoMask` with blastn's settings from
+//! `s_BuildSeqMasker` (winmask_filter.cpp): window = unit + 4, step 1, mean
+//! score trigger, no merge pass. The cache-boost bit array is skipped; it
+//! only skips windows that score below t_extend, so results are the same.
+//!
+//! For -strand minus blastn masks the reverse complement but does not flip
+//! the coordinates back. `mask_query_blast` reproduces that.
+//!
+//! In blastn these masks replace DUST and lower-case masks. We take the
+//! union instead, except under -warts-and-all; see `MaskConfig`.
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-/// The counts file formats (`CSeqMaskerIstatFactory::EStatType`).
+/// Counts file formats (`CSeqMaskerIstatFactory::EStatType`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StatFormat {
     Ascii,
@@ -37,27 +29,23 @@ pub enum StatFormat {
 }
 
 impl StatFormat {
-    /// blast_args.cpp:449-455: blastn refuses everything else with
-    /// "Only optimized binary windowmasker stat files are supported".
+    /// blastn rejects the other formats (blast_args.cpp).
     pub fn blastn_accepts(self) -> bool {
         matches!(self, StatFormat::Binary | StatFormat::OBinary)
     }
 }
 
-/// The message blastn gives for a `-window_masker_db` it doesn't accept.
 pub const BLASTN_FORMAT_REFUSAL: &str = "Only optimized binary windowmasker stat files are supported";
 
-/// Unit -> count lookup.
 #[derive(Clone, Debug)]
 enum Table {
-    /// `CSeqMaskerUsetHash` (obinary, oascii)
+    /// `CSeqMaskerUsetHash`, for obinary and oascii
     Hash { k: u32, roff: u32, bc: u32, ht: Vec<u32>, vt: Vec<u16> },
-    /// `CSeqMaskerUsetArray` / `CSeqMaskerUsetSimple` (binary, ascii):
-    /// units ascending, with their counts
+    /// `CSeqMaskerUsetArray` / `CSeqMaskerUsetSimple`, units ascending
     Sorted { units: Vec<u32>, counts: Vec<u32> },
 }
 
-/// A loaded unit-counts file with the thresholds blastn uses.
+/// A loaded unit-counts file.
 #[derive(Clone, Debug)]
 pub struct WmStats {
     format: StatFormat,
@@ -89,8 +77,8 @@ pub fn reverse_complement(unit: u32, size: u32) -> u32 {
     r
 }
 
-/// `CSeqMaskerUtil::hash_code`: (key, check byte). The shifts follow x86
-/// semantics where C++ shifts by 32 (count taken mod 32).
+/// `CSeqMaskerUtil::hash_code`, returning (key, check byte). C++ shifts by
+/// 32 here, which is UB; we follow x86, which takes the count mod 32.
 fn hash_code(unit: u32, k: u32, roff: u32) -> (u32, u8) {
     let key = unit.wrapping_shr(roff) & (1u32.wrapping_shl(k).wrapping_sub(1));
     let check = (unit.wrapping_shr(roff + k).wrapping_shl(roff))
@@ -98,8 +86,7 @@ fn hash_code(unit: u32, k: u32, roff: u32) -> (u32, u8) {
     (key, check as u8)
 }
 
-/// `atoi` as glibc does it (`(int)strtol`): leading blanks, a sign, digits;
-/// returned as the bits a `Uint4` assignment keeps.
+/// glibc `atoi`, returned as the bits a `Uint4` assignment keeps.
 fn atoi(s: &str) -> u32 {
     let t = s.trim_start();
     let (neg, t) = match t.as_bytes().first() {
@@ -114,14 +101,14 @@ fn atoi(s: &str) -> u32 {
     (if neg { -v } else { v }) as i32 as u32
 }
 
-/// `NStr::StringToUInt` (strict: the whole string is the number).
+/// Strict like `NStr::StringToUInt`: the whole string must be a number.
 fn str_to_uint(s: &str, radix: u32) -> Result<u32, String> {
     u32::from_str_radix(s, radix).map_err(|_| format!("cannot convert '{s}' to an unsigned integer"))
 }
 
-/// Leading metadata and the byte count to skip (`GetMetaDataLines`,
-/// `CheckBin`): a binary v3 header (`3`, length, NUL-separated strings), an
-/// old binary file (first word < 3, nothing to skip) or `##` text lines.
+/// Returns (metadata, bytes to skip, is_binary), following
+/// `GetMetaDataLines` and `CheckBin`. Handles binary v3 headers, older
+/// binary files, and `##` lines in text files.
 fn metadata(d: &[u8]) -> (Vec<String>, usize, bool) {
     if d.len() >= 4 {
         let w = le_word(d, 0).unwrap();
@@ -151,7 +138,6 @@ fn metadata(d: &[u8]) -> (Vec<String>, usize, bool) {
     (md, 0, false)
 }
 
-/// Byte offset just after the first `n` lines of `d`.
 fn skip_lines(d: &[u8], n: usize) -> usize {
     let mut off = 0;
     for _ in 0..n {
@@ -164,8 +150,8 @@ fn skip_lines(d: &[u8], n: usize) -> usize {
 }
 
 impl WmStats {
-    /// Read a counts file (`CSeqMaskerIstatFactory::create` with blastn's
-    /// all-zero overrides and no percentages).
+    /// Reads a counts file in any format, as `CSeqMaskerIstatFactory::create`
+    /// does with blastn's settings.
     pub fn open(path: &Path) -> Result<Self, String> {
         let d = std::fs::read(path).map_err(|_| format!("could not open {}", path.display()))?;
         Self::from_bytes(&d)
@@ -220,7 +206,6 @@ impl WmStats {
         Ok(())
     }
 
-    /// `CSeqMaskerIstatOBinary`
     fn obinary(d: &[u8], skip: usize) -> Result<Self, String> {
         let mut o = skip;
         let mut word = || -> Result<u32, String> {
@@ -240,7 +225,7 @@ impl WmStats {
         if use_opt {
             let divisor = word()?;
             if divisor > 0 {
-                // the cache-boost bit array; a short read only disables it
+                // skip the cache-boost bit array; a short read just disables it
                 let cba_words = ((1u64 << (2 * unit_size)) / 32) as usize;
                 if o + 4 * cba_words <= d.len() {
                     o += 4 * cba_words;
@@ -258,8 +243,7 @@ impl WmStats {
         Ok(Self::finish(StatFormat::OBinary, unit_size, t, Table::Hash { k, roff, bc, ht, vt }))
     }
 
-    /// `CSeqMaskerIstatBin`: header (0, unit size), sorted (unit, count)
-    /// pairs, then t_low t_extend t_threshold t_high.
+    /// `CSeqMaskerIstatBin`
     fn binary(d: &[u8], skip: usize) -> Result<Self, String> {
         const HEADER: usize = 8;
         const TRAILER: usize = 16;
@@ -286,8 +270,7 @@ impl WmStats {
         Ok(Self::finish(StatFormat::Binary, unit_size, t, Table::Sorted { units, counts }))
     }
 
-    /// `CSeqMaskerIstatAscii`: the unit size line, `unit(hex) count` lines,
-    /// `>t_low N` style parameters; `#` lines are comments.
+    /// `CSeqMaskerIstatAscii`
     fn ascii(d: &[u8], start_line: usize) -> Result<Self, String> {
         let text = String::from_utf8_lossy(&d[skip_lines(d, start_line)..]);
         let mut unit_size: Option<u32> = None;
@@ -354,8 +337,7 @@ impl WmStats {
         Ok(Self::finish(StatFormat::Ascii, unit_size, [low, ext, thr, high], Table::Sorted { units, counts }))
     }
 
-    /// `CSeqMaskerIstatOAscii`: 7 header lines (format id, unit size,
-    /// `M k roff bc`, four thresholds), then the hash and values tables.
+    /// `CSeqMaskerIstatOAscii`
     fn oascii(d: &[u8], start_line: usize) -> Result<Self, String> {
         let text = String::from_utf8_lossy(&d[skip_lines(d, start_line)..]);
         let mut lines = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
@@ -394,17 +376,16 @@ impl WmStats {
         self.unit_size
     }
 
-    /// `(t_low, t_extend, t_threshold, t_high)`
+    /// Returns (t_low, t_extend, t_threshold, t_high).
     pub fn thresholds(&self) -> (u32, u32, u32, u32) {
         (self.min_count, self.t_extend, self.t_threshold, self.max_count)
     }
 
-    /// The file's metadata lines (binary v3 header strings or `##` lines).
     pub fn metadata(&self) -> &[String] {
         &self.metadata
     }
 
-    /// `trueat`: the stored count of the canonical unit (0 if absent).
+    /// Stored count of the canonical unit, 0 if absent (`trueat`).
     pub fn count(&self, unit: u32) -> u32 {
         let rc = reverse_complement(unit, self.unit_size);
         let unit = unit.min(rc);
@@ -422,8 +403,7 @@ impl WmStats {
                 } else if coll == 1 {
                     if check as u32 != hval >> 24 { 0 } else { (hval >> bc) & 0xfff }
                 } else {
-                    // BLAST throws "bad index" past the values table; a
-                    // well-formed file never gets there
+                    // BLAST throws "bad index" here; only a corrupt file gets here
                     let s = (hval >> bc) as usize;
                     vt.get(s..s + coll as usize)
                         .and_then(|vs| vs.iter().find(|&&v| (v >> 9) as u8 == check))
@@ -433,7 +413,7 @@ impl WmStats {
         }
     }
 
-    /// `at`: the unit's score.
+    /// Unit score with thresholds applied (`at`).
     pub fn score(&self, unit: u32) -> u32 {
         let c = self.count(unit);
         if c == 0 || c < self.min_count {
@@ -461,7 +441,6 @@ impl WindowMasker {
         WindowMasker { stats, window }
     }
 
-    /// Load any counts format.
     pub fn load(path: &Path) -> Result<Self, String> {
         Ok(Self::new(WmStats::open(path)?))
     }
@@ -470,10 +449,8 @@ impl WindowMasker {
         &self.stats
     }
 
-    /// `CSeqMasker::DoMask` over `seq` (upper-case IUPAC as `CSeqVector`
-    /// yields it; U reads as T). Windows are all-ACGT runs of `unit + 4`
-    /// bases at step 1; anything else restarts the window after it.
-    /// Sorted, disjoint, half-open ranges.
+    /// `CSeqMasker::DoMask` over upper-case IUPAC. Any non-ACGT base restarts
+    /// the window after it.
     pub fn mask(&self, seq: &[u8]) -> Vec<Range<u32>> {
         let us = self.stats.unit_size as usize;
         let w = self.window;
@@ -486,12 +463,11 @@ impl WindowMasker {
         let n = seq.len();
         let mut i = 0usize;
         while i < n {
-            // the next run of A/C/G/T
             let run_start = i;
             while i < n && code(seq[i]).is_some() {
                 i += 1;
             }
-            let run_end = i; // exclusive
+            let run_end = i;
             i += 1;
             if run_end - run_start < w {
                 continue;
@@ -552,23 +528,18 @@ impl WindowMasker {
         out
     }
 
-    /// The masks of a query: the masker on the plus strand of `seq[loc]`,
-    /// offset by `loc.start` (full-query coordinates). This is what blastn
-    /// does for `-strand plus` and `both`, and blast-rs's default for every
-    /// strand (the masks are strand-independent).
+    /// Masks `seq[loc]` on the plus strand, in whole-query coordinates. This
+    /// matches blastn for -strand plus and both, and is our default for minus
+    /// too.
     pub fn mask_query(&self, seq: &[u8], loc: Range<usize>) -> Vec<Range<u32>> {
         let off = loc.start as u32;
         self.mask(&seq[loc]).into_iter().map(|r| r.start + off..r.end + off).collect()
     }
 
-    /// blastn's per-query call exactly (`Blast_FindWindowMaskerLoc`), wart
-    /// included: with `-strand minus` the query Seq-loc is on the minus
-    /// strand, so the `CSeqVector` yields the reverse complement of the range,
-    /// but `s_BuildMaskedRanges` adds the positions to `loc.start` unflipped:
-    /// the masks land mirrored within the range (verified against blastn
-    /// 2.17, winmask_gate.py). For other strands this equals [`mask_query`].
-    ///
-    /// [`mask_query`]: WindowMasker::mask_query
+    /// blastn's `Blast_FindWindowMaskerLoc`, including its -strand minus bug.
+    /// It masks the reverse complement, but `s_BuildMaskedRanges` adds the
+    /// positions to `loc.start` without flipping them, so the masks end up
+    /// mirrored within the range. Checked against blastn 2.17.
     pub fn mask_query_blast(&self, seq: &[u8], loc: Range<usize>, minus_only: bool) -> Vec<Range<u32>> {
         if !minus_only {
             return self.mask_query(seq, loc);
@@ -579,8 +550,7 @@ impl WindowMasker {
     }
 }
 
-/// IUPAC complement (anything that isn't A/C/G/T/U stays non-ACGT, which is
-/// all the window cares about).
+/// Only A/C/G/T matter here; everything else stays non-ACGT.
 fn complement(c: u8) -> u8 {
     match c {
         b'A' => b'T',
@@ -591,8 +561,7 @@ fn complement(c: u8) -> u8 {
     }
 }
 
-/// `CSeqMaskerWindow::LOOKUP`: upper-case A/C/G/T only (U as T, as the
-/// object manager's IUPAC view shows it).
+/// `CSeqMaskerWindow::LOOKUP`, with U read as T.
 #[inline]
 fn code(b: u8) -> Option<u32> {
     match b {
@@ -604,12 +573,10 @@ fn code(b: u8) -> Option<u32> {
     }
 }
 
-/// `-window_masker_taxid N`: `<path>/<N>/wmasker.obinary`
-/// (`WindowMaskerTaxidToDb`), with `<path>` from `s_FindPathToWM`: the
-/// `WINDOW_MASKER_PATH` environment variable, else `[WINDOW_MASKER]
-/// WINDOW_MASKER_PATH` in the NCBI configuration file, else the current
-/// directory. `None` when the file doesn't exist (blastn then fails opening
-/// the empty name: "could not open ").
+/// Resolves -window_masker_taxid to `<path>/<taxid>/wmasker.obinary`, as
+/// `WindowMaskerTaxidToDb` does. The path comes from WINDOW_MASKER_PATH, then
+/// the NCBI config file, then the current directory. Returns `None` if the
+/// file is missing.
 pub fn taxid_to_db(taxid: i64) -> Option<PathBuf> {
     let base = wm_path();
     let p = base.join(taxid.to_string()).join("wmasker.obinary");
@@ -628,9 +595,8 @@ fn wm_path() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-/// A value from the first NCBI configuration file found (`.ncbirc` in the
-/// current directory, then `$NCBI`, then `$HOME`; `ncbi.ini` on Windows),
-/// the toolkit's search order for `fWithNcbirc`.
+/// Reads a value from the first .ncbirc (ncbi.ini on Windows) found in the
+/// current directory, $NCBI or $HOME, the toolkit's search order.
 fn ncbirc_value(section: &str, key: &str) -> Option<String> {
     let mut dirs: Vec<PathBuf> = vec![PathBuf::from(".")];
     for var in ["NCBI", "HOME"] {
@@ -667,7 +633,7 @@ mod tests {
         // ACG (0,1,2) -> CGT (1,2,3)
         assert_eq!(reverse_complement(0b00_01_10, 3), 0b01_10_11);
         assert_eq!(reverse_complement(0, 16), u32::MAX);
-        // roff + k == 32 shifts by 32: x86 takes the count mod 32
+        // roff + k == 32 shifts by 32, which x86 takes mod 32
         let (key, chk) = hash_code(0xdead_beef, 20, 12);
         assert_eq!(key, (0xdead_beef >> 12) & 0xfffff);
         assert_eq!(chk, ((0xdead_beefu32 << 12).wrapping_add(0xeef)) as u8);
@@ -706,8 +672,7 @@ mod tests {
         assert_eq!(m.mask(b"CCCCCAAAAATTTTTCCCCC"), vec![4..16]);
         assert_eq!(m.mask(b"AAAANAAAA"), vec![]);
         assert_eq!(m.mask_query(b"CCAAAAACC", 1..8), vec![1..8]);
-        // minus as BLAST: revcomp of [1,9) = GGTTTTTG; TTTTT block at rc 2..7
-        // then CAAAA-style edges -> rc 1..8, added to 1 without flipping
+        // BLAST's minus-strand bug: rc positions are added to 1 without flipping
         assert_eq!(m.mask_query_blast(b"CCAAAAACCA", 1..9, true), vec![2..9]);
     }
 }

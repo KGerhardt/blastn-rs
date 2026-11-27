@@ -1,11 +1,9 @@
-//! Compiles the vendored maskers (vendor/README.md): longdust always (C,
-//! MIT); tantan (`--features tantan`, GPL-3) and ULTRA (`--features ultra`,
-//! C++11, BSD-3) only on request.
+//! Compiles the vendored maskers. longdust is always built; tantan (GPL-3)
+//! and ULTRA (C++11) only with `--features tantan` / `--features ultra`.
 
-/// Rust links PIE, so the C/C++ objects are built -fPIC; with GCC that also
-/// allows symbol interposition, which blocks inlining across the vendored
-/// functions (ULTRA's DP: 2x slower). `-fno-semantic-interposition` keeps
-/// PIC at full speed (Clang's default).
+/// With GCC, -fPIC allows symbol interposition, which blocks inlining across
+/// the vendored functions and slows ULTRA noticeably. Clang already behaves
+/// like -fno-semantic-interposition.
 fn fast(b: &mut cc::Build) -> &mut cc::Build {
     b.flag_if_supported("-fno-semantic-interposition")
 }

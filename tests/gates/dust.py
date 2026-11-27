@@ -1,17 +1,15 @@
 #!/usr/bin/env python3
-"""dust.py: blast-rs DUST (src/mask/dust.rs, via the dustcheck bin) vs
-blastn's own DUST masks (`-outfmt 11`), docs/history/dust_compat_plan.md §8.
+"""Compares blast-rs DUST (via the dustcheck binary) with blastn's own DUST
+masks from `-outfmt 11`.
 
     dust.py [--filter REGEX] [--jobs N] [--keep]
 
-BLAST's merge is reproduced under -warts-and-all (DustMerge::BackOnly), so
-every case runs dustcheck with -warts-and-all and must be identical. The
-default (DustMerge::Union) is then compared too and its differences counted:
-it may only ADD masked bases, never remove them.
+BLAST's interval merge is reproduced under -warts-and-all, so every case
+must match exactly in that mode. The default merge is compared as well; it
+may add masked bases but never remove any.
 
-Fixtures are generated (seeded) into $SCRATCH (default: a temp dir).
-Environment: BLASTN (oracle, default stock 2.17.0), DUSTCHECK (default the
-release build in ~/rmfast-work/build/blast_rs-target).
+Seeded fixtures go to $SCRATCH (default a temp dir). BLASTN and DUSTCHECK
+override the programs used.
 """
 import argparse, os, random, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -36,7 +34,7 @@ def tandem(r, n):
         else:
             unit = rnd_seq(r, r.randint(1, 12))
             rep = (unit * 200)[: r.randint(10, 250)]
-            # point mutations
+            # Point mutations.
             rep = "".join(c if r.random() > 0.05 else r.choice("ACGT") for c in rep)
             out.append(rep)
     return "".join(out)[:n]
@@ -168,8 +166,8 @@ def ours(fx, name, dust, extra, warts):
     for line in p.stdout.splitlines():
         q, a, b = line.split("\t")
         m.setdefault(q, []).append((int(a), int(b)))
-    # -outfmt 11 does list whole-query masks (dust_compat_plan.md §4.5 said
-    # otherwise; checked 2026-11-10 on all-A records)
+    # -outfmt 11 does list masks covering a whole query (checked on all-A
+    # records).
     return {q: merge(v) for q, v in m.items()}, None
 
 
@@ -178,7 +176,7 @@ def nbases(m):
 
 
 def covers(big, small):
-    """every interval of small inside some interval of big"""
+    """Every interval of small lies inside some interval of big."""
     for q, v in small.items():
         bv = big.get(q, [])
         for a, b in v:

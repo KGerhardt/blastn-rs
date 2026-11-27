@@ -1,5 +1,6 @@
-//! The X-drop gapped DP (`s_BlastAlignPackedNucl`, `s_BlastDynProgNtGappedAlignment`): the literal
-//! recurrence, the assembly row loop, and the DP as data (`DpTask`) for the lanes.
+//! X-drop gapped DP, ported from `s_BlastAlignPackedNucl` and
+//! `s_BlastDynProgNtGappedAlignment`. Has the literal recurrence, an x86-64
+//! assembly row loop, and `DpTask` to hand DPs to the SIMD lanes.
 
 #![allow(unused_imports)]
 use super::*;
@@ -20,41 +21,40 @@ pub(crate) struct Cell {
 pub struct Workspace {
     cells: Vec<Cell>,
     pub stats: DpStats,
-    /// greedy prelim, measured in this run: (diagonal cells visited,
-    /// extensions), for the decode rule (`run_subject_s`)
+    /// Greedy prelim totals (cells visited, extensions), used to decide
+    /// when to decode a packed subject in `run_subject_s`.
     pub greedy_cells: (u64, u64),
-    /// greedy prelim: the decoded subject chunk, reused
+    /// Greedy prelim's decoded subject chunk, reused between subjects.
     pub greedy_dec: Vec<u8>,
 }
 
-/// Per-DP counters (only with `STATS`): one entry per `align` call.
+/// Per-DP counters, filled only when `STATS` is set.
 #[derive(Default)]
 pub struct DpStats {
-    /// (rows, cells, widest row, row of the best score)
+    /// (rows, cells, widest row, row of the best score) per `align` call.
     pub runs: Vec<(u32, u32, u32, u32)>,
-    /// every row's band in diagonal coordinates, (first_b - a, b_size - a),
-    /// runs in order (`runs[k].0` rows each; `align_asm` only)
+    /// Each row's band as (first_b - a, b_size - a), `runs[k].0` rows per
+    /// run. Only `align_asm` fills this.
     pub bands: Vec<(i32, i32)>,
-    /// rows computed, and rows that could not hold a new best (the previous
-    /// row's maximum plus the largest match score is at most the best so
-    /// far); `align` only
+    /// Rows computed, and rows that could not improve the best score
+    /// (previous row max plus the best match score <= best). `align` only.
     pub rows: u64,
     pub no_gain_rows: u64,
 }
 
-/// The DP row buffer's first size (cells).
+/// Initial row buffer size, in cells.
 pub(crate) const CELLS_INIT: usize = 4096;
 
-/// Grow the row buffer to hold index `k` (doubling, at most `cap`).
+/// Grows the row buffer to hold index `k`, doubling up to `cap`.
 #[cold]
 pub(crate) fn grow_cells(cells: &mut Vec<Cell>, k: usize, cap: usize) {
     let len = (cells.len() * 2).max(k + 1).min(cap);
     cells.resize(len, Cell::default());
 }
 
-/// `s_BlastAlignPackedNucl`, ported literally: X-drop DP from a corner, `n` letters of B
-/// (query, `b(i)` for i in 0..=n, n being a sentinel) and `m` of A (subject,
-/// `a(j)` for j in 1..=m). Returns (best score, b letters, a letters).
+/// Literal port of `s_BlastAlignPackedNucl`. X-drop DP from a corner over
+/// `n` query letters b(0..=n), b(n) being a sentinel, and `m` subject
+/// letters a(1..=m). Returns (best score, b letters, a letters).
 #[inline(always)]
 pub(crate) fn align<const STATS: bool>(ws: &mut Workspace, dp: &[[i32; 16]; 16], n: i32, m: i32, b: impl Fn(i32) -> u8,
          a: impl Fn(i32) -> u8, gap_open: i32, gap_extend: i32, x_dropoff: i32) -> (i32, i32, i32) {
@@ -63,8 +63,8 @@ pub(crate) fn align<const STATS: bool>(ws: &mut Workspace, dp: &[[i32; 16]; 16],
     if n <= 0 || m <= 0 {
         return (0, 0, 0);
     }
-    // the row buffer grows with the band, not to the whole query (a
-    // whole-sequence query can be tens of Mb long)
+    // Grow the row buffer with the band, not to the query length, since a
+    // query can be tens of Mb long.
     let cap = n as usize + 2;
     if ws.cells.len() < cap.min(CELLS_INIT) {
         ws.cells.resize(cap.min(CELLS_INIT), Cell::default());
@@ -176,16 +176,14 @@ pub(crate) fn align<const STATS: bool>(ws: &mut Workspace, dp: &[[i32; 16]; 16],
     (best_score, b_off, a_off)
 }
 
-/// A sequence source a DP reads letter by letter: `at(i)` for its indexes.
-/// Each kernel is compiled for one source type (no per-letter dispatch).
+/// Letter source for a DP. Kernels are monomorphised per source type, so
+/// there is no per-letter dispatch.
 pub trait SrcAt: Copy + std::fmt::Debug {
-    /// Letter `i`.
-    ///
     /// # Safety
     /// The source must be valid for `i`, as built by `DpTask::pair*`.
     unsafe fn at(&self, i: isize) -> u8;
 
-    /// `f(i, at(i))` for `i` in `from..to`, in order.
+    /// Calls `f(i, at(i))` for `i` in `from..to`, in order.
     ///
     /// # Safety
     /// As [`SrcAt::at`] for every `i` in the range.
@@ -197,8 +195,7 @@ pub trait SrcAt: Copy + std::fmt::Debug {
     }
 }
 
-/// A sequence read from bytes (the gapped stage's query, B; traceback's
-/// query, A, and subject, B): `b(i) = *p.offset(i * step)`.
+/// One letter per byte, `b(i) = *p.offset(i * step)`.
 #[derive(Clone, Copy, Debug)]
 pub struct QSrc {
     pub p: *const u8,
@@ -212,8 +209,8 @@ impl SrcAt for QSrc {
     }
 }
 
-/// A database subject read without decoding: `b(i)` = base
-/// `pos + i * step` of the 2-bit packed bytes at `p`.
+/// Packed 2-bit database subject read in place. `b(i)` is base
+/// `pos + i * step`.
 #[derive(Clone, Copy, Debug)]
 pub struct PackedSrc {
     pub p: *const u8,
@@ -228,8 +225,7 @@ impl SrcAt for PackedSrc {
         unsafe { (*self.p.offset(k >> 2) >> (6 - 2 * (k & 3))) & 3 }
     }
 
-    /// Consecutive letters: each packed byte loaded once for its bases,
-    /// one loop per walk direction.
+    /// Loads each packed byte once for all of its bases.
     #[inline(always)]
     unsafe fn each(&self, from: i32, to: i32, mut f: impl FnMut(i32, u8)) {
         let mut i = from;
@@ -260,9 +256,8 @@ impl SrcAt for PackedSrc {
     }
 }
 
-/// A subject as the gapped stage reads it: one base per byte, or the 2-bit
-/// packed bytes as the database stores them (`len` bases from the first
-/// byte's high bits).
+/// Subject as one base per byte, or 2-bit packed as stored in the database
+/// (`len` bases starting at the first byte's high bits).
 #[derive(Clone, Copy, Debug)]
 pub enum Sb<'a> {
     Bytes(&'a [u8]),
@@ -283,7 +278,6 @@ impl<'a> Sb<'a> {
         self.len() == 0
     }
 
-    /// Base `i` (`i < len`).
     #[inline(always)]
     pub fn at(&self, i: usize) -> u8 {
         match *self {
@@ -293,16 +287,14 @@ impl<'a> Sb<'a> {
     }
 }
 
-/// The query source of a DP starting at buffer index `start` and stepping
-/// by `step` (+1 right, -1 left).
+/// Query source starting at buffer index `start`, stepping +1 or -1.
 pub(crate) fn qsrc(q: &Query, start: usize, step: isize) -> QSrc {
     QSrc { p: q.buf.as_ptr().wrapping_add(start), step }
 }
 
-/// One X-drop DP (one half of a gapped extension) as data: B (query) is
-/// read as `b(i) = q.at(i)` for i in 0..=n, A (subject) as
-/// `a(j) = s.at(j)` for j in 1..=m; `x` is the X-drop before
-/// the gap_open + gap_extend floor. `S` is the subject's source type.
+/// One half of a gapped extension, as data. Reads query b(i) = q.at(i) for
+/// i in 0..=n and subject a(j) = s.at(j) for j in 1..=m. `x` is the X-drop
+/// before it is raised to gap_open + gap_extend.
 #[derive(Clone, Copy, Debug)]
 pub struct DpTask<S: SrcAt = QSrc> {
     pub n: i32,
@@ -312,9 +304,9 @@ pub struct DpTask<S: SrcAt = QSrc> {
     pub s: S,
 }
 
-/// `dyn_prog`'s two DPs from start point (q_off, s_off): the left and right
-/// tasks (the right one `None` when it is skipped) and the start (ql, sl);
-/// `src(pos, step)` is the subject source reading base `pos + j * step`.
+/// Builds `dyn_prog`'s left and right DPs and their shared start (ql, sl).
+/// The right one is `None` when skipped. `src(pos, step)` makes the
+/// subject source.
 #[allow(clippy::too_many_arguments)]
 fn pair_with<S: SrcAt>(gp: &GappedParams, q: &Query, ctx_start: usize, q_len: i32, s_len: i32, q_off: i32, s_off: i32,
                        ungapped_score: i32, src: impl Fn(isize, isize) -> S) -> (DpTask<S>, Option<DpTask<S>>, i32, i32) {
@@ -328,8 +320,8 @@ fn pair_with<S: SrcAt>(gp: &GappedParams, q: &Query, ctx_start: usize, q_len: i3
     let base = ctx_start + 1;
     assert!((base + q_len as usize + 1 <= q.buf.len()) && (0..=s_len).contains(&sl) && (0..=q_len).contains(&ql));
     let lb = base + ql as usize;
-    // SAFETY (of the sources' later use): by the assert, b(i) stays in
-    // the query for i in 0..=n and a(j) in the subject for j in 1..=m
+    // SAFETY: the assert keeps b(i), i in 0..=n, inside the query and a(j),
+    // j in 1..=m, inside the subject when the sources are used later.
     let left = DpTask { n: ql, m: sl, x, q: qsrc(q, lb - 1, -1), s: src(sl as isize, -1) };
     let right = (ql < q_len && sl < s_len).then(|| DpTask {
         n: q_len - ql, m: s_len - sl, x, q: qsrc(q, lb, 1), s: src(sl as isize - 1, 1),
@@ -338,8 +330,8 @@ fn pair_with<S: SrcAt>(gp: &GappedParams, q: &Query, ctx_start: usize, q_len: i3
 }
 
 impl DpTask {
-    /// The left and right DPs of `dyn_prog` (the right one `None` when it
-    /// is skipped), and the start point (ql, sl) they share.
+    /// Left and right DPs of `dyn_prog` and their shared start (ql, sl).
+    /// The right one is `None` when skipped.
     pub fn pair(gp: &GappedParams, q: &Query, ctx_start: usize, q_len: i32, sb: &[u8], q_off: i32, s_off: i32,
                 ungapped_score: i32) -> (DpTask, Option<DpTask>, i32, i32) {
         let p = sb.as_ptr();
@@ -349,7 +341,7 @@ impl DpTask {
 }
 
 impl DpTask<PackedSrc> {
-    /// [`DpTask::pair`] on `s_len` 2-bit packed subject bases.
+    /// [`DpTask::pair`] on a 2-bit packed subject of `s_len` bases.
     #[allow(clippy::too_many_arguments)]
     pub fn pair_packed(gp: &GappedParams, q: &Query, ctx_start: usize, q_len: i32, packed: &[u8], s_len: usize,
                        q_off: i32, s_off: i32, ungapped_score: i32)
@@ -362,7 +354,8 @@ impl DpTask<PackedSrc> {
 }
 
 impl<S: SrcAt> DpTask<S> {
-    /// The task on the literal `align`: (best score, b letters, a letters).
+    /// Runs the task on the reference `align`. Returns (best score, b
+    /// letters, a letters).
     ///
     /// # Safety
     /// The task's pointers must be valid as described on `DpTask`.
@@ -373,16 +366,16 @@ impl<S: SrcAt> DpTask<S> {
     }
 }
 
-/// `s_BlastDynProgNtGappedAlignment` for one context, on the literal
-/// `align` (the reference for `dyn_prog`): `ctx` is the context's
-/// start in `q.buf` coordinates (q_off), `q_off`/`s_off` the start point in
-/// context/subject coordinates. Returns (score, q_start, q_stop, s_start, s_stop).
+/// `s_BlastDynProgNtGappedAlignment` for one context, on the reference
+/// `align`. `ctx_start` is the context's start in `q.buf`; `q_off`/`s_off`
+/// are in context and subject coordinates. Returns (score, q_start, q_stop,
+/// s_start, s_stop).
 pub fn dyn_prog_ref<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, q: &Query, ctx_start: usize, q_len: i32,
                 sb: &[u8], q_off: i32, s_off: i32, ungapped_score: i32) -> (i32, i32, i32, i32, i32) {
     dyn_prog_ref_s::<STATS>(ws, gp, q, ctx_start, q_len, Sb::Bytes(sb), q_off, s_off, ungapped_score)
 }
 
-/// [`dyn_prog_ref`] on either subject form.
+/// [`dyn_prog_ref`] for packed or byte subjects.
 #[allow(clippy::too_many_arguments)]
 pub fn dyn_prog_ref_s<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, q: &Query, ctx_start: usize,
                                          q_len: i32, sb: Sb, q_off: i32, s_off: i32, ungapped_score: i32)
@@ -395,8 +388,8 @@ pub fn dyn_prog_ref_s<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, 
         ql -= 4;
         sl -= 4;
     }
-    // B[k] of the context is q.buf[ctx_start + 1 + k]; k = -1 and k = q_len
-    // are the sentinels around it
+    // Context letter k is q.buf[ctx_start + 1 + k]; k = -1 and k = q_len are
+    // sentinels.
     let base = ctx_start as i32 + 1;
     let coder = q.coder((base + ql) as usize);
     let (left, qb, sbl) = align::<STATS>(ws, &gp.dp, ql, sl,
@@ -416,8 +409,8 @@ pub fn dyn_prog_ref_s<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, 
     (left + right, q_start, q_stop, s_start, s_stop)
 }
 
-/// Per-row values the assembly row loop reads and writes through one
-/// pointer (the loop needs every general register but rbx/rbp/rsp).
+/// Per-row values the assembly loop accesses through one pointer, since
+/// the loop uses every general register except rbx/rbp/rsp.
 #[cfg(target_arch = "x86_64")]
 #[repr(C)]
 pub(crate) struct RowCtl {
@@ -425,15 +418,15 @@ pub(crate) struct RowCtl {
     gap_extend: i32,
     goe: i32,
     first_b: i32,
-    /// column of the row's last strict improvement of the best score, or -1
+    /// Column of the row's last strict improvement of the best score, or -1.
     best_b: i32,
 }
 
-/// One row of `align`'s inner loop in x86-64 assembly, shaped like GCC's
-/// code for BLAST's loop: conditional moves for the four maxima (their
-/// outcome is data-dependent), branches only for the X-drop failure and a
-/// new best (both rare, so predictable). `$step` is `add` (query forward)
-/// or `sub` (backward). Integer arithmetic wraps, as GCC's does.
+/// One row of `align`'s inner loop in x86-64 assembly, modelled on GCC's
+/// code for BLAST's loop. The four maxima use cmov because their outcome is
+/// data-dependent; only the rare X-drop failure and new best branch.
+/// `$step` is `add` for a forward query walk, `sub` for backward. Integer
+/// arithmetic wraps, as in GCC's code.
 #[cfg(target_arch = "x86_64")]
 macro_rules! row_asm {
     ($step:literal, $sa:expr, $q:expr, $row:expr, $ctl:expr, $i:expr, $b_size:expr, $grow:expr, $best:expr, $last:expr) => {
@@ -499,9 +492,9 @@ macro_rules! row_asm {
     };
 }
 
-/// `align` with its inner loop in assembly (`row_asm!`); B is read from
-/// `b0` (the address of b(0)) forwards, or backwards when `REV`.
-/// Identical results to `align` (`tests/gapped_random.rs`).
+/// `align` with the inner loop in assembly. The query is read from `b0`
+/// forwards, or backwards when `REV`. Results match `align`
+/// (tests/gapped_random.rs).
 ///
 /// # Safety
 /// b(i) must be readable at `b0 ± i` for i in 0..=n.
@@ -515,8 +508,8 @@ pub(crate) unsafe fn align_asm<const STATS: bool, const REV: bool>(ws: &mut Work
     if n <= 0 || m <= 0 {
         return (0, 0, 0);
     }
-    // the row buffer grows with the band, not to the whole query (a
-    // whole-sequence query can be tens of Mb long)
+    // Grow the row buffer with the band, not to the query length, since a
+    // query can be tens of Mb long.
     let cap = n as usize + 2;
     if ws.cells.len() < cap.min(CELLS_INIT) {
         ws.cells.resize(cap.min(CELLS_INIT), Cell::default());
@@ -601,14 +594,13 @@ pub(crate) unsafe fn align_asm<const STATS: bool, const REV: bool>(ws: &mut Work
     (best_score, b_off, a_off)
 }
 
-/// `dyn_prog_ref` with the assembly row loop on x86-64 (elsewhere the same
-/// function).
+/// `dyn_prog_ref` using the assembly row loop on x86-64.
 pub fn dyn_prog<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, q: &Query, ctx_start: usize, q_len: i32,
                                    sb: &[u8], q_off: i32, s_off: i32, ungapped_score: i32) -> (i32, i32, i32, i32, i32) {
     dyn_prog_s::<STATS>(ws, gp, q, ctx_start, q_len, Sb::Bytes(sb), q_off, s_off, ungapped_score)
 }
 
-/// [`dyn_prog`] on either subject form (one subject read per DP row).
+/// [`dyn_prog`] for packed or byte subjects.
 #[allow(clippy::too_many_arguments)]
 pub fn dyn_prog_s<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, q: &Query, ctx_start: usize, q_len: i32,
                                      sb: Sb, q_off: i32, s_off: i32, ungapped_score: i32) -> (i32, i32, i32, i32, i32) {
@@ -624,13 +616,13 @@ pub fn dyn_prog_s<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, q: &
             ql -= 4;
             sl -= 4;
         }
-        // context base k is q.buf[base + k]; the left DP reads k = ql - 1
-        // down to -1 (the sentinel before), the right one k = ql up to
-        // q_len (the sentinel after)
+        // Context letter k is q.buf[base + k]. The left DP reads k = ql - 1
+        // down to the sentinel at -1, the right one k = ql up to the
+        // sentinel at q_len.
         let base = ctx_start + 1;
         assert!(base + q_len as usize + 1 <= q.buf.len() && (0..=s_len).contains(&sl) && (0..=q_len).contains(&ql));
         let lb = base + ql as usize;
-        // SAFETY: by the assert, both b0 ± i stay within q.buf
+        // SAFETY: the assert keeps b0 ± i within q.buf.
         let (left, qb, sbl) = unsafe {
             align_asm::<STATS, true>(ws, &gp.dp, ql, sl, q.buf.as_ptr().add(lb - 1), |j| sb.at((sl - j) as usize),
                                      gp.gap_open, gp.gap_extend, x)

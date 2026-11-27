@@ -1,11 +1,10 @@
-//! callmany <run> [-threads T] [-warts-and-all]: every captured rmblastn call of a RepeatMasker
-//! run (as tests/oracle/check_cli.sh finds them) through
-//! `rmblastn::call_many` on a pool of T workers (default 1), each call with
-//! `-num_threads T`; the outputs concatenated in call order on stdout (the
-//! threading benchmark's per-call-set workload: tests/bench/threads.py);
-//! `-warts-and-all` is passed on to every call.
-//! Runs from the oracle directory (`ORACLE`, default
-//! ~/rmfast-work/oracle/blastprof): the calls' -db paths are relative to it.
+//! Usage: callmany <run> [-threads T] [-warts-and-all]
+//!
+//! Replays every captured rmblastn call of a RepeatMasker run through
+//! `rmblastn::call_many` on a pool of T workers (default 1), each call also
+//! given `-num_threads T`. Outputs are written to stdout in call order.
+//! Runs from the directory in `ORACLE`, since the calls' -db paths are
+//! relative to it.
 
 use blast_rs::rmblastn;
 use std::io::Write;

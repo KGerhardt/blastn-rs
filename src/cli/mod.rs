@@ -1,11 +1,11 @@
-//! The command line (`args`: CArgs parsing; `frontend`: task defaults,
-//! checks and verdicts; `options`: the resolved option structs). Here: the
-//! front end as both programs run it (`blastn`, `rmblastn`): resolve
-//! the command line, report a refusal the way BLAST does (message prefix,
-//! exit code), and with `BLAST_RS_DIGEST=<path>` append the resolved
-//! options (`O`, when BLAST would reach its option dump) and the verdict
-//! (`V <class> <message>`), which `tests/gates/frontend.sh` compares with
-//! the instrumented BLAST.
+//! Command line handling for blastn and rmblastn. `args` parses arguments
+//! like CArgs, `frontend` applies task defaults and checks, and `options`
+//! holds the resolved option structs. Errors are reported with BLAST's
+//! message prefixes and exit codes.
+//!
+//! With `BLAST_RS_DIGEST=<path>`, the resolved options (an `O` line) and the
+//! verdict (`V <class> <message>`) are appended to that file, for
+//! comparison with an instrumented BLAST build.
 
 pub mod args;
 pub mod frontend;
@@ -24,8 +24,8 @@ fn digest(lines: &[String]) {
     }
 }
 
-/// Resolve `argv` for `program`; on a refusal, print it and exit with
-/// BLAST's exit code.
+/// Resolves `argv` for `program`. On error, prints the message and exits
+/// with BLAST's exit code.
 pub fn resolve_or_exit(program: Program, argv: &[String]) -> Resolved {
     match frontend::resolve_program(program, argv) {
         Ok(res) => {
@@ -52,10 +52,9 @@ pub fn resolve_or_exit(program: Program, argv: &[String]) -> Resolved {
     }
 }
 
-// blast-rs's own flags, taken out of a command line before BLAST's front end
-// sees it
+// Helpers to remove blast-rs's own flags before BLAST's front end sees them.
 
-/// Takes a flag out of a command line (whether it was there).
+/// Removes `flag` from a command line and reports whether it was there.
 pub fn take_flag(argv: Vec<String>, flag: &str) -> (Vec<String>, bool) {
     let n = argv.len();
     let v: Vec<String> = argv.into_iter().filter(|a| a != flag).collect();
@@ -63,7 +62,7 @@ pub fn take_flag(argv: Vec<String>, flag: &str) -> (Vec<String>, bool) {
     (v, had)
 }
 
-/// Takes `-name value` (or `-name=value`) out of a command line.
+/// Removes `-name value` or `-name=value` from a command line.
 pub fn take_opt(argv: Vec<String>, name: &str) -> (Vec<String>, Option<String>) {
     let mut out = Vec::with_capacity(argv.len());
     let mut val = None;

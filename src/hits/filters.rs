@@ -8,10 +8,9 @@ use crate::extend::gapped::{self as gapped, Hsp};
 use crate::traceback::TbHsp;
 use crate::cli::options::CoreOptions;
 
-/// `Blast_HSPListSubjectBestHit` (blastn): within a context, a later
-/// (lower-scoring) HSP whose query range lies inside an earlier one's
-/// widened by `rd` is dropped; then the same against the other strand,
-/// with the earlier HSP's window flipped onto it.
+/// `Blast_HSPListSubjectBestHit` (blastn). A lower-scoring HSP whose query
+/// range lies inside an earlier one's range widened by `rd` is dropped, first
+/// on the same strand and then with the window flipped onto the other strand.
 pub(crate) fn subject_besthit<H>(v: &mut Vec<H>, rd: i32, key: impl Fn(&H) -> (i32, i32, i32), qlen: impl Fn(i32) -> i32) {
     fn pass<H>(v: &mut Vec<H>, key: &impl Fn(&H) -> (i32, i32, i32), window: impl Fn(i32, i32, i32) -> (i32, i32, i32)) {
         let mut dead = vec![false; v.len()];
@@ -38,7 +37,7 @@ pub(crate) fn subject_besthit<H>(v: &mut Vec<H>, rd: i32, key: impl Fn(&H) -> (i
         return;
     }
     pass(v, &key, |c, off, end| (c, (off - rd).max(0), end + rd));
-    // query.frame > 0 (even context) → context + 1, else context - 1
+    // Even context (plus strand) pairs with context + 1, odd with context - 1.
     pass(v, &key, |c, off, end| {
         let ql = qlen(c);
         (c ^ 1, ql - (end + rd), ql - (off - rd))
@@ -54,23 +53,20 @@ pub(crate) fn query_coverage(off: i32, end: i32, qlen: i32) -> f64 {
     if pct < 99.0 { pct + 0.5 } else { pct }
 }
 
-/// Drops, as soon as a list is traced, the HSPs that [`filter_list`]'s
-/// `-max_hsps` truncation can never keep (memory: long queries on a
-/// repetitive genome trace thousands of HSPs per list, each with its edit
-/// script, and the batch holds its lists until its end). The truncation
-/// keeps the first `m` of the list in its stored order: the traced order,
-/// or, once the query's hit-list heap fills ([`HitHeap::update`]), its
-/// stable e-value sort. Both first-`m` sets are kept, in traced order, so
-/// either order's first `m` is the same, as are the list's best e-value
-/// and first HSP (the heap's keys). Not with culling or the best-hit
-/// pipe, which read whole lists before the truncation.
+/// Drops HSPs that the `-max_hsps` truncation in [`filter_list`] can never
+/// keep, right after a list is traced. Long queries on a repetitive genome
+/// can trace thousands of HSPs per list, each with an edit script, and the
+/// batch holds them until it ends. The truncation keeps the first `m` in
+/// traced order or, once the hit-list heap fills, in stable e-value order,
+/// so we keep the union of both. Skipped with culling and best-hit, which
+/// read whole lists before truncating.
 pub(crate) fn trim_for_max_hsps<H: ListHsp>(v: &mut Vec<H>, o: &CoreOptions) {
     let m = o.max_hsps_per_subject;
     if m <= 0 || o.culling.is_some() || o.best_hit.is_some() || v.len() <= m as usize {
         return;
     }
     let m = m as usize;
-    // the stable sort `sort_by_evalue` gives (sorted input: unchanged)
+    // Same order as the stable `sort_by_evalue`.
     let mut idx: Vec<usize> = (0..v.len()).collect();
     idx.sort_by(|&a, &b| cmp_hsp_evalue(&v[a], &v[b]));
     let mut keep = vec![false; v.len()];
@@ -85,10 +81,9 @@ pub(crate) fn trim_for_max_hsps<H: ListHsp>(v: &mut Vec<H>, o: &CoreOptions) {
     });
 }
 
-/// `s_FilterBlastResults` on one hit list: `Blast_TrimHSPListByMaxHsps`,
-/// `Blast_HSPListReapByQueryCoverage` (the only step that refreshes the
-/// list's best e-value), `Blast_HSPListSubjectBestHit`. An emptied list is
-/// dropped by the caller (`Blast_HitListPurgeNullHSPLists`).
+/// `s_FilterBlastResults` on one hit list. Only the coverage step refreshes
+/// the best e-value. The caller drops emptied lists, as
+/// `Blast_HitListPurgeNullHSPLists` does.
 pub(crate) fn filter_list<H: ListHsp>(l: &mut List<H>, o: &CoreOptions, qlen: impl Fn(i32) -> i32) {
     if o.max_hsps_per_subject > 0 {
         l.hsps.truncate(o.max_hsps_per_subject as usize);
@@ -119,10 +114,9 @@ mod tests {
 
     #[test]
     fn max_hsps_trim_keeps_what_the_truncation_keeps() {
-        // lists into a query's hit-list heap with and without the trim,
-        // then the end of the traceback (filter, sort, per-list sort): the
-        // same lists, HSPs and order; ties in e-value and score, traced
-        // orders that are not e-value orders, heaps that fill and that never do
+        // Random lists through a hit-list heap with and without the trim
+        // must give the same final lists and order, including e-value ties
+        // and heaps that do or do not fill.
         let mut x = 0x2545_f491_4f6c_dd1du64;
         let mut rnd = |n: u64| {
             x ^= x << 13;

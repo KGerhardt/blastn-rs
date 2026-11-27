@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Add the RMB_DIGEST post-gapped and traceback digests to RMBlast (blast_rs).
+"""Add the RMB_DIGEST post-gapped and traceback digests to RMBlast.
 
 Usage: instrument_traceback.py <path/to/core dir>
-       (edits blast_engine.c and blast_traceback.c in place; the first run
-       keeps pristine copies as .orig, later runs start again from them)
+       Edits blast_engine.c and blast_traceback.c in place. The first run
+       saves the originals as .orig and later runs start again from them.
 
 Needs na_ungapped.c instrumented by instrument_na_ungapped.py (RMB_DgFile()).
 Lines, appended to the RMB_DIGEST stream in order:
@@ -88,7 +88,7 @@ static __attribute__((unused)) Uint8 s_TbMixEsp(Uint8 h, const GapEditScript *es
 }
 '''
 
-# ---------------- blast_engine.c: U lines
+# blast_engine.c: U lines.
 path, src = load('blast_engine.c')
 src = sub(src, '''/** Structure to be passed to s_BlastSearchEngineCore, containing pointers''',
           HELPERS + '''
@@ -114,7 +114,7 @@ src = sub(src, '''         /* Save the results. */
 open(path, 'w').write(src)
 print('instrumented', path)
 
-# ---------------- blast_traceback.c: EP/E, TT (folded into T), T lines
+# blast_traceback.c: EP/E lines, and T lines with the tries folded in.
 path, src = load('blast_traceback.c')
 src = sub(src, '''static Int2
 s_HSPListPostTracebackUpdate(EBlastProgramType program_number,''', HELPERS + '''
@@ -128,7 +128,7 @@ static Int4 s_TbGetTries(void) { return s_TbTries; }
 
 static Int2
 s_HSPListPostTracebackUpdate(EBlastProgramType program_number,''')
-# reset per list
+# Reset per list.
 src = sub(src, '''   if (num_initial_hsps == 0) {
       return 0;
    }''', '''   if (num_initial_hsps == 0) {
@@ -136,7 +136,7 @@ src = sub(src, '''   if (num_initial_hsps == 0) {
    }
    s_TbTryHash = 0;
    s_TbTries = 0;''')
-# raw score right after the gapped alignment
+# Raw score right after the gapped alignment.
 src = sub(src, '''         fence_error = (fence_hit && *fence_hit);
          if (fence_error) {
              break;
@@ -145,7 +145,8 @@ src = sub(src, '''         fence_error = (fence_hit && *fence_hit);
              break;
          }
          Int4 rmb_raw = gap_align->score;''')
-# one try record, after the complexity adjustment (edit script still in gap_align)
+# One try record after the complexity adjustment, while the edit script is
+# still in gap_align.
 src = sub(src, '''         if ( hsp_array[index] )
          {
            Blast_HSPUpdateWithTraceback(gap_align, hsp);''', '''         if (RMB_DgFile()) {
@@ -168,7 +169,7 @@ src = sub(src, '''      } else {
              ++s_TbTries;
          }
          /* Contained within another HSP, delete. */''')
-# parameters once per traceback call
+# Parameters, once per traceback call.
 src = sub(src, '''    s_SThreadLocalDataArraySetGapXDropoffFinal(thread_data);''', '''    s_SThreadLocalDataArraySetGapXDropoffFinal(thread_data);
     {
         FILE *rmb_f = RMB_DgFile();
@@ -191,7 +192,7 @@ src = sub(src, '''    s_SThreadLocalDataArraySetGapXDropoffFinal(thread_data);''
             }
         }
     }''')
-# one T line per list, after traceback and the per-subject mask level
+# One T line per list, after traceback and the per-subject mask level.
 src = sub(src, '''                // -RMH-: end of per-subject masklevel
 ''', '''                // -RMH-: end of per-subject masklevel
                 {

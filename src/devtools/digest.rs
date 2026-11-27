@@ -1,7 +1,7 @@
-//! Stage digests, matching the RMB_DIGEST instrumentation of rmblastn
-//! (`~/rmfast-work/build/instrument_na_ungapped.py`): an order-sensitive
-//! hash of each stage's output per (query batch, subject), so identity can
-//! be checked without capturing records.
+//! Reader for stage digests written by an instrumented rmblastn build
+//! (RMB_DIGEST). Each line holds an order-sensitive hash of one stage's
+//! output per query batch and subject, so identity can be checked without
+//! capturing records.
 
 use std::{fs, io};
 
@@ -31,8 +31,8 @@ pub struct Param {
     pub query_length: i32,
 }
 
-/// The gapped stage of one subject (`G` line, instrument_gapalign.py).
-/// `batch` is that of the subject line it follows.
+/// Gapped stage of one subject (`G` line). `batch` is taken from the
+/// subject line it follows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Gapped {
     pub batch: u32,
@@ -53,8 +53,7 @@ pub struct Gapped {
     pub cutoff_hash: u64,
 }
 
-/// A subject's HSP list as written to the HSP stream (`U` line,
-/// instrument_traceback.py).
+/// A subject's HSP list as written to the HSP stream (`U` line).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Prelim {
     pub batch: u32,
@@ -105,8 +104,7 @@ pub struct TbContext {
     pub h: f64,
 }
 
-/// A digest file: subject lines, the gapped stage's `G` lines, plus the per-batch parameter (`P`) and
-/// matrix (`M`, 16x16 `matrix[q][s]`) lines when the binary writes them.
+/// A parsed digest file. Matrices (`M` lines) are 16x16, `matrix[q][s]`.
 #[derive(Default)]
 pub struct Digest {
     pub lines: Vec<Line>,
@@ -161,9 +159,9 @@ pub fn read(path: &str) -> io::Result<Digest> {
             "U" | "T" | "EP" | "E" => {
                 let x = |i: usize| f.get(i).and_then(|v| u64::from_str_radix(v, 16).ok()).ok_or_else(|| bad(l));
                 let fl = |i: usize| f.get(i).and_then(|v| v.parse::<f64>().ok()).ok_or_else(|| bad(l));
-                // U lines follow their batch's subject lines; traceback
-                // lines (EP, E, T) follow the batch's EP line, one per
-                // batch, written even when the batch had no hits
+                // U lines follow their batch's subject lines. Traceback lines
+                // follow the batch's EP line, which is written even when the
+                // batch had no hits.
                 let batch = if f[0] == "U" {
                     d.lines.last().ok_or_else(|| bad(l))?.batch
                 } else {
@@ -188,9 +186,7 @@ pub fn read(path: &str) -> io::Result<Digest> {
                                                         log_k: fl(10)?, h: fl(11)? }),
                 }
             }
-            // the front end's option dump and verdict (instrument_options.py),
-            // the database totals (instrument_dbtotals.py), subjects and chunks
-            // (instrument_subjects.py, instrument_chunks.py)
+            // Option dump, verdict, database totals, subjects and chunks.
             "O" | "V" | "D" | "S" | "K" => {}
             "M" => {
                 let m = (0..256).map(|k| int(k + 2).map(|v| v as i32)).collect::<Result<Vec<_>, _>>()?;
@@ -219,7 +215,7 @@ pub fn read(path: &str) -> io::Result<Digest> {
 
 #[cfg(test)]
 mod tests {
-    /// Matches s_DgMix in the instrumented na_ungapped.c (value from the C code).
+    /// Matches s_DgMix in the instrumented na_ungapped.c.
     #[test]
     fn mix_matches_c() {
         let v: [i32; 8] = [0, 36502, 20, 1, 35807, 4, -1, 7];

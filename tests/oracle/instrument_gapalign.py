@@ -1,38 +1,36 @@
 #!/usr/bin/env python3
-"""Add the RMB_DIGEST gapped-stage digest to RMBlast's blast_gapalign.c (blast_rs).
+"""Add the RMB_DIGEST gapped-stage digest to RMBlast's blast_gapalign.c.
 
 Usage: instrument_gapalign.py <path/to/blast_gapalign.c>
-       (edits in place; the first run keeps the pristine file as .orig, and
-       later runs start again from that .orig)
+       Edits in place. The first run saves the original as .orig and later
+       runs start again from it.
 
 Needs na_ungapped.c instrumented by instrument_na_ungapped.py, which defines
-RMB_DgFile(): both stages write to one stream, so each subject's G line
-follows its ungapped line. BLAST_GetGappedScore appends, per call (one per
-subject with saved ungapped extensions):
+RMB_DgFile(). Both stages write to one stream, so each subject's G line
+follows its ungapped line. BLAST_GetGappedScore appends one line per call,
+that is per subject with saved ungapped extensions:
 
   G  oid  inits  in_hash  tries  try_hash  hsps  out_hash
      xdrop  gap_open  gap_extend  min_diag_sep  greedy  cut_lo  cut_hi  cut_hash
 
-- inits / in_hash: the initial HSP list as sorted (the stage's input), per
-  entry (q_off, s_off, q_start, s_start, length, score), concatenated-query
-  coordinates.
-- tries / try_hash: every gapped extension performed (the interval tree
-  did not contain it), in order: (index into the sorted list, context,
-  q_off, s_off as the start point used (context coordinates), score,
-  query_start, query_stop, subject_start, subject_stop, saved).
-- hsps / out_hash: the returned HSP list, in order: (context, score,
-  query.offset, query.end, subject.offset, subject.end, query.gapped_start,
-  subject.gapped_start). This is the stage's output, before
-  Blast_HSPListPurgeHSPsWithCommonEndpoints.
-- the parameters: ext_params->gap_x_dropoff, score_params gap costs,
-  hit_options->min_diag_separation, the greedy flag, and the hit-saving
-  cutoffs over the contexts (min, max, hash in context order).
+- inits / in_hash: the sorted initial HSP list, per entry (q_off, s_off,
+  q_start, s_start, length, score) in concatenated-query coordinates.
+- tries / try_hash: every gapped extension not skipped by the interval
+  tree, in order: (index into the sorted list, context, start q_off and
+  s_off in context coordinates, score, query_start, query_stop,
+  subject_start, subject_stop, saved).
+- hsps / out_hash: the returned HSP list before
+  Blast_HSPListPurgeHSPsWithCommonEndpoints: (context, score, query.offset,
+  query.end, subject.offset, subject.end, query.gapped_start,
+  subject.gapped_start).
+- then gap_x_dropoff, the gap costs, min_diag_separation, the greedy flag
+  and the hit-saving cutoffs over the contexts (min, max, hash in context
+  order).
 
-Hash as in instrument_na_ungapped.py (splitmix64 finalizer of h ^ v).
+Hashing is as in instrument_na_ungapped.py.
 
-With RMB_TIME set, the wall time spent in BLAST_GetGappedScore (calls with
-initial HSPs) is summed and printed to stderr at exit: "RMB_TIME gapped <s>
-<calls>".
+With RMB_TIME set, time spent in BLAST_GetGappedScore is summed and printed
+to stderr at exit as "RMB_TIME gapped <s> <calls>".
 """
 import os, shutil, sys
 

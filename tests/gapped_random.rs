@@ -1,9 +1,9 @@
-//! The assembly gapped DP (`dyn_prog`) against the literal port
-//! (`dyn_prog_ref`) on random matrices (with BLAST's -32768 fill and
-//! sentinel column), related query/subject pairs (so alignments run long),
-//! gap costs, X-drops, ungapped scores and start points, including starts
-//! near either end of either sequence. Starts are drawn as seeds occur: a
-//! whole word (at least 9 bases here) fits after them, plus the +3 shift.
+//! Randomized comparison of the optimized gapped DP (`dyn_prog`) and the
+//! SIMD lane engine against the literal port (`dyn_prog_ref`). Matrices use
+//! BLAST's -32768 fill and sentinel column, and query/subject pairs are
+//! related so alignments run long. Start points are drawn where seeds can
+//! occur, leaving room for a 9-base word plus the +3 shift, including near
+//! the sequence ends.
 
 use blast_rs::{extend::gapped::{self, GappedParams}, scoring::matrix::SENTINEL_SCORE, query::Query};
 
@@ -52,11 +52,11 @@ fn asm_dp_matches_reference() {
         let gap_extend = rng.range(1, 8) as i32;
         let xdrop = rng.range(1, 300) as i32;
         let gp = GappedParams::new(&m, gap_open, gap_extend, xdrop, 0, 0);
-        // subject: random bases; queries: mutated slices of it (with
-        // ambiguity codes and indels) plus an unrelated one
+        // Queries are mutated slices of a random subject, with ambiguity
+        // codes and indels, plus one unrelated query.
         let s_len = rng.range(12, 3000) as usize;
         let sb: Vec<u8> = (0..s_len).map(|_| rng.below(4) as u8).collect();
-        // the same bases 2-bit packed, exactly (len + 3) / 4 bytes
+        // 2-bit packed copy, exactly (len + 3) / 4 bytes.
         let mut packed = vec![0u8; s_len.div_ceil(4)];
         for (k, &c) in sb.iter().enumerate() {
             packed[k / 4] |= c << (6 - 2 * (k % 4));
@@ -106,9 +106,9 @@ fn asm_dp_matches_reference() {
     eprintln!("{runs} DPs identical");
 }
 
-/// The lane engine (`gapped_simd`), every backend and width this CPU runs, against the
-/// literal DP on the same kind of random tasks, in batches (so lanes are
-/// refilled mid-flight), with some huge X-drops that force evictions.
+/// Every SIMD lane backend this CPU supports against the literal DP. Tasks
+/// run in batches so lanes are refilled mid-flight, and some huge X-drops
+/// force evictions.
 #[test]
 fn simd_engine_matches_reference() {
     use blast_rs::extend::gapped::lanes::{self as gapped_simd, Engine};
@@ -139,8 +139,7 @@ fn simd_engine_matches_reference() {
                 backends.push(("avx512 i16", Box::new(|e, w, o| unsafe { gapped_simd::x86::run_avx512_16(e, w, &gp, &tasks, o) })));
             }
         }
-        // the same DPs on the packed subject: the dispatched lanes and the
-        // literal DP agree with the bytes' results
+        // The packed subject must give the same results as the unpacked one.
         {
             let mut got = vec![(0, 0, 0); ptasks.len()];
             gapped_simd::run(&mut eng, &mut ws, &gp, &ptasks, &mut got);

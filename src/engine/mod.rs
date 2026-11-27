@@ -1,44 +1,35 @@
-//! The blastn search engine (M2–M6): one pipeline for every task, from the
+//! The blastn search engine: one pipeline for every task, from the
 //! resolved command line to each query's hit lists in output order.
 //!
-//! Two semantics (docs/decisions.md, "Query coupling through whole-file
-//! batches"): by default every query is searched as if alone (exact
-//! per-query diagonal state and containment trees), so the records are cut
-//! into parts by scheduling alone ([`default_plan`]); `-warts-and-all` keeps
-//! BLAST's batches, which couple the queries of a batch. Warts mode cuts the
-//! query file into `-query-parts` parts (default: the thread count;
-//! `query::batch::query_parts`, the benchmark's partition rule) and searches
-//! each with BLAST's whole-file semantics ([`warts_plan`], [`warts_chain`]), in parallel: the
-//! output of stock on the P partition files, concatenated (decisions.md,
-//! "Warts mode in query parts").
+//! By default every query is searched as if alone, with its own diagonal
+//! state and containment trees, so records can be cut into parts purely
+//! for scheduling (`default_plan`). `-warts-and-all` keeps BLAST's
+//! batches, which couple the queries within a batch. It cuts the query file
+//! into `-query-parts` parts (default: the thread count) and searches each
+//! with BLAST's whole-file semantics in parallel (`warts_plan`,
+//! `warts_chain`). The output equals stock BLAST run on those partition
+//! files and concatenated.
 //!
-//! Both modes run through one parts framework ([`run_plan`]): a plan of
-//! contiguous parts, each with a [`Runner`] (one setup batch, or BLAST's
-//! batch chain), scheduled caller first and committed in query order.
+//! Both modes share one parts framework (`run_plan`): contiguous parts,
+//! each with a `Runner`, scheduled caller first and committed in query
+//! order.
 //!
-//! Per query batch or part (`-warts-and-all`: `batch::Batcher`, BLAST's
-//! mixer chain):
-//! 1. the setup (`query_layer::build`); a batch over the chunk size is
-//!    split (`query_layer::plan_chunks`) and each chunk set up and searched
-//!    on its own, with its own HSP writer;
-//! 2. per subject, per 5 Mb chunk: the scan (`scan::Lookup`) and the
-//!    ungapped stage (`ungapped::WordFinder`); then, per group of subjects,
-//!    the prelim gapped stage (DP in SIMD waves,
-//!    `gapped::run_subjects_waves`; greedy per subject);
-//! 3. per subject: common-endpoint purge, score sort, prelim e-values and
-//!    the e-value reap (`U`), then each query's part into its hit list
-//!    (`HitHeap`, BLAST's `Blast_HitListUpdate`); a split batch's chunk
-//!    results are mapped onto the full query and merged
-//!    (`BlastHSPStreamMerge`, [`stream_merge`]);
-//! 4. traceback on the full query per (subject, query) list in BLAST's
-//!    order (OID ascending, queries descending; `T`), in waves over groups
-//!    of lists (`traceback::traceback_waves`), the second hit-list heap, the
-//!    final sort and prune, each list sorted by e-value.
+//! Per query batch:
+//! 1. Set up the batch (`query_layer::build`). A batch longer than the
+//!    chunk size is split and each chunk is set up and searched on its own.
+//! 2. Per subject chunk, scan (`scan::Lookup`) and extend ungapped
+//!    (`ungapped::WordFinder`), then run the prelim gapped stage in SIMD
+//!    waves (`gapped::run_subjects_waves`) or greedy per subject.
+//! 3. Per subject, purge common endpoints, sort by score, compute prelim
+//!    e-values and reap, then add to each query's hit list (`HitHeap`, as
+//!    `Blast_HitListUpdate`). Chunk results of a split batch are mapped to
+//!    the full query and merged (`stream_merge`, as `BlastHSPStreamMerge`).
+//! 4. Traceback on the full query per (subject, query) list in BLAST's
+//!    order (OID ascending, query descending), then the second hit-list
+//!    heap, final sort and prune, and per-list e-value sort.
 //!
-//! `-perf-mode` is the default mode without query splitting (each query
-//! searched whole), also under `-warts-and-all`.
-//!
-//! An [`Observer`] sees each stage's output for the digest gates.
+//! `-perf-mode` is the default mode without query splitting, also under
+//! `-warts-and-all`.
 
 
 pub mod observer;
@@ -84,68 +75,57 @@ pub use crate::db::target::Target;
 /// Engine options outside the command line.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RunOptions {
-    /// stop after the prelim gapped stage (digest gates; allows the paths
-    /// whose later stages aren't ported)
+    /// Stop after the prelim gapped stage.
     pub prelim_only: bool,
 }
 
 // ---------------------------------------------------------------------------
-// the search
+// Entry points
 
-/// How finished parts reach the sink ([`run_with_out`]; the default:
-/// in query order, held in memory until their commit).
+/// How finished parts reach the sink. By default they are delivered in
+/// query order and held in memory until then.
 #[derive(Clone, Debug, Default)]
 pub struct OutOptions {
-    /// commit each finished part as soon as the caller can, in any order
-    /// (a consumer that sorts afterwards, e.g. a result database: each
-    /// row carries its query index and ranks). The default mode only;
-    /// `-warts-and-all`'s parts commit in order regardless
+    /// Deliver parts as soon as they finish, in any order, for consumers
+    /// that sort afterwards. Ignored under -warts-and-all.
     pub unordered: bool,
-    /// spill held parts past a size to files ([`spill::Spill`]); `None`:
-    /// held in memory
+    /// Spill held parts to disk past a size. None keeps them in memory.
     pub spill: Option<spill::Spill>,
 }
 
-/// What [`run_with`] hands each finished query batch to: the target, the
-/// window of query records the batch is in (indexed by record index), the
-/// batch's record range, and its records' hit lists (records without hits
-/// get none).
+/// Receives each finished query batch: the target, the query window, the
+/// batch's record range, and the hit lists of records that have hits.
 pub type BatchSink<'s> = dyn FnMut(&Target, &QueryWindow, std::ops::Range<usize>, Vec<QueryHits>) -> Result<(), String> + 's;
 
-/// [`run_drained`]'s hook: called with each finished query batch on the
-/// thread that ran it, right after it (batches of different parts run
-/// concurrently, in any order); what it returns goes to the writer.
+/// Called with each finished batch on the thread that ran it, in any order.
+/// The result is passed to the [`SendSink`].
 pub type EachHook<'e, X> = dyn Fn(&Target, &QueryWindow, std::ops::Range<usize>, &[QueryHits]) -> Result<X, String>
     + Sync + 'e;
 
-/// [`run_drained`]'s sink: runs on the writer thread, fed what the hook
-/// made of every batch once, in completion order.
+/// Runs on the writer thread and receives the [`EachHook`] results in
+/// completion order.
 pub type SendSink<'s, X> = dyn FnMut(&Target, X) -> Result<(), String> + Send + 's;
 
-/// A finished batch on its way to the writer thread (its window, records,
-/// hit lists).
 type DrainEmit<'e> = dyn Fn(&QueryWindow, std::ops::Range<usize>, Vec<QueryHits>) -> Result<(), String> + Sync + 'e;
 
 /// How a run hands out its batches.
 enum Output<'o, 's, X> {
-    /// on the calling thread, in the order and spilling of the options
+    /// Deliver on the calling thread, ordered and spilled per the options.
     Sink(&'o OutOptions, &'o mut BatchSink<'s>),
-    /// drained (docs/plans/output_spill.md): `each` on the batch's own
-    /// thread, then through a queue of at most `cap` batches to `sink` on
-    /// a writer thread of its own; nothing is held for ordering
+    /// Run `each` on the batch's thread, then pass the result through a
+    /// queue of at most `cap` batches to `sink` on a writer thread. Nothing
+    /// is held for ordering.
     Drain(&'o EachHook<'s, X>, &'o mut SendSink<'s, X>, usize),
 }
 
-/// Runs the search with drained output (docs/plans/output_spill.md): each
-/// finished query batch goes to `each` on the thread that ran it, and what
-/// `each` makes of it (rendered text, built rows) to `sink` on a writer
-/// thread through a queue of at most `cap` batches (a
-/// full queue blocks the search thread that hands over: memory stays
-/// bounded by the queue and the parts in flight). Batches arrive in
-/// completion order, in both modes (`-warts-and-all` too); the consumer
-/// orders them (each covers a contiguous record range, and together they
-/// cover every record once). The query file is read in windows as the
-/// search goes ([`Feed`]). Returns the number of query records.
+/// Runs the search with drained output. Each finished batch goes to `each`
+/// on the thread that ran it, and the result goes to `sink` on a writer
+/// thread through a queue of at most `cap` batches. A full queue blocks
+/// the search, which keeps memory bounded.
+///
+/// Batches arrive in completion order. Each covers a contiguous record
+/// range and together they cover every record once, so the consumer must
+/// restore the order. Returns the number of query records.
 pub fn run_drained<X: Send>(r: &Resolved, opts: RunOptions, obs: &mut impl Observer, each: &EachHook<X>,
                             sink: &mut SendSink<X>, cap: usize) -> Result<usize, String> {
     let t_all = std::time::Instant::now();
@@ -160,9 +140,8 @@ pub fn run_drained<X: Send>(r: &Resolved, opts: RunOptions, obs: &mut impl Obser
     res
 }
 
-/// [`run_drained`] on a target already opened and the threads given (the
-/// rmblastn binary: its libraries are opened by the library API): the
-/// query file `r.query`, read in windows. Returns the number of records.
+/// [`run_drained`] on an already opened target with the given threads.
+/// Returns the number of records.
 pub fn run_file_drained<X: Send>(r: &Resolved, tgt: &Target, th: crate::seq::pool::Threads, opts: RunOptions,
                                  obs: &mut impl Observer, each: &EachHook<X>, sink: &mut SendSink<X>, cap: usize)
                                  -> Result<usize, String> {
@@ -174,10 +153,9 @@ pub fn run_file_drained<X: Send>(r: &Resolved, tgt: &Target, th: crate::seq::poo
     res
 }
 
-/// [`run_file_drained`] on a library caller's records instead of the query
-/// file ([`crate::query::window::QueryRef`], RMBlast's reader rules), read
-/// in windows as the search goes; the iterator may block until the caller
-/// has the next record. Returns the number of records.
+/// [`run_file_drained`] on records from an iterator instead of the query
+/// file. The iterator may block until the next record is available.
+/// Returns the number of records.
 #[allow(clippy::too_many_arguments)]
 pub fn run_source_drained<'a, X: Send>(r: &Resolved, tgt: &Target, th: crate::seq::pool::Threads, opts: RunOptions,
                                        src: Box<dyn Iterator<Item = crate::query::window::Query<'a>> + Send + 'a>,
@@ -191,11 +169,9 @@ pub fn run_source_drained<'a, X: Send>(r: &Resolved, tgt: &Target, th: crate::se
     res
 }
 
-/// [`run_file_drained`] on query text from `src` instead of the query file
-/// (a library caller's in-memory FASTA/FASTQ, read with the program's
-/// reader as a file would be, in windows as the search goes); `size`: its
-/// length in bytes when known (the part count's hint, as a file's size).
-/// `r.query` must not name a file. Returns the number of records.
+/// [`run_file_drained`] on FASTA/FASTQ text read from `src` instead of the
+/// query file. `size` is its length in bytes if known, used as a sizing
+/// hint. Returns the number of records.
 #[allow(clippy::too_many_arguments)]
 pub fn run_reader_drained<X: Send>(r: &Resolved, tgt: &Target, th: crate::seq::pool::Threads, opts: RunOptions,
                                    src: Box<dyn std::io::Read + Send>, size: Option<u64>, obs: &mut impl Observer,
@@ -208,9 +184,8 @@ pub fn run_reader_drained<X: Send>(r: &Resolved, tgt: &Target, th: crate::seq::p
     res
 }
 
-/// [`run_with_out`] on a target already opened and the threads given: the
-/// query file `r.query`, read in windows (searched a window at a time,
-/// committed in query order). Returns the number of records.
+/// [`run_with_out`] on an already opened target with the given threads.
+/// Returns the number of records.
 #[allow(clippy::too_many_arguments)]
 pub fn run_file_in_out(r: &Resolved, tgt: &Target, opts: RunOptions, out: &OutOptions, th: crate::seq::pool::Threads,
                        obs: &mut impl Observer, sink: &mut BatchSink) -> Result<usize, String> {
@@ -222,8 +197,8 @@ pub fn run_file_in_out(r: &Resolved, tgt: &Target, opts: RunOptions, out: &OutOp
     res
 }
 
-/// Runs the search. Returns, per kept record, its hit lists in output
-/// order (records without hits get none).
+/// Runs the search and returns the hit lists of every record with hits, in
+/// output order.
 pub fn run(r: &Resolved, opts: RunOptions, obs: &mut impl Observer) -> Result<Vec<QueryHits>, String> {
     let mut all = Vec::new();
     run_with(r, opts, obs, &mut |_, _, _, h| {
@@ -233,15 +208,14 @@ pub fn run(r: &Resolved, opts: RunOptions, obs: &mut impl Observer) -> Result<Ve
     Ok(all)
 }
 
-/// Runs the search, handing each query batch's results to `sink` as soon
-/// as the batch is done (streamed output). Returns the number of query
-/// records.
+/// Runs the search, passing each batch's results to `sink` as soon as it is
+/// done. Returns the number of query records.
 pub fn run_with(r: &Resolved, opts: RunOptions, obs: &mut impl Observer, sink: &mut BatchSink)
                 -> Result<usize, String> {
     run_with_out(r, opts, &OutOptions::default(), obs, sink)
 }
 
-/// [`run_with`] with the commit order and spilling of `out`.
+/// [`run_with`] with output ordering and spilling options.
 pub fn run_with_out(r: &Resolved, opts: RunOptions, out: &OutOptions, obs: &mut impl Observer, sink: &mut BatchSink)
                     -> Result<usize, String> {
     let t_all = std::time::Instant::now();
@@ -256,38 +230,35 @@ pub fn run_with_out(r: &Resolved, opts: RunOptions, out: &OutOptions, obs: &mut 
     res
 }
 
-/// [`run_with`] on query records already read and a target already opened
-/// (the rmblastn library API: the query comes as text, and the opened
-/// libraries are kept across calls). The records are one window.
+/// [`run_with`] on records already read and a target already opened, so
+/// the target can be reused across calls.
 pub fn run_on(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOptions, obs: &mut impl Observer,
               sink: &mut BatchSink) -> Result<usize, String> {
     run_on_in(r, recs, tgt, opts, crate::seq::pool::Threads::process(r.threads)?, obs, sink)
 }
 
-/// [`run_on`] with the threads given: helpers from a caller's pool
-/// ([`crate::seq::pool::Threads::in_pool`]) or the process's.
+/// [`run_on`] with the given threads, e.g. from a caller's own pool.
 pub fn run_on_in(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOptions, th: crate::seq::pool::Threads,
                  obs: &mut impl Observer, sink: &mut BatchSink) -> Result<usize, String> {
     run_on_in_out(r, recs, tgt, opts, &OutOptions::default(), th, obs, sink)
 }
 
-/// [`run_on_in`] with the commit order and spilling of `out`.
+/// [`run_on_in`] with output ordering and spilling options.
 #[allow(clippy::too_many_arguments)]
 pub fn run_on_in_out(r: &Resolved, recs: Vec<QueryRecord>, tgt: &Target, opts: RunOptions, out: &OutOptions,
                      th: crate::seq::pool::Threads, obs: &mut impl Observer, sink: &mut BatchSink)
                      -> Result<usize, String> {
     let out = run_on_inner::<()>(r, Feed::records(r, recs), tgt, opts, Output::Sink(out, sink), th, obs);
-    // ULTRA's models (large) are kept only for the run
+    // ULTRA's models are large, so free them after the run.
     crate::query::mask::ultra::release();
     out
 }
 
 // ---------------------------------------------------------------------------
-// query windows
+// Query windows
 
-/// A window's least weight ([`crate::query::window::weight`]: residue and
-/// title bytes): 4 MB, or `BLAST_RS_QUERY_WINDOW` (diagnostics: every
-/// window that size).
+/// Minimum window weight in residue and title bytes: 4 MB.
+/// BLAST_RS_QUERY_WINDOW fixes every window to the given size.
 fn window_floor() -> usize {
     window_fixed().unwrap_or(4 << 20)
 }
@@ -296,46 +267,40 @@ fn window_fixed() -> Option<usize> {
     std::env::var("BLAST_RS_QUERY_WINDOW").ok().and_then(|v| v.parse::<usize>().ok()).map(|v| v.max(1))
 }
 
-/// The first window's weight: two cache-sized parts per thread (the part
-/// size before it is measured), at least [`window_floor`].
+/// First window weight: two cache-sized parts per thread, since the real
+/// part size has not been measured yet.
 fn first_window(threads: usize) -> usize {
     window_fixed().unwrap_or_else(|| window_floor().max(2 * threads.max(1) * sizing::cache_bases()))
 }
 
-/// The windows after the first: two parts of `part` bases per thread, at
-/// least [`window_floor`].
+/// Later windows: two parts of `part` bases per thread.
 fn window_for(threads: usize, part: usize) -> usize {
     window_fixed().unwrap_or_else(|| window_floor().max(2 * threads.max(1) * part))
 }
 
-/// Where a run's query records come from, a window at a time: the query
-/// file through [`QueryReader`] (its first window read when opened), or
-/// records given (one window). `-parse_deflines` ids are made window by
-/// window, in order, before a window is searched.
+/// Source of a run's query records, one window at a time. -parse_deflines
+/// ids are assigned window by window, in order, before a window is searched.
 pub(crate) struct Feed<'f> {
     first: Option<QueryWindow>,
     reader: Option<QueryReader>,
     ids: Option<crate::output::tabular::IdState>,
-    /// the query file's size (a regular file): about the weight of all its
-    /// windows, a hint of how much is left
+    /// Size of the query file, a hint of how much input is left.
     size: Option<u64>,
-    /// a worker process's units of the query file, asked of the parent as
-    /// the reader runs out ([`procs`]); each unit is read by a reader of
-    /// its own, so windows never span units
+    /// A worker process's units of the query file. Each unit gets its own
+    /// reader, so windows never span units.
     units: Option<procs::Units>,
-    /// the last window size asked for (a unit's size)
+    /// Last window size asked for.
     want: usize,
-    /// what the parent process found for the whole input (a worker): the
-    /// default mode's contiguous table choice (`Some(None)`: no rule)
+    /// A worker's table choice from the parent. `Some(None)` means no rule.
     seed: Option<Option<(LutType, usize)>>,
-    /// a worker's `-warts-and-all` partitions
+    /// A worker's -warts-and-all partitions.
     lazy: Option<LazyParts>,
-    /// a library caller's records ([`run_source_drained`])
+    /// Records from a library caller.
     source: Option<crate::query::window::SourceReader<'f>>,
 }
 
 impl<'f> Feed<'f> {
-    /// The run's query file, its first window read.
+    /// Opens the query file and reads the first window.
     fn open(r: &Resolved) -> Result<Feed<'static>, String> {
         let reader = QueryReader::open(&r.query, r.program == crate::cli::frontend::Program::Rmblastn, r.query_loc)?;
         let size = (r.query != "-").then(|| std::fs::metadata(&r.query).ok()).flatten().filter(|m| m.is_file())
@@ -346,8 +311,7 @@ impl<'f> Feed<'f> {
         Ok(f)
     }
 
-    /// Query text from `src` (read as the query file would be), its first
-    /// window read; `size`: its length when known.
+    /// Reads query text from `src` like a query file.
     fn reader(r: &Resolved, src: Box<dyn std::io::Read + Send>, size: Option<u64>) -> Result<Feed<'static>, String> {
         let rmblast = r.program == crate::cli::frontend::Program::Rmblastn;
         let reader = QueryReader::from_reader(src, "the query", rmblast, r.query_loc, 0)?;
@@ -361,22 +325,20 @@ impl<'f> Feed<'f> {
                source: None }
     }
 
-    /// A library caller's records, its first window read.
     fn source(r: &Resolved, src: crate::query::window::SourceReader<'f>) -> Result<Feed<'f>, String> {
         let mut f = Feed { source: Some(src), ids: r.parse_deflines.then(Default::default), ..Feed::empty() };
         f.first = f.read(first_window(r.threads))?;
         Ok(f)
     }
 
-    /// Records given: one window.
+    /// Records already read, as one window.
     fn records(r: &Resolved, recs: Vec<QueryRecord>) -> Feed<'f> {
         let w = (!recs.is_empty()).then(|| QueryWindow::new(0, recs));
         Feed { first: w, ids: r.parse_deflines.then(Default::default), ..Feed::empty() }
     }
 
-    /// A worker process's feed ([`procs`]): units of the query file from
-    /// the parent (`size`: about this worker's share of the file), its
-    /// first window read; or, under `-warts-and-all`, its partitions.
+    /// A worker process's feed: units of the query file from the parent, or
+    /// its partitions under -warts-and-all.
     fn worker(r: &Resolved, units: procs::Units, seed: Option<Option<(LutType, usize)>>, lazy: Option<LazyParts>,
               size: Option<u64>) -> Result<Feed<'f>, String> {
         if lazy.is_some() {
@@ -387,7 +349,7 @@ impl<'f> Feed<'f> {
         Ok(f)
     }
 
-    /// The next unit from the parent into the reader; false: none left.
+    /// Loads the next unit from the parent. Returns false when none are left.
     fn next_unit(&mut self) -> Result<bool, String> {
         let Some(u) = self.units.as_mut() else { return Ok(false) };
         match u.next(self.want)? {
@@ -417,7 +379,7 @@ impl<'f> Feed<'f> {
             if let Some(rd) = self.reader.as_mut() {
                 if let Some(mut w) = rd.window(size)? {
                     if let Some(st) = self.ids.as_mut() {
-                        // refuse ids -parse_deflines can't read before searching
+                        // Reject ids -parse_deflines cannot read before searching.
                         w.set_ids(st.parse(w.records())?);
                     }
                     return Ok(Some(w));
@@ -429,21 +391,20 @@ impl<'f> Feed<'f> {
         }
     }
 
-    /// The next window, at least `size` (the first one as read); `None`
-    /// at the end.
+    /// The next window of at least `size`, or None at the end.
     fn next(&mut self, size: usize) -> Result<Option<QueryWindow>, String> {
         let mut w = match self.first.take() {
             Some(w) => Some(w),
             None => self.read(size)?,
         };
         if let (Some(w), Some(st), None, None) = (w.as_mut(), self.ids.as_mut(), self.reader.as_ref(), self.source.as_ref()) {
-            // records given
+            // records passed in directly
             w.set_ids(st.parse(w.records())?);
         }
         Ok(w)
     }
 
-    /// A caller's source whose last window ended on a flush.
+    /// True if a caller's source ended its last window on a flush.
     fn flushed(&self) -> bool {
         self.source.as_ref().is_some_and(|s| s.flushed)
     }
@@ -468,7 +429,7 @@ impl<'f> Feed<'f> {
         }
     }
 
-    /// Every remaining record in one window after `w`.
+    /// Appends every remaining record to `w`.
     fn rest_into(&mut self, w: &mut QueryWindow) -> Result<(), String> {
         while let Some(more) = self.next(usize::MAX)? {
             w.append(more);
@@ -477,8 +438,8 @@ impl<'f> Feed<'f> {
     }
 }
 
-/// A window and its records' stored masks (the default mode's first
-/// window; the others' are made by their parts).
+/// A window with its records' stored masks. Only the default mode's first
+/// window has them; later windows compute masks in their parts.
 struct Win {
     w: QueryWindow,
     stored: Option<Stored>,
@@ -497,11 +458,9 @@ impl std::ops::Index<usize> for Stored {
     }
 }
 
-/// Reads the windows after the first on a thread of its own, one ahead of
-/// the search (handed over when the search takes it): window k + 1 is read
-/// while window k is searched. Sizes double from `first` up to `want`
-/// (0: not known yet, the first size), so the parts after the measured
-/// ones start soon.
+/// Reads windows on a separate thread, one ahead of the search. Sizes
+/// double from `first` up to `want` so that the parts after the measured
+/// ones can start early.
 fn spawn_reader<'s, 'f: 's>(s: &'s std::thread::Scope<'s, '_>, mut feed: Feed<'f>, first: usize,
                     want: &'s std::sync::atomic::AtomicUsize)
                     -> std::sync::mpsc::Receiver<Result<QueryWindow, String>> {
@@ -537,19 +496,18 @@ fn run_on_inner<X: Send>(r: &Resolved, mut feed: Feed<'_>, tgt: &Target, opts: R
     let first_size = first_window(run.threads);
     let mut w0 = feed.next(first_size)?.unwrap_or_else(|| QueryWindow::new(0, Vec::new()));
     let mut records_lazy = None;
-    // the database against the memory budget: resident or not, the loop
-    // order (docs/plans/big_db.md)
+    // Decide whether the database stays resident and the loop order.
     let fit = bigdb::fit(tgt, run.threads);
     if timing::on() {
         eprintln!("{}", fit.report());
     }
     let mut env = RunEnv { r, run: &run, tgt, oids: &oids, scoring: &scoring, space: &run.space, lo: &run.lo,
                            chunk: run.chunk, overlap: run.overlap, opts, seed: None, fit };
-    // the first window's plan (default mode: the measured parts A and B
-    // run on it), and how the windows after it are cut
+    // Plan the first window (in default mode the measured parts run on it)
+    // and decide how later windows are cut.
     let (win0, plan, later) = if per_query(r) {
-        // the first window's masks; it grows until the contiguous table
-        // rule (BLAST's choice for the whole input) is the whole file's
+        // Grow the first window until the lookup table choice, which BLAST
+        // makes for the whole input, can no longer change.
         let t = std::time::Instant::now();
         let lo = &run.lo;
         let ws = o.word_size as usize;
@@ -559,14 +517,14 @@ fn run_on_inner<X: Send>(r: &Resolved, mut feed: Feed<'_>, tgt: &Target, opts: R
         let mut stored = masks(&w0)?;
         let rule = o.mb_template_length == 0;
         let mut eof = feed.at_end()?;
-        // a worker process: the parent's choice for the whole input
+        // A worker process gets the choice from its parent.
         let given = feed.seed.take();
-        // a caller's source that flushed has nothing more for now (it may
-        // be waiting on this search): the choice is made on what it gave
+        // A caller's source that flushed may be waiting on this search, so
+        // decide on what it has given so far.
         while given.is_none() && !eof && rule && !feed.flushed() && !seed_settled(w0.records(), &stored, lo, ws) {
             timing::add(2, t);
             let t0 = std::time::Instant::now();
-            // a caller's source may say "not at end" and then end
+            // A caller's source may report more input and then end.
             let Some(more) = feed.next(first_size)? else {
                 timing::add(0, t0);
                 eof = true;
@@ -583,8 +541,8 @@ fn run_on_inner<X: Send>(r: &Resolved, mut feed: Feed<'_>, tgt: &Target, opts: R
             None => None,
         };
         timing::add(2, t);
-        // how much input there is per first window's weight (the file
-        // size: a hint for the part count's floor)
+        // Estimate total input relative to the first window, as a hint for
+        // the part count.
         let weight: usize = w0.iter().map(crate::query::window::weight).sum();
         let scale = match (eof, feed.size) {
             (true, _) => 1.0,
@@ -595,24 +553,23 @@ fn run_on_inner<X: Send>(r: &Resolved, mut feed: Feed<'_>, tgt: &Target, opts: R
         let (plan, later) = default_plan(r, &run, tgt, &oids, &win0, eof, scale, &fit)?;
         (win0, plan, later)
     } else if let Some(lazy) = feed.lazy.take() {
-        // a worker process's -warts-and-all partitions (the parent read
-        // the file)
+        // A worker process's -warts-and-all partitions, read by the parent.
         records_lazy = Some(lazy.records);
         let plan = lazy.plan();
         (Win { w: QueryWindow::new(0, Vec::new()), stored: None }, plan, None)
     } else if let Some(lazy) = LazyParts::new(r, &run, &feed, matches!(output, Output::Drain(..)))? {
-        // -warts-and-all on a plain file, drained: P parts, each reading
-        // its own records batch by batch
+        // -warts-and-all on a plain file with drained output: P parts,
+        // each reading its own records batch by batch.
         let t = std::time::Instant::now();
         let lazy = lazy.scan(r)?;
         timing::add(0, t);
         records_lazy = Some(lazy.records);
-        // nothing left for the reader thread
+        // The parts read the file themselves; leave the reader thread nothing.
         feed = Feed::records(r, Vec::new());
         let plan = lazy.plan();
         (Win { w: QueryWindow::new(0, Vec::new()), stored: None }, plan, None)
     } else {
-        // -warts-and-all: P parts over the whole file
+        // -warts-and-all: P parts over the whole file.
         feed.rest_into(&mut w0)?;
         let plan = warts_plan(r, &run, &w0)?;
         (Win { w: w0, stored: None }, plan, None)
@@ -620,11 +577,11 @@ fn run_on_inner<X: Send>(r: &Resolved, mut feed: Feed<'_>, tgt: &Target, opts: R
     let win0 = std::sync::Arc::new(win0);
     let want = std::sync::atomic::AtomicUsize::new(0);
     let records = std::thread::scope(|s| -> Result<usize, String> {
-        // (a lock: whichever search thread finds parts short takes the next window)
+        // Locked so that whichever search thread runs out of parts takes
+        // the next window.
         let caller_waits = feed.source.is_some();
         let windows = std::sync::Mutex::new(spawn_reader(s, feed, first_size, &want));
         let mut end = records_lazy.unwrap_or(win0.w.end());
-        // the next window from the reader and its parts
         let mut next = |cut: &Later, block: bool| -> Result<Next<std::sync::Arc<Win>>, String> {
             let windows = windows.lock().unwrap_or_else(|e| e.into_inner());
             let w = if block {
@@ -661,8 +618,8 @@ fn run_on_inner<X: Send>(r: &Resolved, mut feed: Feed<'_>, tgt: &Target, opts: R
                 let writer = s.spawn(move || -> Result<(), String> {
                     for x in rx {
                         let t = std::time::Instant::now();
-                        // output work, not the parts': out of the sizing
-                        // measure (`sizing::Once`)
+                        // Output work is excluded from the part sizing
+                        // measurement.
                         once.timed(|| sink(tgt, x))?;
                         timing::add(6, t);
                     }
@@ -670,19 +627,20 @@ fn run_on_inner<X: Send>(r: &Resolved, mut feed: Feed<'_>, tgt: &Target, opts: R
                 });
                 let emit = |w: &QueryWindow, range: std::ops::Range<usize>, hits: Vec<QueryHits>| -> Result<(), String> {
                     let x = each(tgt, w, range, &hits)?;
-                    // the hit lists are freed here, before the queue
+                    // Free the hit lists before queueing.
                     drop(hits);
                     tx.send(x).map_err(|_| "the output writer stopped".to_string())
                 };
                 let searched = (|| -> Result<(), String> {
                     let out = OutOptions { unordered: true, spill: None };
                     let mut no_sink = |_: &Target, _: &QueryWindow, _, _| Err("drained output: no caller sink".into());
-                    // -warts-and-all: its P parts in one plan
-                    // stretch-major: a window's parts in one pass (run_plan)
+                    // -warts-and-all runs its P parts as one plan, and
+                    // stretch-major runs a window's parts in one pass, so
+                    // neither streams.
                     let streamed = !digests(obs) && prelim::chaos_seed().is_none() && !plan.warts
                         && env.fit.order != bigdb::Order::Stretch;
                     if !streamed {
-                        // in order, a window at a time
+                        // In order, one window at a time.
                         let later = run_first(&env, &win0, plan, later, &out, obs, &mut no_sink, Some(&emit), &want)?;
                         drop(win0);
                         if let Some(cut) = later {
@@ -693,8 +651,9 @@ fn run_on_inner<X: Send>(r: &Resolved, mut feed: Feed<'_>, tgt: &Target, opts: R
                         }
                         return Ok(());
                     }
-                    // the measured parts first; then every part of every
-                    // window through one stream, no barrier between windows
+                    // Run the measured parts first, then every part of every
+                    // window through one stream with no barrier between
+                    // windows.
                     let (first, later) = match plan.rest.is_some() {
                         true => {
                             let one = Plan { parts: plan.parts.clone(), target: plan.target, warts: false, rest: None, lazy: None };
@@ -711,11 +670,9 @@ fn run_on_inner<X: Send>(r: &Resolved, mut feed: Feed<'_>, tgt: &Target, opts: R
                         want.store(window_for(run.threads, l.bases()), std::sync::atomic::Ordering::Relaxed);
                     }
                     if later.is_none() {
-                        // every record in the first window: its parts are
-                        // all known, so they run as one plan (caller first,
-                        // and a part alone, or the last ones, get the idle
-                        // threads' help inside: the stream runs each part
-                        // on one thread)
+                        // Everything fit in the first window, so run its
+                        // parts as one plan. Unlike the stream, a plan lets
+                        // idle threads help inside the last parts.
                         let n = first.len();
                         let rest = Plan { parts: first, target: n.max(plan.target), warts: false, rest: None,
                                           lazy: None };
@@ -727,7 +684,8 @@ fn run_on_inner<X: Send>(r: &Resolved, mut feed: Feed<'_>, tgt: &Target, opts: R
                 })();
                 drop(tx);
                 let written = writer.join().unwrap_or_else(|_| Err("the output writer panicked".into()));
-                // the writer's own error explains a search stopped by it
+                // Report the writer's error first; it explains why the
+                // search stopped.
                 written.and(searched)?;
             }
         }
@@ -736,19 +694,17 @@ fn run_on_inner<X: Send>(r: &Resolved, mut feed: Feed<'_>, tgt: &Target, opts: R
     Ok(records)
 }
 
-/// What a run's next window gives: its parts, nothing yet (the reader is
-/// still on it), or the end.
+/// The next window's parts, `Later` if the reader is not done yet, or the end.
 enum Next<W> {
     Parts(W, Vec<Part>),
     Later,
     End,
 }
 
-/// How the windows after the first are cut: into parts of a size
-/// (unmasked bases, measured; the later windows' masks are made by their
-/// parts, so cut by searched bases scaled by the first window's ratio), or
-/// into a count of parts each (`BLAST_RS_PARTS`, the axis and load rules).
-/// The cut never changes output (default mode).
+/// How windows after the first are cut: into parts of a measured size, or
+/// into a fixed number of parts (BLAST_RS_PARTS). Later windows have no
+/// masks yet, so sizes are in searched bases scaled by the first window's
+/// masked ratio. The cut never changes the output.
 #[derive(Clone, Copy, Debug)]
 enum Later {
     Size(usize),
@@ -779,7 +735,8 @@ impl Later {
     }
 }
 
-/// `size` unmasked bases as searched bases, at the first window's ratio.
+/// Converts `size` unmasked bases to searched bases at the first window's
+/// ratio.
 fn raw_size(win: &Win, size: usize) -> usize {
     let st = win.stored.as_ref().expect("the first window's masks");
     let (mut raw, mut um) = (0usize, 0usize);
@@ -793,10 +750,10 @@ fn raw_size(win: &Win, size: usize) -> usize {
     ((size as f64) * (raw as f64 / um as f64)).ceil().max(1.0) as usize
 }
 
-/// Runs the first window's plan (default mode: parts A and B measured, then
-/// the rest of the window at the measured size); returns how the windows
-/// after it are cut (`None`: every record was in the first window) and
-/// sets the reader's window size.
+/// Runs the first window's plan. In default mode that measures parts A and
+/// B, then runs the rest at the measured size. Returns how later windows
+/// are cut, or None if every record was in the first window, and sets the
+/// reader's window size.
 #[allow(clippy::too_many_arguments)]
 fn run_first(env: &RunEnv, win0: &Win, plan: Plan, later: Option<Later>, out: &OutOptions, obs: &mut impl Observer,
              sink: &mut BatchSink, drain: Option<&DrainEmit>, want: &std::sync::atomic::AtomicUsize)
@@ -821,13 +778,13 @@ fn run_first(env: &RunEnv, win0: &Win, plan: Plan, later: Option<Later>, out: &O
     Ok(later)
 }
 
-/// The default mode's parts after the measured ones, through one stream
-/// ([`crate::seq::sched::stream`]): the first window's rest, then each
-/// window's parts as the reader delivers it (`more`), run by the caller and
-/// the pool's helpers in query order as they come, each part's batches to
-/// `emit` from its own thread. A window's records are freed once its last
-/// part is done. No barrier between windows: the next window's parts queue
-/// behind the current one's while fewer than two per thread wait.
+/// Runs the default mode's parts after the measured ones through one
+/// stream: the rest of the first window, then each window's parts as the
+/// reader delivers them. Parts run in query order on the caller and the
+/// pool's helpers, and each sends its batches to `emit` from its own
+/// thread. A window's records are freed after its last part. There is no
+/// barrier between windows; the next window's parts are queued while fewer
+/// than two per thread are waiting.
 fn run_stream<M>(env: &RunEnv, target: usize, warts: bool, first: (std::sync::Arc<Win>, Vec<Part>), more: Option<M>,
                  emit: &DrainEmit, caller_waits: bool) -> Result<(), String>
 where
@@ -869,8 +826,8 @@ where
     let low = 2 * env.run.threads;
     let pool = env.run.th.pool();
     let st = if caller_waits {
-        // a caller's source may block on the caller: the stream runs on the
-        // calling thread, which alone waits for it (never a pool worker)
+        // A caller's source may block on the caller, so only the calling
+        // thread may wait on it, never a pool worker.
         crate::seq::sched::stream_with(pool, env.run.th.helpers(), low, feed, run, false)?
     } else {
         crate::seq::sched::on_pool(pool, || crate::seq::sched::stream(pool, env.run.th.helpers(), low, feed, run))?
@@ -888,16 +845,14 @@ where
     Ok(())
 }
 
-/// `-part-rule measure`: parts A (the plan's one part) and B (the next
-/// records, the cache size) run alone and measured; returns the parts of
-/// the rest of the window, cut at the size the two give
-/// ([`sizing::rest_bases`]), and that size (`None`: nothing is left).
-/// With at most one cache-sized part per thread after A in a window that
-/// holds every record, B is not measured: the rest is cut at the cache
-/// size, within A's memory cap.
+/// Runs and measures part A (the plan's one part) and part B (the next
+/// cache-sized records) alone. Returns the rest of the window cut at the
+/// resulting size, and that size, or None if nothing is left. If the whole
+/// input has at most one cache-sized part per thread left after A, B is
+/// skipped and the rest is cut at the cache size.
 fn run_measured(b: &BatchEnv, first: &Plan, rest: &Rest, out: &OutOptions, obs: &mut impl Observer,
                 sink: &mut BatchSink, drain: Option<&DrainEmit>) -> Result<Option<(Vec<Part>, usize)>, String> {
-    // a cold database is read here, not by part A
+    // Read a cold database now so it is not charged to part A.
     sizing::touch(b.run, b.tgt, b.oids);
     let stored = b.stored.expect("the default mode's masks");
     let end = b.recs.end();
@@ -905,8 +860,8 @@ fn run_measured(b: &BatchEnv, first: &Plan, rest: &Rest, out: &OutOptions, obs: 
         r.filter(|&i| b.recs[i].range.is_some()).map(|i| query_layer::unmasked_len(&b.recs[i], &stored[i])).sum()
     };
     let um = |i: usize| query_layer::unmasked_len(&b.recs[i], &stored[i]);
-    // one plan run alone: its CPU seconds less the one-time costs, and the
-    // bytes of its hit lists
+    // Runs a plan alone and returns its CPU seconds minus one-time costs,
+    // and the bytes of its hit lists.
     let mut measure = |plan: &Plan, sink: &mut BatchSink| -> Result<(f64, usize), String> {
         let (cpu0, once0, t0) = (sizing::cpu_secs(), b.run.once.secs(), std::time::Instant::now());
         let bytes = std::sync::atomic::AtomicUsize::new(0);
@@ -936,9 +891,8 @@ fn run_measured(b: &BatchEnv, first: &Plan, rest: &Rest, out: &OutOptions, obs: 
             .map(|(range, split)| Part { range, runner: Runner::Batch { split } })
             .collect())
     };
-    // at most one cache-sized part per thread left in the whole input:
-    // they run at once, so their size needs no measuring (and B alone
-    // would idle threads)
+    // With at most one cache-sized part per thread left, they all run at
+    // once and need no measuring. Running B alone would idle threads.
     let free = unmasked(rest.from..end);
     if rest.eof && free <= b.run.threads * sizing::second_bases() {
         let size = sizing::rest_bases_unmeasured(&sa).min(free.div_ceil(rest.axis).max(1));
@@ -954,7 +908,7 @@ fn run_measured(b: &BatchEnv, first: &Plan, rest: &Rest, out: &OutOptions, obs: 
     let mut cut = plan_parts(b.recs, &um, rest.from, rest.max, b.chunk, b.overlap, rest.gapped,
                              Size::Bases(sizing::second_bases()))?;
     if cut.is_empty() {
-        // the window ends with A: the rest at the cache size
+        // The window ends with A, so cut the rest at the cache size.
         return Ok((!rest.eof).then(|| (Vec::new(), sizing::rest_bases_unmeasured(&sa))));
     }
     let (rb, split) = cut.swap_remove(0);
@@ -965,9 +919,9 @@ fn run_measured(b: &BatchEnv, first: &Plan, rest: &Rest, out: &OutOptions, obs: 
     if from >= end && rest.eof {
         return Ok(None);
     }
-    // the measured size, and at least the axis rule's count of parts (the
-    // input's bases after B estimated from the file size when it is longer
-    // than the window)
+    // Use the measured size, but make at least the axis rule's count of
+    // parts. Remaining input is estimated from the file size when the file
+    // is longer than the window.
     let free = unmasked(from..end);
     let free = if rest.scale.is_finite() { (free as f64 * rest.scale) as usize } else { usize::MAX };
     let size = measured.min(free.div_ceil(rest.axis).max(1));
@@ -980,7 +934,7 @@ fn run_measured(b: &BatchEnv, first: &Plan, rest: &Rest, out: &OutOptions, obs: 
     Ok(Some((rest_parts(from, size)?, size)))
 }
 
-/// What every batch of a run shares, window aside ([`RunEnv::on`]).
+/// Run-wide state shared by every batch, apart from the window.
 struct RunEnv<'a> {
     r: &'a Resolved,
     run: &'a Run<'a>,
@@ -992,15 +946,13 @@ struct RunEnv<'a> {
     chunk: i64,
     overlap: i64,
     opts: RunOptions,
-    /// the run's contiguous table choice (default mode); `None`: each
-    /// setup's own (BLAST's)
+    /// Run-wide lookup table choice in default mode. None lets each setup
+    /// choose, as BLAST does.
     seed: Option<(LutType, usize)>,
-    /// the database against the memory budget ([`bigdb::fit`])
     fit: bigdb::DbFit,
 }
 
 impl<'a> RunEnv<'a> {
-    /// The batches of window `win`.
     fn on<'b>(&'b self, win: &'b Win) -> BatchEnv<'b> {
         let RunEnv { r, run, tgt, oids, scoring, space, lo, chunk, overlap, opts, seed, fit } = *self;
         BatchEnv { r, run, tgt, oids, recs: &win.w, scoring, space, lo, chunk, overlap, opts, stored: win.stored.as_ref(),
@@ -1009,7 +961,6 @@ impl<'a> RunEnv<'a> {
 }
 
 impl BatchEnv<'_> {
-    /// These batches' environment on window `win`.
     fn with_window<'b>(&'b self, win: &'b Win) -> BatchEnv<'b> {
         let BatchEnv { r, run, tgt, oids, scoring, space, lo, chunk, overlap, opts, seed, fit, .. } = *self;
         BatchEnv { r, run, tgt, oids, recs: &win.w, scoring, space, lo, chunk, overlap, opts, stored: win.stored.as_ref(),
@@ -1017,13 +968,13 @@ impl BatchEnv<'_> {
     }
 }
 
-/// What every batch of a window shares.
+/// State shared by every batch of a window.
 struct BatchEnv<'a> {
     r: &'a Resolved,
     run: &'a Run<'a>,
     tgt: &'a Target,
     oids: &'a [usize],
-    /// the window's records, indexed by record index
+    /// The window's records, indexed by record index.
     recs: &'a QueryWindow,
     scoring: &'a params::Scoring<'a>,
     space: &'a params::SearchSpace,
@@ -1031,27 +982,23 @@ struct BatchEnv<'a> {
     chunk: i64,
     overlap: i64,
     opts: RunOptions,
-    /// the window's records' stored masks, computed up front (the default
-    /// mode's first window); `None`: per batch
+    /// Stored masks computed up front for the default mode's first window.
+    /// None means each batch computes its own.
     stored: Option<&'a Stored>,
-    /// the run's contiguous table choice (default mode); `None`: each
-    /// setup's own (BLAST's)
     seed: Option<(LutType, usize)>,
-    /// the database against the memory budget ([`bigdb::fit`])
     fit: bigdb::DbFit,
 }
 
-/// One batch's results: each kept record's hit lists (None under
-/// `prelim_only`), and its saved ungapped extensions for the batch-size
-/// chain (0 after a split batch).
+/// One batch's results. `hits` is None under `prelim_only`. `extensions`
+/// counts saved ungapped extensions for the batch-size chain and is 0 for
+/// a split batch.
 struct BatchOut {
     hits: Option<Vec<QueryHits>>,
     extensions: i32,
 }
 
-/// One query batch, records `range`: masks and setups, each setup's
-/// preliminary search, traceback. `split`: BLAST's query splitting applies
-/// (else the batch is searched whole).
+/// Searches the query batch `range`: masks, setups, prelim search and
+/// traceback. `split` enables BLAST's query splitting.
 fn search_batch(b: &BatchEnv, range: std::ops::Range<usize>, split: bool, obs: &mut impl Observer,
                 dg: &mut (i64, i64)) -> Result<BatchOut, String> {
     let BatchEnv { r, run, tgt, oids, opts, seed, .. } = *b;
@@ -1059,10 +1006,9 @@ fn search_batch(b: &BatchEnv, range: std::ops::Range<usize>, split: bool, obs: &
         return Ok(BatchOut { hits: Some(Vec::new()), extensions: 0 });
     };
     let mut saved_total = 0i64;
-    // a split batch's chunk setups are independent (each its own
-    // lookup, diagonal state and lists, merged afterwards in chunk
-    // order): run them at once, unless the observer records stage
-    // digests, which number setups in order
+    // A split batch's chunk setups are independent and merged afterwards in
+    // chunk order, so run them in parallel. Observers that record digests
+    // need the setups in order.
     let lists: Vec<Option<Vec<Vec<List<PHsp>>>>> = if p.plan.is_some() && !digests(obs) {
         run.map(&p.jobs, |(_, setup, bp)| {
             let (mut dg, mut saved) = ((-1, -1), 0i64);
@@ -1080,23 +1026,22 @@ fn search_batch(b: &BatchEnv, range: std::ops::Range<usize>, split: bool, obs: &
     finish_batch(b, p, lists, saved_total, obs)
 }
 
-/// A query batch ready to search ([`prep_batch`]): its kept records, BLAST's
-/// chunk plan when it is split, and the setups to search.
+/// A query batch ready to search.
 struct Prep {
-    /// the kept records' indices
+    /// Indices of the kept records.
     idx: Vec<usize>,
     plan: Option<Vec<query_layer::Chunk>>,
     ctxs: Vec<Vec<Option<(i32, i32)>>>,
-    /// (chunk index, setup, parameters) of each setup to search, in order:
-    /// unsplit, the full setup alone; split, each chunk whose contexts are
-    /// not all invalid ("search cannot proceed due to errors in all
-    /// contexts": BLAST skips the chunk)
+    /// (chunk index, setup, parameters) per setup to search. Unsplit, this
+    /// is the full setup alone. Split, it holds every chunk with at least
+    /// one valid context; BLAST skips the others.
     jobs: Vec<(usize, QueryBatch, BatchParams)>,
-    /// split: the full setup and its parameters (traceback, statistics)
+    /// When split, the full setup and its parameters, used for the
+    /// traceback and statistics.
     full: Option<(BatchParams, QueryBatch)>,
 }
 
-/// Records `range`'s masks and setups (`None`: no record kept).
+/// Builds masks and setups for `range`. Returns None if no record is kept.
 fn prep_batch(b: &BatchEnv, range: std::ops::Range<usize>, split: bool) -> Result<Option<Prep>, String> {
     let BatchEnv { r, run, recs, scoring, space, lo, chunk, overlap, stored, .. } = *b;
     let o = &r.core;
@@ -1112,15 +1057,15 @@ fn prep_batch(b: &BatchEnv, range: std::ops::Range<usize>, split: bool) -> Resul
     } else {
         query_layer::plan_chunks(&qlens, chunk, overlap, o.gapped_calculation)
     };
-    // each record's masks once (DUST etc.), records in parallel; the
-    // full setup and every chunk setup share them
+    // Compute each record's masks once, in parallel. The full setup and
+    // every chunk setup share them.
     let stored: Vec<Vec<(u32, u32)>> = match stored {
         Some(all) => idx.iter().map(|&i| all[i].clone()).collect(),
         None => run.map(&kept, |x| query_layer::stored_masks(x, lo)).into_iter().collect::<Result<_, _>>()?,
     };
     let full = query_layer::build_masked_in(&kept, &stored, lo, &mut run.keep.get())?;
-    // a split batch: the full setup (traceback, statistics), then each
-    // chunk's own (prelim_stage.cpp CBlastPrelimSearch::Run)
+    // A split batch gets the full setup for traceback and statistics, then
+    // one setup per chunk, as in CBlastPrelimSearch::Run.
     let (setups, chunk_sp, full_setup, ctxs): (Vec<QueryBatch>, Vec<i64>, Option<(BatchParams, QueryBatch)>,
                                                Vec<Vec<Option<(i32, i32)>>>) = match &plan {
         None => (vec![full], Vec::new(), None, Vec::new()),
@@ -1147,9 +1092,8 @@ fn prep_batch(b: &BatchEnv, range: std::ops::Range<usize>, split: bool) -> Resul
     Ok(Some(Prep { idx, plan, ctxs, jobs, full: full_setup }))
 }
 
-/// A prepared batch's setups' hit lists (`lists[k]` of `p.jobs[k]`; `None`
-/// under `prelim_only`) merged (a split batch's chunks, `stream_merge`),
-/// then the traceback.
+/// Merges a prepared batch's hit lists (`lists[k]` belongs to `p.jobs[k]`)
+/// and runs the traceback.
 fn finish_batch(b: &BatchEnv, p: Prep, lists: Vec<Option<Vec<Vec<List<PHsp>>>>>, saved_total: i64,
                 obs: &mut impl Observer) -> Result<BatchOut, String> {
     let BatchEnv { r, run, tgt, overlap, opts, .. } = *b;
@@ -1184,76 +1128,68 @@ fn finish_batch(b: &BatchEnv, p: Prep, lists: Vec<Option<Vec<Vec<List<PHsp>>>>>,
 }
 
 // ---------------------------------------------------------------------------
-// the parts framework (docs/plans/parts_parallel.md, "One parts framework")
+// Parts framework
 
-/// What runs inside a part: every mode, task and API (blastn, megablast,
-/// dc-megablast, blastn-short, rmblastn; `run_on_in` serves the rmblastn
-/// library calls) goes through [`run_plan`] with one of these.
+/// What runs inside a part. Every mode, task and API goes through
+/// [`run_plan`] with one of these.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Runner {
-    /// one setup batch over the part's records ([`search_batch`]);
-    /// `split`: BLAST's query splitting applies. The default mode's parts
-    /// (per-query semantics), `-perf-mode`'s, and `$BATCH_SIZE`'s fixed
-    /// batches under `-warts-and-all`
+    /// One setup batch over the part's records. Used by the default mode,
+    /// -perf-mode, and fixed BATCH_SIZE batches under -warts-and-all.
+    /// `split` enables BLAST's query splitting.
     Batch { split: bool },
-    /// BLAST's whole-file batch chain over the part ([`warts_chain`]): the
-    /// part searched as if it were the whole query file (`-warts-and-all`)
+    /// BLAST's batch chain over the part, as if it were the whole query
+    /// file (-warts-and-all).
     Chain,
-    /// [`Runner::Chain`] over partition `j` of [`LazyParts`], its records
-    /// read from the query file batch by batch as the chain takes them
-    /// ([`warts_lazy`])
+    /// [`Runner::Chain`] over partition `j` of [`LazyParts`], reading its
+    /// records from the query file batch by batch.
     Lazy { j: usize },
 }
 
-/// A part: a contiguous run of records and its runner.
+/// A contiguous run of records and its runner.
 #[derive(Clone, Debug)]
 struct Part {
     range: std::ops::Range<usize>,
     runner: Runner,
 }
 
-/// A plan: the parts in query order, and what to report about the cut
-/// (`BLAST_RS_TIMING`).
+/// Parts in query order.
 struct Plan {
     parts: Vec<Part>,
-    /// the rule's target count (default: the axis rule's G; warts: P)
+    /// Target part count (G in default mode, P under -warts-and-all).
     target: usize,
     warts: bool,
-    /// `-part-rule measure`: `parts` is the first part alone, and the
-    /// records after it are cut once it has run ([`sizing`])
+    /// When set, `parts` holds only the first part and the remaining
+    /// records are cut after it has been measured.
     rest: Option<Rest>,
-    /// [`Runner::Lazy`]'s parts: where they read their records
+    /// Where [`Runner::Lazy`] parts read their records.
     lazy: Option<std::sync::Arc<LazyParts>>,
 }
 
-/// What cutting the records after the measured first part needs.
+/// Inputs for cutting the records after the measured first part.
 struct Rest {
     from: usize,
-    /// the axis rule's part count (a floor on the count)
+    /// Axis rule part count, used as a floor.
     axis: usize,
     max: i32,
     gapped: bool,
-    /// the first part's unmasked bases
+    /// Unmasked bases of the first part.
     first_q: usize,
-    /// the window holds every record
+    /// The window holds every record.
     eof: bool,
-    /// the whole input's size per the window's (1 at `eof`; estimated
-    /// from the file size, infinite when unknown)
+    /// Whole input size relative to the window: 1 at `eof`, estimated from
+    /// the file size otherwise, infinite when unknown.
     scale: f64,
 }
 
-/// The default mode's plan (`-perf-mode` too) for the first window (its
-/// masks made, `eof`: it holds every record): the parts of the axis rule,
-/// each a [`Runner::Batch`] (per-query semantics: the cut never changes
-/// output), and how the windows after it are cut (`None` at `eof`).
+/// Plans the first window in default mode (and -perf-mode). Returns its
+/// parts and how later windows are cut (None if `eof`, i.e. the window
+/// holds every record). The cut never changes the output.
 ///
-/// What BLAST decides per batch, decided independently of the parts:
-/// - query splitting: each query BLAST would split searched alone is a part
-///   of its own, split as stock splits it alone ([`plan_parts`]);
-/// - the contiguous table type and `lut`: BLAST's choice for the whole
-///   input as one batch ([`run_seed_rule`], on the first window grown until
-///   it is the whole input's; per query, as alone, under
-///   `BLAST_RS_SEED_RULE=query`: `prelim::seed_classes`).
+/// Decisions BLAST makes per batch are made independently of the parts. A
+/// query BLAST would split gets a part of its own and is split the same
+/// way ([`plan_parts`]). The lookup table type is BLAST's choice for the
+/// whole input as one batch ([`run_seed_rule`]).
 #[allow(clippy::too_many_arguments)]
 fn default_plan(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], win: &Win, eof: bool, scale: f64,
                 fit: &bigdb::DbFit) -> Result<(Plan, Option<Later>), String> {
@@ -1262,24 +1198,20 @@ fn default_plan(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], win: &Win
     let stored = win.stored.as_ref().expect("the first window's masks");
     let um = |i: usize| query_layer::unmasked_len(&recs[i], &stored[i]);
     let units = db_units(tgt, oids);
-    // -part-rule load: the query load too (unmasked bases; of the first
-    // window when the input is longer)
+    // -part-rule load also counts the query load in unmasked bases.
     let free: usize = recs.range().filter(|&i| recs[i].range.is_some()).map(um).sum();
     let load = (r.part_rule == crate::cli::frontend::PartRule::Load).then_some(free);
     let g = part_count(units, run.threads, load);
     let batcher = Batcher::new(run.mega, run.db_total)?;
-    // -perf-mode: the default without query splitting
+    // -perf-mode is the default mode without query splitting.
     let gapped = o.gapped_calculation && !r.perf_mode;
     let rule = r.part_rule == crate::cli::frontend::PartRule::Measure && std::env::var_os("BLAST_RS_PARTS").is_none();
-    // a database that cannot stay in memory (or a stretch-major pass): no
-    // pre-read and no parts measured alone (each would read the whole
-    // database from storage); the parts are cut at the cache size
-    // (docs/plans/big_db.md)
+    // If the database cannot stay in memory, measured parts would each read
+    // it from storage, so skip measuring and cut at the cache size.
     let big = rule && (!fit.resident || fit.order == bigdb::Order::Stretch);
     let measure = rule && !big;
-    // an input of at most two first parts is one part: measuring would cut
-    // a second part off, and a part costs a database scan (blastn-short vs
-    // gator: about 145 CPU-s, a quarter of a 20 kb partition's search)
+    // An input of at most two first parts becomes one part. Measuring would
+    // split off a second part, and every part costs a full database scan.
     let small = rule && eof && free <= 2 * sizing::first_bases();
     let size = if small {
         Size::Bases(usize::MAX)
@@ -1310,11 +1242,9 @@ fn default_plan(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], win: &Win
     Ok((Plan { parts, target: g, warts: false, rest, lazy: None }, later))
 }
 
-/// `-warts-and-all`'s plan: P = `r.query_parts` contiguous parts balanced
-/// by bases ([`crate::query::batch::query_parts`], the benchmark's
-/// partition rule), each a [`Runner::Chain`]: stock on P partition files.
-/// Under `$BATCH_SIZE` every batch boundary is known up front, so each
-/// part's fixed batches become parts of their own ([`Runner::Batch`]).
+/// Plans -warts-and-all: `r.query_parts` contiguous parts balanced by
+/// bases, each run as a [`Runner::Chain`]. With BATCH_SIZE set every batch
+/// boundary is known up front, so each fixed batch becomes its own part.
 fn warts_plan(r: &Resolved, run: &Run, recs: &QueryWindow) -> Result<Plan, String> {
     let base = recs.start();
     let whole: Vec<usize> = recs.iter().map(|x| x.residues.len()).collect();
@@ -1342,14 +1272,13 @@ fn warts_plan(r: &Resolved, run: &Run, recs: &QueryWindow) -> Result<Plan, Strin
     Ok(Plan { parts, target: r.query_parts, warts: true, rest: None, lazy: None })
 }
 
-/// The lengths BLAST's batch reader adds up (0 for a record `-query_loc`
-/// drops).
+/// Lengths BLAST's batch reader adds up; 0 for records -query_loc drops.
 fn batch_lens(recs: &[QueryRecord]) -> Vec<usize> {
     recs.iter().map(|x| if x.range.is_some() { x.residues.len() } else { 0 }).collect()
 }
 
-/// One part through its runner: each finished batch's hit lists to `emit`
-/// in order (none under `prelim_only`).
+/// Runs one part, passing each finished batch's hit lists to `emit` in
+/// order.
 fn run_part(b: &BatchEnv, part: &Part, lazy: Option<&LazyParts>, obs: &mut impl Observer, dg: &mut (i64, i64),
             emit: &mut Emit) -> Result<(), String> {
     match part.runner {
@@ -1364,40 +1293,37 @@ fn run_part(b: &BatchEnv, part: &Part, lazy: Option<&LazyParts>, obs: &mut impl 
     }
 }
 
-/// A finished batch: its window, records and hit lists.
 type Emit<'e> = dyn FnMut(&QueryWindow, std::ops::Range<usize>, Vec<QueryHits>) -> Result<(), String> + 'e;
 
-/// `-warts-and-all`'s P parts read lazily (docs: the query file is read
-/// once to find the parts, keeping a [`Checkpoint`] every
-/// [`LazyParts::EVERY`] records; each part then reads its own records from
-/// the checkpoint before it, batch by batch as its chain takes them, so a
-/// run holds about one batch per part in flight instead of the file).
-/// Record `i` (residues `l`, `cum` before it) is in partition
-/// `min(p - 1, (2 cum + l) p / (2 total))`, [`crate::query::batch::query_parts`]'s
-/// rule, so a partition's records are found from the totals alone.
+/// -warts-and-all parts that read their records lazily. The query file is
+/// scanned once, keeping a [`Checkpoint`] every [`LazyParts::EVERY`]
+/// records. Each part then reads its own records from the checkpoint
+/// before it, batch by batch, so only about one batch per part is in
+/// memory. A record with `l` residues and `cum` residues before it is in
+/// partition `min(p - 1, (2 cum + l) p / (2 total))`, the same rule as
+/// [`crate::query::batch::query_parts`].
 #[derive(Debug)]
 struct LazyParts {
     path: String,
     loc: Option<crate::query::Range>,
     parse: bool,
-    /// RMBlast's reader (the rmblastn program)
+    /// Use RMBlast's reader.
     rmblast: bool,
     p: usize,
     records: usize,
     total: u128,
     checks: Vec<Checkpoint>,
-    /// a worker process's partitions (`None`: all)
+    /// A worker process's partitions; None means all.
     mine: Option<std::ops::Range<usize>>,
 }
 
 impl LazyParts {
-    /// Records between checkpoints (a part skips at most this many).
+    /// Records between checkpoints, the most a part has to skip.
     const EVERY: usize = 4096;
 
-    /// The lazy parts of a `-warts-and-all` run, when they apply: drained
-    /// output, a file read again from its checkpoints (blastn's reader: a
-    /// plain FASTA/FASTQ file; RMBlast's: any regular file), BLAST's own
-    /// batch sizes (`$BATCH_SIZE` cuts fixed batches from the whole file).
+    /// Lazy parts for a -warts-and-all run, if they apply. That needs
+    /// drained output, a query file that can be reopened at checkpoints,
+    /// and no fixed BATCH_SIZE.
     fn new(r: &Resolved, run: &Run, feed: &Feed<'_>, drained: bool) -> Result<Option<LazyParts>, String> {
         let rmblast = r.program == crate::cli::frontend::Program::Rmblastn;
         let file = r.query != "-" && std::fs::metadata(&r.query).map(|m| m.is_file()).unwrap_or(false);
@@ -1410,8 +1336,8 @@ impl LazyParts {
                                   mine: None }))
     }
 
-    /// Reads the file once ([`crate::query::window::prescan`]; `-parse_deflines`
-    /// ids checked here, before any search).
+    /// Scans the file once. -parse_deflines ids are checked here, before
+    /// any search.
     fn scan(mut self, r: &Resolved) -> Result<LazyParts, String> {
         let mut ids = r.parse_deflines.then(crate::output::tabular::IdState::default);
         let pre = if self.rmblast {
@@ -1423,21 +1349,21 @@ impl LazyParts {
         Ok(self)
     }
 
-    /// Record (`cum` before it, `l` residues)'s partition.
+    /// Partition of a record with `l` residues and `cum` residues before it.
     fn part_of(&self, cum: u128, l: usize) -> usize {
         let (p, tot) = (self.p as u128, self.total.max(1));
         ((2 * cum + l as u128) * p / (2 * tot)).min(p - 1) as usize
     }
 
-    /// The checkpoint partition `j` reads from: the last one every record
-    /// before which is in an earlier partition (`cum p < total j`).
+    /// The checkpoint partition `j` starts reading from: the last one with
+    /// every earlier record in an earlier partition (`cum p < total j`).
     fn check(&self, j: usize) -> &Checkpoint {
         let (p, tot) = (self.p as u128, self.total.max(1));
         let k = self.checks.partition_point(|c| c.cum * p < tot * j as u128);
         &self.checks[k.saturating_sub(1)]
     }
 
-    /// The parts: one per partition (an empty one reads nothing).
+    /// One part per partition.
     fn plan(self) -> Plan {
         let p = if self.checks.is_empty() { 0 } else { self.p };
         let parts = self.mine.clone().unwrap_or(0..p).filter(|&j| j < p).map(|j| {
@@ -1448,15 +1374,15 @@ impl LazyParts {
     }
 }
 
-/// [`warts_chain`] over partition `j` of `lz`: its records read from the
-/// query file as the chain takes them, each batch a window of its own.
+/// [`warts_chain`] over partition `j` of `lz`, reading records from the
+/// query file as needed. Each batch is its own window.
 fn warts_lazy(b: &BatchEnv, lz: &LazyParts, j: usize, obs: &mut impl Observer, dg: &mut (i64, i64), emit: &mut Emit)
               -> Result<(), String> {
     let c = lz.check(j);
     let mut rd = QueryReader::open_at(&lz.path, c, lz.rmblast, lz.loc)?;
     let mut ids = lz.parse.then(|| crate::output::tabular::IdState::resume(c.anon));
     let mut cum = c.cum;
-    // the partition's next record (`None`: it has no more)
+    // Next record of the partition, or None at its end.
     let pull = |rd: &mut QueryReader, cum: &mut u128| -> Result<Option<QueryRecord>, String> {
         let Some(rec) = rd.next_record()? else { return Ok(None) };
         let l = rec.residues.len();
@@ -1466,7 +1392,7 @@ fn warts_lazy(b: &BatchEnv, lz: &LazyParts, j: usize, obs: &mut impl Observer, d
         *cum += l as u128;
         Ok(Some(rec))
     };
-    // the records before the partition
+    // Skip the records before the partition.
     let mut peek = loop {
         let Some(rec) = rd.next_record()? else { return Ok(()) };
         let l = rec.residues.len();
@@ -1479,7 +1405,7 @@ fn warts_lazy(b: &BatchEnv, lz: &LazyParts, j: usize, obs: &mut impl Observer, d
             std::cmp::Ordering::Less => {
                 cum += l as u128;
                 if let Some(st) = ids.as_mut() {
-                    // the records without an id numbered on
+                    // Keep numbering records that have no id.
                     st.parse(std::slice::from_ref(&rec))?;
                 }
             }
@@ -1489,7 +1415,7 @@ fn warts_lazy(b: &BatchEnv, lz: &LazyParts, j: usize, obs: &mut impl Observer, d
     let mut batcher = Batcher::new(b.run.mega, b.run.db_total)?;
     let mut size = batcher.first();
     while peek.is_some() {
-        // take_batch: records while fewer than the batch size's residues
+        // Same rule as take_batch: add records while under the batch size.
         let cap = size as u32 as usize;
         let (mut recs, mut read) = (Vec::new(), 0usize);
         while let Some(x) = peek.take() {
@@ -1520,9 +1446,8 @@ fn warts_lazy(b: &BatchEnv, lz: &LazyParts, j: usize, obs: &mut impl Observer, d
     Ok(())
 }
 
-/// BLAST's whole-file batch chain over records `part`, searched as stock
-/// searches a query file holding just those records: the batch-size mixer
-/// from its first size, each batch's setups, splitting and containers.
+/// BLAST's batch chain over records `part`, searched as stock BLAST would
+/// search a query file holding just those records.
 fn warts_chain(b: &BatchEnv, part: std::ops::Range<usize>, obs: &mut impl Observer, dg: &mut (i64, i64), emit: &mut Emit)
                -> Result<(), String> {
     let lens = batch_lens(&b.recs[part.clone()]);
@@ -1545,16 +1470,13 @@ fn warts_chain(b: &BatchEnv, part: std::ops::Range<usize>, obs: &mut impl Observ
     Ok(())
 }
 
-/// Runs a plan: parts at once, caller first (`seq::sched::caller_first`,
-/// at most its window of 4T parts in flight; the chaos schedule under
-/// `BLAST_RS_SCHED`), committed to the sink in query order. The parts the
-/// caller runs stream their batches to the sink; a helper's part keeps its
-/// batches' hit lists until its commit, in memory or, past `out.spill`'s
-/// size, in a spill file. `out.unordered` (default mode): a helper's part
-/// is committed as soon as the caller can take it
-/// (`seq::sched::caller_first_unordered`), in any order. Digest observers
-/// number setups in order: the parts then run one after another on the
-/// caller.
+/// Runs a plan's parts in parallel, caller first, and commits them to the
+/// sink in query order. Parts the caller runs stream their batches
+/// straight to the sink. A helper's part holds its hit lists until commit,
+/// in memory or in a spill file past `out.spill`'s size. With
+/// `out.unordered`, helper parts are committed as soon as the caller can
+/// take them. Digest observers need setups in order, so then the parts run
+/// one after another on the caller.
 fn run_plan(b: &BatchEnv, plan: &Plan, out: &OutOptions, obs: &mut impl Observer, sink: &mut BatchSink,
             drain: Option<&DrainEmit>) -> Result<(), String> {
     let (tgt, recs, parts) = (b.tgt, b.recs, &plan.parts);
@@ -1581,12 +1503,10 @@ fn run_plan(b: &BatchEnv, plan: &Plan, out: &OutOptions, obs: &mut impl Observer
         }
         return Ok(());
     }
-    // how far helpers may run ahead of the commit: with a spill directory,
-    // every part (finished parts wait in memory up to a budget, then on
-    // disk: a slow head part never idles the helpers); without one, 4T
-    // parts (their results all held in memory)
+    // How far helpers may run ahead of the commit. With spilling, finished
+    // parts can wait on disk, so a slow head part never idles the helpers.
+    // Without it, 4T parts are held in memory.
     let window = if out.spill.is_some() { parts.len().max(1) } else { 4 * b.run.threads };
-    // BLAST_RS_TIMING: per-part sizes, times, threads, RSS (stderr)
     let diag = timing::on().then(|| timing::PartDiag::new(parts.len()));
     if diag.is_some() {
         let db_bases: usize = b.oids.iter().map(|&x| tgt.plan_len(x)).sum();
@@ -1595,20 +1515,19 @@ fn run_plan(b: &BatchEnv, plan: &Plan, out: &OutOptions, obs: &mut impl Observer
                   b.run.threads, window, db_bases, prelim::MIN_UNIT_BASES, u8::from(plan.warts));
     }
     enum Held {
-        /// the batches and their estimated bytes
+        /// Batches and their estimated bytes.
         Mem(spill::Batches, usize),
         Disk(spill::SpillFile),
     }
     let spilled = (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0));
-    // finished parts held in memory: at most what the 4T window held (4T
-    // parts below the per-part threshold); past it a part spills
+    // Finished parts in memory are capped at 4T times the per-part
+    // threshold; past that a part spills.
     let held_mem = std::sync::atomic::AtomicUsize::new(0);
     let budget = out.spill.as_ref().map_or(usize::MAX, |sp| 4 * b.run.threads * sp.bytes.max(1));
     let one = |k: usize| -> Result<Held, String> {
         let go = || {
             let (mut held, mut size, mut file): (spill::Batches, usize, Option<spill::SpillFile>) = (Vec::new(), 0, None);
-            // held parts are committed with the plan's window (a lazy
-            // part's batches are drained, never held)
+            // Lazy parts are drained and never held.
             run_part(b, &parts[k], lazy, &mut (), &mut (-1, -1), &mut |_, rg, h| {
                 if let (Some(sp), None) = (&out.spill, &file) {
                     size += spill::size_of(&h);
@@ -1685,12 +1604,11 @@ fn run_plan(b: &BatchEnv, plan: &Plan, out: &OutOptions, obs: &mut impl Observer
     Ok(())
 }
 
-/// Whether a plan runs stretch-major (docs/plans/big_db.md): the run's
-/// order says so ([`bigdb::fit`]), the target is a database, there is more
-/// than one part, every part is one setup batch ([`Runner::Batch`]; a
-/// warts batch chain sizes each batch from the last one's whole pass), and
-/// no digest observer numbers events in setup order (nor the chaos
-/// schedule).
+/// Whether a plan runs stretch-major. That requires the stretch order, a
+/// database target, more than one part, and every part a single batch. A
+/// warts batch chain cannot be used because each batch size depends on
+/// the previous batch's full pass. Digest observers and the chaos schedule
+/// also need setup order.
 fn stretched(b: &BatchEnv, plan: &Plan, obs: &impl Observer) -> bool {
     b.fit.order == bigdb::Order::Stretch
         && matches!(b.tgt, Target::Db(_))
@@ -1700,30 +1618,22 @@ fn stretched(b: &BatchEnv, plan: &Plan, obs: &impl Observer) -> bool {
         && prelim::chaos_seed().is_none()
 }
 
-/// The plan's parts stretch-major (docs/plans/big_db.md): every part's
-/// setups built at once, then the database stretch by stretch (searched
-/// OIDs cut at subject boundaries, [`bigdb::stretches`]), each setup's
-/// search state ([`prelim::State`]) fed every stretch in OID order with no
-/// barrier between stretches ([`prelim::scan_stretched`]: items claimed in
-/// (stretch, setup, unit) order by every thread, each setup committed in
-/// order), the next stretch brought in when one is first claimed and a
-/// finished one released ([`bigdb::Pages`]); then each part merged and
-/// traced back ([`finish_batch`]) and emitted in query order. Each setup
-/// commits the subjects of a query-major run in the same order, so its hit
-/// lists are the same.
+/// Runs the plan's parts stretch-major. All setups are built up front,
+/// then the database is walked stretch by stretch ([`prelim::scan_stretched`])
+/// while [`bigdb::Pages`] reads ahead and releases finished stretches.
+/// Finally each part is merged, traced back and emitted in query order.
+/// Each setup commits subjects in the same order as a query-major run, so
+/// the hit lists are the same.
 ///
-/// Memory: every setup of the plan at once (tables, kernels, writers:
-/// about `s_q` bytes per unmasked query base, plus the held prelim lists),
-/// word finders (at most `ceil(threads / setups) + 1` per setup, `s_wf`
-/// bytes per query base of the setup), at most [`bigdb::DbFit::in_flight`]
-/// + 1 stretches' pages (the database's quarter of the budget), and every part's hits until the last part's
-/// traceback.
+/// Memory holds every setup of the plan at once, the word finders, the
+/// pages of up to [`bigdb::DbFit::in_flight`] plus one stretches, and every
+/// part's hits until the last traceback.
 fn run_plan_stretched(b: &BatchEnv, plan: &Plan,
                       emit: &mut dyn FnMut(&QueryWindow, std::ops::Range<usize>, Vec<QueryHits>) -> Result<(), String>)
                       -> Result<(), String> {
     let BatchEnv { r, run, tgt, oids, opts, seed, .. } = *b;
     let parts = &plan.parts;
-    // every part's masks and setups (parts in parallel)
+    // Build every part's masks and setups in parallel.
     let preps: Vec<Option<Prep>> = run
         .map(parts, |p| match p.runner {
             Runner::Batch { split } => prep_batch(b, p.range.clone(), split),
@@ -1739,7 +1649,7 @@ fn run_plan_stretched(b: &BatchEnv, plan: &Plan,
     let job = |&(pi, ji): &(usize, usize)| -> &(usize, QueryBatch, BatchParams) {
         &preps[pi].as_ref().expect("a part with setups").jobs[ji]
     };
-    // each setup's tables, then its search state (they borrow the tables)
+    // Tables first; the search states borrow them.
     let tables: Vec<prelim::Tables> = run
         .map(&jobs, |j| {
             let (_, setup, bp) = job(j);
@@ -1756,8 +1666,8 @@ fn run_plan_stretched(b: &BatchEnv, plan: &Plan,
     let setups: Vec<(&QueryBatch, &BatchParams)> = jobs.iter().map(|j| (&job(j).1, &job(j).2)).collect();
     let t_pass = std::time::Instant::now();
     let cpu_pass = timing::on().then(sizing::cpu_secs).flatten();
-    // the pass: no barrier between stretches (prelim::scan_stretched); a
-    // stretch's first claim brings in the next, its last commit releases it
+    // A stretch's first claim starts reading the next one, and its last
+    // commit releases it.
     let done = std::thread::scope(|s| -> Result<Vec<(prelim::State, i64)>, String> {
         let pages = std::sync::Mutex::new(bigdb::Pages::new(tgt, oids, s));
         let lk = || pages.lock().unwrap_or_else(|e| e.into_inner());
@@ -1771,11 +1681,11 @@ fn run_plan_stretched(b: &BatchEnv, plan: &Plan,
     })?;
     if timing::on() {
         let wall = t_pass.elapsed().as_secs_f64();
-        // the pass's core use: process CPU over threads x wall
+        // core use: process CPU over threads x wall
         let cpu = cpu_pass.zip(sizing::cpu_secs()).map_or(0.0, |(a, b)| b - a);
         eprintln!("timing stretch pass {:.3} s cpu {:.3} s use {:.3}", wall, cpu, cpu / (run.threads.max(1) as f64 * wall.max(1e-9)));
     }
-    // the setups' lists (states first: they borrow the tables)
+    // Finish the states before recycling the tables they borrow.
     let mut lists: Vec<Vec<(Option<Vec<Vec<List<PHsp>>>>, i64)>> = (0..parts.len()).map(|_| Vec::new()).collect();
     for ((st, saved), j) in done.into_iter().zip(&jobs) {
         lists[j.0].push((st.finish(job(j).1.records.len(), opts), saved));
@@ -1784,10 +1694,9 @@ fn run_plan_stretched(b: &BatchEnv, plan: &Plan,
         t.recycle(run);
     }
     if timing::on() {
-        // what the window holds into the traceback (its prelim lists), the
-        // resident set now, and the high-water mark of the setups and the
-        // pass; the run's final `timing peak rss` against it says whether
-        // the peak came in the pass or in the traceback after it
+        // Prelim lists held into the traceback, current RSS, and the peak
+        // so far. Compared with the final peak this shows whether the peak
+        // came in the pass or in the traceback.
         let held: usize = lists
             .iter()
             .flatten()
@@ -1800,7 +1709,7 @@ fn run_plan_stretched(b: &BatchEnv, plan: &Plan,
         eprintln!("timing stretch end held_prelim_mb {:.1} rss_mb {:.1} pass_peak_rss_mb {:.1}", held as f64 / (1 << 20) as f64,
                   rss as f64 / 1024.0, hwm as f64 / 1024.0);
     }
-    // each part merged and traced back (parts in parallel), emitted in order
+    // Merge and trace back the parts in parallel, then emit in order.
     let work: Vec<std::sync::Mutex<Option<(Prep, Vec<(Option<Vec<Vec<List<PHsp>>>>, i64)>)>>> = preps
         .into_iter()
         .zip(lists)
@@ -1823,8 +1732,8 @@ fn run_plan_stretched(b: &BatchEnv, plan: &Plan,
     Ok(())
 }
 
-/// Each part's (first record, records, bases, unmasked bases, split) for
-/// the per-part timing lines.
+/// (first record, records, bases, unmasked bases, split) per part, for the
+/// timing report.
 fn part_sizes(b: &BatchEnv, plan: &Plan) -> Vec<(usize, usize, usize, usize, bool)> {
     let recs = b.recs;
     plan.parts
@@ -1832,7 +1741,7 @@ fn part_sizes(b: &BatchEnv, plan: &Plan) -> Vec<(usize, usize, usize, usize, boo
         .map(|p| {
             let rg = p.range.clone();
             let bases = rg.clone().map(|i| recs[i].len()).sum();
-            // unmasked bases where the masks are known up front (default)
+            // unmasked bases, where the masks are known up front
             let um = match b.stored {
                 Some(st) => rg.clone().map(|i| query_layer::unmasked_len(&recs[i], &st[i])).sum(),
                 None => bases,
@@ -1842,9 +1751,9 @@ fn part_sizes(b: &BatchEnv, plan: &Plan) -> Vec<(usize, usize, usize, usize, boo
         .collect()
 }
 
-/// [`run_plan`] drained: every part, whoever runs it, hands each batch to
-/// `emit` from its own thread as soon as it is done (no held parts, no
-/// window: helpers claim anywhere ahead of the caller).
+/// [`run_plan`] with drained output. Every part sends each batch to `emit`
+/// from its own thread as soon as it is done, so nothing is held and
+/// helpers can run arbitrarily far ahead of the caller.
 fn run_plan_drained(b: &BatchEnv, plan: &Plan, emit: &DrainEmit) -> Result<(), String> {
     let parts = &plan.parts;
     let diag = timing::on().then(|| timing::PartDiag::new(parts.len()));
@@ -1883,20 +1792,16 @@ fn run_plan_drained(b: &BatchEnv, plan: &Plan, emit: &DrainEmit) -> Result<(), S
     Ok(())
 }
 
-/// The axis rule (docs/plans/parts_parallel.md §2): enough parts for the
-/// scheduler's look-ahead (4 per thread) beyond what the database's subject
-/// units give at their smallest size; 1 when the database alone gives
-/// enough (no rescans). `BLAST_RS_PARTS` sets the count (tests; output
-/// never depends on it).
+/// Part count by the axis rule: enough parts, together with the database's
+/// subject units, to give the scheduler 4 items per thread. This is 1 when
+/// the database alone has enough units, which avoids rescans.
+/// BLAST_RS_PARTS sets the count; output does not depend on it.
 ///
-/// `load` (`-part-rule load`, on trial; the run's unmasked query bases):
-/// at least as many parts as the query load fills at [`part_min_bases`]
-/// each, up to the look-ahead 4T. Each part runs its own setup and scans
-/// the database once, and each still splits its subjects into units for
-/// the threads; small query parts let a costly stretch of queries (many
-/// hits per base) spread over the threads by queries as well as by
-/// subjects, and the floor keeps every part's query work large against
-/// its setup and scan.
+/// With `-part-rule load`, `load` is the run's unmasked query bases and the
+/// count is raised to fill parts of [`part_min_bases`] each, up to 4T.
+/// That lets an expensive stretch of queries spread over threads by query
+/// as well as by subject, while each part keeps enough query work to pay
+/// for its setup and database scan.
 fn part_count(units: usize, threads: usize, load: Option<usize>) -> usize {
     if let Some(g) = std::env::var("BLAST_RS_PARTS").ok().and_then(|v| v.parse::<usize>().ok()) {
         return g.max(1);
@@ -1908,9 +1813,8 @@ fn part_count(units: usize, threads: usize, load: Option<usize>) -> usize {
     }
 }
 
-/// The units the database's subjects can be cut into ([`prelim::units`] at
-/// its smallest unit size): a subject longer than the smallest unit by its
-/// chunks (`MAX_DBSEQ_LEN` each, less the overlap), the others grouped.
+/// Number of units the database can be cut into at the smallest unit size.
+/// Long subjects count one per chunk; short ones are grouped.
 fn db_units(tgt: &Target, oids: &[usize]) -> usize {
     use crate::db::seqdb::{DBSEQ_CHUNK_OVERLAP, MAX_DBSEQ_LEN};
     let step = (MAX_DBSEQ_LEN - DBSEQ_CHUNK_OVERLAP) as usize;
@@ -1926,23 +1830,22 @@ fn db_units(tgt: &Target, oids: &[usize]) -> usize {
     (big + small.div_ceil(prelim::MIN_UNIT_BASES)).max(1)
 }
 
-/// `-part-rule load`'s smallest part: 256 kb of unmasked query, or
-/// `BLAST_RS_PART_MIN_BASES` (trials).
+/// Smallest part under -part-rule load: 256 kb of unmasked query, or
+/// BLAST_RS_PART_MIN_BASES.
 fn part_min_bases() -> usize {
     std::env::var("BLAST_RS_PART_MIN_BASES").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(256 << 10).max(1)
 }
 
-/// The default mode's parts, `(records, split)`: each query BLAST's
-/// splitter would cut searched alone (`plan_chunks` on its own length) is
-/// a part of its own, searched split, so its chunks are the ones stock
-/// gives it alone; the records between are cut into `g` contiguous parts
-/// balanced by unmasked bases, each at most `max` searched bases (or one
-/// record).
+/// Cuts the default mode's parts as `(records, split)`. A query that BLAST
+/// would split when searched alone becomes its own split part, so its
+/// chunks match stock BLAST. The records in between are cut into
+/// contiguous parts balanced by unmasked bases, each at most `max`
+/// searched bases or one record.
 #[allow(clippy::too_many_arguments)]
 fn plan_parts(recs: &QueryWindow, unmasked: &dyn Fn(usize) -> usize, from: usize, max: i32, chunk: i64,
               overlap: i64, gapped: bool, size: Size) -> Result<Vec<(std::ops::Range<usize>, bool)>, String> {
     let end = recs.end();
-    // every query BLAST would split searched alone
+    // queries BLAST would split when searched alone
     let forced: Vec<std::ops::Range<usize>> = (from..end)
         .filter(|&i| recs[i].range.is_some() && query_layer::plan_chunks(&[recs[i].len()], chunk, overlap, gapped).is_some())
         .map(|i| i..i + 1)
@@ -1985,19 +1888,19 @@ fn plan_parts(recs: &QueryWindow, unmasked: &dyn Fn(usize) -> usize, from: usize
     Ok(out)
 }
 
-/// How [`plan_parts`] sizes the parts between forced ones: a count over all
-/// of them, or unmasked bases each.
+/// How [`plan_parts`] sizes the parts between forced ones: a total count,
+/// or unmasked bases per part.
 #[derive(Clone, Copy, Debug)]
 enum Size {
     Count(usize),
     Bases(usize),
 }
 
-/// The default mode's contiguous table rule: BLAST's choice for the whole
-/// input searched as one batch, so it never depends on the parts. With at
-/// least 32767 estimated entries the choice reads the estimate alone
-/// (SmallNa is then excluded); a smaller input is laid out whole and its
-/// table chosen as BLAST chooses it (with the SmallNa overflow fallback).
+/// The default mode's lookup table choice: what BLAST would choose for the
+/// whole input as one batch, so it never depends on the parts. From 32767
+/// estimated entries the estimate alone decides and SmallNa is excluded.
+/// Smaller inputs are built whole and the table is chosen as BLAST does,
+/// including the SmallNa overflow fallback.
 fn run_seed_rule(recs: &[QueryRecord], stored: &[Vec<(u32, u32)>], lo: &LayerOptions, ws: usize)
                  -> Result<(LutType, usize), String> {
     let approx: usize = recs
@@ -2016,10 +1919,9 @@ fn run_seed_rule(recs: &[QueryRecord], stored: &[Vec<(u32, u32)>], lo: &LayerOpt
     Ok((l.plan.table, l.plan.lut))
 }
 
-/// Whether [`run_seed_rule`] on `recs` gives what it gives on any input
-/// that starts with them: the estimate is past 32767 entries and past the
-/// word size's last threshold (the choice only grows with the estimate,
-/// and is constant past that).
+/// Whether [`run_seed_rule`] on `recs` already gives the result for any
+/// longer input. The choice only grows with the estimate, so it is settled
+/// once the estimate passes 32767 and the word size's last threshold.
 fn seed_settled(recs: &[QueryRecord], stored: &[Vec<(u32, u32)>], lo: &LayerOptions, ws: usize) -> bool {
     let approx: usize = recs
         .iter()
@@ -2030,9 +1932,8 @@ fn seed_settled(recs: &[QueryRecord], stored: &[Vec<(u32, u32)>], lo: &LayerOpti
     approx >= 32767 && crate::seed::choose_lookup(ws, approx, 0) == crate::seed::choose_lookup(ws, usize::MAX >> 8, 0)
 }
 
-/// Whether queries are searched as if alone (exact per-query state, parts):
-/// the default and `-perf-mode`; `-warts-and-all` alone keeps BLAST's
-/// batches.
+/// Whether queries are searched as if alone. True except under
+/// -warts-and-all without -perf-mode.
 pub(crate) fn per_query(r: &Resolved) -> bool {
     !r.warts_and_all || r.perf_mode
 }

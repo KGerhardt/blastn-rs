@@ -1,34 +1,33 @@
-//! Exact-mode ungapped stage: which word hits get extended, the extension
-//! itself, and which extensions are kept, as rmblastn does it
-//! (`na_ungapped.c`, `blast_extend.c`; BLAST 2.17 with the RMBlast patch).
+//! Ungapped stage: which word hits get extended, the extension itself, and
+//! which extensions are kept. Follows na_ungapped.c and blast_extend.c from
+//! BLAST 2.17 with the RMBlast patch.
 //!
-//! For each hit, in seeding order (one-hit mode: `window_size` 0):
-//! 1. Skip it if its diagonal was already explored past it: the subject
-//!    offset (plus a per-subject offset) is below the diagonal's `last_hit`.
-//!    Queries over 8000 bases keep `last_hit` in a small hash table that
-//!    reuses stale cells, so a diagonal can forget; shorter ones use a
-//!    power-of-two array indexed by diagonal modulo its size, so diagonals
-//!    can collide. Both are emulated as they are.
-//! 2. Small lookup tables with `lut < word_size` re-check the word against
-//!    the query table (`s_TypeOfWord`), which can reject it or move it right.
-//! 3. Extend with `s_NuclUngappedExtendExact` and the context's X-drop; keep
-//!    the extension if its score reaches the context's cutoff.
-//! 4. Record `last_hit`: the extension's end if kept, else the word's end.
+//! For each hit, in seeding order (`window_size` 0 means one-hit mode):
+//! 1. Skip it if its diagonal's `last_hit` is already past it. Queries over
+//!    8000 bases keep `last_hit` in a small hash table that reuses stale
+//!    cells, so a diagonal can forget. Shorter ones use an array indexed by
+//!    diagonal modulo its size, so diagonals can collide. Both behaviours
+//!    are reproduced.
+//! 2. Small lookup tables with `lut < word_size` re-check the word
+//!    (`s_TypeOfWord`), which can reject it or move it right.
+//! 3. Extend with the context's X-drop and keep the extension if its score
+//!    reaches the context's cutoff.
+//! 4. Set `last_hit` to the extension's end if kept, else the word's end.
 
 use crate::seq::packed::base_at;
 use crate::query::Query;
 
-/// `s_NuclUngappedExtendExact`: X-drop extension left, then right, from
-/// (q_off, s_off), one base at a time with the full matrix. `x` is the
-/// positive X-drop. Returns (q_start, s_start, length, score).
+/// `s_NuclUngappedExtendExact`. X-drop extension left, then right, one base
+/// at a time with the full matrix. `x` is the positive X-drop. Returns
+/// (q_start, s_start, length, score).
 pub fn extend_exact(q: &Query, packed: &[u8], s_len: usize, m: &[[i32; 16]; 16],
                     q_off: usize, s_off: usize, x: i32) -> (i32, i32, i32, i32) {
     let x = -x;
     let code = |p: usize| q.buf[p + 1] as usize;
     let (mut score, mut sum) = (0i32, 0i32);
 
-    // left: subject positions s_off-1 down to max(0, s_off - q_off); the
-    // query side can reach its leading sentinel, scored by the matrix
+    // Left: subject s_off-1 down to max(0, s_off - q_off). The query side
+    // can reach its leading sentinel, which the matrix scores.
     let low = s_off.saturating_sub(q_off);
     let mut q_beg = q_off;
     let mut k = 1;
@@ -46,7 +45,7 @@ pub fn extend_exact(q: &Query, packed: &[u8], s_len: usize, m: &[[i32; 16]; 16],
     let q_start = q_beg as i32;
     let s_start = s_off as i32 - (q_off as i32 - q_start);
 
-    // right: subject positions s_off .. min(s_off + q_avail, s_len)
+    // Right: subject s_off up to min(s_off + q_avail, s_len).
     let q_avail = q.blast_len() - q_off;
     let end = if q_avail < s_len - s_off { s_off + q_avail } else { s_len };
     let mut q_end = q_off;
@@ -66,9 +65,8 @@ pub fn extend_exact(q: &Query, packed: &[u8], s_len: usize, m: &[[i32; 16]; 16],
     (q_start, s_start, (q_end - q_beg) as i32, score)
 }
 
-/// The query as the kernel reads it: for each position of the query buffer
-/// (leading sentinel at index 0, so q_off k is row k + 1), the score against
-/// each subject base, `m[code][s]`.
+/// Query profile: for each query buffer position, the score against each
+/// subject base. The leading sentinel is row 0, so q_off k is row k + 1.
 pub struct Profile {
     pub rows: Vec<[i32; 4]>,
     /// BLAST's `query->length`
@@ -85,15 +83,14 @@ impl Profile {
     }
 }
 
-/// `s_NuclUngappedExtendExact` on a query profile and an unpacked subject;
-/// same result as [`extend_exact`].
+/// [`extend_exact`] on a query profile and an unpacked subject.
 #[inline]
 pub fn extend_profile(p: &Profile, sb: &[u8], q_off: usize, s_off: usize, x: i32) -> (i32, i32, i32, i32) {
     let x = -x;
     let (mut score, mut sum) = (0i32, 0i32);
     let rows = &p.rows;
 
-    // left: rows q_off .. down (row k+1 is q_off k), subject s_off-1 .. down
+    // Left: rows from q_off down, subject from s_off-1 down.
     let steps = s_off.min(q_off);
     let mut q_beg = q_off;
     for k in 1..=steps {
@@ -127,8 +124,8 @@ pub fn extend_profile(p: &Profile, sb: &[u8], q_off: usize, s_off: usize, x: i32
     (q_start, s_start, (q_end - q_beg) as i32, score)
 }
 
-/// Store as a 31-bit signed bitfield (`DiagStruct.last_hit`,
-/// `DiagHashCell.level`).
+/// Truncates to a 31-bit signed bitfield, as `DiagStruct.last_hit` and
+/// `DiagHashCell.level` do.
 #[inline]
 fn bits31(v: i32) -> i32 {
     (v << 1) >> 1
@@ -137,9 +134,8 @@ fn bits31(v: i32) -> i32 {
 /// `kQueryLenForHashTable`
 const QUERY_LEN_FOR_HASH: usize = 8000;
 
-/// The lookup table as the word finder asks it (`s_IsSeedMasked`'s lookup
-/// callback): is query offset `q_pos` listed under the `lut`-long word
-/// `code`?
+/// Lookup table query used by `s_IsSeedMasked`: is query offset `q_pos`
+/// listed under word `code`?
 pub trait WordTable {
     fn listed(&self, code: u64, q_pos: usize) -> bool;
 }
@@ -150,10 +146,9 @@ impl WordTable for crate::seed::scan::Lookup {
     }
 }
 
-/// One subject (chunk) as the word finder reads it: always the packed 2-bit
-/// bases; when the caller decoded the chunk, the decoded buffer and the
-/// index of base 0 in it (readable padding on both sides, `seq::packed::PAD`)
-/// for the byte kernels of exact extensions.
+/// A subject chunk as packed 2-bit bases, plus the decoded bytes and the
+/// index of base 0 in them when the caller has decoded it. The decoded
+/// buffer has readable padding on both sides (`seq::packed::PAD`).
 pub struct SubjectView<'s> {
     pub packed: &'s [u8],
     pub len: usize,
@@ -161,35 +156,32 @@ pub struct SubjectView<'s> {
 }
 
 impl<'s> SubjectView<'s> {
-    /// Packed bases only.
     pub fn packed(packed: &'s [u8], len: usize) -> Self {
         SubjectView { packed, len, decoded: None }
     }
 }
 
-/// What the word finder needs from the lookup table and the options.
+/// Word finder settings from the lookup table and options.
 #[derive(Clone, Copy, Debug)]
 pub struct NaWordParams {
-    /// the word length the extender passes (full word size; template length
-    /// for discontiguous tables)
+    /// Full word size, or the template length for discontiguous tables.
     pub word_length: i32,
-    /// the lookup table's word length (= `word_length` for discontiguous)
+    /// Lookup table word length; equal to `word_length` for discontiguous.
     pub lut_word_length: i32,
-    /// two-hit window (`-window_size`; 0 = one-hit)
+    /// Two-hit window (`-window_size`), 0 for one-hit.
     pub window: i32,
     /// `-off_diagonal_range`
     pub scan_range: i32,
-    /// the table has `masked_locations` (word size > lut, and SmallNa or
-    /// soft masking): `s_TypeOfWord` re-checks the word's ends and inside
+    /// The table has `masked_locations`, so `s_TypeOfWord` re-checks words.
     pub masked_locations: bool,
-    /// the extender's `check_masks` (true except MB tables with a stride)
+    /// The extender's `check_masks`; false only for MB tables with a stride.
     pub check_masks: bool,
-    /// `s_NuclUngappedExtendExact` instead of the 4-base approximation
-    /// (`matrix_only_scoring || word_length < 11`)
+    /// Use exact extension instead of the 4-base approximation, as BLAST
+    /// does for `matrix_only_scoring || word_length < 11`.
     pub exact_extension: bool,
 }
 
-/// Each context's ungapped X-drop (positive), cutoff and reduced cutoff.
+/// Per-context ungapped X-drop (positive), cutoff and reduced cutoff.
 #[derive(Clone, Debug)]
 pub struct NaCutoffs {
     pub x_dropoff: Vec<i32>,
@@ -197,8 +189,8 @@ pub struct NaCutoffs {
     pub reduced: Vec<i32>,
 }
 
-/// One ungapped extension as `s_DgExt` records it (q_off/s_off after the
-/// word check moved them; `saved` = `hit_ready`).
+/// One ungapped extension as `s_DgExt` records it. q_off/s_off are after
+/// the word check; `saved` is `hit_ready`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NaExtension {
     pub q_off: i32,
@@ -210,8 +202,8 @@ pub struct NaExtension {
     pub score: i32,
 }
 
-/// `nucl_score_table` (`BlastInitialWordParametersNew`): the score of four
-/// packed bases from the XOR of their 2-bit codes.
+/// `nucl_score_table` from `BlastInitialWordParametersNew`: the score of
+/// four packed bases, indexed by the XOR of their 2-bit codes.
 pub fn nucl_score_table(reward: i32, penalty: i32) -> [i32; 256] {
     let mut t = [0i32; 256];
     for (i, v) in t.iter_mut().enumerate() {
@@ -220,10 +212,10 @@ pub fn nucl_score_table(reward: i32, penalty: i32) -> [i32; 256] {
     t
 }
 
-/// `s_NuclUngappedExtend`: an approximate extension four bases at a time
-/// (subject bytes against query bytes packed from blastna codes, ambiguity
-/// codes aliasing as BLAST's shifts make them), recomputed exactly when its
-/// score reaches `reduced_cutoff`. `x` is the positive X-drop.
+/// `s_NuclUngappedExtend`. Approximate extension four bases at a time,
+/// redone exactly when the score reaches `reduced_cutoff`. Ambiguity codes
+/// alias in the packed query bytes the same way BLAST's shifts make them.
+/// `x` is the positive X-drop.
 #[allow(clippy::too_many_arguments)]
 pub fn extend_approx(q: &Query, packed: &[u8], s_len: usize, m: &[[i32; 16]; 16], table: &[i32; 256],
                      q_off: usize, s_match_end: usize, s_off: usize, x: i32, reduced_cutoff: i32)
@@ -232,12 +224,10 @@ pub fn extend_approx(q: &Query, packed: &[u8], s_len: usize, m: &[[i32; 16]; 16]
     if r.3 >= reduced_cutoff { extend_exact(q, packed, s_len, m, q_off, s_off, x) } else { r }
 }
 
-/// The approximate pass of `s_NuclUngappedExtend` alone: (q_start,
-/// s_start, length, score) as it records them when the score stays below
-/// the reduced cutoff. BLAST bounds it by the query buffer only (it reads
-/// through sentinels, into neighbouring queries of a batch): `(lo, hi)`
-/// is that buffer's q_off range, the setup's, or (the default mode) the
-/// hit's query's own frame, as the query alone.
+/// The approximate pass of `s_NuclUngappedExtend` alone. BLAST bounds it
+/// only by the query buffer, so it reads through sentinels into neighbouring
+/// queries. `frame` is either the whole buffer, as BLAST, or by default the
+/// hit's own query, as if searched alone.
 #[allow(clippy::too_many_arguments)]
 pub fn extend_approx_score(q: &Query, packed: &[u8], s_len: usize, table: &[i32; 256], q_off: usize,
                            s_match_end: usize, s_off: usize, x: i32, frame: (usize, usize))
@@ -249,15 +239,14 @@ pub fn extend_approx_score(q: &Query, packed: &[u8], s_len: usize, table: &[i32;
 }
 
 /// The query's four-base bytes as [`extend_approx_score`] packs them, one
-/// per buffer index: `b[i] = (buf[i] << 6 | buf[i+1] << 4 | buf[i+2] << 2 |
-/// buf[i+3]) as u8`, codes above 3 spilling into their neighbours' bits as
-/// the shifts make them (BLAST's `compressed_nuc_seq` idea, built once per
-/// setup; kernel agenda S7).
+/// per buffer index. Codes above 3 spill into neighbouring bits exactly as
+/// the shifts make them. Similar to BLAST's `compressed_nuc_seq`, built once
+/// per setup.
 pub fn approx_query_bytes(q: &Query) -> Vec<u8> {
     approx_query_bytes_into(q, Vec::new())
 }
 
-/// [`approx_query_bytes`] in `v` (emptied first).
+/// [`approx_query_bytes`] reusing `v`.
 fn approx_query_bytes_into(q: &Query, mut v: Vec<u8>) -> Vec<u8> {
     let b = &q.buf;
     v.clear();
@@ -271,18 +260,17 @@ fn approx_query_bytes_into(q: &Query, mut v: Vec<u8>) -> Vec<u8> {
     v
 }
 
-/// [`extend_approx_score`] reading the precomputed query bytes
-/// ([`approx_query_bytes`]): the same result.
+/// [`extend_approx_score`] using precomputed [`approx_query_bytes`].
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub fn extend_approx_score_pk(qbytes: &[u8], packed: &[u8], s_len: usize, table: &[i32; 256], q_off: usize,
                               s_match_end: usize, s_off: usize, x: i32, frame: (usize, usize))
                               -> (i32, i32, i32, i32) {
-    // the bytes of q_offs k..k+4 start at buffer index k + 1
+    // The byte for q_offs k..k+4 is at buffer index k + 1.
     approx_score_with(|k| qbytes[(k + 1) as usize], packed, s_len, table, q_off, s_match_end, s_off, x, frame)
 }
 
-/// The approximate pass, the query byte of q_offs `k..k + 4` from `qbyte(k)`.
+/// The approximate pass. `qbyte(k)` gives the query byte for q_offs k..k+4.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn approx_score_with(qbyte: impl Fn(isize) -> u8, packed: &[u8], s_len: usize, table: &[i32; 256], q_off: usize,
@@ -338,12 +326,11 @@ fn approx_score_with(qbyte: impl Fn(isize) -> u8, packed: &[u8], s_len: usize, t
     (q_start, s_start, length, score)
 }
 
-/// `DiagHashCell`, 16 bytes as BLAST's: `level` (31 bits) and `hit_saved`
-/// share a word.
+/// `DiagHashCell`, 16 bytes like BLAST's. `level` (31 bits) and
+/// `hit_saved` share a word.
 #[derive(Clone, Copy, Default)]
 struct HashCell2 {
     diag: i32,
-    /// level in the low 31 bits, hit_saved in the top bit
     level_saved: u32,
     hit_len: i32,
     next: u32,
@@ -364,7 +351,8 @@ impl HashCell2 {
     }
 }
 
-/// `BLAST_DiagHash` with every field (two-hit needs `hit_len`, `hit_saved`).
+/// `BLAST_DiagHash` with all fields, since two-hit needs `hit_len` and
+/// `hit_saved`.
 struct DiagHash2 {
     backbone: Vec<u32>,
     cells: Vec<HashCell2>,
@@ -382,7 +370,7 @@ impl DiagHash2 {
     fn bucket(diag: i32) -> usize {
         ((diag as u32).wrapping_mul(0x9E37_0001) % 512) as usize
     }
-    /// `s_BlastDiagHashRetrieve`: (level, hit_len, hit_saved)
+    /// `s_BlastDiagHashRetrieve`. Returns (level, hit_len, hit_saved).
     #[inline]
     fn get(&self, diag: i32) -> Option<(i32, i32, bool)> {
         let mut i = self.backbone[Self::bucket(diag)];
@@ -395,9 +383,9 @@ impl DiagHash2 {
         }
         None
     }
-    /// [`Self::get`] and the cell [`Self::insert`] would write, in one walk
-    /// (the table does not change in between): the first cell holding
-    /// `diag` or stale (`s_off - level > window`), 0 for a new cell.
+    /// [`Self::get`] plus the cell `insert` would write, in one
+    /// walk. The slot is the first cell holding `diag` or a stale one, or 0
+    /// for a new cell.
     #[inline]
     fn probe(&self, diag: i32, s_off: i32, window: i32) -> (Option<(i32, i32, bool)>, u32) {
         let mut i = self.backbone[Self::bucket(diag)];
@@ -417,7 +405,7 @@ impl DiagHash2 {
         }
         (None, slot)
     }
-    /// [`Self::insert`] into the cell [`Self::probe`] found.
+    /// `insert` into the slot [`Self::probe`] found.
     #[inline]
     fn put(&mut self, slot: u32, diag: i32, level: i32, len: i32, hit_saved: bool) {
         if slot != 0 {
@@ -431,7 +419,7 @@ impl DiagHash2 {
             self.backbone[b] = (self.cells.len() - 1) as u32;
         }
     }
-    /// `s_BlastDiagHashInsert` (the reference for `probe` + `put`)
+    /// `s_BlastDiagHashInsert`, the test reference for `probe` + `put`.
     #[cfg(test)]
     fn insert(&mut self, diag: i32, level: i32, len: i32, hit_saved: bool, s_off: i32, window: i32) {
         let b = Self::bucket(diag);
@@ -452,42 +440,36 @@ impl DiagHash2 {
 }
 
 enum Diags2 {
-    /// `BLAST_DiagTable`: `last_hit` (31 bits), `flag`, `hit_len` (Uint1)
+    /// `BLAST_DiagTable`.
     Array { last_hit: Vec<i32>, flag: Vec<bool>, hit_len: Vec<u8>, len: i32 },
     Hash(DiagHash2),
-    /// not BLAST's: every diagonal kept exactly (no aliasing, no stale-cell
-    /// takeover), cleared per subject, keyed per query (the query's index
-    /// in the setup and the diagonal): the default mode's state, as stock
-    /// gives each query searched alone (docs/plans/parts_parallel.md C3–C5)
+    /// Not in BLAST. Every diagonal is kept exactly and keyed per query, so
+    /// each query sees the state it would have if searched alone. This is
+    /// the default.
     Exact(ExactDiags),
 }
 
-/// Exact per-diagonal state, keyed by [`exact_key`] (query and diagonal),
-/// laid out as BLAST's diagonal hash (a small bucket array and cells
-/// appended in insertion order, so the cells of recent diagonals sit
-/// together in cache), but with full keys and a cell taken over only when
-/// its entry is dead ([`ExactDiags::horizon`]): every live diagonal keeps
-/// its exact state, unlike BLAST's hash, whose takeover window is the
-/// two-hit window. Cleared per subject.
+/// Exact per-diagonal state keyed by [`exact_key`]. Laid out like BLAST's
+/// diagonal hash, with cells appended in insertion order so recent
+/// diagonals share cache lines. Unlike BLAST's hash it stores full keys and
+/// only reuses a cell once its entry can no longer matter
+/// ([`ExactDiags::horizon`]). Cleared per subject.
 pub(crate) struct ExactDiags {
     backbone: Vec<u32>,
     cells: Vec<ExactCell>,
-    /// an entry whose last hit ends more than this before the current
-    /// hit's start can never act differently from no entry, so its cell
-    /// may be reused. Hits come in scan order and the extender moves a
-    /// hit's start back from its scan position by less than
-    /// `word_length`, so every later hit starts after `now - word_length`.
-    /// An entry ending at `last < now - horizon` (`horizon = window +
-    /// 2·word_length + 1`) then reads as no entry for every later hit: it
-    /// cannot stop the hit (`s_off_pos < last_hit`), the two-hit test
-    /// passes as for a new diagonal (`s_end_pos > last_hit + window`), and
-    /// as a neighbour it ends before `s_a = s_off_pos + word_length -
-    /// window` (unit test `setup_queries_as_if_alone` compares it with no reuse).
+    /// An entry whose last hit ends more than `horizon` before the current
+    /// hit's start behaves like no entry, so its cell may be reused. Hits
+    /// come in scan order and the extender moves a start back by less than
+    /// `word_length`, so later hits start after `now - word_length`. With
+    /// `horizon = window + 2 * word_length + 1`, such an entry cannot stop a
+    /// hit, passes the two-hit test like a new diagonal, and as a neighbour
+    /// ends before `s_off_pos + word_length - window`. The test
+    /// `setup_queries_as_if_alone` checks this against no reuse.
     horizon: i32,
 }
 
-/// 20 bytes: the key as two words (4-byte alignment), `last` in 31 bits
-/// with `saved` on top (as BLAST's cell).
+/// 20 bytes. The key is split in two words to keep 4-byte alignment, and
+/// `level_saved` packs like BLAST's cell.
 #[derive(Clone, Copy, Default)]
 struct ExactCell {
     query: u32,
@@ -539,8 +521,8 @@ impl ExactDiags {
         None
     }
 
-    /// The value under `k`, and the cell [`Self::put`] writes: its own,
-    /// else a dead one in its bucket, else 0 (a new cell). `now`: the
+    /// The value under `k` and the cell [`Self::put`] should write: its own,
+    /// else a dead one in the bucket, else 0 for a new cell. `now` is the
     /// current hit's start.
     #[inline]
     fn probe(&self, k: u64, now: i32) -> (Option<(i32, i32, bool)>, usize) {
@@ -559,7 +541,6 @@ impl ExactDiags {
         (None, dead)
     }
 
-    /// Write `v` under `k` in the cell [`Self::probe`] returned.
     #[inline]
     fn put(&mut self, at: usize, k: u64, v: (i32, i32, bool)) {
         if at != 0 {
@@ -581,33 +562,28 @@ impl ExactDiags {
     }
 }
 
-/// An exact-state key: the query (its index in the setup) in the high
-/// word, the diagonal in the low one, so two queries never share a
-/// diagonal (each query's state is what it would be searched alone).
+/// Query index in the high word, diagonal in the low word, so queries never
+/// share diagonal state.
 #[inline(always)]
 fn exact_key(query: u32, diag: i32) -> u64 {
     (query as u64) << 32 | diag as u32 as u64
 }
 
-/// The exact ungapped-extension kernels over one setup's query: SIMD when
-/// the CPU has it, else the profile. A pure function of (query, matrix,
-/// per-context X-drop), read-only; built once per setup and shared by every
-/// worker's [`WordFinder`].
+/// Exact ungapped-extension kernels for one query setup, SIMD when
+/// available, else the profile. Read-only, built once per setup and shared
+/// by every worker's [`WordFinder`].
 pub struct QueryKernels {
     simd: Option<crate::extend::xdrop_simd::SimdQuery>,
     prof: Option<Profile>,
-    /// the first q_off of every query but the first (exact keys); empty
-    /// for a setup of one query
+    /// First q_off of every query but the first. Empty for one query.
     starts: Vec<u32>,
-    /// per block of `1 << BLOCK_SHIFT` q_offs, how many of `starts` lie
-    /// at or before the block's first offset
+    /// Per block of `1 << BLOCK_SHIFT` q_offs, how many `starts` lie at or
+    /// before the block's first offset.
     blocks: Vec<u32>,
-    /// the approximate extension's query bytes ([`approx_query_bytes`]),
-    /// built on first use: searches that never run the approximate pass
-    /// (exact-extension modes) never allocate them (about 1 byte per buffer
-    /// position)
+    /// [`approx_query_bytes`], built on first use so exact-extension
+    /// searches never allocate them (1 byte per buffer position).
     qbytes: std::sync::OnceLock<Vec<u8>>,
-    /// a kept buffer for `qbytes` ([`Self::new_in`])
+    /// Recycled buffer for `qbytes`.
     qbytes_buf: std::sync::Mutex<Vec<u8>>,
 }
 
@@ -618,17 +594,16 @@ impl QueryKernels {
         Self::new_in(q, matrix, x_dropoff, &mut crate::seq::keep::Keep::default())
     }
 
-    /// [`Self::new`] in buffers from `keep` (the SIMD kernel's query copies,
-    /// a buffer for the approximate pass's bytes); [`Self::recycle`] hands
-    /// them back.
+    /// [`Self::new`] using buffers from `keep`. [`Self::recycle`] returns
+    /// them.
     pub fn new_in(q: &Query, matrix: &[[i32; 16]; 16], x_dropoff: &[i32], keep: &mut crate::seq::keep::Keep) -> Self {
         use crate::extend::xdrop_simd::{Kernel, SimdQuery};
         let simd = Kernel::available()
             .first()
             .and_then(|&k| SimdQuery::new_in(k, &q.buf, q.blast_len(), matrix, x_dropoff, keep));
         let prof = simd.is_none().then(|| Profile::new(q, matrix));
-        // two contexts per query; a query's offsets run up to the next
-        // query's first context
+        // Two contexts per query; a query's offsets run up to the next
+        // query's first context.
         let starts: Vec<u32> = (1..q.contexts.len() / 2).map(|k| q.contexts[2 * k].start as u32).collect();
         let blocks = if starts.is_empty() {
             Vec::new()
@@ -637,13 +612,12 @@ impl QueryKernels {
                 .map(|b| starts.partition_point(|&x| x as usize <= b << Self::BLOCK_SHIFT) as u32)
                 .collect()
         };
-        // a buffer for the bytes (untouched, so no memory, until the
-        // approximate pass first runs)
+        // Not touched, so it costs no memory, until the approximate pass runs.
         let qbytes_buf = std::sync::Mutex::new(keep.take(q.buf.len(), Vec::with_capacity));
         QueryKernels { simd, prof, starts, blocks, qbytes: std::sync::OnceLock::new(), qbytes_buf }
     }
 
-    /// Hand the big buffers to `keep`.
+    /// Returns the large buffers to `keep`.
     pub fn recycle(self, keep: &mut crate::seq::keep::Keep) {
         if let Some(s) = self.simd {
             s.recycle(keep);
@@ -652,14 +626,12 @@ impl QueryKernels {
             keep.give(b);
         }
         if let Ok(b) = self.qbytes_buf.into_inner() {
-            // taken from `keep` and not used this time
+            // Taken from `keep` but unused.
             keep.put_back(b);
         }
     }
 
-    /// The q_off range of query `k`'s frame ([`Query::query_frame`]: its
-    /// first offset to its `query->length` alone) in a setup of
-    /// `blast_len`.
+    /// q_off range of query `k`'s frame, as [`Query::query_frame`].
     #[inline(always)]
     fn frame_of(&self, k: u32, blast_len: usize) -> (usize, usize) {
         let lo = if k == 0 { 0 } else { self.starts[k as usize - 1] as usize };
@@ -667,12 +639,12 @@ impl QueryKernels {
         (lo, hi)
     }
 
-    /// The query holding `q_off` (exact keys).
+    /// The query holding `q_off`.
     #[inline(always)]
     fn query_at(&self, q_off: i32) -> u32 {
-        // the block's count, then the few starts inside the block: small
-        // tables (cached) and predictable branches, where a per-offset
-        // table misses the cache and a binary search mispredicts
+        // Block count, then a short scan inside the block. This stays in
+        // cache and branches predictably, unlike a per-offset table or a
+        // binary search.
         if self.starts.is_empty() {
             return 0;
         }
@@ -685,8 +657,8 @@ impl QueryKernels {
     }
 }
 
-/// `BlastNaWordFinder`'s diagonal stage for one query setup, subject chunk
-/// after subject chunk (the state carries over as in BLAST).
+/// `BlastNaWordFinder`'s diagonal stage for one query setup. State carries
+/// over from one subject chunk to the next, as in BLAST.
 pub struct WordFinder<'a> {
     q: &'a Query,
     lookup: &'a (dyn WordTable + Sync),
@@ -696,19 +668,17 @@ pub struct WordFinder<'a> {
     cut: NaCutoffs,
     diags: Diags2,
     offset: i32,
-    /// the setup's exact-extension kernels, shared by every worker
     kern: &'a QueryKernels,
-    /// exact ungapped extensions run so far
     exact_calls: u64,
-    /// the last exact extension: (query, diagonal, result) (`kstats`, M3)
+    /// Last exact extension as (query, diagonal, result), for kstats.
     last_exact: (u32, i32, (i32, i32, i32, i32)),
 }
 
 impl<'a> WordFinder<'a> {
-    /// `qlen`-based container choice (`kQueryLenForHashTable`: the last
-    /// context's end > 8000 → hash) and sizing (array: the power of two ≥
-    /// `query->length + window`).
-    /// `kern`: [`QueryKernels::new`] of the same query, matrix and X-drops.
+    /// Uses BLAST's diagonal hash when the last context ends past
+    /// `kQueryLenForHashTable`, else an array sized to the next power of two
+    /// of `query->length + window`. `kern` must be built from the same
+    /// query, matrix and X-drops.
     #[allow(clippy::too_many_arguments)]
     pub fn new(q: &'a Query, lookup: &'a (dyn WordTable + Sync), kern: &'a QueryKernels, wp: NaWordParams,
                matrix: [[i32; 16]; 16], reward: i32, penalty: i32, cut: NaCutoffs) -> Self {
@@ -731,14 +701,13 @@ impl<'a> WordFinder<'a> {
                      kern, exact_calls: 0, last_exact: (u32::MAX, 0, (0, 0, 0, 0)) }
     }
 
-    /// Whether exact extensions need the subject decoded to bytes (no SIMD
-    /// kernel here: the profile kernel reads bytes).
-    /// Exact ungapped extensions run so far (in-run measurement: how much
-    /// of a subject chunk the extensions have walked).
+    /// Exact ungapped extensions run so far.
     pub fn exact_calls(&self) -> u64 {
         self.exact_calls
     }
 
+    /// Whether exact extensions need the subject decoded to bytes, which is
+    /// the case when only the profile kernel is available.
     pub fn needs_bytes(&self) -> bool {
         self.wp.exact_extension && self.kern.simd.is_none() && self.kern.prof.is_some()
     }
@@ -748,27 +717,26 @@ impl<'a> WordFinder<'a> {
         matches!(self.diags, Diags2::Hash(_))
     }
 
-    /// Switch to exact per-query, per-diagonal state (the default mode;
-    /// `-warts-and-all` keeps BLAST's array or hash).
+    /// Switches to exact per-query, per-diagonal state. This is the default;
+    /// `-warts-and-all` keeps BLAST's array or hash.
     pub fn exact_diagonals(&mut self) {
         let horizon = self.wp.window.max(0) + 2 * self.wp.word_length + 1;
         self.diags = Diags2::Exact(ExactDiags::new(horizon));
     }
 
-    /// Exact state that never reuses a cell (tests: the reference for
-    /// the dead-cell reuse).
+    /// Exact state that never reuses a cell, as a test reference.
     #[cfg(test)]
     pub(crate) fn exact_no_reuse(&mut self) {
         self.diags = Diags2::Exact(ExactDiags::new(i32::MAX / 2));
     }
 
-    /// `s_NuclUngappedExtendExact` on the fastest kernel the subject view
-    /// allows (all give the same result).
+    /// `s_NuclUngappedExtendExact` on the fastest kernel available. All
+    /// kernels give the same result.
     fn extend_exact_any(&self, subj: &SubjectView, q_off: usize, s_off: usize, x: i32) -> (i32, i32, i32, i32) {
         if let Some(v) = &self.kern.simd {
             return match subj.decoded {
                 Some((buf, s0)) => v.extend(buf, s0, subj.len, q_off, s_off, x),
-                // the SIMD kernel reads the packed bases directly
+                // The SIMD kernel reads packed bases directly.
                 None => v.extend_packed(subj.packed, subj.len, q_off, s_off, x),
             };
         }
@@ -783,12 +751,8 @@ impl<'a> WordFinder<'a> {
         self.subject_done_len(s_len as i32)
     }
 
-    /// [`Self::subject_done`] with BLAST's signed length (a hard-masked
-    /// chunk can have a negative one).
-    /// The state a new word finder starts in (an empty diagonal table at
-    /// the first offset), without rebuilding the query kernels: for a unit
-    /// of subjects that carries no state from earlier ones (array and exact
-    /// tables, docs/plan.md M9 T0).
+    /// Resets to a fresh word finder's state without rebuilding the query
+    /// kernels, for a group of subjects that must not see earlier state.
     pub fn reset_unit(&mut self) {
         self.offset = self.wp.window;
         match &mut self.diags {
@@ -802,6 +766,8 @@ impl<'a> WordFinder<'a> {
         }
     }
 
+    /// [`Self::subject_done`] with BLAST's signed length, which can be
+    /// negative for a hard-masked chunk.
     pub fn subject_done_len(&mut self, s_len: i32) {
         if self.offset >= i32::MAX / 4 {
             self.offset = self.wp.window;
@@ -815,16 +781,16 @@ impl<'a> WordFinder<'a> {
             }
         } else {
             self.offset += s_len + self.wp.window;
-            // earlier subjects' entries end before this offset and can never
-            // matter again
+            // Earlier subjects' entries end before this offset and can no
+            // longer matter.
             if let Diags2::Exact(t) = &mut self.diags {
                 t.clear();
             }
         }
     }
 
-    /// `s_IsSeedMasked`: the `lut`-long subject word at `s_pos` is *not*
-    /// listed at query offset `q_pos`.
+    /// `s_IsSeedMasked`: true if the subject word at `s_pos` is not listed
+    /// at query offset `q_pos`.
     fn seed_masked(&self, packed: &[u8], s_pos: i32, q_pos: i32) -> bool {
         let lut = self.wp.lut_word_length as usize;
         let s_pos = s_pos as usize;
@@ -832,8 +798,8 @@ impl<'a> WordFinder<'a> {
         !self.lookup.listed(code, q_pos as usize)
     }
 
-    /// `s_TypeOfWord`: 0 (no word), 1 (single) or 2 (double), moving
-    /// q_off/s_off and returning how far the end moved.
+    /// `s_TypeOfWord`. Returns 0 (no word), 1 (single) or 2 (double), may
+    /// move q_off/s_off, and sets `extended` to how far the end moved.
     fn type_of_word(&self, packed: &[u8], q_off: &mut i32, s_off: &mut i32, s_range: i32, check_double: bool,
                     extended: &mut i32) -> i32 {
         let (wl, lut) = (self.wp.word_length, self.wp.lut_word_length);
@@ -901,10 +867,9 @@ impl<'a> WordFinder<'a> {
         if ext_max == ext_to { 2 } else { 1 }
     }
 
-    /// One hit (`s_BlastnDiagTableExtendInitialHit` /
-    /// `s_BlastnDiagHashExtendInitialHit`): returns the extension it ran, if
-    /// any. `packed`/`s_len`: the subject chunk; `s_range`: the scan range's
-    /// open end.
+    /// Handles one hit, as `s_BlastnDiagTableExtendInitialHit` and
+    /// `s_BlastnDiagHashExtendInitialHit`. Returns the extension it ran, if
+    /// any. `s_range` is the exclusive end of the scan range.
     #[inline(always)]
     pub fn hit(&mut self, subj: &SubjectView, q_off: u32, s_off: u32, s_range: u32) -> Option<NaExtension> {
         use crate::kstats::{bump, C};
@@ -920,11 +885,9 @@ impl<'a> WordFinder<'a> {
         let mut s_end = s_off + wp.word_length;
         let s_off_pos = s_off + self.offset;
         let mut s_end_pos = s_end + self.offset;
-        // the hash cell the final insert writes (found by the first walk)
+        // Slots for the final write, found by the first probe.
         let mut slot = 0;
-        // the exact table's slot the final write uses
         let mut eslot = 0usize;
-        // the exact state's query (its diagonals are its own)
         let qi = match &self.diags {
             Diags2::Exact(_) => self.kern.query_at(q_off),
             _ => 0,
@@ -955,8 +918,8 @@ impl<'a> WordFinder<'a> {
         }
         let mut extended = 0;
         if two_hits && (hit_saved || s_end_pos > last_hit + window) {
-            // the whole word is the lookup word (discontiguous, megablast
-            // with lut = word size): a single word, nothing to check
+            // When the lookup word is the whole word there is nothing to
+            // check.
             let word_type = if wp.word_length == wp.lut_word_length {
                 1
             } else {
@@ -1028,7 +991,7 @@ impl<'a> WordFinder<'a> {
                 self.exact_calls += 1;
                 self.extend_exact_any(subj, q_off as usize, s_off as usize, x)
             } else {
-                // the default mode: bounded by the query's own frame
+                // By default, bounded by the hit's own query.
                 let frame = match &self.diags {
                     Diags2::Exact(_) => self.kern.frame_of(qi, self.q.blast_len()),
                     _ => (0, self.q.blast_len()),
@@ -1091,8 +1054,8 @@ impl<'a> WordFinder<'a> {
     }
 }
 
-/// `BSearchContextInfo`: the context holding q_off (the last one starting
-/// at or before it, so an empty context sharing an offset loses).
+/// `BSearchContextInfo`: the last context starting at or before q_off, so
+/// an empty context sharing that offset loses.
 #[inline]
 fn context_at(q: &Query, q_off: usize) -> usize {
     q.context_at(q_off)
@@ -1102,9 +1065,9 @@ fn context_at(q: &Query, q_off: usize) -> usize {
 mod tests {
     use super::*;
 
-    /// The approximate pass on the precomputed query bytes equals the
-    /// per-step packing, ambiguity codes and sentinels included, over random
-    /// queries, subjects, frames, X-drops and hit positions.
+    /// The approximate pass gives the same result with precomputed query
+    /// bytes as with per-step packing, including ambiguity codes and
+    /// sentinels.
     #[test]
     fn approx_query_bytes_match_packing() {
         let mut x = 0x2545_F491_4F6C_DD1Du64;
@@ -1148,9 +1111,8 @@ mod tests {
         }
     }
 
-    /// `probe` + `put` leave the diagonal hash as `get` + `insert` do
-    /// (same cells taken over, same chains), over random hit streams with
-    /// colliding diagonals and stale cells.
+    /// `probe` + `put` leave the diagonal hash exactly as `get` + `insert`
+    /// do, with colliding diagonals and stale cells.
     #[test]
     fn diag_hash_probe_put_matches_insert() {
         let mut x = 0x853c49e6748fea9bu64;

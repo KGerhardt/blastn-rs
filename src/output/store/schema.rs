@@ -1,15 +1,12 @@
-//! The result file's tables (schema version 1; docs/plans/output_db.md §3).
+//! Result file tables, schema version 1. The same in every format.
 //!
-//! Two tables, the same in every format:
-//! - `hits`: one row per HSP, in BLAST's order (query record order, then
-//!   subject rank, then HSP rank). Core columns are always present; any
-//!   other BLAST column is stored under its BLAST name when the `-outfmt`
-//!   column list asks for it.
-//! - `queries`: one row per searched query record (with or without hits):
-//!   what `-outfmt 7`'s comment lines and "which queries had no hits" need.
+//! `hits` has one row per HSP in BLAST's order. Core columns are always
+//! present; other BLAST columns are stored under their BLAST names when
+//! `-outfmt` asks for them. `queries` has one row per searched query,
+//! with or without hits, which is what `-outfmt 7` comment lines need.
 //!
-//! Every column is nullable: an imported text file holds only the columns
-//! it had (the rest are null, never invented).
+//! Every column is nullable, since an imported text file only has the
+//! columns it had.
 
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use std::collections::HashMap;
@@ -17,27 +14,23 @@ use std::sync::Arc;
 
 pub const SCHEMA_VERSION: &str = "1";
 
-/// File-level metadata keys (Parquet footer key/value, Arrow schema
-/// metadata, SQLite `meta` table).
+/// File-level metadata keys. Stored in the Parquet footer, Arrow schema
+/// metadata or SQLite `meta` table.
 pub const KEY_SCHEMA: &str = "blast_rs.schema_version";
-/// `hits` or `queries`
+/// `hits` or `queries`.
 pub const KEY_TABLE: &str = "blast_rs.table";
 /// A JSON array of run objects, indexed by the `run` column.
 pub const KEY_RUNS: &str = "blast_rs.runs";
-/// A search file's order index (docs/plans/output_spill.md): rows are
-/// written in the order the search's parts finish, each part's rows
-/// together and in BLAST's order. A JSON object, per table (`hits`,
-/// `queries`), of segments in file order, `[first record, end record,
-/// rows, batches]`: the rows of query records `first..end`, closed as
-/// whole Parquet row groups (Arrow: whole record batches), so reading the
-/// segments sorted by first record gives BLAST's order without a sort.
-/// Valid only for the file the search wrote: conversions drop it.
+/// Order index of a search file. A search writes each part's rows together
+/// as parts finish, so the file is not in query order. This key holds, per
+/// table, a list of segments `[first record, end record, rows, batches]`
+/// in file order. Each segment is whole row groups (Arrow: record
+/// batches), so reading segments sorted by first record gives BLAST's
+/// order without sorting. Conversions drop it.
 pub const KEY_ORDER: &str = "blast_rs.order";
-/// A library session's file (docs/plans/output_spill.md, "Library session
-/// store"): a JSON object, `sorted` (the columns the rows are sorted by,
-/// by construction: each call appended whole, `run` numbered at append)
-/// and `argsets` (the calls' distinct argument sets, each with the
-/// resolved options; the `calls` companion table refers to them).
+/// Session file metadata, a JSON object with `sorted` (the columns the
+/// rows are sorted by) and `argsets` (the distinct argument sets with
+/// their resolved options, referred to by the `calls` table).
 pub const KEY_SESSION: &str = "blast_rs.session";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,12 +64,12 @@ impl Ty {
 
 use Ty::*;
 
-/// The `hits` columns every blast-rs search file has, in order. `run`:
-/// 0 unless files were merged. `query_index`: the 0-based record number in
-/// the query input (for an imported text file, the order queries first
-/// appear). `subject_rank` / `hsp_rank`: 1-based, BLAST's order.
-/// Coordinates follow BLAST (1-based, `sstart > send` on the minus
-/// strand). `pident`, `bitscore`, `evalue`: unrounded.
+/// `hits` columns present in every search file, in order. `run` is 0
+/// unless files were merged. `query_index` is the 0-based record number
+/// in the query input, or for an imported text file the order in which
+/// queries first appear. Ranks are 1-based. Coordinates follow BLAST,
+/// 1-based with `sstart > send` on the minus strand. `pident`, `bitscore`
+/// and `evalue` are not rounded.
 pub const CORE: &[(&str, Ty)] = &[
     ("run", U32),
     ("query_index", U32),
@@ -104,11 +97,11 @@ pub const CORE: &[(&str, Ty)] = &[
     ("btop", Str),
 ];
 
-/// Columns stored on request, under their BLAST names. RMBlast's `transi`,
-/// `transv` and `cpg_sites` are stored as `transitions`, `transversions`
-/// and `cpg_sites` with their true meanings (RMBlast prints them swapped:
-/// its `transi` is the transversions, `transv` the CpG sites, `cpg_sites`
-/// the transitions). RMBlast's percentages and divergences: unrounded.
+/// Columns stored on request, under their BLAST names. RMBlast prints
+/// `transi`, `transv` and `cpg_sites` mixed up (transversions, CpG sites
+/// and transitions respectively). Here they are stored as `transitions`,
+/// `transversions` and `cpg_sites` with their real meanings. RMBlast's
+/// percentages and divergences are not rounded.
 pub const OPTIONAL: &[(&str, Ty)] = &[
     ("qgi", Str),
     ("qacc", Str),
@@ -153,9 +146,8 @@ pub const OPTIONAL: &[(&str, Ty)] = &[
     ("cpg_sites", U32),
 ];
 
-/// The `queries` table. `query_title`: the text `-outfmt 7` prints after
-/// `# Query: ` (id and defline title). `qlen`: as the `qlen` column.
-/// `subjects` / `hsps`: the query's subjects and rows.
+/// The `queries` table. `query_title` is what `-outfmt 7` prints after
+/// `# Query: `.
 pub const QUERIES: &[(&str, Ty)] = &[
     ("run", U32),
     ("query_index", U32),
@@ -166,11 +158,9 @@ pub const QUERIES: &[(&str, Ty)] = &[
     ("hsps", U32),
 ];
 
-/// A library session's `calls` table (docs/plans/output_spill.md,
-/// "Library session store"): one row per call, calls without hits
-/// included, in append order (= `run`). `call_key`: the caller's name for
-/// the call; `argset`: index into the footer's argument sets
-/// ([`KEY_SESSION`]); `db`: the call's `-db`; `hits`: its rows.
+/// A session's `calls` table, one row per call in `run` order, including
+/// calls without hits. `call_key` is the caller's name for the call and
+/// `argset` an index into the footer's argument sets ([`KEY_SESSION`]).
 pub const CALLS: &[(&str, Ty)] = &[
     ("run", U32),
     ("call_key", Str),
@@ -181,13 +171,13 @@ pub const CALLS: &[(&str, Ty)] = &[
     ("hits", I64),
 ];
 
-/// Columns an imported text file shadows with the printed text, for the
-/// rows where printing the parsed number would not give the text back
-/// (`<name>_text`; null elsewhere).
+/// Columns that an imported text file can shadow with a `<name>_text`
+/// column. It holds the original text in rows where printing the parsed
+/// number would not reproduce it, and is null elsewhere.
 pub const SHADOWED: &[&str] = &["pident", "bitscore", "evalue", "ppos", "kdiv", "cpg_kdiv", "perc_sub", "perc_query_gap",
                                  "perc_db_gap"];
 
-/// A known column's type (core, optional, queries or a `_text` shadow).
+/// Type of a known column, including `_text` shadows.
 pub fn ty_of(name: &str) -> Option<Ty> {
     if let Some(base) = name.strip_suffix("_text") {
         if SHADOWED.contains(&base) {
@@ -197,9 +187,7 @@ pub fn ty_of(name: &str) -> Option<Ty> {
     CORE.iter().chain(OPTIONAL).chain(QUERIES).chain(CALLS).find(|c| c.0 == name).map(|c| c.1)
 }
 
-
-/// An Arrow schema of these column names (each known; nullable), with
-/// `meta` as its metadata.
+/// Arrow schema for the given known column names, all nullable.
 pub fn schema(names: &[&str], meta: HashMap<String, String>) -> Result<SchemaRef, String> {
     let fields: Vec<Field> = names
         .iter()
@@ -208,8 +196,7 @@ pub fn schema(names: &[&str], meta: HashMap<String, String>) -> Result<SchemaRef
     Ok(Arc::new(Schema::new_with_metadata(fields, meta)))
 }
 
-/// The hits columns in canonical order: core first, then the optional
-/// ones in [`OPTIONAL`]'s order, then shadows.
+/// Sorts hits columns into canonical order: core, optional, then shadows.
 pub fn canonical_order(names: &mut Vec<String>) {
     let rank = |n: &str| -> usize {
         if let Some(i) = CORE.iter().position(|c| c.0 == n) {

@@ -1,12 +1,11 @@
-//! How rmblastn groups query sequences into searches (`rmblastn_app.cpp`).
+//! Query batching as in rmblastn_app.cpp.
 //!
-//! With no `BATCH_SIZE` in the environment, rmblastn sizes batches with
-//! `CBatchSizeMixer`: sequences are added to a batch while its total length is
-//! below the batch size, and after each batch the size is re-aimed at a
-//! target number of saved ungapped extensions (`good_init_extends`). So the
-//! batch boundaries depend on the previous batches' extension results.
+//! Without BATCH_SIZE in the environment, batches are sized by
+//! `CBatchSizeMixer`, which retunes the size after each batch towards a
+//! target number of saved ungapped extensions. Batch boundaries therefore
+//! depend on earlier search results.
 
-/// `CBatchSizeMixer` (`blast_app_util.{hpp,cpp}`)
+/// Port of `CBatchSizeMixer` (blast_app_util.cpp).
 pub struct BatchSizeMixer {
     target_hits: i32,
     ratio: f64,
@@ -17,20 +16,15 @@ pub struct BatchSizeMixer {
 const MIX_IN: f64 = 0.3;
 const MIN_BATCH_SIZE: i32 = 100;
 const MIN_TARGET_HITS: i32 = 1_000_000;
-/// `SplitQuery_GetChunkSize(eBlastn)`
 pub const BLASTN_CHUNK_SIZE: i32 = 1_000_000;
 
 impl BatchSizeMixer {
-    /// As rmblastn sets it up for a database of `db_total_len` bases.
     pub fn for_db(db_total_len: i64) -> Self {
         Self::new(BLASTN_CHUNK_SIZE as i64, db_total_len)
     }
 
-    /// `CBatchSizeMixer(SplitQuery_GetChunkSize(program) - 1000)` then
-    /// `SetTargetHits(total / 3000)` when the database total is positive.
-    /// The chunk size is a `size_t` and the maximum an `Int4`: a chunk size
-    /// below 1000 gives a maximum ≤ 0 (negative: every batch reads the whole
-    /// input, see [`take_batch`]).
+    /// The maximum is chunk_size - 1000 truncated to Int4 as in BLAST, so a
+    /// chunk size below 1000 gives a maximum <= 0 (see `take_batch`).
     pub fn new(chunk_size: i64, db_total_len: i64) -> Self {
         let mut m = BatchSizeMixer {
             target_hits: 1_000_000,
@@ -46,7 +40,7 @@ impl BatchSizeMixer {
         m
     }
 
-    /// The next batch size; `hits` is the previous batch's saved extensions.
+    /// `hits` is the previous batch's saved extension count.
     pub fn batch_size(&mut self, hits: Option<i32>) -> i32 {
         if let Some(h) = hits {
             let r = (h as f64 + 1.0) / self.batch_size as f64;
@@ -66,9 +60,9 @@ impl BatchSizeMixer {
 
 use crate::seq::cmath::c_int as c_int4;
 
-/// `CBlastInput::GetNextSeqBatch`: how many of `lens` (full record
-/// lengths; 0 for empty records) go in the next batch. The size is held as
-/// a `TSeqPos` (u32), so a negative size reads everything and 0 nothing.
+/// Number of records that go in the next batch (`CBlastInput::GetNextSeqBatch`).
+/// BLAST holds the size as an unsigned `TSeqPos`, so a negative size reads
+/// everything and 0 reads nothing.
 pub fn take_batch(lens: &[usize], batch_size: i32) -> usize {
     let cap = batch_size as u32 as usize;
     let (mut read, mut n) = (0usize, 0);
@@ -79,17 +73,11 @@ pub fn take_batch(lens: &[usize], batch_size: i32) -> usize {
     n
 }
 
-/// `-warts-and-all`'s query parts (docs/decisions.md, "Warts mode in query
-/// parts"): the records cut into at most `p` contiguous parts balanced by
-/// bases, the rule of the benchmarks' disk partitions
-/// (`bench/datasets/derive.py partition`). With `lens[i]` record i's length
-/// as read (every record, empty ones too; masks and `-query_loc` do not
-/// count), `cum_i` the sum of the lengths before it and `tot` the sum of
-/// all (1 when 0), record i goes to part
-/// `min(p - 1, floor((2·cum_i + lens[i]) · p / (2·tot)))`: the part holding
-/// its midpoint on the cumulative-bases axis. Parts that get no record
-/// (fewer records than `p`, or a record longer than a part) are left out,
-/// so the result has at most `min(p, records)` ranges, each non-empty.
+/// Splits records into at most `p` contiguous parts of roughly equal bases,
+/// used by -warts-and-all. Each record goes to the part containing its
+/// midpoint on the cumulative length axis, using raw record lengths. Empty
+/// parts are dropped. This must match bench/datasets/derive.py, which
+/// builds the on-disk partitions we compare against.
 pub fn query_parts(lens: &[usize], p: usize) -> Vec<std::ops::Range<usize>> {
     let p = p.max(1) as u128;
     let tot = (lens.iter().map(|&l| l as u128).sum::<u128>()).max(1);
@@ -106,8 +94,8 @@ pub fn query_parts(lens: &[usize], p: usize) -> Vec<std::ops::Range<usize>> {
     out
 }
 
-/// `SplitQuery_GetChunkSize`: `$CHUNK_SIZE` (any task) or the task's
-/// default, 5e6 for megablast and dc-megablast, else 1e6.
+/// `SplitQuery_GetChunkSize`: CHUNK_SIZE from the environment, else 5e6
+/// for megablast and dc-megablast and 1e6 otherwise.
 pub fn chunk_size(megablast_family: bool) -> Result<i64, String> {
     match std::env::var("CHUNK_SIZE") {
         Ok(v) if !v.trim().is_empty() => {
@@ -117,20 +105,19 @@ pub fn chunk_size(megablast_family: bool) -> Result<i64, String> {
     }
 }
 
-/// `NStr::StringToInt`: optional sign, decimal digits.
+/// Same rules as `NStr::StringToInt`.
 fn parse_env_int(v: &str) -> Option<i32> {
     crate::seq::cmath::parse_decimal(v).and_then(|x| i32::try_from(x).ok())
 }
 
-/// The batch sizes of a run (`blastn_app.cpp: Run`): `$BATCH_SIZE` when it
-/// is set and non-zero (every batch that size), else the mixer.
+/// Batch sizes for a run: a fixed BATCH_SIZE when set and non-zero,
+/// otherwise the mixer (blastn_app.cpp, `Run`).
 pub struct Batcher {
     fixed: Option<i32>,
     mixer: BatchSizeMixer,
 }
 
 impl Batcher {
-    /// `db_total_len`: the database (or `-subject` set) total length.
     pub fn new(megablast_family: bool, db_total_len: i64) -> Result<Self, String> {
         let fixed = match std::env::var("BATCH_SIZE") {
             Ok(v) => Some(parse_env_int(&v).ok_or_else(|| format!("BATCH_SIZE: not an integer: {v:?}"))?),
@@ -140,25 +127,21 @@ impl Batcher {
         Ok(Batcher { fixed, mixer: BatchSizeMixer::new(chunk_size(megablast_family)?, db_total_len) })
     }
 
-    /// The first batch's size.
     pub fn first(&mut self) -> i32 {
         self.fixed.unwrap_or_else(|| self.mixer.batch_size(None))
     }
 
-    /// The next batch's size after a batch with `extensions` saved ungapped
-    /// extensions (`GetNumExtensions`; 0 after a split batch, whose chunks
-    /// keep their own diagnostics).
+    /// `extensions` is the previous batch's `GetNumExtensions`, which is 0
+    /// after a split batch.
     pub fn next(&mut self, extensions: i32) -> i32 {
         self.fixed.unwrap_or_else(|| self.mixer.batch_size(Some(extensions)))
     }
 
-    /// Whether later batch sizes are known without search results.
     pub fn is_fixed(&self) -> bool {
         self.fixed.is_some()
     }
 
-    /// The mixer's largest batch (`SplitQuery_GetChunkSize - 1000`, an
-    /// `Int4`): the default mode's virtual batches and part cap.
+    /// Largest batch the mixer allows (chunk size - 1000).
     pub fn max_size(&self) -> i32 {
         self.mixer.max_batch_size
     }
@@ -168,7 +151,7 @@ impl Batcher {
 mod tests {
     use super::*;
 
-    /// `derive.py partition` as written: every part, empty ones included
+    /// Direct transcription of derive.py, keeping empty parts.
     fn derive_py(lens: &[usize], p: usize) -> Vec<Vec<usize>> {
         let tot = lens.iter().sum::<usize>().max(1) as u128;
         let mut parts = vec![Vec::new(); p];
@@ -214,13 +197,12 @@ mod tests {
 
     #[test]
     fn query_parts_edges() {
-        // no records; one part = the whole file
+        // no records, and a single part
         assert!(query_parts(&[], 4).is_empty());
         assert_eq!(query_parts(&[5, 6, 7], 1), vec![0..3]);
         // fewer records than parts: one record each
         assert_eq!(query_parts(&[100, 100, 100], 7), vec![0..1, 1..2, 2..3]);
-        // a single huge record takes its parts; the short ones beside it
-        // land where their midpoints are
+        // short records beside a huge one land where their midpoints are
         assert_eq!(query_parts(&[10, 10_000, 10], 4), vec![0..1, 1..2, 2..3]);
         assert_eq!(query_parts(&[10_000, 10, 10], 4), vec![0..1, 1..3]);
         // empty records only: everything in part 0
@@ -241,21 +223,20 @@ mod tests {
 
     #[test]
     fn small_chunk_sizes() {
-        // CHUNK_SIZE 500: maximum -500, so the first size is -500, which as
-        // TSeqPos reads every record
+        // CHUNK_SIZE 500 gives a maximum of -500, which reads every record
         let mut m = BatchSizeMixer::new(500, 0);
         let b = m.batch_size(None);
         assert_eq!(b, -500);
         assert_eq!(take_batch(&[300; 40], b), 40);
-        // CHUNK_SIZE 1000: maximum 0, reads nothing
+        // CHUNK_SIZE 1000 gives a maximum of 0, which reads nothing
         let mut m = BatchSizeMixer::new(1000, 0);
         assert_eq!(take_batch(&[300; 40], m.batch_size(None)), 0);
     }
 
     #[test]
     fn forty_reads() {
-        // docs/spec/query_layer.md §4 [verified]: 40 x 300 bp against the same
-        // 40 reads as -subject (total 12,000): batch 0 = 17 queries
+        // Checked against rmblastn: 40 x 300 bp queries with the same reads
+        // as -subject give a first batch of 17 queries.
         let mut m = BatchSizeMixer::new(1_000_000, 12_000);
         assert_eq!(take_batch(&[300; 40], m.batch_size(None)), 17);
     }

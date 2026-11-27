@@ -1,23 +1,23 @@
 #!/usr/bin/env python3
-"""Add an RMB_DIGEST database-totals line to blast_setup.c (blast_rs, M1).
+"""Add an RMB_DIGEST database-totals line to blast_setup.c.
 
 Usage: instrument_dbtotals.py <path/to/blast_setup.c>
-       (edits in place; the first run keeps the pristine file as .orig, and
-       later runs start again from that .orig)
+       Edits in place. The first run saves the original as .orig and later
+       runs start again from it.
 
-With RMB_DIGEST=<path>, BLAST_GapAlignSetUp (with a sequence source)
-appends one line with every total the search reads from it, and the two it
-uses for the statistics, just before the effective lengths are computed:
+With RMB_DIGEST=<path>, BLAST_GapAlignSetUp appends one line with every
+total the search reads from the sequence source, plus the two used for the
+statistics, just before the effective lengths are computed:
 
   D  totlen  totlen_stats  numseqs  numseqs_stats  maxlen  minlen  avglen
      used_total_length  used_num_seqs
 
-(BlastSeqSrcGetTotLen, ...TotLenStats, ...NumSeqs, ...NumSeqsStats,
-...MaxSeqLen, ...MinSeqLen, ...AvgSeqLen). This is the oracle for blast-rs's
-database layer: alias-file overrides (NSEQ, LENGTH, STATS_*), multi-volume
-and multi-name totals.
+The values come from BlastSeqSrcGetTotLen, ...TotLenStats, ...NumSeqs,
+...NumSeqsStats, ...MaxSeqLen, ...MinSeqLen and ...AvgSeqLen. They cover
+alias-file overrides (NSEQ, LENGTH, STATS_*) and multi-volume and
+multi-name totals.
 
-Writes through RMB_DgFile() (instrument_na_ungapped.py).
+Writes through RMB_DgFile() from instrument_na_ungapped.py.
 """
 import os, shutil, sys
 

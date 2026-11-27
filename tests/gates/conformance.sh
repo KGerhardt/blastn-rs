@@ -7,24 +7,22 @@
 #   conformance.sh [<blastnA> <blastnB>]  run both as "a" and "b", then compare;
 #                                         default: stock NCBI 2.17.0 vs RMBlast's blastn
 #
-# Environment: CORPUS (default ~/rmfast-work/blastn-corpus), OUT (default
-# ~/rmfast-work/blastn-conformance), MATRIX (default matrix.tsv beside this
-# script), JOBS (parallel cases, default 8), FILTER (regex on the matrix
-# line, e.g. 'megablast|dust'), TIMEOUT (seconds per case, default 900),
-# DIGEST (1: each case also writes <id>.dg, the RMB_DIGEST stage digests),
-# NORMALIZE_VERSION (1: ignore the version in outfmt 7's "# BLASTN x" line).
+# Environment: CORPUS, OUT, MATRIX (default cases/matrix.tsv), JOBS
+# (parallel cases, default 8), FILTER (regex on the matrix line, e.g.
+# 'megablast|dust'), TIMEOUT (seconds per case, default 900), DIGEST (1 to
+# also write per-stage digests), NORMALIZE_VERSION (1 to ignore the version
+# in outfmt 7's "# BLASTN x" line).
 #
-# A case matches when stdout is byte-identical and the exit status is the
-# same. stderr is compared and reported, but is not part of the verdict
-# (docs/decisions.md: stderr text is not matched). A case listed in
-# $DEPARTURES with identical stdout counts as a registered departure.
+# A case matches when stdout and the exit status are the same. stderr
+# differences are reported but do not fail a case. A case listed in
+# $DEPARTURES with identical stdout counts as a known departure.
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 export CORPUS=${CORPUS:-$HOME/rmfast-work/blastn-corpus}
 OUT=${OUT:-$HOME/rmfast-work/blastn-conformance}
 MATRIX=${MATRIX:-$HERE/cases/matrix.tsv}
-# cases whose exit status differs by a registered departure (stdout must
-# still match): id <tab> reason
+# Cases whose exit status differs on purpose (stdout must still match),
+# as id <tab> reason.
 DEPARTURES=${DEPARTURES:-$HERE/cases/conformance_departures.tsv}
 JOBS=${JOBS:-8}
 STOCK=$HOME/rmfast-work/tools/ncbi-blast-2.17.0/ncbi-blast-2.17.0+/bin/blastn
@@ -61,8 +59,7 @@ cmp_runs() {
     local ca cb; ca=$(stderr_class "$a" "$id"); cb=$(stderr_class "$b" "$id")
     local ok=1 why="" ra rb
     read -r ra _ < "$a/$id.rc"; read -r rb _ < "$b/$id.rc"
-    # the exit status is compared; stderr is reported but not part of the
-    # verdict (docs/decisions.md: stderr text is not matched)
+    # stderr text is not compared, only the exit status.
     if [[ $ra != "$rb" ]]; then ok=0; why="exit $ra vs $rb"; fi
     if ! cmp -s <(norm "$a/$id.out") <(norm "$b/$id.out"); then
       ok=0

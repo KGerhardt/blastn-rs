@@ -1,23 +1,21 @@
-//! Alignment format conversion (docs/spec/alignment_formats.md): one record,
-//! [`Alignment`], that every format is parsed into and written from.
+//! Alignment format conversion between BLAST tabular, PAF and SAM. Every
+//! format is parsed into and written from one record, [`Alignment`]. The
+//! per-alignment strings (CIGAR, BTOP, minimap2's `cs`, SAM's `MD`) are in
+//! [`strings`]. See docs/spec/alignment_formats.md.
 //!
-//! Formats: BLAST tabular (`-outfmt 6/7`, [`tabular`]), PAF ([`paf`]),
-//! SAM ([`sam`]); the per-alignment strings CIGAR (`M` or `=`/`X`), BTOP,
-//! minimap2's `cs` and SAM's `MD` live in [`strings`].
-//!
-//! Conventions (the record's, used by every format):
-//! * the query is the read, the subject the reference (PAF/SAM roles);
-//! * coordinates are 0-based half-open; the query range is on the query's
-//!   plus strand, the subject range on the subject's forward strand;
-//! * the edit script runs along the subject's forward strand: on a minus
-//!   strand alignment the query is reverse-complemented (minimap2's `cg:Z`
-//!   and SAM's CIGAR order; the reverse of BLAST's qseq/sseq/btop order);
-//! * `I` = query bases missing from the subject, `D` = subject bases
+//! Conventions:
+//! * The query is the read and the subject the reference, as in PAF/SAM.
+//! * Coordinates are 0-based half-open, the query range on the query's
+//!   plus strand and the subject range on the subject's forward strand.
+//! * The edit script runs along the subject's forward strand, so on a
+//!   minus-strand alignment the query is reverse-complemented. This is
+//!   SAM's CIGAR order and the reverse of BLAST's qseq/sseq/btop order.
+//! * `I` is query bases missing from the subject, `D` subject bases
 //!   missing from the query.
 //!
-//! Conversions never drop information silently: a writer that needs
-//! something the record lacks fails with an [`Error`] naming it, and
-//! [`losses`] lists what a target cannot carry.
+//! Conversions never drop information silently. A writer that needs a
+//! field the record lacks returns an [`Error`], and [`losses`] reports
+//! what a target format cannot carry.
 
 pub mod paf;
 pub mod sam;
@@ -28,7 +26,7 @@ mod tags;
 use std::fmt;
 use std::sync::Arc;
 
-/// A conversion error: a message naming the missing or bad field.
+/// A conversion error naming the missing or bad field.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error(pub String);
 
@@ -92,10 +90,9 @@ impl Op {
     }
 }
 
-/// A run of one operation. `q`/`s`: its query/subject letters when known
-/// (exactly `len` of them, in edit-script order: the query's letters
-/// reverse-complemented on a minus strand alignment); `q` only for
-/// operations that use the query, `s` only for those that use the subject.
+/// A run of one operation. `q` and `s` hold its query and subject letters
+/// when known, exactly `len` of them in edit-script order. Each is only set
+/// for operations that consume that side.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Edit {
     pub op: Op,
@@ -138,19 +135,19 @@ pub struct Alignment {
     pub sstart: u64,
     pub send: u64,
     pub strand: Strand,
-    /// The edit script, subject-forward order; `None` when the source had
-    /// no alignment (e.g. `-outfmt 6 std`).
+    /// The edit script in subject-forward order. `None` when the source had
+    /// no alignment, as with `-outfmt 6 std`.
     pub edits: Option<Vec<Edit>>,
     /// The whole query, plus strand, when known (FASTA, or SAM soft clips).
     pub query: Option<Arc<Vec<u8>>>,
     /// Raw score.
     pub score: Option<i64>,
-    /// E-value and bit score as text (BLAST's own formatting kept).
+    /// E-value and bit score as text, keeping BLAST's formatting.
     pub evalue: Option<String>,
     pub bitscore: Option<String>,
-    /// Everything else, in order: BLAST tabular columns by their column
-    /// name (only values the core fields do not reproduce), SAM/PAF tags
-    /// as `tag:XX` → `T:value`, and `mapq`.
+    /// Everything else, in order. BLAST tabular columns by name (only those
+    /// the core fields cannot reproduce), SAM/PAF tags as `tag:XX` mapping
+    /// to `T:value`, and `mapq`.
     pub extra: Vec<(String, String)>,
 }
 
@@ -291,9 +288,9 @@ impl Alignment {
         Ok(())
     }
 
-    /// Adds the whole query (plus strand): sets the query length, keeps
-    /// the sequence and fills/checks the edit script's query letters; then
-    /// [`Self::resolve`]. Letters are compared case-insensitively.
+    /// Adds the whole query on its plus strand. Sets the query length,
+    /// fills or checks the edit script's query letters, then calls
+    /// [`Self::resolve`]. Letters compare case-insensitively.
     pub fn add_query_sequence(&mut self, seq: Arc<Vec<u8>>) -> Result<()> {
         let n = seq.len() as u64;
         if let Some(l) = self.qlen && l != n {
@@ -316,8 +313,8 @@ impl Alignment {
         self.resolve()
     }
 
-    /// Adds the whole subject (forward strand): sets the subject length and
-    /// fills/checks the edit script's subject letters; then [`Self::resolve`].
+    /// Adds the whole subject on its forward strand. Like
+    /// [`Self::add_query_sequence`] but the sequence is not kept.
     pub fn add_subject_sequence(&mut self, seq: &[u8]) -> Result<()> {
         let n = seq.len() as u64;
         if let Some(l) = self.slen && l != n {
@@ -334,8 +331,8 @@ impl Alignment {
         self.resolve()
     }
 
-    /// Fills one side's letters from `letters` (that side's bases in
-    /// edit-script order), checking letters already present.
+    /// Fills one side's letters from that side's bases in edit-script
+    /// order, checking any letters already present.
     pub(crate) fn fill(&mut self, letters: &[u8], query: bool) -> Result<()> {
         let who = self.who();
         let mut k = 0usize;
@@ -365,10 +362,10 @@ impl Alignment {
         Ok(())
     }
 
-    /// Where both letters of a column are known: `M` becomes `=` or `X`,
-    /// and an `=` with different letters (or `X` with equal ones) is an
-    /// error. Unknown letters on one side of an `=` column are copied from
-    /// the other side.
+    /// Where both letters of a column are known, `M` becomes `=` or `X`. An
+    /// `=` with different letters or an `X` with equal ones is an error.
+    /// Missing letters on one side of an `=` column are copied from the
+    /// other side.
     pub fn resolve(&mut self) -> Result<()> {
         if self.edits.is_none() {
             return Ok(());
@@ -408,9 +405,9 @@ impl Alignment {
         Some(v)
     }
 
-    /// Swaps the query and subject roles (I ↔ D; on a minus strand the
-    /// edit script and its letters are reverse-complemented). The whole
-    /// query sequence is dropped (it would be the subject's).
+    /// Swaps the query and subject roles, turning I into D and back. On a
+    /// minus strand the edit script is reverse-complemented. The stored
+    /// query sequence is dropped.
     pub fn swap_roles(&mut self) {
         std::mem::swap(&mut self.qname, &mut self.sname);
         std::mem::swap(&mut self.qlen, &mut self.slen);
@@ -440,7 +437,7 @@ impl Alignment {
 }
 
 /// Groups columns into runs of one operation with the same letter
-/// availability (so no known letter is dropped).
+/// availability, so no known letter is dropped.
 pub fn edits_from_columns(cols: &[Column]) -> Vec<Edit> {
     let mut out: Vec<Edit> = Vec::new();
     for c in cols {
@@ -460,14 +457,13 @@ pub fn edits_from_columns(cols: &[Column]) -> Vec<Edit> {
     out
 }
 
-/// Case-insensitive residue equality (BLAST compares the printed letters;
-/// soft-masked FASTA input is lower case).
+/// Case-insensitive, since soft-masked FASTA input is lower case.
 pub fn same_base(a: u8, b: u8) -> bool {
     a.eq_ignore_ascii_case(&b)
 }
 
-/// IUPAC nucleotide complement, case kept; other bytes unchanged. `U`
-/// complements to `A` (so it is the one non-involutive letter).
+/// IUPAC nucleotide complement, keeping case. Other bytes are unchanged.
+/// `U` complements to `A`, so it does not round-trip.
 pub fn complement(c: u8) -> u8 {
     let u = match c.to_ascii_uppercase() {
         b'A' => b'T',
@@ -501,8 +497,8 @@ pub enum Format {
     BlastSam,
 }
 
-/// Reads all records; the second value lists notes (e.g. skipped
-/// unmapped SAM records).
+/// Reads all records. Also returns notes such as skipped unmapped SAM
+/// records.
 pub fn read(fmt: &Format, text: &str) -> Result<(Vec<Alignment>, Vec<String>)> {
     match fmt {
         Format::Tabular(spec) => tabular::read(spec, text).map(|r| (r, Vec::new())),
@@ -521,12 +517,12 @@ pub fn write(fmt: &Format, recs: &[Alignment]) -> Result<String> {
     }
 }
 
-/// What writing `recs` as `fmt` loses: `output` (the text [`write`]
-/// produced) is read back and compared with `recs`. Returns each kind of
-/// loss with the number of records it affects.
+/// What writing `recs` as `fmt` loses. `output`, the text [`write()`]
+/// produced, is read back and compared with `recs`. Returns each kind of
+/// loss with the number of records affected.
 pub fn losses(fmt: &Format, recs: &[Alignment], output: &str) -> Result<Vec<(String, usize)>> {
-    // output that cannot be read back (e.g. tabular without ids or
-    // coordinates) has lost what reading needs
+    // Output that cannot be read back, such as tabular without ids or
+    // coordinates, has lost what reading needs.
     let back = match read(fmt, output) {
         Ok((b, _)) => b,
         Err(e) => return Ok(vec![(format!("information needed to read it back ({e})"), recs.len())]),

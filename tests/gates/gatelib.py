@@ -1,20 +1,21 @@
-"""gatelib.py: what every gate shares: paths, the common options, the summary.
+"""Shared paths, options and summary for the comparison scripts in this
+directory.
 
-Gates load this by file path (under `python3 -I` a script's own directory is
-not on sys.path):
+Scripts load it by file path, since `python3 -I` leaves the script's own
+directory off sys.path:
 
     import importlib.util, os
     _s = importlib.util.spec_from_file_location(
         "gatelib", os.path.join(os.path.dirname(os.path.abspath(__file__)), "gatelib.py"))
     gl = importlib.util.module_from_spec(_s); _s.loader.exec_module(gl)
 
-Paths (each overridable by the environment variable of the same name):
-- HOME, CORPUS (the blastn corpus), WORK (~/rmfast-work)
-- BLAST_RS_BIN: the directory holding blast-rs's binaries (release build)
-- STOCK: stock NCBI BLAST 2.17.0's bin directory; RMB: RMBlast 2.17.1's
-- DIGEST_BIN: the instrumented oracles (blastn.digest, rmblastn.digest)
-- MATDIR: RepeatMasker's NCBI matrices (BLASTMAT for rmblastn)
-- SCRATCH: scratch(gate) = $SCRATCH or ~/rmfast-work/scratch/<gate>
+Paths, each overridable by an environment variable of the same name:
+- WORK: base of the local test setup; CORPUS: the blastn test corpus
+- BLAST_RS_BIN: directory with the blast-rs release binaries
+- STOCK, RMB: bin directories of NCBI BLAST 2.17.0 and RMBlast 2.17.1
+- DIGEST_BIN: instrumented BLAST builds (blastn.digest, rmblastn.digest)
+- MATDIR: RepeatMasker's NCBI matrices, used as BLASTMAT for rmblastn
+- SCRATCH: working directory for a script's outputs
 
 Options: --filter REGEX (case labels), --jobs N, --sample N (every Nth case),
 -v (print passing cases too).
@@ -34,24 +35,23 @@ MATDIR = os.environ.get("MATDIR", f"{WORK}/src/RepeatMasker/Matrices/ncbi/nt")
 
 
 def ours(name):
-    """A blast-rs binary by name."""
+    """Path of a blast-rs binary."""
     return os.path.join(BLAST_RS_BIN, name)
 
 
 def ours_warts():
-    """blastn with -warts-and-all, as a program path (conformance.sh runs a
-    program; the oracle comparisons run ours with BLAST's defects
-    reproduced): ~/rmfast-work/build/blastrs-warts.sh."""
+    """Path of a wrapper that runs blast-rs blastn with -warts-and-all, for
+    comparisons that need BLAST's defects reproduced."""
     return os.environ.get("BLASTN_WARTS", f"{WORK}/build/blastrs-warts.sh")
 
 
 def stock(name):
-    """A stock NCBI BLAST 2.17.0 program by name."""
+    """Path of a stock NCBI BLAST 2.17.0 program."""
     return os.path.join(STOCK, name)
 
 
 def scratch(gate):
-    """The gate's scratch directory (created)."""
+    """Create and return the script's scratch directory."""
     d = os.environ.get("SCRATCH") or f"{WORK}/scratch/{gate}"
     os.makedirs(d, exist_ok=True)
     return d
@@ -70,15 +70,14 @@ VERBOSE = "-v" in sys.argv
 
 
 def select(cases, label=lambda c: c[0]):
-    """The cases this run covers: --filter on the label, then every
-    --sample'th one."""
+    """Apply --filter to the labels, then keep every --sample'th case."""
     cs = [c for c in cases if FILTER is None or FILTER.search(label(c))]
     return cs[::SAMPLE] if SAMPLE > 1 else cs
 
 
 def summary(counts, total):
-    """The closing line every gate prints: counts per verdict, and whether
-    the gate passed (no verdict other than PASS/SKIP)."""
+    """Print counts per verdict. Returns True when every case is PASS or
+    SKIP."""
     parts = ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))
     ok = sum(v for k, v in counts.items() if k not in ("PASS", "SKIP")) == 0
     print(f"{parts} (of {total}){'' if ok else ' FAILED'}", flush=True)

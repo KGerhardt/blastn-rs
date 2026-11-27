@@ -1,14 +1,11 @@
-//! A library session store (docs/plans/output_spill.md, "Library session
-//! store"): captured RepeatMasker rmblastn calls run through
-//! `call_hits_rows`, appended to one session out of call order (reversed,
-//! as a caller's emitter may), then rendered back with `results::view`:
-//! the text must be the calls' captured RMBlast output, call after call in
-//! append order, byte for byte; each call's typed hits must print the same
-//! rows; the calls table must list every call (with or without hits).
+//! Session store round trip. Captured RepeatMasker rmblastn calls run
+//! through `call_hits_rows` and are appended to one session in reverse
+//! order. Rendering the session must give the captured RMBlast output in
+//! append order, each call's typed hits must print the same rows, and the
+//! calls table must list every call.
 //!
-//! Needs the workstation's captured calls (~/rmfast-work/runs/alu_chr21_1M/
-//! oracle/engine) and `zstd`; skips with a note when they are absent.
-//! `REPLAYS` sets the number of calls (default 12).
+//! Needs locally captured rmblastn calls and `zstd`; skipped when they are
+//! missing. `REPLAYS` sets the number of calls (default 12).
 
 #![cfg(feature = "store")]
 
@@ -75,7 +72,7 @@ fn session_store_renders_the_captured_calls() {
     let n = std::env::var("REPLAYS").ok().and_then(|s| s.parse().ok()).unwrap_or(12);
     let calls = captured(&engine, n);
     assert!(!calls.is_empty());
-    // the calls' library paths are relative to the oracle directory
+    // Library paths in the captured calls are relative to this directory.
     std::env::set_current_dir(&oracle).unwrap();
     let dir = std::env::temp_dir().join(format!("blast_rs_session_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -87,7 +84,6 @@ fn session_store_renders_the_captured_calls() {
     for c in &calls {
         let (hits, rows) = call_hits_rows(&c.args, &c.matrix_dir, &c.query, &libs, &session)
             .unwrap_or_else(|e| panic!("{}: {e}", c.name));
-        // the typed hits print the captured rows
         let spec = c.args.iter().find_map(|a| a.strip_prefix("-outfmt=6 ")).expect("-outfmt=6 columns");
         cols = spec.to_string();
         let toks: Vec<String> = spec.split_whitespace().map(String::from).collect();
@@ -96,8 +92,7 @@ fn session_store_renders_the_captured_calls() {
         assert!(text == c.expected, "{}: typed hits differ from the captured output", c.name);
         done.push((c, rows));
     }
-    // appended out of call order, as an emitter may: the file's order is
-    // the append order
+    // Append in reverse; the file keeps append order.
     let mut expected = Vec::new();
     for (k, (c, rows)) in done.into_iter().rev().enumerate() {
         let run = session.append(&c.name, rows).unwrap();
@@ -109,7 +104,7 @@ fn session_store_renders_the_captured_calls() {
     let mut text = Vec::new();
     results::view(&r, &format!("6 {cols}"), &mut text).unwrap();
     assert!(text == expected, "the session's text differs from the captured calls in append order");
-    // every call is in the calls table, hits or not
+    // Every call is in the calls table, with or without hits.
     let c = Results::open(calls_path(&path)).unwrap();
     let rows: usize = c.read(&Filter::default()).unwrap().iter().map(|b| b.num_rows()).sum();
     assert_eq!(rows, calls.len());

@@ -1,31 +1,27 @@
 #!/usr/bin/env python3
-"""Add an RMB_DIGEST option dump to blast_options_local_priv.cpp (blast_rs).
+"""Add an RMB_DIGEST option dump to blast_options_local_priv.cpp.
 
 Usage: instrument_options.py <path/to/blast_options_local_priv.cpp>
-       (edits in place; the first run keeps the pristine file as .orig, and
-       later runs start again from that .orig)
+       Edits in place. The first run saves the original as .orig and later
+       runs start again from it.
 
 With RMB_DIGEST=<path>, every CBlastOptionsLocal::Validate() call appends one
-line, BEFORE BLAST_ValidateOptions runs (so refused option sets are recorded
-too):
+line before BLAST_ValidateOptions runs, so rejected option sets are recorded
+too:
 
   O  key=value  key=value  ...
 
-holding every field of the core option structs as BLAST resolved them from
-the command line and task defaults: extension (ext.*), scoring (score.*),
-lookup table (lut.*), initial word (word.*), hit saving (hit.*, including the
-best-hit / culling / subject-besthit filters), query setup (query.*, with
-DUST / SEG / repeat / window-masker / read-quality filters), effective
-lengths (efflen.*) and database (db.*). Doubles print with %.17g; absent
-sub-structs print as "-". Validate() may run more than once per search: the
-LAST O line is the one the search used.
+The line holds every field of the core option structs as resolved from the
+command line and task defaults: ext.*, score.*, lut.*, word.*, hit.*,
+query.*, efflen.* and db.*. Doubles print with %.17g and absent sub-structs
+as "-". Validate() may run more than once per search; the last O line is
+the one used.
 
-This is the oracle for blast-rs's blastn front end (M0.6): for every option
-set, the front end must reach BLAST's accept/refuse verdict and, when it
-accepts, these exact values.
+blast-rs's option handling must accept or reject the same option sets and,
+when it accepts, resolve these exact values.
 
-Writes through RMB_DgFile() (instrument_na_ungapped.py), so the O lines are
-in the same stream as the stage digests.
+Writes through RMB_DgFile() from instrument_na_ungapped.py, so the O lines
+share a stream with the stage digests.
 """
 import os, shutil, sys
 

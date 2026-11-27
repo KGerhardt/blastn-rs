@@ -1,12 +1,7 @@
-//! The query layer (docs/spec/query_layer.md, M2): `-query` records as blastn
-//! reads them, and a batch of them as the engine sees it: the blastna
-//! buffer with its contexts (`-strand`, empty and `-query_loc` ranges), the
-//! per-query masks (every `-mask-algo` masker and lower case, restricted to
-//! the range), the lookup segments, and hard masking with the unmasked
-//! copy (`-soft_masking false`).
-//!
-//! Batching is `batch.rs` (BLAST's mixer chain); splitting long queries is
-//! `plan_chunks` / `build_chunk` here, with per-chunk masks.
+//! Reading -query records and laying out a batch for the engine: the
+//! blastna buffer and contexts, per-query masks, lookup segments and
+//! optional hard masking. Also splits long queries into chunks the way
+//! BLAST's `CQuerySplitter` does. See docs/spec/query_layer.md.
 
 use std::ops::Range;
 
@@ -15,27 +10,22 @@ use crate::query::mask::MaskConfig;
 use crate::query::{BLASTNA_COMPLEMENT, Query, encode};
 use crate::{seq::fasta, db::subjects};
 
-/// One `-query` record.
 #[derive(Clone, Debug)]
 pub struct QueryRecord {
-    /// 1-based record number over every record, empty and dropped ones too
-    /// (`Query_<n>`)
+    /// 1-based, counting empty and dropped records (used for `Query_<n>`).
     pub n: usize,
-    /// the defline after `>`
     pub title: Vec<u8>,
-    /// upper-case IUPAC, the whole record
+    /// Upper-case IUPAC, whole record.
     pub residues: Vec<u8>,
-    /// lower-case runs, inclusive, whole-record coordinates
+    /// Lower-case runs, inclusive, whole-record coordinates.
     pub lcase: Vec<(u32, u32)>,
-    /// the part the engine searches (`-query_loc`, else everything); `None`
-    /// when `-query_loc` starts past the end (BLAST drops the record
-    /// silently, its number used up)
+    /// Searched range from -query_loc. `None` when -query_loc starts past the
+    /// end, in which case BLAST silently drops the record.
     pub range: Option<Range<usize>>,
 }
 
 impl QueryRecord {
-    /// The reported id without `-parse_deflines`: the title's first token,
-    /// or `Query_<n>` for an empty title.
+    /// Reported id without -parse_deflines: first title token, or `Query_<n>`.
     pub fn id(&self) -> String {
         match self.title.split(|c| c.is_ascii_whitespace()).find(|t| !t.is_empty()) {
             Some(t) => String::from_utf8_lossy(t).into_owned(),
@@ -43,7 +33,6 @@ impl QueryRecord {
         }
     }
 
-    /// The searched length (0 for an empty record or range).
     pub fn len(&self) -> usize {
         self.range.as_ref().map_or(0, |r| r.len())
     }
@@ -53,9 +42,8 @@ impl QueryRecord {
     }
 }
 
-/// `-query_loc` on one record of `len` bases (docs/spec/query_layer.md §1):
-/// `to` clipped to the end; `from == len` gives an empty range; `from >
-/// len` drops the record.
+/// Applies -query_loc to a record of `len` bases. `to` is clipped, `from ==
+/// len` gives an empty range and `from > len` drops the record.
 pub fn cut(len: usize, loc: Option<crate::query::Range>) -> Option<Range<usize>> {
     let Some(l) = loc else { return Some(0..len) };
     let from = l.from as usize;
@@ -68,8 +56,8 @@ pub fn cut(len: usize, loc: Option<crate::query::Range>) -> Option<Range<usize>>
     Some(from..(l.to as usize).min(len - 1) + 1)
 }
 
-/// Reads `-query` (`-` = standard input) with NCBI's nucleotide FASTA rules
-/// (the reader `-subject` uses) and applies `-query_loc`.
+/// Reads -query ("-" for stdin) with NCBI's nucleotide FASTA rules and
+/// applies -query_loc.
 pub fn read(path: &str, loc: Option<crate::query::Range>) -> Result<(Vec<QueryRecord>, subjects::ReadReport), String> {
     let raw = if path == "-" {
         use std::io::Read;
@@ -82,16 +70,14 @@ pub fn read(path: &str, loc: Option<crate::query::Range>) -> Result<(Vec<QueryRe
     records(&raw, loc)
 }
 
-/// [`read`] on FASTA text already in memory.
+/// Like `read`, on FASTA text in memory.
 pub fn read_bytes(text: &[u8], loc: Option<crate::query::Range>) -> Result<(Vec<QueryRecord>, subjects::ReadReport), String> {
     records(&fasta::read_bytes(text)?, loc)
 }
 
-/// RMBlast's rmblastn query reader: every non-white-space character of a
-/// sequence line is a residue, `U` read as `T` and anything outside the
-/// IUPAC codes as `N` (`x`, `*`, digits, `-`: verified against rmblastn
-/// 2.17.1), unlike blastn's FASTA reader, which drops invalid residues.
-/// Lower case is kept as the record's lower-case runs.
+/// rmblastn's query reader. Every non-space character is a residue, U becomes
+/// T and anything outside IUPAC becomes N (checked against rmblastn 2.17.1).
+/// blastn's reader drops invalid residues instead.
 pub fn read_bytes_rmblast(text: &[u8], loc: Option<crate::query::Range>) -> Vec<QueryRecord> {
     let mut out: Vec<QueryRecord> = Vec::new();
     for line in text.split(|&b| b == b'\n') {
@@ -110,7 +96,6 @@ pub fn read_bytes_rmblast(text: &[u8], loc: Option<crate::query::Range>) -> Vec<
     out
 }
 
-/// One sequence line of [`read_bytes_rmblast`]'s record `r`.
 pub(crate) fn rmblast_line(r: &mut QueryRecord, line: &[u8]) {
     for &c in line.iter().filter(|c| !c.is_ascii_whitespace()) {
         let at = r.residues.len() as u32;
@@ -147,35 +132,29 @@ fn records(raw: &[fasta::RawRecord], loc: Option<crate::query::Range>)
     Ok((out, rep))
 }
 
-/// What the engine needs from the command line to lay out a batch.
 #[derive(Clone, Debug)]
 pub struct LayerOptions {
     pub masking: MaskConfig,
     pub lcase_masking: bool,
     pub strand: Strand,
-    /// `-soft_masking` (mask at hash); false = hard masking
+    /// False means hard masking.
     pub soft_masking: bool,
 }
 
-/// A batch as the engine sees it.
 pub struct QueryBatch {
-    /// the records' indexes (into the slice given to [`build`])
+    /// Indexes into the slice given to `build`.
     pub records: Vec<usize>,
-    /// blastna contexts of the searched ranges; hard-masked under
-    /// `-soft_masking false`
     pub query: Query,
-    /// the unmasked buffer when hard masking changed it
-    /// (`sequence_start_nomask`: identities and positives only)
+    /// Unmasked copy when hard masking changed the buffer, used only for
+    /// identities and positives (`sequence_start_nomask`).
     pub nomask: Option<Vec<u8>>,
-    /// per query: the masks in range coordinates, inclusive, sorted,
-    /// disjoint (both strands, plus-strand coordinates)
+    /// Per query, sorted disjoint inclusive masks in plus-strand range
+    /// coordinates. They apply to both strands.
     pub masks: Vec<Vec<(u32, u32)>>,
-    /// `BLAST_ComplementMaskLocations` over the valid contexts
     pub segments: Vec<(i64, i64)>,
 }
 
 impl QueryBatch {
-    /// Hand the big buffers (query, unmasked copy, segments) to `keep`.
     pub fn recycle(self, keep: &mut crate::seq::keep::Keep) {
         self.query.recycle(keep);
         if let Some(v) = self.nomask {
@@ -185,9 +164,8 @@ impl QueryBatch {
     }
 }
 
-/// One query's masks (docs/spec/query_layer.md §3 steps 1–4): every selected
-/// masker on the searched range, plus lower case with `-lcase_masking`,
-/// merged, restricted to the range and shifted to it.
+/// All selected maskers plus lower case (with -lcase_masking), merged and
+/// shifted to range coordinates.
 pub fn query_masks(rec: &QueryRecord, o: &LayerOptions) -> Result<Vec<(u32, u32)>, String> {
     let Some(r) = rec.range.clone().filter(|r| !r.is_empty()) else { return Ok(Vec::new()) };
     let lcase = o.lcase_masking.then_some(&rec.lcase[..]);
@@ -196,20 +174,17 @@ pub fn query_masks(rec: &QueryRecord, o: &LayerOptions) -> Result<Vec<(u32, u32)
     Ok(m.into_iter().map(|x| (x.start - from, x.end - 1 - from)).collect())
 }
 
-/// Lays out `recs` as one batch.
 pub fn build(recs: &[&QueryRecord], o: &LayerOptions) -> Result<QueryBatch, String> {
     let stored: Vec<Vec<(u32, u32)>> = recs.iter().map(|r| stored_masks(r, o)).collect::<Result<_, _>>()?;
     build_masked(recs, &stored, o)
 }
 
-/// [`build`] with each record's [`stored_masks`] already computed (they are
-/// computed once per record and shared with the chunk setups).
+/// Like `build`, with `stored_masks` precomputed so chunk setups can share them.
 pub fn build_masked(recs: &[&QueryRecord], stored: &[Vec<(u32, u32)>], o: &LayerOptions) -> Result<QueryBatch, String> {
     build_masked_in(recs, stored, o, &mut crate::seq::keep::Keep::default())
 }
 
-/// [`build_masked`] in buffers from `keep` (the query buffer and its
-/// unmasked copy); [`QueryBatch::recycle`] hands them back.
+/// Like `build_masked`, reusing buffers from `keep`.
 pub fn build_masked_in(recs: &[&QueryRecord], stored: &[Vec<(u32, u32)>], o: &LayerOptions,
                        keep: &mut crate::seq::keep::Keep) -> Result<QueryBatch, String> {
     let seqs: Vec<Vec<u8>> = recs
@@ -220,7 +195,6 @@ pub fn build_masked_in(recs: &[&QueryRecord], stored: &[Vec<(u32, u32)>], o: &La
         })
         .collect();
     let mut query = Query::from_seqs_strands_in(&seqs, o.strand != Strand::Minus, o.strand != Strand::Plus, keep);
-    // query_masks: the stored masks shifted to the searched range
     let masks: Vec<Vec<(u32, u32)>> = recs
         .iter()
         .zip(stored)
@@ -240,14 +214,13 @@ pub fn build_masked_in(recs: &[&QueryRecord], stored: &[Vec<(u32, u32)>], o: &La
     Ok(QueryBatch { records: (0..recs.len()).collect(), query, nomask, masks, segments })
 }
 
-/// `EstimateNumTableEntries` over one record laid out alone (its lookup
-/// segments from its [`stored_masks`]): (approx entries, max q_off), what
-/// the table choice reads (`seed::choose_lookup`).
+/// `EstimateNumTableEntries` for one record laid out alone. Returns
+/// (approximate entries, max query offset) for `seed::choose_lookup`.
 pub fn query_estimate(rec: &QueryRecord, stored: &[(u32, u32)], o: &LayerOptions) -> (usize, usize) {
     let len = rec.len();
     let from = rec.range.as_ref().map_or(0, |x| x.start as u32);
     let masks: Vec<(u32, u32)> = stored.iter().map(|&(a, b)| (a - from, b - from)).collect();
-    // the contexts `Query::from_seqs_strands` lays out, without the bases
+    // Same contexts as Query::from_seqs_strands, without the bases.
     let mut contexts = Vec::with_capacity(2);
     let mut at = 0usize;
     for on in [o.strand != Strand::Minus, o.strand != Strand::Plus] {
@@ -262,14 +235,13 @@ pub fn query_estimate(rec: &QueryRecord, stored: &[(u32, u32)], o: &LayerOptions
     crate::seed::scan::estimate(&lookup_segments(&q, &[masks]))
 }
 
-/// A record's searched bases outside its [`stored_masks`].
 pub fn unmasked_len(rec: &QueryRecord, stored: &[(u32, u32)]) -> usize {
     let masked: usize = stored.iter().map(|&(a, b)| (b - a + 1) as usize).sum();
     rec.len().saturating_sub(masked)
 }
 
-/// `BlastSetUp_MaskQuery`: N (14) over every valid context's masked bases,
-/// mirrored for the minus context.
+/// `BlastSetUp_MaskQuery`: writes N over masked bases, mirrored on the minus
+/// context.
 fn hard_mask(q: &mut Query, masks: &[Vec<(u32, u32)>]) {
     const N: u8 = 14;
     for (ci, c) in q.contexts.iter().enumerate() {
@@ -287,9 +259,9 @@ fn hard_mask(q: &mut Query, masks: &[Vec<(u32, u32)>]) {
 }
 
 // ---------------------------------------------------------------------------
-// Query splitting (docs/spec/query_layer.md §5)
+// Query splitting
 
-/// `SplitQuery_GetOverlapChunkSize`: `$OVERLAP_CHUNK_SIZE` or 100.
+/// `SplitQuery_GetOverlapChunkSize`: OVERLAP_CHUNK_SIZE or 100.
 pub fn overlap_size() -> Result<i64, String> {
     match std::env::var("OVERLAP_CHUNK_SIZE") {
         Ok(v) if !v.trim().is_empty() => crate::seq::cmath::parse_decimal(&v)
@@ -300,8 +272,7 @@ pub fn overlap_size() -> Result<i64, String> {
     }
 }
 
-/// One query's part of a chunk: the batch query index and its interval
-/// within the searched range (inclusive).
+/// A query's piece of a chunk, inclusive, in searched-range coordinates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChunkPart {
     pub query: usize,
@@ -309,18 +280,16 @@ pub struct ChunkPart {
     pub to: usize,
 }
 
-/// One chunk: its bounds in the concatenated (one-strand) batch, half-open,
-/// and the queries it holds.
+/// `bounds` is half-open in the concatenated single-strand batch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Chunk {
     pub bounds: (u64, u64),
     pub parts: Vec<ChunkPart>,
 }
 
-/// `CQuerySplitter`: the chunks of a batch whose searched lengths are
-/// `lens`, or `None` when it isn't split (one chunk, or `-ungapped`:
-/// SB-1082). `chunk_size` and `overlap` are `size_t`s in BLAST: negative
-/// values wrap.
+/// `CQuerySplitter`. Returns `None` when the batch is not split, which
+/// includes ungapped searches (SB-1082). Sizes are `size_t` in BLAST, so
+/// negative values wrap here too.
 pub fn plan_chunks(lens: &[usize], chunk_size: i64, overlap: i64, gapped: bool) -> Option<Vec<Chunk>> {
     if !gapped {
         return None;
@@ -351,7 +320,7 @@ pub fn plan_chunks(lens: &[usize], chunk_size: i64, overlap: i64, gapped: bool) 
             break;
         }
     }
-    // x_ComputeQueryRangesForChunks: query i occupies [Σ lens before, + len)
+    // x_ComputeQueryRangesForChunks
     let mut qstart = Vec::with_capacity(lens.len());
     let mut acc = 0u64;
     for &l in lens {
@@ -379,22 +348,15 @@ pub fn plan_chunks(lens: &[usize], chunk_size: i64, overlap: i64, gapped: bool) 
     Some(chunks)
 }
 
-/// Per chunk, per chunk-local context (`2·part + strand`): the absolute
-/// context in the full batch and the offset that maps the chunk context's
-/// coordinates onto it, or `None` for a strand not searched
-/// (`x_ComputeQueryContextsForChunks` with
-/// `x_ComputeContextOffsets_NonTranslatedQueries`, split_query_cxx.cpp).
-/// `lens`: the batch queries' searched lengths. The arithmetic is BLAST's
-/// (`size_t`, the result cast to `int`):
-/// - plus: `Σ_{c=k}^{SC+1} clen(c−1) − min(min(O, clen(c)), clen(c−1))`;
-/// - minus: `L − Σ_{c=k}^{SC} clen(c) − min(min(O, clen(c)), clen(c−1))`,
-///
-/// with `SC` the first of the consecutive chunks holding the context before
-/// `k`, `clen(c)` its length in chunk `c` (0 when absent).
+/// For each chunk-local context, the full-batch context and the offset that
+/// maps chunk coordinates onto it, or `None` for an unsearched strand.
+/// Ports `x_ComputeQueryContextsForChunks` and
+/// `x_ComputeContextOffsets_NonTranslatedQueries` (split_query_cxx.cpp),
+/// keeping BLAST's `size_t` arithmetic and the cast to `int`.
 pub fn chunk_contexts(chunks: &[Chunk], lens: &[usize], strand: Strand, overlap: i64)
                       -> Vec<Vec<Option<(i32, i32)>>> {
     let o = overlap as u64;
-    // chunk -> query -> its part's length
+    // length of query q's piece in chunk c, 0 if absent
     let clen = |c: isize, q: usize| -> u64 {
         if c < 0 {
             return 0;
@@ -444,9 +406,8 @@ pub fn chunk_contexts(chunks: &[Chunk], lens: &[usize], strand: Strand, overlap:
         .collect()
 }
 
-/// The masks BLAST stores in the query vector after the full setup (DUST
-/// and the other maskers, with lower case), full-record coordinates,
-/// inclusive.
+/// Masks BLAST stores in the query vector after setup, inclusive,
+/// whole-record coordinates.
 pub fn stored_masks(rec: &QueryRecord, o: &LayerOptions) -> Result<Vec<(u32, u32)>, String> {
     let Some(r) = rec.range.clone().filter(|r| !r.is_empty()) else { return Ok(Vec::new()) };
     let lcase = o.lcase_masking.then_some(&rec.lcase[..]);
@@ -454,36 +415,28 @@ pub fn stored_masks(rec: &QueryRecord, o: &LayerOptions) -> Result<Vec<(u32, u32
     Ok(m.into_iter().map(|x| (x.start, x.end - 1)).collect())
 }
 
-/// One chunk part's masks, chunk-local, inclusive, as the chunk's setup
-/// sees them (docs/spec/query_layer.md §5 "Masks"):
-/// 1. the stored full masks restricted to the chunk interval;
-/// 2. BLAST's own maskers re-run on the chunk interval (DUST with a fresh
-///    `CRandom`, and WindowMasker), unioned with (1) when DUST found
-///    something; the other `-mask-algo` maskers keep their whole-query
-///    masks (1). Not under a `-mask-combine` vote: a lone re-run masker
-///    would bring back what the vote rejected, so every masker keeps its
-///    whole-query vote (1);
-/// 3. restricted to the chunk's Seq-loc and shifted (`BlastSeqLoc_
-///    RestrictToInterval`), then `BlastSeqLocCombine`.
+/// Masks for one chunk piece, chunk-local and inclusive.
 ///
-/// Under `-warts-and-all`, BLAST's restriction in step 1 exactly:
-/// `TMaskedQueryRegions::RestrictToSeqInt` with the chunk interval
-/// *without* the `-query_loc` offset (`s_SetSplitQuerySeqInterval(…, 0,
-/// …)`; the masks are in full-record coordinates), its inclusive end read
-/// as exclusive and the clipped exclusive end written back as inclusive (a
-/// mask ending inside the chunk grows by one base), and WindowMasker's
-/// replacement. By default: the proper intersection with the chunk's
-/// Seq-loc, and the union.
+/// The stored masks are clipped to the chunk, then DUST and WindowMasker are
+/// re-run on the chunk interval and merged in, as BLAST does. Other maskers
+/// keep their whole-query masks. Under a -mask-combine vote nothing is
+/// re-run, since a single masker would bring back regions the vote rejected.
+/// The result is restricted to the chunk and combined
+/// (`BlastSeqLoc_RestrictToInterval`, `BlastSeqLocCombine`).
+///
+/// With -warts-and-all we reproduce BLAST's clipping bug: it ignores the
+/// -query_loc offset and treats the inclusive end as exclusive, so a mask
+/// ending inside the chunk grows by one base. WindowMasker's chunk result
+/// also replaces the stored masks instead of being merged.
 pub fn chunk_masks(rec: &QueryRecord, stored: &[(u32, u32)], part: &ChunkPart, o: &LayerOptions)
                    -> Result<Vec<(u32, u32)>, String> {
     use crate::query::mask::{Algo, dust::dust_query, merge_abutting};
     let lf = rec.range.as_ref().map_or(0, |r| r.start);
-    let (cf, ct) = (lf + part.from, lf + part.to); // the chunk Seq-loc, full coords, inclusive
+    let (cf, ct) = (lf + part.from, lf + part.to); // whole-record coords, inclusive
     let warts = o.masking.warts_and_all;
     let minus = o.strand == Strand::Minus;
-    // 1. restrict the stored masks
     let restricted: Vec<(u32, u32)> = if warts {
-        let (a0, b0) = (part.from as i64, part.to as i64 - 1); // [from, to) of the range-relative interval
+        let (a0, b0) = (part.from as i64, part.to as i64 - 1);
         stored
             .iter()
             .filter_map(|&(a, b)| {
@@ -500,7 +453,6 @@ pub fn chunk_masks(rec: &QueryRecord, stored: &[(u32, u32)], part: &ChunkPart, o
             })
             .collect()
     };
-    // 2. BLAST's maskers on the chunk interval (not under a vote)
     let mut list = restricted;
     let rerun = o.masking.min_votes <= 1;
     if rerun && o.masking.algos.contains(&Algo::Dust) {
@@ -522,7 +474,6 @@ pub fn chunk_masks(rec: &QueryRecord, stored: &[(u32, u32)], part: &ChunkPart, o
             list = merge_abutting(all).into_iter().map(|r| (r.start, r.end - 1)).collect();
         }
     }
-    // 3. BlastSeqLoc_RestrictToInterval(cf, ct), then BlastSeqLocCombine(0)
     let mut v: Vec<(i64, i64)> = if cf == 0 && ct == 0 {
         list.iter().map(|&(a, b)| (a as i64, b as i64)).collect()
     } else {
@@ -542,8 +493,6 @@ pub fn chunk_masks(rec: &QueryRecord, stored: &[(u32, u32)], part: &ChunkPart, o
     Ok(out.into_iter().map(|(l, r)| (l as u32, r as u32)).collect())
 }
 
-/// One chunk laid out as a batch (its own buffer, masks, segments, hard
-/// masking).
 pub fn build_chunk(recs: &[&QueryRecord], stored: &[Vec<(u32, u32)>], chunk: &Chunk, o: &LayerOptions)
                    -> Result<QueryBatch, String> {
     let seqs: Vec<Vec<u8>> = chunk
@@ -570,17 +519,14 @@ pub fn build_chunk(recs: &[&QueryRecord], stored: &[Vec<(u32, u32)>], chunk: &Ch
     Ok(QueryBatch { records: chunk.parts.iter().map(|p| p.query).collect(), query, nomask, masks, segments })
 }
 
-/// The reverse complement of a blastna slice (for tests and reports).
 pub fn revcomp(s: &[u8]) -> Vec<u8> {
     s.iter().rev().map(|&b| BLASTNA_COMPLEMENT[b as usize]).collect()
 }
 
-/// `BLAST_ComplementMaskLocations` (docs/spec/query_layer.md §3.5): the lookup
-/// segments `[left, right]` (q_off, inclusive) of each valid context, given
-/// each query's masks (plus-strand coordinates, sorted, merged; applied to
-/// both strands). A fully masked context gives the inverted `[e+1, e]`.
+/// `BLAST_ComplementMaskLocations`: inclusive unmasked segments per context,
+/// in query offsets. A fully masked context gives the inverted [e+1, e], as
+/// in BLAST.
 pub fn lookup_segments(q: &Query, masks: &[Vec<(u32, u32)>]) -> Vec<(i64, i64)> {
-    // one per context and one more per mask on each strand: sized once
     let mut out = Vec::with_capacity(q.contexts.len() + 2 * masks.iter().map(|m| m.len()).sum::<usize>());
     for (ci, c) in q.contexts.iter().enumerate() {
         if c.len == 0 {
@@ -640,7 +586,7 @@ mod tests {
 
     #[test]
     fn chunk_plans() {
-        // docs/spec/query_layer.md §5 [verified]: T=3000, C=1200 -> [0,1551) [1451,3000)
+        // checked against BLAST: T=3000, C=1200 -> [0,1551) [1451,3000)
         let c = plan_chunks(&[3000], 1200, 100, true).unwrap();
         assert_eq!(c.iter().map(|x| x.bounds).collect::<Vec<_>>(), vec![(0, 1551), (1451, 3000)]);
         assert_eq!(c[1].parts, vec![ChunkPart { query: 0, from: 1451, to: 2999 }]);

@@ -1,9 +1,6 @@
-//! The preliminary gapped stage (`BLAST_GetGappedScore`; blast_gapalign.c,
-//! blast_itree.c): the shared types here (parameters, initial HSPs, HSPs,
-//! tries), the X-drop DP (`dp`), BLAST's interval tree (`tree`), the
-//! per-subject replay and the SIMD wave scheduler (`prelim`), the lane
-//! engine (`lanes`), the greedy aligner (`greedy`), with HSP ordering and the
-//! subject-chunk merge re-exported from `hits::merge`.
+//! Preliminary gapped stage, after `BLAST_GetGappedScore` in blast_gapalign.c
+//! and the interval tree in blast_itree.c. Shared types live here. HSP
+//! ordering and the subject-chunk merge are re-exported from `hits::merge`.
 
 pub mod dp;
 pub mod greedy;
@@ -18,33 +15,29 @@ pub(crate) use tree::*;
 
 use std::cmp::Ordering;
 
-/// Gapped-stage parameters: raw scores, as rmblastn uses them
-/// (`matrix_only_scoring`).
+/// Gapped-stage parameters. Scores are raw, as in rmblastn's
+/// `matrix_only_scoring`.
 pub struct GappedParams {
-    /// BLAST's matrix, read here as `dp[s][q]` (the ungapped stage reads
-    /// the same array as `m[q][s]`)
+    /// Read as `dp[s][q]`. The ungapped stage reads the same array as `m[q][s]`.
     pub dp: [[i32; 16]; 16],
     pub gap_open: i32,
     pub gap_extend: i32,
-    /// `-xdrop_gap`
     pub x_dropoff: i32,
-    /// per context: `min_raw_gapped_score`
+    /// `min_raw_gapped_score`, one per context.
     pub cutoff: Vec<i32>,
     pub min_diag_separation: i32,
-    /// greedy extension (megablast's prelim `eGreedyScoreOnly`) with this
-    /// scoring instead of DP
+    /// Use greedy extension instead of DP, as megablast's `eGreedyScoreOnly`.
     pub greedy: Option<crate::extend::gapped::greedy::GreedyScoring>,
-    /// record every extension tried (`Try`): only the digest gates read
-    /// them, and they outweigh the kept HSPs
+    /// Record every extension tried. Only the RMB_DIGEST hash reads these,
+    /// and they outnumber the kept HSPs.
     pub tries: bool,
-    /// one containment tree per query, in the query's own coordinates (the
-    /// default mode: each query as if searched alone); false: BLAST's one
-    /// tree over the setup (`-warts-and-all`)
+    /// One containment tree per query, so each query behaves as if searched
+    /// alone. False gives BLAST's single tree over all queries (`-warts-and-all`).
     pub per_query: bool,
 }
 
 impl GappedParams {
-    /// From BLAST's matrix (the ungapped stage's `m`) and the call's options.
+    /// Takes the ungapped stage's matrix `m`.
     pub fn new(m: &[[i32; 16]; 16], gap_open: i32, gap_extend: i32, xdrop_gap: i32,
                min_raw_gapped_score: i32, contexts: usize) -> Self {
         GappedParams { dp: *m, gap_open, gap_extend, x_dropoff: xdrop_gap,
@@ -53,7 +46,7 @@ impl GappedParams {
     }
 }
 
-/// An initial HSP: a saved ungapped extension, concatenated-query offsets.
+/// Saved ungapped extension, in concatenated-query offsets.
 #[derive(Clone, Copy, Debug)]
 pub struct InitHsp {
     pub q_off: i32,
@@ -72,7 +65,7 @@ pub fn compare_init(a: &InitHsp, b: &InitHsp) -> Ordering {
         .then(a.q_start.cmp(&b.q_start))
 }
 
-/// A gapped HSP, context coordinates (`BlastHSP` fields the stage sets).
+/// Gapped HSP in context coordinates (the `BlastHSP` fields this stage sets).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hsp {
     pub context: i32,
@@ -85,7 +78,7 @@ pub struct Hsp {
     pub s_gapped_start: i32,
 }
 
-/// A gapped extension performed, as the RMB_DIGEST try hash sees it.
+/// One gapped extension attempt, as recorded for the RMB_DIGEST hash.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Try {
     pub index: i32,

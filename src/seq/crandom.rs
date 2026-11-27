@@ -1,10 +1,9 @@
-//! NCBI's `CRandom` (`util/random_gen.{hpp,cpp}`), shared by every place
-//! BLAST draws random bases: makeblastdb and `-subject` ambiguity
-//! resolution (seeded with the length) and DUST's N conversion (default
-//! state, `mask::dust`).
+//! Port of NCBI's CRandom (util/random_gen.cpp). makeblastdb and -subject
+//! use it seeded with the sequence length to resolve ambiguity codes, and
+//! DUST uses the default state to convert N.
 
-/// NCBI's `CRandom` (lagged Fibonacci, `util/random_gen`): `new(seed)` is
-/// `SetSeed` (with its 330 warm-up draws), `default_state()` is `Reset()`.
+/// Lagged Fibonacci generator. `new(seed)` matches SetSeed, including its
+/// 330 warm-up draws, and `default_state()` matches Reset().
 #[derive(Clone)]
 pub struct CRandom {
     state: [u32; 33],
@@ -26,8 +25,7 @@ impl CRandom {
         r
     }
 
-    /// `CRandom()`: the default (unseeded) generator, `Reset()`'s fixed
-    /// state with no warm-up (`util/random_gen.cpp:234-264`).
+    /// The unseeded generator: Reset()'s fixed state, no warm-up.
     pub fn default_state() -> Self {
         const SM_STATE: [u32; 33] = [
             0xd53f1852, 0xdfc78b83, 0x4f256096, 0x0e643df7, 0x82c359bf, 0xc7794dfa, 0xd5e9ffaa, 0x2c8cb64a,

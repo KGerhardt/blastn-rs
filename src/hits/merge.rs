@@ -1,6 +1,6 @@
-//! Merging HSP lists: their orderings and the common-endpoint purge, a
-//! subject's chunks (`Blast_HSPListsMerge`), and a split query's chunks
-//! mapped onto the full query (`BlastHSPStreamMerge`).
+//! HSP orderings, the common-endpoint purge, and merging HSP lists from
+//! subject chunks (`Blast_HSPListsMerge`) and query chunks
+//! (`BlastHSPStreamMerge`).
 
 #![allow(unused_imports)]
 use super::*;
@@ -9,17 +9,13 @@ use crate::extend::gapped::{self as gapped, Hsp};
 use crate::traceback::TbHsp;
 use crate::cli::options::CoreOptions;
 
-/// `BlastHSPStreamMerge`: one chunk's finished writer output (per chunk
-/// query, its hit lists) into the full batch's results (`global`, per batch
-/// query; empty = no hit list). Each HSP is mapped to its absolute context
-/// and full-query coordinates (`ctx`: per chunk context, from
-/// [`query_layer::chunk_contexts`]); then `Blast_HitListMerge`: a query
-/// without results takes the chunk's lists as they are, otherwise both are
-/// ordered by OID and walked into a fresh hit-list heap of the chunk's size
-/// (`prelim_hitlist_size`), lists of one subject merged
-/// (`Blast_HSPListsMerge`, when the query is split: a split point > 0) or
-/// appended. Last, every list of every query is sorted by score when
-/// unsorted.
+/// `BlastHSPStreamMerge`. Merges one query chunk's hit lists into the
+/// batch results in `global`, indexed by batch query. HSPs are first mapped
+/// to absolute contexts and full-query coordinates using `ctx`, one entry
+/// per chunk context. Then, as in `Blast_HitListMerge`, a query with no
+/// results takes the chunk's lists as is. Otherwise both sides are walked in
+/// OID order into a fresh hit-list heap, and lists for the same subject are
+/// merged if the query is split or appended if not.
 pub(crate) fn stream_merge(global: &mut [Vec<List<PHsp>>], chunk: Vec<Vec<List<PHsp>>>, parts: &[crate::query::layer::ChunkPart],
                 ctx: &[Option<(i32, i32)>], overlap: i32, phl: usize) {
     for (i, mut lists) in chunk.into_iter().enumerate() {
@@ -48,7 +44,7 @@ pub(crate) fn stream_merge(global: &mut [Vec<List<PHsp>>], chunk: Vec<Vec<List<P
         }
         let split = sp.iter().any(|&x| x > 0);
         let mut old = std::mem::take(&mut global[gq]);
-        // qsort by OID (one list per OID in each)
+        // Each side has at most one list per OID.
         lists.sort_by_key(|l| l.oid);
         old.sort_by_key(|l| l.oid);
         let mut heap: HitHeap<PHsp> = HitHeap::new(phl);
@@ -102,12 +98,11 @@ pub(crate) fn prelim_hitlist_size(h: i32, gapped: bool) -> usize {
     (if gapped { (2 * h).max(10).min(h + 50) } else { h }) as usize
 }
 
-// ---- HSP orderings, the purge, and the subject-chunk merge (from extend::gapped)
+// HSP orderings and the purge after the gapped stage (blast_engine.c,
+// blast_hits.c).
 
-// ---- after the gapped stage (blast_engine.c, blast_hits.c) ----
-
-/// `s_QueryOffsetCompareHSPs`: context, query start, subject start, then
-/// score descending, query end descending, subject end descending.
+/// `s_QueryOffsetCompareHSPs`. Context, query start and subject start
+/// ascending, then score, query end and subject end descending.
 pub(crate) fn cmp_start(a: &Hsp, b: &Hsp) -> Ordering {
     a.context.cmp(&b.context)
         .then(a.q_off.cmp(&b.q_off))
@@ -117,8 +112,8 @@ pub(crate) fn cmp_start(a: &Hsp, b: &Hsp) -> Ordering {
         .then(b.s_end.cmp(&a.s_end))
 }
 
-/// `s_QueryEndCompareHSPs`: context, query end, subject end, then score
-/// descending, query start descending, subject start descending.
+/// `s_QueryEndCompareHSPs`. Context, query end and subject end ascending,
+/// then score, query start and subject start descending.
 pub(crate) fn cmp_end(a: &Hsp, b: &Hsp) -> Ordering {
     a.context.cmp(&b.context)
         .then(a.q_end.cmp(&b.q_end))
@@ -128,8 +123,8 @@ pub(crate) fn cmp_end(a: &Hsp, b: &Hsp) -> Ordering {
         .then(b.s_off.cmp(&a.s_off))
 }
 
-/// `ScoreCompareHSPs`: score descending, subject start, subject end
-/// descending, query start, query end descending.
+/// `ScoreCompareHSPs`. Score descending, subject start ascending, subject
+/// end descending, query start ascending, query end descending.
 pub fn cmp_score(a: &Hsp, b: &Hsp) -> Ordering {
     b.score.cmp(&a.score)
         .then(a.s_off.cmp(&b.s_off))
@@ -138,12 +133,10 @@ pub fn cmp_score(a: &Hsp, b: &Hsp) -> Ordering {
         .then(b.q_end.cmp(&a.q_end))
 }
 
-/// `Blast_HSPListPurgeHSPsWithCommonEndpoints` with `purge` set (as the
-/// preliminary stage calls it for blastn): of HSPs sharing a start
-/// (context, query and subject offsets), keep the first in `cmp_start`
-/// order; then likewise for ends. BLAST sorts with glibc's `qsort`, a
-/// stable merge sort (glibc 2.35), so ties keep list order; `sort_by` is
-/// stable too.
+/// `Blast_HSPListPurgeHSPsWithCommonEndpoints` with `purge` set, as the
+/// blastn preliminary stage calls it. Among HSPs sharing a start, keeps the
+/// first in `cmp_start` order, then does the same for ends. Ties keep list
+/// order because glibc's qsort is a stable merge sort, like `sort_by`.
 pub fn purge_common_endpoints(hsps: &mut Vec<Hsp>) {
     hsps.sort_by(cmp_start);
     hsps.dedup_by(|b, a| a.context == b.context && a.q_off == b.q_off && a.s_off == b.s_off);
@@ -151,21 +144,18 @@ pub fn purge_common_endpoints(hsps: &mut Vec<Hsp>) {
     hsps.dedup_by(|b, a| a.context == b.context && a.q_end == b.q_end && a.s_end == b.s_end);
 }
 
-/// What a subject's gapped HSP list goes through before the HSP stream
-/// (`s_BlastSearchEngineOneContext`, `s_BlastSearchEngineCore`): the
-/// common-endpoint purge, the score sort, and (rmblastn's
-/// `matrix_only_scoring`) `Blast_HSPListReapByRawScore` at the hit-saving
-/// cutoff, `min_raw_gapped_score`.
+/// Finishes a subject's gapped HSP list before the HSP stream, as in
+/// `s_BlastSearchEngineCore`. Purges common endpoints, sorts by score and
+/// drops HSPs below `cutoff` (`Blast_HSPListReapByRawScore`, which
+/// rmblastn's `matrix_only_scoring` relies on).
 pub fn finish_prelim(hsps: &mut Vec<Hsp>, cutoff: i32) {
     purge_common_endpoints(hsps);
     hsps.sort_by(cmp_score);
     hsps.retain(|h| h.score >= cutoff);
 }
 
-// ---- subject chunks: Blast_HSPListsMerge (subject split) ----
-
-/// `s_BlastMergeTwoHSPs` (no traceback yet): fold `b` into `a` when an end
-/// of `b` lies in `a`'s box (subject frames are always equal here).
+/// `s_BlastMergeTwoHSPs` before traceback. Folds `b` into `a` when an end of
+/// `b` lies inside `a`'s box. Subject frames are always equal here.
 pub(crate) fn merge_two(a: &mut Hsp, b: &Hsp, allow_gap: bool) -> bool {
     if !allow_gap && (a.s_off - b.s_off - a.q_off + b.q_off) != 0 {
         return false;
@@ -188,8 +178,8 @@ pub(crate) fn merge_two(a: &mut Hsp, b: &Hsp, allow_gap: bool) -> bool {
     true
 }
 
-/// What carries an [`Hsp`] through the list merges: the bare HSP, or the
-/// engine's HSP with its preliminary e-value (which a merge leaves as is).
+/// Anything that carries an [`Hsp`] through the list merges. Merges leave
+/// the carrier's other fields, such as a preliminary e-value, untouched.
 pub trait HspCarrier {
     fn hsp(&self) -> &Hsp;
     fn hsp_mut(&mut self) -> &mut Hsp;
@@ -204,27 +194,24 @@ impl HspCarrier for Hsp {
     }
 }
 
-/// Which sequence was split (`Blast_HSPListsMerge`'s `contexts_per_query`).
+/// Which sequence was split (`contexts_per_query` in `Blast_HSPListsMerge`).
 #[derive(Clone, Copy, Debug)]
 pub enum Split {
-    /// a subject chunk starting at `split`; `overlap` 0 for the first chunk,
-    /// else 100
+    /// Subject chunk starting at `split`. `overlap` is 0 for the first chunk
+    /// and 100 otherwise.
     Subject { split: i32, overlap: i32 },
-    /// a query chunk: per strand (`context % 2`) the split point, −1 when
-    /// that strand has none; the chunk overlap
+    /// Query chunk. `sp` holds the split point per strand (`context % 2`),
+    /// or -1 when that strand has none.
     Query { sp: [i32; 2], overlap: i32 },
 }
 
-/// `Blast_HSPListsMerge` with `hsp_num_max` unlimited: HSPs in the overlap
-/// strip are moved to the front of both lists (swap partition, not
-/// stable), pairs of one context whose end and start diagonals are within
-/// 10 are merged into the old HSP (`s_BlastMergeTwoHSPs`), the surviving
-/// new HSPs appended, and the list re-sorted by score when unsorted.
+/// `Blast_HSPListsMerge` with `hsp_num_max` unlimited. HSPs in the overlap
+/// strip are moved to the front of both lists with an unstable swap
+/// partition. Pairs in one context whose end and start diagonals are within
+/// 10 are merged into the old HSP, and the remaining new HSPs are appended.
 ///
-/// A split query's strip depends on the strand: old plus HSPs ending past
-/// the split point, old minus ones starting before split + overlap, and the
-/// reverse for the new list; on the minus strand the new HSP's end diagonal
-/// meets the old one's start diagonal.
+/// For a split query the strip depends on the strand, and on the minus
+/// strand the new HSP's end diagonal is compared with the old one's start.
 pub fn merge_hsp_lists<T: HspCarrier>(combined: &mut Option<Vec<T>>, mut new: Vec<T>, split: Split,
                                       allow_gap: bool) {
     if new.is_empty() {
@@ -288,9 +275,8 @@ pub fn merge_hsp_lists<T: HspCarrier>(combined: &mut Option<Vec<T>>, mut new: Ve
     append_hsp_lists(comb, new);
 }
 
-/// `s_BlastHSPListsCombineByScore` with everything kept (as
-/// `Blast_HSPListAppend` and the merge end): append, then a stable score
-/// sort when unsorted.
+/// `s_BlastHSPListsCombineByScore` keeping everything. Appends, then sorts
+/// stably by score if needed.
 pub fn append_hsp_lists<T: HspCarrier>(comb: &mut Vec<T>, new: Vec<T>) {
     comb.extend(new);
     if comb.windows(2).any(|w| cmp_score(w[0].hsp(), w[1].hsp()) == Ordering::Greater) {
@@ -298,9 +284,8 @@ pub fn append_hsp_lists<T: HspCarrier>(comb: &mut Vec<T>, new: Vec<T>) {
     }
 }
 
-/// A subject chunk's HSP list (already purged, sorted, and shifted to
-/// subject coordinates) merged into the running list: [`merge_hsp_lists`]
-/// for a split subject.
+/// Merges a subject chunk's HSP list, already purged, sorted and shifted to
+/// subject coordinates, into the running list.
 pub fn merge_subject_chunk(combined: &mut Option<Vec<Hsp>>, new: Vec<Hsp>, split: i32, overlap: i32,
                            allow_gap: bool) {
     merge_hsp_lists(combined, new, Split::Subject { split, overlap }, allow_gap);

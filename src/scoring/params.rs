@@ -1,27 +1,23 @@
-//! A batch's search parameters, derived once for every task: the context
-//! validity and Karlin-Altschul blocks, effective lengths, the hit-saving
-//! cutoffs, the ungapped stage's cutoffs and X-drops, and the gapped
-//! X-drops, as BLAST 2.17 (with the RMBlast 2.17.1 patch) derives them in
+//! Per-batch search parameters: context validity, Karlin-Altschul blocks,
+//! effective lengths, hit-saving cutoffs, and the ungapped and gapped
+//! X-drops. This follows BLAST 2.17 with the RMBlast 2.17.1 patch in
 //! `BlastSetup_ScoreBlkInit`, `BLAST_CalcEffLengths`,
 //! `BlastHitSavingParametersUpdate`, `BlastInitialWordParametersNew/Update`
-//! and `BlastExtensionParametersNew` (docs/spec/scoring_stats.md §2-4).
+//! and `BlastExtensionParametersNew`.
 //!
-//! One derivation serves both scoring systems; they differ only where BLAST
-//! makes them differ:
+//! Reward/penalty scoring takes X-drops in bits, computes ungapped blocks from
+//! each context's composition and gapped blocks from BLAST's nucleotide
+//! tables.
 //!
-//! - **Reward/penalty** (blastn, and rmblastn without `-matrix`): ungapped
-//!   blocks from each context's composition, gapped blocks from the
-//!   nucleotide tables (`blastn::stats`); X-drops given in bits.
-//! - **Matrix** (rmblastn `-matrix`, RMBlast's `matrix_only_scoring`):
-//!   X-drops given as raw scores; gapped blocks from RMBlast's table for the
-//!   matrix at exactly these gap costs (mode 1), from `-matrix_lambda` etc.
-//!   (mode 2), or the sentinel -1 (mode 3: no statistics); the hit-saving
-//!   `cutoff_score_max` is `min_raw_gapped_score / 2`, and the ungapped
-//!   cutoff is computed from the gapped block like an ungapped search's.
-//!   Validity: the score distribution of the context's composition against
-//!   the standard composition, over matrix entries above `BLAST_SCORE_MIN`,
-//!   must have a negative mean, a negative lowest and a positive highest
-//!   score (Newton's method converging and H, K positive taken as given).
+//! Matrix scoring (rmblastn `-matrix`, RMBlast's `matrix_only_scoring`) takes
+//! X-drops as raw scores. The gapped block comes from RMBlast's table when it
+//! has an entry for these gap costs, otherwise from `-matrix_lambda` and
+//! friends, otherwise it is the -1 sentinel and there are no statistics.
+//! `cutoff_score_max` is half of `-min_raw_gapped_score`. A context is valid
+//! when its score distribution against the standard composition has a
+//! negative mean and both negative and positive scores; we assume, as RMBlast
+//! effectively does, that the rest of the Karlin-Altschul calculation then
+//! succeeds.
 
 use crate::scoring::ka::{self as stats, EffLenContext, RpMatrix};
 use crate::scoring::matrix::{NuclMatrix, SCORE_MIN};
@@ -31,53 +27,47 @@ pub use crate::scoring::ka::Karlin;
 
 /// `NCBIMATH_LN2`
 const LN2: f64 = 0.693_147_180_559_945_3;
-/// `CUTOFF_E_BLASTN`: the e-value behind the ungapped cutoff of ungapped
-/// (and matrix-only) searches
+/// E-value behind the ungapped cutoff of ungapped and matrix-only searches.
 const CUTOFF_E_BLASTN: f64 = 0.05;
 
-/// How scores are given.
 pub enum ScoreMode<'a> {
-    /// `-reward` / `-penalty`
     RewardPenalty { reward: i32, penalty: i32 },
-    /// `-matrix` (RMBlast). `name` keys RMBlast's statistics table;
-    /// `user_ka` is `-matrix_lambda`, `-matrix_k`, `-matrix_alpha`,
-    /// `-matrix_beta` when the first three are positive.
+    /// RMBlast's `-matrix`. `name` keys RMBlast's statistics table. `user_ka`
+    /// holds `-matrix_lambda`, `-matrix_k`, `-matrix_alpha` and `-matrix_beta`
+    /// when the first three are positive.
     Matrix { name: &'a str, matrix: &'a NuclMatrix, user_ka: Option<(f64, f64, f64, f64)> },
 }
 
-/// What a call's options say about scoring and statistics.
+/// Scoring and statistics options of one call.
 pub struct Scoring<'a> {
     pub mode: ScoreMode<'a>,
     pub gap_open: i32,
     pub gap_extend: i32,
-    /// false for `-ungapped`
     pub gapped: bool,
-    /// `-xdrop_ungap`, `-xdrop_gap`, `-xdrop_gap_final`: bits, or raw
-    /// scores under matrix scoring
+    /// X-drops are in bits, or raw scores under matrix scoring.
     pub xdrop_ungap: f64,
     pub xdrop_gap: f64,
     pub xdrop_gap_final: f64,
-    /// bits (`BLAST_GAP_TRIGGER_NUCL` = 27)
+    /// In bits (`BLAST_GAP_TRIGGER_NUCL` = 27).
     pub gap_trigger: f64,
-    /// `-min_raw_gapped_score`; 0 = not given
+    /// 0 when not given.
     pub min_raw_gapped_score: i32,
-    /// `-evalue`
     pub expect: f64,
 }
 
 /// The database as the statistics see it.
 #[derive(Clone, Copy, Debug)]
 pub struct SearchSpace {
-    /// real totals (`BLAST_GetSubjectTotals` / `seqdb::Totals::used_*`)
+    /// Real totals, as `BLAST_GetSubjectTotals` reports them.
     pub db_length: i64,
     pub num_seqs: i32,
-    /// `BlastSeqSrcGetAvgSeqLen`: total / count, truncated
+    /// Truncated total / count, like `BlastSeqSrcGetAvgSeqLen`.
     pub avg_subject_len: i64,
-    /// `-dbsize`; 0 = not given
+    /// `-dbsize`, 0 when not given.
     pub dbsize: i64,
-    /// `-searchsp`; 0 = not given
+    /// `-searchsp`, 0 when not given.
     pub searchsp: i64,
-    /// `-warts-and-all`: BLAST's 64-bit wrap of the search space
+    /// Reproduce BLAST's 64-bit wrap of the search space.
     pub warts_and_all: bool,
 }
 
@@ -88,50 +78,49 @@ impl SearchSpace {
     }
 }
 
-/// One context as the statistics see it: its residues' counts (blastna
-/// codes) and its length.
+/// Residue counts (by blastna code) and length of one query context.
 #[derive(Clone, Copy, Debug)]
 pub struct ContextIn {
     pub counts: [u64; 16],
     pub len: usize,
 }
 
-/// The ungapped stage's per-context values.
+/// Per-context values for the ungapped stage.
 pub struct ContextParams {
     pub valid: Vec<bool>,
     pub x_dropoff: Vec<i32>,
     pub cutoff: Vec<i32>,
-    /// `reduced_nucl_cutoff_score`: (Int4)(0.8 * cutoff)
+    /// BLAST's `reduced_nucl_cutoff_score`, (Int4)(0.8 * cutoff).
     pub reduced_cutoff: Vec<i32>,
 }
 
-/// Per-context statistics: the Karlin block e-values use (gapped, or
-/// ungapped for an ungapped search), length adjustment and search space.
+/// Per-context statistics used for e-values. `karlin` holds the gapped
+/// blocks, or the ungapped ones for an ungapped search.
 pub struct TracebackParams {
     pub karlin: Vec<Option<Karlin>>,
     pub length_adjustment: Vec<i32>,
-    /// exact by default; BLAST's wrapped `Int8` under `-warts-and-all`
+    /// Exact by default; BLAST's wrapped `Int8` under `-warts-and-all`.
     pub eff_searchsp: Vec<i128>,
 }
 
-/// Everything derived for one batch.
 pub struct BatchParams {
     pub context: ContextParams,
     pub stats: TracebackParams,
-    /// ungapped blocks (`kbp_std`); not computed under matrix scoring
+    /// `kbp_std`. Not computed under matrix scoring.
     pub ungapped: Vec<Option<Karlin>>,
-    /// hit-saving `cutoff_score` and `cutoff_score_max` per context
+    /// Hit-saving `cutoff_score` and `cutoff_score_max` per context.
     pub hit_cutoff: Vec<i32>,
     pub hit_cutoff_max: Vec<i32>,
-    /// gapped X-drops (raw); 0 for an ungapped search
+    /// Raw scores; 0 for an ungapped search.
     pub gap_x_dropoff: i32,
     pub gap_x_dropoff_final: i32,
-    /// the nucleotide table's `round_down` (gapped reward/penalty searches)
+    /// The nucleotide table's `round_down`, used by gapped reward/penalty
+    /// searches.
     pub round_down: bool,
 }
 
-/// Gapped (lambda, K, H) from RMBlast's table, if this matrix has an entry
-/// for these gap costs.
+/// Gapped (lambda, K, H) from RMBlast's table, if it has an entry for this
+/// matrix and these gap costs.
 pub fn table_ka(name: &str, gap_open: i32, gap_extend: i32) -> Option<(f64, f64, f64)> {
     RMBLAST_KA
         .iter()
@@ -146,7 +135,7 @@ pub fn context_valid(m: &NuclMatrix, residues: &[u8]) -> bool {
     context_valid_counts(m, &residue_counts(residues))
 }
 
-/// How many of each blastna code (low four bits) `residues` holds.
+/// Counts of each blastna code, taken from the low four bits.
 pub fn residue_counts(residues: &[u8]) -> [u64; 16] {
     let mut n = [0u64; 16];
     for &c in residues {
@@ -155,18 +144,17 @@ pub fn residue_counts(residues: &[u8]) -> [u64; 16] {
     n
 }
 
-/// `context_valid` from residue counts.
 pub fn context_valid_counts(m: &NuclMatrix, counts: &[u64; 16]) -> bool {
-    // counts are exact in f64 (as BLAST's repeated += 1.0 is)
+    // Counts are exact in f64, as BLAST's repeated += 1.0 is.
     let mut comp = counts.map(|n| n as f64);
-    comp[14] = 0.0; // N and '-' are BLAST's ambiguous residues here
+    comp[14] = 0.0; // BLAST treats N and '-' as ambiguous here
     comp[15] = 0.0;
     let sum: f64 = comp.iter().sum();
     if sum == 0.0 {
         return false;
     }
-    // score distribution over entries above BLAST_SCORE_MIN, subject side at
-    // the standard composition (A/C/G/T only)
+    // Score distribution over entries above BLAST_SCORE_MIN, with the subject
+    // at the standard A/C/G/T composition.
     let mut prob: std::collections::BTreeMap<i32, f64> = Default::default();
     for (i, &ci) in comp.iter().enumerate() {
         for j in 0..4 {
@@ -185,14 +173,13 @@ pub fn context_valid_counts(m: &NuclMatrix, counts: &[u64; 16]) -> bool {
     avg < 0.0 && lo < 0 && hi > 0
 }
 
-/// A query's contexts as the statistics see them.
 pub fn query_contexts(q: &Query) -> Vec<ContextIn> {
     let mut v = Vec::with_capacity(q.contexts.len());
     query_contexts_into(q, &mut v);
     v
 }
 
-/// [`query_contexts`] appended to `v`.
+/// Like [`query_contexts`], appending to `v`.
 pub fn query_contexts_into(q: &Query, v: &mut Vec<ContextIn>) {
     v.extend(q.contexts.iter().map(|c| {
         let counts = residue_counts(&q.buf[c.start + 1..c.start + 1 + c.len]);
@@ -207,9 +194,8 @@ fn kbp_valid(k: &Karlin) -> bool {
     k.lambda > 0.0 && k.k > 0.0 && k.h > 0.0
 }
 
-/// `BLAST_Cutoffs` as blastn calls it (the score passed in is 1; no gap
-/// decay applies, blastn having no link parameters): the cutoff score for
-/// e-value `e` in search space `searchsp`, at least 1.
+/// Cutoff score for e-value `e`, at least 1. This is `BLAST_Cutoffs` as
+/// blastn calls it, with no gap decay.
 pub fn cutoff_score(k: &Karlin, e: f64, searchsp: f64) -> i32 {
     if k.lambda == -1.0 || k.k == -1.0 || k.h == -1.0 {
         return 1;
@@ -227,10 +213,8 @@ pub fn cutoff_score(k: &Karlin, e: f64, searchsp: f64) -> i32 {
 }
 
 /// `BLAST_KarlinStoE_simple` as `Blast_HSPListGetEvalues` calls it for
-/// blastn (no gap decay, scale 1): `searchsp * exp(-lambda * S + log K)`,
-/// with S's low bit cleared under the table's `round_down` (gapped
-/// searches only). No block, or lambda <= 0 (RMBlast's mode 3), gives 1.0
-/// (RMBlast's guard; stock BLAST asserts there).
+/// blastn. Under `round_down` the score's low bit is cleared first. Without
+/// usable statistics this returns 1.0, as RMBlast does; stock BLAST asserts.
 pub fn evalue(k: Option<&Karlin>, score: i32, searchsp: i128, round_down: bool) -> f64 {
     match k {
         Some(k) if k.lambda > 0.0 => {
@@ -244,8 +228,7 @@ pub fn evalue(k: Option<&Karlin>, score: i32, searchsp: i128, round_down: bool) 
     }
 }
 
-/// `Blast_HSPListGetBitScores`: `(S * lambda - log K) / ln 2` of the raw
-/// (unrounded) score; 0 without statistics.
+/// `Blast_HSPListGetBitScores`, on the unrounded score. 0 without statistics.
 pub fn bit_score(k: Option<&Karlin>, score: i32) -> f64 {
     match k {
         Some(k) if k.lambda > 0.0 => (score as f64 * k.lambda - k.log_k) / LN2,
@@ -253,25 +236,24 @@ pub fn bit_score(k: Option<&Karlin>, score: i32) -> f64 {
     }
 }
 
-/// The batch's parameters for these contexts. `Err`: setup fails, with
-/// BLAST's message (or the scoring isn't ported). A batch with no valid
-/// context is not an error here: BLAST's message for it is the caller's.
+/// Derives the batch's parameters. Errors carry BLAST's setup message, or
+/// say the scoring mode is unsupported. A batch with no valid context is not
+/// an error here; the caller reports that.
 pub fn derive_batch(sc: &Scoring, contexts: &[ContextIn], space: &SearchSpace) -> Result<BatchParams, String> {
     derive_batch_searchsp(sc, contexts, space, &[])
 }
 
-/// [`derive_batch`] with BLAST's per-context search spaces
-/// (`searchsp_eff[]`, `num_searchspaces > 1`): a chunk of a split query
-/// reads the full batch's effective search spaces
-/// (`SplitQuery_SetEffectiveSearchSpace`) by its *chunk* context index
-/// (`s_GetEffectiveSearchSpaceForContext`). Empty = none (then `-searchsp`
-/// or the computed value).
+/// [`derive_batch`] with per-context search spaces, as BLAST uses for the
+/// chunks of a split query (`SplitQuery_SetEffectiveSearchSpace`). Like
+/// `s_GetEffectiveSearchSpaceForContext`, the chunk's own context index
+/// selects the entry. Pass an empty slice to use `-searchsp` or the computed
+/// value.
 pub fn derive_batch_searchsp(sc: &Scoring, contexts: &[ContextIn], space: &SearchSpace, per_context: &[i64])
                              -> Result<BatchParams, String> {
     let n = contexts.len();
     let matrix_only = matches!(sc.mode, ScoreMode::Matrix { .. });
 
-    // validity and the ungapped blocks (BlastSetup_ScoreBlkInit)
+    // Validity and ungapped blocks (BlastSetup_ScoreBlkInit).
     let (valid, ungapped): (Vec<bool>, Vec<Option<Karlin>>) = match &sc.mode {
         ScoreMode::RewardPenalty { reward, penalty } => {
             let mat = RpMatrix::new(*reward, *penalty);
@@ -290,8 +272,8 @@ pub fn derive_batch_searchsp(sc: &Scoring, contexts: &[ContextIn], space: &Searc
             contexts.iter().map(|c| (c.len > 0 && context_valid_counts(matrix, &c.counts), None)).unzip()
         }
     };
-    // gapped blocks (Blast_ScoreBlkKbpGappedCalc), or the ungapped ones
-    // for an ungapped search: kbp_array
+    // kbp_array: gapped blocks (Blast_ScoreBlkKbpGappedCalc), or the ungapped
+    // ones for an ungapped search.
     let mut round_down = false;
     let mut karlin: Vec<Option<Karlin>> = vec![None; n];
     if !sc.gapped && matrix_only {
@@ -319,7 +301,7 @@ pub fn derive_batch_searchsp(sc: &Scoring, contexts: &[ContextIn], space: &Searc
         });
     }
 
-    // effective lengths (BLAST_CalcEffLengths)
+    // BLAST_CalcEffLengths
     let alpha_beta: Vec<Option<(f64, f64)>> = (0..n)
         .map(|c| {
             let k = karlin[c]?;
@@ -327,7 +309,7 @@ pub fn derive_batch_searchsp(sc: &Scoring, contexts: &[ContextIn], space: &Searc
                 ScoreMode::RewardPenalty { reward, penalty } => stats::alpha_beta(*reward, *penalty, sc.gap_open,
                     sc.gap_extend, ungapped[c].as_ref()?, sc.gapped),
                 ScoreMode::Matrix { user_ka: Some((_, _, alpha, beta)), .. } => Some((*alpha, *beta)),
-                // mode 3's sentinel block skips the calculation anyway
+                // The -1 sentinel block skips the calculation anyway.
                 ScoreMode::Matrix { .. } => (k.h > 0.0 && k.lambda > 0.0).then(|| (k.lambda / k.h, 0.0)),
             }
         })
@@ -338,7 +320,7 @@ pub fn derive_batch_searchsp(sc: &Scoring, contexts: &[ContextIn], space: &Searc
     let eff = stats::eff_lengths(&eff_in, space.db_length, space.num_seqs, space.dbsize, space.searchsp,
                                  per_context, space.warts_and_all);
 
-    // hit saving (BlastHitSavingParametersUpdate)
+    // BlastHitSavingParametersUpdate
     let (mut hit_cutoff, mut hit_cutoff_max) = (vec![i32::MAX; n], vec![0; n]);
     if sc.min_raw_gapped_score > 0 {
         hit_cutoff.fill(sc.min_raw_gapped_score);
@@ -351,7 +333,7 @@ pub fn derive_batch_searchsp(sc: &Scoring, contexts: &[ContextIn], space: &Searc
         }
     }
 
-    // the ungapped stage (BlastInitialWordParametersNew / Update)
+    // BlastInitialWordParametersNew / Update
     let avg = space.avg_subject_len;
     let (mut x_dropoff, mut cutoff, mut reduced_cutoff) = (vec![0; n], vec![i32::MAX; n], vec![0; n]);
     for c in (0..n).filter(|&c| valid[c]) {
@@ -363,7 +345,7 @@ pub fn derive_batch_searchsp(sc: &Scoring, contexts: &[ContextIn], space: &Searc
         let mut new_cutoff = if !sc.gapped || matrix_only {
             let k = karlin[c].unwrap();
             if !matrix_only || kbp_valid(&k) {
-                // both strands' length, even with -strand
+                // BLAST uses both strands' length even with -strand.
                 let q = 2 * contexts[c].len as u64;
                 let searchsp = ((avg as u64).min(q) * avg as u64) as i64;
                 cutoff_score(&k, CUTOFF_E_BLASTN, searchsp as f64)
@@ -380,7 +362,7 @@ pub fn derive_batch_searchsp(sc: &Scoring, contexts: &[ContextIn], space: &Searc
         reduced_cutoff[c] = c_int(0.8 * new_cutoff as f64);
     }
 
-    // gapped X-drops (BlastExtensionParametersNew)
+    // BlastExtensionParametersNew
     let (gap_x_dropoff, gap_x_dropoff_final) = if matrix_only {
         (c_int(sc.xdrop_gap), c_int(sc.xdrop_gap_final))
     } else if sc.gapped {
@@ -413,8 +395,8 @@ pub fn derive_batch_searchsp(sc: &Scoring, contexts: &[ContextIn], space: &Searc
 }
 
 /// `BLAST_ComputeLengthAdjustment`: the integer part of the fixed point of
-/// l = alpha/lambda (log K + log((m - l)(n - N l))) + beta, by at most 20
-/// bounded iterations, as in BLAST (same operations and order).
+/// l = alpha/lambda (log K + log((m - l)(n - N l))) + beta, found in at most
+/// 20 bounded iterations. Operations follow BLAST's order.
 pub fn length_adjustment_for(k: f64, log_k: f64, alpha_d_lambda: f64, beta: f64, query_length: i32, db_length: i64,
                              db_num_seqs: i32) -> i32 {
     let (m, n, nn) = (query_length as f64, db_length as f64, db_num_seqs as f64);

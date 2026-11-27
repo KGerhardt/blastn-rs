@@ -1,8 +1,6 @@
-//! The search's result-file writer: [`StoreWriter`], fed one query batch
-//! at a time in the engine's commit order, as [`TabularWriter`] is (same
-//! `batch` arguments, same per-row values: ids, coordinates, alignment
-//! shape, rendered letters, coverage, taxonomy and RMBlast statistics come
-//! from the functions the tabular writer prints from).
+//! Result file writer. [`StoreWriter`] takes the same batches as
+//! [`TabularWriter`] and computes each value with the same functions the
+//! tabular writer prints from.
 //!
 //! [`TabularWriter`]: crate::output::tabular::TabularWriter
 
@@ -22,7 +20,7 @@ use crate::output::tabular::{self, BatchIds, Col, QueryIds, SubjectInfo, TaxCols
 use crate::query::window::QueryWindow;
 use crate::query::layer::QueryRecord;
 
-/// A hits column (see [`schema::CORE`], [`schema::OPTIONAL`]).
+/// A hits column, see [`schema::CORE`] and [`schema::OPTIONAL`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum H {
     Run, QueryIndex, Qseqid, Qlen, SubjectOid, Sseqid, Slen, SubjectRank, HspRank, Qstart, Qend, Sstart, Send, Sstrand,
@@ -50,10 +48,10 @@ const H_NAMES: [(&str, H); 65] = [
     ("transitions", H::Transitions), ("transversions", H::Transversions), ("cpg_sites", H::CpgSites),
 ];
 
-/// The stored hits columns for an `-outfmt` column list (`std` when
-/// empty) and program: the core, then each listed column under its stored
-/// name. `-btop` drops the default alignment column. rmblastn files always
-/// hold RMBlast's statistics.
+/// Stored hits columns for an `-outfmt` column list: the core columns,
+/// then each listed column under its stored name. `-btop` drops the
+/// default alignment column. rmblastn files always hold RMBlast's
+/// statistics.
 pub fn stored_columns(list: &[String], rmblast: bool) -> Vec<String> {
     let cols = tabular::parse_columns(list);
     let mut names: Vec<String> = schema::CORE.iter().map(|c| c.0.to_string()).collect();
@@ -66,7 +64,7 @@ pub fn stored_columns(list: &[String], rmblast: bool) -> Vec<String> {
     }
     for c in cols {
         match c {
-            // printed swapped by RMBlast: all three are kept
+            // RMBlast prints these mixed up, so all three are kept.
             Col::Transi | Col::Transv | Col::CpgSites => {
                 names.extend(["transitions", "transversions", "cpg_sites"].iter().map(|s| s.to_string()))
             }
@@ -77,8 +75,8 @@ pub fn stored_columns(list: &[String], rmblast: bool) -> Vec<String> {
     names
 }
 
-/// The `-outfmt` columns equivalent to stored columns (what the text
-/// writer would compute them under).
+/// The `-outfmt` columns the text writer would compute the stored columns
+/// under.
 fn equivalent_cols(names: &[String]) -> Vec<Col> {
     let mut spec: Vec<String> = Vec::new();
     for n in names {
@@ -90,12 +88,12 @@ fn equivalent_cols(names: &[String]) -> Vec<Col> {
         };
         spec.push(s.to_string());
     }
-    // parse_columns drops names it does not know (run, query_index, ...);
-    // qseqid is always among the rest
+    // parse_columns drops names it does not know, such as run and
+    // query_index. qseqid is always present, so the list is never empty.
     tabular::parse_columns(&spec)
 }
 
-/// One HSP's values (strings in its job's arena).
+/// One HSP's values. String fields are ranges into the job's text arena.
 #[derive(Default)]
 struct RowV {
     qs: i32,
@@ -127,7 +125,6 @@ struct JobOut {
     qcovus: i32,
 }
 
-/// What the rows need computed.
 #[derive(Clone, Copy, Default)]
 struct Want {
     btop: bool,
@@ -139,17 +136,15 @@ struct Want {
     qcovs: bool,
     qcovus: bool,
     names: bool,
-    /// render the letters
     render: bool,
-    /// identities from the letters (else the traceback's)
+    /// Count identities from the letters instead of using the traceback's.
     letter_ident: bool,
 }
 
-/// Writes a search's hits and queries into a result file: the file side
-/// (sink, metadata, totals), and for the serial [`Self::batch`] its own
-/// [`StoreRows`]. Parallel writers build rows on their own threads
-/// ([`Self::rows`], [`StoreRows::build`]) and hand the finished batches to
-/// [`Self::append`].
+/// Writes a search's hits and queries into a result file. The serial
+/// [`Self::batch`] builds rows itself. Parallel callers build rows on their
+/// own threads ([`Self::rows`], [`StoreRows::build`]) and pass the batches
+/// to [`Self::append`].
 pub struct StoreWriter<'a> {
     r: &'a Resolved,
     kinds: Vec<H>,
@@ -158,59 +153,54 @@ pub struct StoreWriter<'a> {
     hs: SchemaRef,
     qs: Option<SchemaRef>,
     sink: Option<Box<dyn Sink>>,
-    /// the hits and queries tables' Parquet encoders, shared with the row
-    /// builders (`None`: the rows go to the sink as record batches)
+    /// Parquet encoders shared with the row builders. `None` means rows go
+    /// to the sink as record batches.
     enc: Option<Encoders>,
     kv: Vec<(String, String)>,
     run: serde_json::Map<String, serde_json::Value>,
     described: bool,
-    /// the query records the batches covered, and their residues (the
-    /// run's query summary; batches tile the records)
+    /// Query records and residues covered so far, for the metadata.
     query_records: u64,
     query_length: u64,
     processed: usize,
     rows: u64,
     th: Option<crate::seq::pool::Threads<'a>>,
-    /// the serial path's builder (made on its first batch)
+    /// Row builder for the serial path, made on its first batch.
     own: Option<StoreRows<'a>>,
-    /// the order index of the hits and queries tables ([`schema::KEY_ORDER`])
+    /// Order index of the hits and queries tables ([`schema::KEY_ORDER`]).
     order: [Order; 2],
-    /// the serial path's records so far (one segment per table: its rows
-    /// are written in record order)
+    /// Records written by the serial path. They are in record order, so
+    /// they form one segment per table.
     serial: Option<Range<usize>>,
 }
 
 /// Where a [`StoreWriter`]'s tables go.
 enum Into {
-    /// the file `spec.path`
     File,
-    /// a sink given ([`StoreWriter::with_sink`])
     Sink(Box<dyn super::sink::Sink>),
-    /// nowhere: a `-procs` worker's batches go to the parent
+    /// A `-procs` worker, whose batches go to the parent.
     Detached,
 }
 
-/// One table's order index: closed segments `[first record, end record,
-/// rows, batches]` in file order, and the open one.
+/// One table's order index. Segments are `[first record, end record, rows,
+/// batches]` in file order.
 #[derive(Default)]
 struct Order {
     segs: Vec<[u64; 4]>,
     open: Option<[u64; 4]>,
 }
 
-/// A Parquet file's encoders: the hits table's and (`-query-table`) the
-/// queries table's.
+/// Encoders for the hits table and the optional queries table.
 type Encoders = (std::sync::Arc<Encoder>, Option<std::sync::Arc<Encoder>>);
 
-/// Rows a segment may grow to by taking in the next contiguous batches
-/// (Parquet's row group limit).
+/// Maximum rows in a segment, equal to Parquet's row group limit.
 const SEGMENT_ROWS: u64 = 1 << 20;
 
 impl Order {
-    /// A batch of `rows` rows (`batches` record batches) for records
-    /// `range` is about to be written: extends the open segment when it
-    /// ends where `range` starts (and stays within [`SEGMENT_ROWS`]), else
-    /// closes it (true: the caller ends the segment in the sink first).
+    /// Records a batch about to be written. Extends the open segment if
+    /// `range` continues it and it stays within [`SEGMENT_ROWS`], otherwise
+    /// starts a new one. Returns true when the caller must first end the
+    /// segment in the sink.
     fn add(&mut self, range: &Range<usize>, rows: u64, batches: u64) -> bool {
         let (a, b) = (range.start as u64, range.end as u64);
         match self.open.as_mut() {
@@ -220,7 +210,7 @@ impl Order {
                 o[3] += batches;
                 false
             }
-            // rows-less batches elsewhere leave no trace: nothing to read
+            // An empty batch elsewhere has nothing to read, so skip it.
             _ if rows == 0 => false,
             Some(_) => {
                 self.segs.push(self.open.take().unwrap());
@@ -241,15 +231,15 @@ impl Order {
     }
 }
 
-/// Builds a result file's rows from the engine's batches, on whichever
-/// thread holds it (one per thread; [`StoreWriter::rows`]).
+/// Builds result rows from the engine's batches. One per thread, see
+/// [`StoreWriter::rows`].
 pub struct StoreRows<'a> {
     r: &'a Resolved,
     kinds: Vec<H>,
     cols: Vec<Col>,
     want: Want,
     hb: Builders,
-    /// the queries table (`-query-table`)
+    /// Present with `-query-table`.
     qb: Option<Builders>,
     subjects: HashMap<u32, SubjectInfo>,
     names: HashMap<u32, TaxCols>,
@@ -257,23 +247,23 @@ pub struct StoreRows<'a> {
     processed: usize,
     rows: u64,
     th: Option<crate::seq::pool::Threads<'a>>,
-    /// encode the rows here into Parquet row groups ([`StoreWriter::rows`])
+    /// If set, rows are encoded into Parquet row groups on this thread.
     enc: Option<Encoders>,
 }
 
-/// Puts a worker's batches into bytes ([`StoreWriter::sender`]).
+/// Serialises a worker's batches for the parent ([`StoreWriter::sender`]).
 pub struct Sender(Option<Encoders>);
 
 impl Sender {
-    /// A batch of the worker's [`StoreRows`] as bytes for the parent's
-    /// writer ([`StoreBatch::decode`]).
+    /// Encodes a batch for the parent's writer, which reads it with
+    /// [`StoreBatch::decode`].
     pub fn send(&self, b: StoreBatch, out: &mut Vec<u8>) -> Result<(), String> {
         b.encode(out, self.0.as_ref())
     }
 }
 
-/// One table's rows of a [`StoreBatch`]: record batches, or Parquet row
-/// groups encoded on the thread that built them.
+/// One table's rows in a [`StoreBatch`], either as a record batch or as
+/// Parquet row groups already encoded by the building thread.
 enum Table {
     Rows(arrow_array::RecordBatch),
     Encoded(Encoded, u64),
@@ -290,29 +280,26 @@ impl Table {
 
 /// Rows built by [`StoreRows::build`], ready for [`StoreWriter::append`].
 pub struct StoreBatch {
-    /// the query records the batch covers
+    /// Query records the batch covers.
     range: Range<usize>,
     hits: Option<Table>,
     queries: Option<Table>,
     rows: u64,
     processed: usize,
-    /// the residues of the records `range` covers
+    /// Total residues of the records in `range`.
     length: u64,
 }
 
-/// Rows a table's batch needs to be encoded into Parquet row groups of its
-/// own on the thread that built it. Fewer go to the writer as record
-/// batches, which joins them to the open row group when they continue it
-/// (as every batch did before): a row group's fixed cost (column writers,
-/// page headers, statistics, page index; about 25 us and 100-200 bytes per
-/// column) stays under about 10% of its rows' encoding, and a run of tiny
-/// batches keeps the file layout it had.
+/// Minimum rows for a batch to be encoded into its own row groups on the
+/// building thread. Smaller batches go to the writer as record batches and
+/// join the open row group, so tiny batches don't each pay a row group's
+/// fixed cost in time and file size.
 const ENCODE_ROWS: usize = 1 << 13;
 
-/// Rows per written batch (Parquet row groups hold up to 1 Mi).
+/// Rows per written batch on the serial path.
 const FLUSH_ROWS: usize = 1 << 16;
 
-/// What a column list stores and computes for a search.
+/// What a column list stores and computes.
 struct Layout {
     names: Vec<String>,
     kinds: Vec<H>,
@@ -327,10 +314,9 @@ fn layout(r: &Resolved, columns: &[String]) -> Layout {
     let kinds: Vec<H> = names.iter().map(|n| H_NAMES.iter().find(|h| h.0 == n.as_str()).unwrap().1).collect();
     let cols = equivalent_cols(&names);
     let (_, need_letters, _) = tabular::col_flags(&cols);
-    // stock's identity source follows the columns the user asked for, not
-    // the stored ones (btop is always stored): under -warts-and-all
-    // -db_hard_mask the count is the real letters' only when the request
-    // shows a sequence column (blast_bugs.md 1.8)
+    // Under -warts-and-all, stock BLAST's identity count depends on the
+    // columns the user asked for, not the stored ones (btop is always
+    // stored). See `TabularWriter::batch`.
     let need_seq = tabular::col_flags(&tabular::parse_columns(columns)).0;
     let has = |h: H| kinds.contains(&h);
     let want = Want {
@@ -352,17 +338,16 @@ fn layout(r: &Resolved, columns: &[String]) -> Layout {
     Layout { names, kinds, cols, want }
 }
 
-/// The stored hits columns of a search's `-outfmt` column list (empty:
-/// `std`), as a library session fixes them for all its calls.
+/// Stored hits columns for an `-outfmt` column list. A session uses this to
+/// fix the columns for all its calls.
 pub fn stored_names(r: &Resolved, columns: &[String]) -> Vec<String> {
     layout(r, columns).names
 }
 
 impl<'a> StoreRows<'a> {
-    /// A row builder outside a [`StoreWriter`] (a library session's call,
-    /// [`super::session`]): the rows of `r`'s search under `columns`, in
-    /// the batches of `hs` (whose columns must be `stored_names(r,
-    /// columns)`), built on `th`.
+    /// A row builder without a [`StoreWriter`], used by a session call
+    /// ([`super::session`]). The columns of `hs` must be
+    /// `stored_names(r, columns)`.
     pub fn standalone(r: &'a Resolved, columns: &[String], hs: SchemaRef, th: crate::seq::pool::Threads<'a>)
                       -> Result<Self, String> {
         let Layout { names, kinds, cols, want } = layout(r, columns);
@@ -389,8 +374,8 @@ impl<'a> StoreRows<'a> {
 }
 
 impl StoreBatch {
-    /// The batch's hits rows (`None`: none; a library session's builder
-    /// makes record batches).
+    /// The batch's hits rows, if any. Only for record batches, which is
+    /// what a session's builder makes.
     pub fn into_hits(self) -> Option<arrow_array::RecordBatch> {
         match self.hits {
             Some(Table::Rows(b)) => Some(b),
@@ -398,10 +383,9 @@ impl StoreBatch {
         }
     }
 
-    /// The batch as bytes ([`Self::decode`]; a `-procs` worker's batch on
-    /// its way to the parent): its counts, then each table's rows, as an
-    /// Arrow IPC stream (`I`) or as a Parquet file of the row groups
-    /// encoded already (`P`; `enc`: the worker writer's encoders).
+    /// Serialises a worker's batch for the parent: the counts, then each
+    /// table as an Arrow IPC stream (`I`) or a Parquet file of the already
+    /// encoded row groups (`P`).
     fn encode(self, out: &mut Vec<u8>, enc: Option<&Encoders>) -> Result<(), String> {
         for x in [self.range.start as u64, self.range.end as u64, self.rows, self.processed as u64, self.length] {
             out.extend_from_slice(&x.to_le_bytes());
@@ -432,9 +416,9 @@ impl StoreBatch {
         Ok(())
     }
 
-    /// A batch [`Self::encode`] made, its tables in this writer's schemas
-    /// (`hs`, `qs`: [`StoreWriter::schemas`]). Encoded row groups stay
-    /// encoded (their footer read here, on the caller's thread).
+    /// Reads a batch made by `encode`. `hs` and `qs` come from
+    /// [`StoreWriter::schemas`]. Encoded row groups stay encoded; only
+    /// their footer is read.
     pub fn decode(b: &[u8], hs: &SchemaRef, qs: Option<&SchemaRef>) -> Result<StoreBatch, String> {
         let short = || "a worker's batch: short".to_string();
         let mut at = 0usize;
@@ -476,37 +460,33 @@ impl StoreBatch {
 }
 
 impl<'a> StoreWriter<'a> {
-    /// Opens `spec.path` (as `<path>.partial`) at once, as BLAST checks
-    /// `-out` before searching. `run`: the run's metadata object (see
-    /// [`super::run_metadata`]); the writer adds the target, the query
-    /// summary and the finish time.
+    /// Opens `spec.path` right away, as BLAST checks `-out` before
+    /// searching. `run` is the metadata from [`super::run_metadata`]; the
+    /// writer adds the target, query summary and finish time.
     pub fn new(r: &'a Resolved, spec: &StoreSpec, run: serde_json::Map<String, serde_json::Value>)
                -> Result<Self, String> {
         Self::make(r, spec, run, Into::File)
     }
 
-    /// A writer into `sink` instead of `spec.path` (e.g. [`super::sink::memory`]);
-    /// `spec`'s columns and queries table as for a file.
+    /// A writer into `sink` instead of `spec.path`, for example
+    /// [`super::sink::memory`].
     pub fn with_sink(r: &'a Resolved, spec: &StoreSpec, run: serde_json::Map<String, serde_json::Value>,
                      sink: Box<dyn super::sink::Sink>) -> Result<Self, String> {
         Self::make(r, spec, run, Into::Sink(sink))
     }
 
-    /// A writer without a file (a `-procs` worker's): row builders only
-    /// ([`Self::rows`]); its batches go to the parent's writer
-    /// ([`Self::sender`]), as Parquet row groups when `spec.format` is
-    /// Parquet.
+    /// A writer without a file, for a `-procs` worker. It only provides row
+    /// builders, and its batches go to the parent through [`Self::sender`].
     pub fn detached(r: &'a Resolved, spec: &StoreSpec) -> Result<Self, String> {
         Self::make(r, spec, Default::default(), Into::Detached)
     }
 
-    /// What puts this (detached) writer's batches into bytes for the
-    /// parent's writer.
+    /// Serialiser for a detached writer's batches.
     pub fn sender(&self) -> Sender {
         Sender(self.enc.clone())
     }
 
-    /// The hits and (`-query-table`) queries tables' schemas.
+    /// Schemas of the hits table and the optional queries table.
     pub fn schemas(&self) -> (SchemaRef, Option<SchemaRef>) {
         (self.hs.clone(), self.qs.clone())
     }
@@ -557,8 +537,8 @@ impl<'a> StoreWriter<'a> {
         })
     }
 
-    /// A row builder for this file, formatting on one thread (a search
-    /// thread building its own batches).
+    /// A single-threaded row builder for this file, for a search thread
+    /// that builds its own batches.
     pub fn rows(&self) -> Result<StoreRows<'a>, String> {
         Ok(StoreRows {
             r: self.r,
@@ -577,8 +557,8 @@ impl<'a> StoreWriter<'a> {
         })
     }
 
-    /// Writes rows built by a [`StoreRows`] (any order: each row carries
-    /// its query index and ranks). `tgt`: the run's, for the metadata.
+    /// Writes rows built by a [`StoreRows`], in any order since each row
+    /// carries its query index and ranks. `tgt` is used for the metadata.
     pub fn append(&mut self, tgt: &Target, b: StoreBatch) -> Result<(), String> {
         if !self.described {
             self.describe(tgt);
@@ -587,8 +567,8 @@ impl<'a> StoreWriter<'a> {
         self.query_length += b.length;
         let sink = self.sink.as_mut().unwrap();
         let n = |x: &Option<Table>| x.as_ref().map_or(0, |b| b.rows());
-        // encoded row groups need no segment ends: the next rows start a
-        // row group of their own anyway
+        // Encoded row groups need no segment end, since the next rows start
+        // a new row group anyway.
         if self.order[0].add(&b.range, n(&b.hits), b.hits.is_some() as u64) {
             sink.end_segment(false)?;
         }
@@ -610,15 +590,14 @@ impl<'a> StoreWriter<'a> {
         Ok(())
     }
 
-    /// Work on these threads (a library caller's pool) instead of the
-    /// process's.
+    /// Work on these threads instead of the process pool.
     pub fn with_threads(mut self, th: crate::seq::pool::Threads<'a>) -> Self {
         self.th = Some(th);
         self
     }
 
-    /// The serial path's pending rows to the file (all, or once a table
-    /// holds [`FLUSH_ROWS`]).
+    /// Writes the serial path's pending rows, either all of them or once a
+    /// table holds [`FLUSH_ROWS`].
     fn flush(&mut self, all: bool) -> Result<(), String> {
         let Some(own) = self.own.as_mut() else { return Ok(()) };
         let sink = self.sink.as_mut().unwrap();
@@ -633,9 +612,8 @@ impl<'a> StoreWriter<'a> {
         Ok(())
     }
 
-    /// One batch: the records `range` of `recs` (a window of the run's
-    /// records) and their hit lists, as [`tabular::TabularWriter::batch`]
-    /// takes them (built on this writer's threads, written in this order).
+    /// Writes one batch, with the same arguments as
+    /// [`tabular::TabularWriter::batch`].
     pub fn batch(&mut self, tgt: &Target, recs: &QueryWindow, range: Range<usize>, hits: &[QueryHits])
                  -> Result<(), String> {
         if !self.described {
@@ -679,8 +657,8 @@ impl<'a> StoreRows<'a> {
             _ => None,
         };
         let t = timing::add_output(0, t);
-        // Parquet: encoded and compressed here, not on the writer thread,
-        // unless too few rows for a row group of their own
+        // For Parquet, encode and compress here rather than on the writer
+        // thread, unless there are too few rows for their own row group.
         let table = |b: Option<arrow_array::RecordBatch>, e: Option<&std::sync::Arc<Encoder>>| -> Result<Option<Table>, String> {
             Ok(match (b, e) {
                 (Some(b), Some(e)) if b.num_rows() >= ENCODE_ROWS => {
@@ -698,7 +676,6 @@ impl<'a> StoreRows<'a> {
         Ok(StoreBatch { range, hits, queries, rows: self.rows - r0, processed: self.processed - p0, length })
     }
 
-    /// One batch's rows into the builders.
     fn add(&mut self, tgt: &Target, recs: &QueryWindow, range: Range<usize>, hits: &[QueryHits])
            -> Result<(), String> {
         let qids = BatchIds::of(recs, range.clone(), self.r.parse_deflines)?;
@@ -709,7 +686,7 @@ impl<'a> StoreRows<'a> {
         let want = self.want;
         let qids = &qids;
         let by_record: HashMap<usize, &QueryHits> = hits.iter().map(|h| (h.record, h)).collect();
-        // per hit list: (record, list, lf, ql, lf_cov, subject rank)
+        // Per hit list: (record, list, lf, ql, lf_cov, subject rank).
         type Job<'j> = (&'j QueryRecord, &'j crate::hits::HitList, usize, usize, usize, u32);
         let mut jobs: Vec<Job> = Vec::new();
         for rec in &recs[range] {
@@ -720,7 +697,8 @@ impl<'a> StoreRows<'a> {
             let lf_cov = tabular::qlen_col(r, rec, ql);
             let qi = &qids[rec.n - 1];
             let (nsubj, nhsp) = qh.map_or((0, 0), |h| (h.lists.len(), h.lists.iter().map(|l| l.hsps.len()).sum()));
-            // the queries row: run, query_index, qseqid, query_title, qlen, subjects, hsps
+            // Queries row: run, query_index, qseqid, query_title, qlen,
+            // subjects, hsps.
             if let Some(qb) = self.qb.as_mut() {
                 let q = &mut qb.cols;
                 q[0].int(Some(0));
@@ -752,9 +730,7 @@ impl<'a> StoreRows<'a> {
                 }
             }
         }
-        // as the text writer: default prints hard-masked subject bases as
-        // N (counts as searched); -warts-and-all needs the real letters for
-        // stock's count when a sequence column is shown
+        // Same identity rules as the text writer, see TabularWriter::batch.
         let mask_hard = !r.warts_and_all && tgt.hard_masked();
         let render = want.render || (r.warts_and_all && want.letter_ident && tgt.hard_masked());
         let compute = |&(rec, l, lf, ql, lf_cov, _): &Job| -> JobOut {
@@ -836,7 +812,7 @@ impl<'a> StoreRows<'a> {
 }
 
 impl StoreWriter<'_> {
-    /// The target summary for the run's metadata (first batch).
+    /// Adds the target summary to the metadata on the first batch.
     fn describe(&mut self, tgt: &Target) {
         self.described = true;
         use serde_json::json;
@@ -847,8 +823,7 @@ impl StoreWriter<'_> {
         }
     }
 
-    /// The query summary for the run's metadata, once every batch is in
-    /// (the batches tile the records).
+    /// Adds the query summary to the metadata once all batches are in.
     fn describe_queries(&mut self) {
         use serde_json::json;
         if !self.described {
@@ -861,8 +836,8 @@ impl StoreWriter<'_> {
         }
     }
 
-    /// After the last batch: the metadata, then the file is closed and
-    /// moved into place.
+    /// Writes the metadata after the last batch, then closes the file and
+    /// moves it into place.
     pub fn finish(mut self) -> Result<(), String> {
         self.flush(true)?;
         self.describe_queries();
@@ -871,8 +846,8 @@ impl StoreWriter<'_> {
         self.run.insert("queries_searched".into(), self.processed.into());
         self.run.insert("queries_table".into(), self.qs.is_some().into());
         self.kv.push((schema::KEY_SCHEMA.into(), schema::SCHEMA_VERSION.into()));
-        // the order index: the serial path's flushes are one segment per
-        // table (written in record order)
+        // The serial path wrote in record order, so its flushes form one
+        // segment per table.
         let [h, q] = std::mem::take(&mut self.order);
         let (mut h, mut q) = (h.done(), q.done());
         if let Some(r) = self.serial.take() {
@@ -888,7 +863,7 @@ impl StoreWriter<'_> {
     }
 }
 
-/// The residues of records `range`.
+/// Total residues of records `range`.
 fn length(recs: &QueryWindow, range: &Range<usize>) -> u64 {
     recs[range.clone()].iter().map(|r| r.residues.len() as u64).sum()
 }

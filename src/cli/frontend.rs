@@ -1,34 +1,27 @@
-//! blastn's front end: command line → resolved search options, as BLAST
-//! 2.17.0's `CBlastnAppArgs::SetOptions` does it, with the same verdicts.
+//! blastn's front end. Turns a command line into resolved search options
+//! the way BLAST 2.17.0's CBlastnAppArgs::SetOptions does, with the same
+//! errors.
 //!
-//! Order (it matters, later steps overwrite earlier ones):
-//! 1. `CArgs` parsing and checks ([`super::args`]);
-//! 2. the task's defaults (`CBlastOptionsFactory::CreateTask`,
-//!    `blast_nucl_options.cpp`, `disc_nucl_options.cpp`);
-//! 3. each argument group's `ExtractAlgorithmOptions`, in `CBlastnAppArgs`
-//!    order: database, generic search, nucleotide, discontiguous megablast,
-//!    filtering, gapped, HSP filtering, window size, off-diagonal range,
-//!    megablast index, query options, formatting, threads;
-//! 4. `CBlastOptionsLocal::Validate` (`BLAST_ValidateOptions`); BLAST's
-//!    instrumented build dumps the options here (the `O` line);
-//! 5. the scoring statistics check BLAST makes when the search starts
-//!    (`Blast_KarlinBlkNuclGappedCalc`), decided here from the options.
+//! The order matters because later steps overwrite earlier ones:
+//! 1. CArgs parsing and checks ([`super::args`]).
+//! 2. Task defaults (CBlastOptionsFactory::CreateTask,
+//!    blast_nucl_options.cpp, disc_nucl_options.cpp).
+//! 3. Each argument group's ExtractAlgorithmOptions, in CBlastnAppArgs
+//!    order: database, generic search, nucleotide, discontiguous
+//!    megablast, filtering, gapped, HSP filtering, window size,
+//!    off-diagonal range, megablast index, query options, formatting,
+//!    threads.
+//! 4. CBlastOptionsLocal::Validate (BLAST_ValidateOptions).
+//! 5. The scoring statistics check BLAST makes when the search starts
+//!    (Blast_KarlinBlkNuclGappedCalc), decided here up front.
 //!
-//! Verdict classes and BLAST's exit codes:
-//! - [`Class::Arg`]: command line error (1), before any options exist;
-//! - [`Class::Input`]: an argument group rejected a value (1), before
-//!   `Validate`; [`Class::InputEngine`]: the same, raised as an engine
-//!   exception (3: `-query_loc`, `-subject_loc`); [`Class::Other`]: an
-//!   uncaught exception (255: `-outfmt` out of range);
-//! - [`Class::Options`]: `Validate` failed (1), after the `O` dump;
-//! - [`Class::Engine`]: scoring BLAST can't compute statistics for (3),
-//!   after the `O` dump.
-//!
-//! blast-rs's own verdicts (see docs/plan.md, "Deliberate
-//! departures"): [`Class::NoStatistics`] refuses reward/penalty scoring
-//! whose expected score is not negative (BLAST behaves per query and can
-//! crash), and [`Class::NotPorted`] refuses options outside blast-rs's
-//! scope. Both exit 1.
+//! Error classes follow BLAST's exit codes. Arg, Input and Options exit
+//! with 1, InputEngine and Engine with 3, and Other (an uncaught
+//! exception, e.g. -outfmt out of range) with 255. Two classes are our
+//! own and exit with 1. NoStatistics refuses reward/penalty scoring whose
+//! expected score is not negative, where BLAST's behaviour varies per
+//! query and can crash. NotPorted refuses options blast-rs does not
+//! support.
 
 use super::args::{self, Args};
 use super::options::*;
@@ -73,7 +66,7 @@ impl Class {
 pub struct Refusal {
     pub class: Class,
     pub msg: String,
-    /// the options as BLAST would dump them, when it gets that far
+    /// The options as BLAST would dump them, if it got that far.
     pub options: Option<CoreOptions>,
 }
 
@@ -83,8 +76,8 @@ pub enum Task {
     DcMegablast,
     Blastn,
     BlastnShort,
-    /// RMBlast's: blastn with matrix scoring (reward/penalty 0/0 signal a
-    /// matrix), complexity adjustment and mask level
+    /// RMBlast's task: blastn with matrix scoring (reward/penalty 0/0
+    /// signal a matrix), complexity adjustment and mask level.
     Rmblastn,
 }
 
@@ -100,34 +93,33 @@ impl Task {
     }
 }
 
-/// Which program's command line: NCBI's `blastn` or RMBlast's `rmblastn`
-/// (`CRMBlastnAppArgs`: default task rmblastn, RMBlast's matrix options
-/// with defaults, `-sum_stats`, no `-off_diagonal_range`).
+/// NCBI's blastn or RMBlast's rmblastn (CRMBlastnAppArgs), which differ in
+/// default task and available options.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Program {
     Blastn,
     Rmblastn,
 }
 
-/// BLAST's built-in protein matrices (`BlastLoadMatrixValues`): as a
-/// `-matrix` they would set protein gap costs; blast-rs refuses them.
+/// BLAST's built-in protein matrices (BlastLoadMatrixValues). As -matrix
+/// they would set protein gap costs, so blast-rs refuses them.
 const PROTEIN_MATRICES: &[&str] =
     &["BLOSUM45", "BLOSUM50", "BLOSUM62", "BLOSUM62_20", "BLOSUM80", "BLOSUM90", "PAM30", "PAM70", "PAM250", "IDENTITY", "TESTMATRIX"];
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Target {
-    /// `-db`: database names, space separated
+    /// -db, space-separated database names.
     Db(String),
-    /// `-subject` FASTA and `-subject_loc`
+    /// -subject FASTA and -subject_loc.
     Subject { path: String, range: Option<Range> },
 }
 
-/// `-taxids` / `-taxidlist` / `-negative_taxids` / `-negative_taxidlist`.
+/// -taxids, -taxidlist, -negative_taxids or -negative_taxidlist.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TaxIds {
-    /// the comma-separated `-taxids` value
+    /// Comma-separated -taxids value.
     Inline(String),
-    /// a `-taxidlist` file
+    /// A -taxidlist file.
     File(String),
 }
 
@@ -135,11 +127,11 @@ pub enum TaxIds {
 pub struct TaxArg {
     pub ids: TaxIds,
     pub negative: bool,
-    /// `-no_taxid_expansion`
+    /// -no_taxid_expansion
     pub exact: bool,
 }
 
-/// A `-gilist` / `-seqidlist` / `-negative_gilist` / `-negative_seqidlist`.
+/// -gilist, -seqidlist, -negative_gilist or -negative_seqidlist.
 #[derive(Clone, Debug, PartialEq)]
 pub struct IdListArg {
     pub kind: crate::db::seqdb::IdListKind,
@@ -149,16 +141,15 @@ pub struct IdListArg {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct OutFmt {
-    /// 6 (tabular) or 7 (tabular with comments)
+    /// 6 (tabular) or 7 (tabular with comments).
     pub kind: i32,
-    /// the column list as given (empty: the default `std` columns)
+    /// Columns as given. Empty means `std`.
     pub columns: Vec<String>,
     pub delim: String,
 }
 
 impl OutFmt {
-    /// The `-outfmt` text this resolves from ("6 std btop", "10 delim=| …"),
-    /// as `blastres view` reads it.
+    /// The -outfmt text this came from, in the form `blastres view` reads.
     pub fn spec(&self) -> String {
         let mut f = self.kind.to_string();
         if !self.delim.is_empty() {
@@ -172,99 +163,89 @@ impl OutFmt {
     }
 }
 
-/// `-procs auto`: threads per worker process (8 cores: an AMD CCX, one L3).
+/// Threads per worker process for `-procs auto`. 8 cores matches one AMD
+/// CCX sharing an L3.
 pub const PROCS_AUTO_THREADS: usize = 8;
 
-/// `-part-rule`: how the default mode cuts the queries into parts.
+/// How the default mode splits queries into parts (-part-rule).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum PartRule {
-    /// measured in the run: a small first part measures the database
-    /// scan's floor and the hits' memory, the rest are sized from them
-    /// (`engine::sizing`; the default)
+    /// A small first part measures the database scan cost and hit memory,
+    /// and later parts are sized from that (engine::sizing).
     #[default]
     Measure,
-    /// the axis rule alone (enough parts for the threads beyond the
-    /// database's units)
+    /// Enough parts to occupy the threads the database units leave idle.
     Axis,
-    /// the axis rule and the query load (256 kb of unmasked query per part)
+    /// The axis rule plus a query load limit of 256 kb unmasked per part.
     Load,
 }
 
 #[derive(Clone, Debug)]
 pub struct Resolved {
-    /// blastn, or RMBlast's rmblastn (whose query reader keeps every
-    /// character)
+    /// rmblastn's query reader keeps every character.
     pub program: Program,
     pub task: Task,
     pub core: CoreOptions,
-    /// `-query` (`-` is standard input)
+    /// -query; `-` is standard input.
     pub query: String,
-    /// `-out` (`-` is standard output)
+    /// -out; `-` is standard output.
     pub out: String,
     pub target: Target,
     pub strand: Strand,
     pub query_loc: Option<Range>,
     pub lcase_masking: bool,
     pub parse_deflines: bool,
-    /// a database id list (at most one: BLAST's argument exclusions)
+    /// At most one id list, by BLAST's argument exclusions.
     pub id_list: Option<IdListArg>,
-    /// a taxonomy filter (excludes the id lists)
+    /// Taxonomy filter. Excludes the id lists.
     pub tax: Option<TaxArg>,
-    /// where `-matrix` files are read: `None` = `$BLASTMAT` (else the
-    /// working directory); the rmblastn library API sets it
+    /// Directory for -matrix files. None means $BLASTMAT, else the working
+    /// directory. Set by the rmblastn library API.
     pub matrix_dir: Option<String>,
-    /// `-db_soft_mask` / `-db_hard_mask` (at most one)
+    /// -db_soft_mask or -db_hard_mask.
     pub db_mask: Option<crate::db::mask::DbMaskArg>,
     pub outfmt: OutFmt,
     pub num_threads: i32,
-    /// the thread count blast-rs's own parallel stages use: `-threads`
-    /// (`--threads`), else `-num_threads` as given (also with `-subject`,
-    /// where BLAST forces 1), capped at the CPU count; results never depend
-    /// on it (docs/plan.md M8)
+    /// Threads for blast-rs's parallel stages: -threads, else -num_threads
+    /// (even with -subject, where BLAST forces 1), capped at the CPU count.
+    /// Results do not depend on it.
     pub threads: usize,
     pub mt_mode: i32,
-    /// `-searchsp` was given: BLAST then sets `OLD_FSC=true` in its
-    /// environment, which changes the effective-length calculation
+    /// Set when -searchsp is given. BLAST then sets OLD_FSC=true in its
+    /// environment, which changes the effective length calculation.
     pub old_fsc: bool,
-    /// `-clean-input` (blast-rs)
     pub clean_input: bool,
-    /// `-warts-and-all` (blast-rs): reproduce BLAST's known defects
-    /// exactly (docs/decisions.md, "Warts-and-all mode")
+    /// -warts-and-all: reproduce BLAST's known defects.
     pub warts_and_all: bool,
-    /// `-perf-mode` (blast-rs): each query searched alone and whole (no
-    /// query splitting), with exact per-diagonal state in the word finder
-    /// (docs/history/performance_mode.md; a departure, decisions.md)
+    /// -perf-mode: search each query alone and whole, without query
+    /// splitting, with exact per-diagonal state in the word finder. This
+    /// departs from BLAST's output.
     pub perf_mode: bool,
-    /// `-warts-and-all`'s query parts P (blast-rs): the query file is cut
-    /// into P contiguous parts balanced by bases (`query::batch::parts`),
-    /// each searched with BLAST's whole-file semantics, as stock on P
-    /// partition files. `-query-parts`, else the thread count as given
-    /// (`-threads`, else `-num_threads`; never capped, so P depends on the
-    /// options alone). Output depends on it; the default mode ignores it
+    /// Query parts for -warts-and-all. The query file is cut into this many
+    /// contiguous parts balanced by bases, each searched as stock BLAST
+    /// would search a separate file. Taken from -query-parts, else the
+    /// uncapped thread count, so it depends only on the options. Output
+    /// depends on it. The default mode ignores it.
     pub query_parts: usize,
-    /// `-subject-memory` (blast-rs): the traceback's budget of shared
-    /// decoded subjects, bytes (`engine::subjcache`); None: the default
-    /// rule. Output never depends on it
+    /// -subject-memory in bytes, the traceback's budget for shared decoded
+    /// subjects. None uses the default. Output does not depend on it.
     pub subject_memory: Option<usize>,
-    /// `-procs` (blast-rs): worker processes the run's `threads` are
-    /// shared among (`engine::procs`; 1: this process alone, the
-    /// default). Output never depends on it
+    /// -procs, the number of worker processes sharing `threads`. Output
+    /// does not depend on it.
     pub procs: usize,
-    /// `-part-rule` (blast-rs): how the default mode cuts the queries into
-    /// parts. Output never depends on it
+    /// -part-rule. Output does not depend on it.
     pub part_rule: PartRule,
-    /// the query maskers (`-mask-algo` and their options; `dust` from
-    /// `-dust`)
+    /// Query maskers from -mask-algo and related options.
     pub masking: crate::query::mask::MaskConfig,
-    /// `-mask-out` (blast-rs): a BED of every query's final masks
+    /// -mask-out, a BED file of each query's final masks.
     pub mask_out: Option<String>,
-    /// warnings BLAST prints for this command line
+    /// Warnings BLAST prints for this command line.
     pub warnings: Vec<String>,
 }
 
-/// Options blast-rs refuses before resolving anything: they change which
-/// database sequences are searched, need remote services or other data
-/// sources, or replace the command line.
+/// Options refused before anything is resolved. They change which database
+/// sequences are searched, need remote services or other data sources, or
+/// replace the command line.
 const NOT_PORTED_EARLY: &[&str] = &[
     "remote", "entrez_query", "import_search_strategy", "export_search_strategy", "filtering_db",
 ];
@@ -273,7 +254,7 @@ fn refuse(class: Class, msg: impl Into<String>) -> Refusal {
     Refusal { class, msg: msg.into(), options: None }
 }
 
-/// The task's defaults, as `CBlastOptionsFactory::CreateTask` leaves them.
+/// Task defaults as CBlastOptionsFactory::CreateTask sets them.
 pub fn task_defaults(task: Task) -> CoreOptions {
     // megablast (SetTraditionalMegablastDefaults)
     let mut o = CoreOptions {
@@ -418,10 +399,10 @@ fn parse_dust(v: &str) -> Result<Option<Dust>, Refusal> {
     }
 }
 
-/// `-outfmt bb`: the alignment-bearing tabular preset (blast-rs).
+/// `-outfmt bb`, blast-rs's tabular preset that carries the alignment.
 pub const BB_PRESET: &str = "bb";
-/// The columns `-outfmt bb` stands for: `std` (so every outfmt 6 reader
-/// reads it), then `qlen slen score btop` (docs/plans/alignment_output.md).
+/// Columns of `-outfmt bb`. `std` comes first so any outfmt 6 reader can
+/// read it.
 pub const BB_COLUMNS: &str = "std qlen slen score btop";
 
 /// `CFormattingArgs::ParseFormattingString`, for blastn.
@@ -431,9 +412,8 @@ fn parse_outfmt(v: &str) -> Result<(i32, String, String), Refusal> {
         Some((c, s)) => (c, s.to_string()),
         None => (v, String::new()),
     };
-    // blast-rs's alignment-bearing preset (docs/plans/alignment_output.md):
-    // tabular `std` first, then what CIGAR, SAM, PAF, qseq/sseq and the
-    // pairwise view are rebuilt from; further columns may follow
+    // The bb preset: `std`, then the columns CIGAR, SAM, PAF, qseq/sseq
+    // and the pairwise view are rebuilt from. More columns may follow.
     let (choice, spec) = if choice == BB_PRESET {
         ("6", format!("{BB_COLUMNS} {spec}").trim_end().to_string())
     } else {
@@ -480,8 +460,8 @@ fn parse_outfmt(v: &str) -> Result<(i32, String, String), Refusal> {
             _ => {}
         }
     }
-    // s_ValidateCustomDelim: a delimiter a multi-value column uses itself
-    // (substring tests on the spec, as BLAST's)
+    // s_ValidateCustomDelim refuses a delimiter that a multi-value column
+    // uses itself. Like BLAST, this tests substrings of the spec.
     let sp = spec.trim_matches(|c: char| c.is_ascii_whitespace());
     if !sp.is_empty() {
         let clash = match delim.as_str() {
@@ -586,12 +566,12 @@ fn validate(o: &CoreOptions) -> Result<(), String> {
     Ok(())
 }
 
-/// Resolve a blastn command line (without the program name).
+/// Resolves a blastn command line, without the program name.
 pub fn resolve<S: AsRef<str>>(argv: &[S]) -> Result<Resolved, Refusal> {
     resolve_program(Program::Blastn, argv)
 }
 
-/// Resolve a command line of `program` (without the program name).
+/// Resolves a command line of `program`, without the program name.
 pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Resolved, Refusal> {
     let table = match program {
         Program::Blastn => args::OPTIONS,
@@ -601,9 +581,9 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
     if let Some(n) = NOT_PORTED_EARLY.iter().find(|n| a.given(n)) {
         return Err(refuse(Class::NotPorted, format!("-{n} is not supported by blast-rs")));
     }
-    // -use_index true: stock warns and searches normally when the database
-    // has no megablast index; with one it would search through the index
-    // (not ported). -index_name alone changes nothing.
+    // With -use_index true, BLAST warns and searches normally if the
+    // database has no megablast index, and would use the index if it had
+    // one (not ported). -index_name alone changes nothing.
     if a.boolean("use_index") == Some(true) && a.given("use_index") {
         let base = a.get("index_name").or(a.get("db")).unwrap_or("");
         let has_index = std::path::Path::new(&format!("{}.00.idx", base.trim())).exists()
@@ -621,11 +601,10 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
         "rmblastn" => Task::Rmblastn,
         _ => return Err(refuse(Class::NotPorted, "-task vecscreen is not supported by blast-rs")),
     };
-    // Scoring matrices are RMBlast's: stock blastn scores with -reward /
-    // -penalty and has no -matrix, and RMBlast's other tasks would run a
-    // reward/penalty-matrix hybrid. So the matrix options (and
-    // -complexity_adjust, which needs the matrix's FREQS) belong to task
-    // rmblastn only (user decision 2026-11-10; docs/decisions.md).
+    // Scoring matrices come from RMBlast. blastn has no -matrix, and
+    // RMBlast's other tasks would run a reward/penalty and matrix hybrid.
+    // So the matrix options, and -complexity_adjust which needs the
+    // matrix's FREQS, are allowed only with task rmblastn.
     if task != Task::Rmblastn {
         let given: Vec<&str> = ["matrix", "matrix_lambda", "matrix_k", "matrix_alpha", "matrix_beta", "complexity_adjust"]
             .into_iter()
@@ -639,9 +618,8 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
         }
     }
     let mut o = task_defaults(task);
-    // RMBlast's matrix options and their rmblastn defaults: the rmblastn
-    // program has them with defaults; blastn mode takes the same defaults
-    // for -task rmblastn, and none otherwise
+    // RMBlast's matrix options get their rmblastn defaults in the rmblastn
+    // program and with -task rmblastn in blastn, and no defaults otherwise.
     let rm = program == Program::Rmblastn || task == Task::Rmblastn;
     let rm_default = |n: &str| match n {
         "matrix" => Some(""),
@@ -667,10 +645,10 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
         o.db_length = d;
     }
 
-    // CGenericSearchArgs. With a -matrix, gap costs not given come from
-    // the matrix's preferred row in BLAST's built-in table
-    // (BLAST_GetProteinGapExistenceExtendParams): none for RMBlast's
-    // matrices (one row, and the search starts at row 1), so 0 / 0
+    // CGenericSearchArgs. With -matrix, missing gap costs come from the
+    // matrix's preferred row in BLAST's built-in table
+    // (BLAST_GetProteinGapExistenceExtendParams). RMBlast's matrices have
+    // one row and the lookup starts at row 1, so they get 0/0.
     if let Some(e) = a.real("evalue") {
         o.expect_value = e;
     }
@@ -772,9 +750,9 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
             o.matrix_beta = b;
         }
     }
-    // rmblastn falls back to -xdrop_ungap as the cutoff, reading a real
-    // argument as an integer: CArgs refuses that cast. Reproduced for the
-    // rmblastn program only (its oracle); blastn mode does not have it.
+    // rmblastn falls back to -xdrop_ungap as the cutoff and reads that
+    // real argument as an integer, which CArgs refuses. Reproduced for the
+    // rmblastn program only, not for blastn mode.
     if program == Program::Rmblastn && !a.given("min_raw_gapped_score") && a.given("xdrop_ungap") {
         return Err(refuse(Class::Arg, "Argument \"xdrop_ungap\". Attempt to cast to a wrong (Integer) type"));
     }
@@ -787,8 +765,8 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
         o.culling = Some(c);
         o.culling_limit = c;
     }
-    // -culling-algo exact|blast: BLAST's culling alone, without the other
-    // warts (docs/blast_bugs.md 2.3: the most debatable shortcut)
+    // -culling-algo blast selects BLAST's culling without the other
+    // -warts-and-all behaviour.
     o.culling_blast = a.flag("warts-and-all");
     if let Some(v) = a.get("culling-algo") {
         if o.culling.is_none() {
@@ -889,18 +867,18 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
     // CMTArgs
     let cpus = std::thread::available_parallelism().map(|n| n.get() as i32).unwrap_or(1);
     let mut num_threads = a.int("num_threads").unwrap();
-    // blast-rs's own worker count: -threads, else -num_threads as given
-    // (also with -subject, where BLAST forces 1); capped at the CPU count
-    // (BLAST_RS_THREADS: a test override for the thread grid, used only
-    // when -threads isn't given; output never depends on it)
+    // blast-rs's thread count: -threads, else -num_threads (even with
+    // -subject, where BLAST forces 1), capped at the CPU count.
+    // BLAST_RS_THREADS overrides it for tests when -threads is not given.
     let threads = (a
         .int("threads")
         .or_else(|| std::env::var("BLAST_RS_THREADS").ok().and_then(|v| v.parse().ok()))
         .unwrap_or_else(|| a.int("num_threads").unwrap())
         .min(std::thread::available_parallelism().map_or(1, |n| n.get()) as i32))
     .max(1) as usize;
-    // -warts-and-all's query parts: -query-parts, else the thread count as
-    // given (uncapped and without BLAST_RS_THREADS: options alone)
+    // Query parts for -warts-and-all: -query-parts, else the thread count
+    // as given. Uncapped and ignoring BLAST_RS_THREADS, so it depends on
+    // the options alone.
     if a.given("query-parts") && !a.flag("warts-and-all") {
         return Err(refuse(Class::Input,
                           "-query-parts applies to -warts-and-all only (the default mode's output never depends on parts)"));
@@ -913,9 +891,8 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
         .or_else(|| a.int("threads"))
         .unwrap_or_else(|| a.int("num_threads").unwrap())
         .max(1) as usize;
-    // -procs (blast-rs): worker processes sharing the `threads` threads
-    // (engine::procs); `auto`: one per 8 threads (an AMD CCX); never more
-    // processes than threads
+    // -procs: worker processes sharing the threads. `auto` gives one per 8
+    // threads. Never more processes than threads.
     let procs = match a.get("procs") {
         None => 1,
         Some("auto") => threads.div_ceil(PROCS_AUTO_THREADS),
@@ -942,13 +919,13 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
         }
     }
 
-    // CBlastOptionsLocal::Validate: BLAST dumps the options here
+    // CBlastOptionsLocal::Validate
     if let Err(msg) = validate(&o) {
         return Err(Refusal { class: Class::Options, msg, options: Some(o) });
     }
 
-    // blast-rs: reward/penalty scoring with no valid statistics (a
-    // non-empty -matrix scores instead; M3 checks its statistics)
+    // Refuse reward/penalty scoring without valid statistics. A non-empty
+    // -matrix is checked elsewhere.
     let matrix_scoring = o.matrix.as_deref().is_some_and(|m| !m.is_empty());
     if !matrix_scoring && (o.reward <= 0 || o.reward + 3 * o.penalty >= 0) {
         let msg = format!(
@@ -958,31 +935,30 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
         );
         return Err(Refusal { class: Class::NoStatistics, msg, options: Some(o) });
     }
-    // the gapped statistics table BLAST looks up at search start
+    // The gapped statistics table BLAST looks up at search start.
     if !matrix_scoring && o.gapped_calculation {
         if let Err(msg) = check_gapped_scoring(o.reward, o.penalty, o.gap_open, o.gap_extend) {
             return Err(Refusal { class: Class::Engine, msg, options: Some(o) });
         }
     }
 
-    // Departure (docs/decisions.md, user 2026-11-11): without -outfmt the
-    // output is tabular (-outfmt 6), not BLAST's pairwise report. The search
-    // itself (hit-list size from -num_descriptions/-num_alignments) still
-    // follows BLAST's default format.
+    // Departure from BLAST: without -outfmt the output is tabular (-outfmt
+    // 6) rather than the pairwise report. The hit list size still follows
+    // BLAST's default format.
     let kind = if a.given("outfmt") { fmt } else { 6 };
 
-    // outside blast-rs's scope, though BLAST accepts them
+    // Accepted by BLAST but not supported here.
     let late = if kind == 0 {
-        // the pairwise report is a conversion of the result database
-        // (docs/plans/alignment_output.md §3), not a search output
+        // The pairwise report is rendered from the result database after
+        // the search.
         Some("-outfmt 0 (the pairwise report) is written by blastres, not during the search: search with the \
               default output (its result database is kept, <out>.parquet or -store FILE), then run \
               `blastres view <store> -outfmt 0`".to_string())
     } else if !matches!(kind, 6 | 7 | 10 | 20) {
         Some(format!("-outfmt {fmt} is not supported by blast-rs (only 6, 7, 10 and 20)"))
     } else if program == Program::Blastn && (a.given("mask_level") || a.given("mask_level_algo")) {
-        // RMBlast's options in the blastn program: accepted until now but
-        // not wired into the engine (docs/history/completion_audit.md §2.2)
+        // RMBlast's options are not yet wired into the engine for the
+        // blastn program.
         Some("-mask_level is not implemented in the blastn program yet".into())
     } else if program == Program::Blastn && a.flag("complexity_adjust") {
         Some("-complexity_adjust is not implemented in the blastn program yet".into())
@@ -1052,12 +1028,11 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
     })
 }
 
-/// `-window_masker_db` / `-window_masker_taxid` (`CFilteringArgs`, after
-/// `-dust`): at most one of them and `-filtering_db`; the counts file is
-/// loaded here. Departures (docs/decisions.md): ascii and oascii counts files
-/// are accepted (stock refuses them, although its WindowMasker reads them);
-/// an unreadable file is an input error (stock: an uncaught exception, exit
-/// 255; for a taxid without a file: an engine error at search time).
+/// -window_masker_db or -window_masker_taxid (CFilteringArgs, after
+/// -dust). Loads the counts file. Unlike BLAST, ascii and oascii counts
+/// files are accepted (BLAST's WindowMasker can read them but the front end
+/// refuses them), and an unreadable file is an input error rather than an
+/// uncaught exception.
 fn window_masker(a: &args::Args) -> Result<Option<std::sync::Arc<crate::query::mask::winmask::WindowMasker>>, Refusal> {
     use crate::query::mask::winmask;
     let n = ["filtering_db", "window_masker_taxid", "window_masker_db"].iter().filter(|x| a.given(x)).count();
@@ -1081,23 +1056,24 @@ fn window_masker(a: &args::Args) -> Result<Option<std::sync::Arc<crate::query::m
     Ok(Some(std::sync::Arc::new(wm)))
 }
 
-/// `-mask-algo` (default `dust`) and the masker options.
-/// - `dust` is BLAST's DUST with `-dust`'s parameters. It is dropped when
-///   DUST is off (`-dust no`, or blastn-short's default) unless `-mask-algo`
-///   lists it, which then turns it on (with `-dust no` that is a conflict).
-/// - `sdust` takes level and window from a numeric `-dust`, else 20 64.
-/// - Each algorithm's own options require it in the list.
-/// - `-mask-combine union|all|min:N` (default union) counts the final list
-///   (with the implied `windowmasker`, without a dropped `dust`); N above
-///   its length is an error, and so is a vote with `-warts-and-all`'s
-///   WindowMasker replacement, which discards the other maskers.
+/// Builds the masker configuration from -mask-algo (default `dust`) and
+/// the masker options.
+/// - `dust` uses -dust's parameters. It is dropped when DUST is off
+///   (-dust no, or blastn-short's default) unless -mask-algo lists it.
+///   Listing it together with -dust no is a conflict.
+/// - `sdust` takes level and window from a numeric -dust, else 20 64.
+/// - Each algorithm's own options require it to be listed.
+/// - -mask-combine union|all|min:N counts the final list, including an
+///   implied windowmasker and excluding a dropped dust. N above the list
+///   length is an error. Voting is also an error with -warts-and-all,
+///   whose WindowMasker handling discards the other maskers.
 fn mask_config(a: &args::Args, o: &CoreOptions, has_winmask: bool) -> Result<crate::query::mask::MaskConfig, String> {
     use crate::query::mask::{self, dust, Algo};
     let mut c = mask::MaskConfig::default();
     let listed = a.given("mask-algo");
     c.algos = mask::parse_algos(a.get("mask-algo").unwrap_or("dust"))?;
     c.warts_and_all = a.flag("warts-and-all");
-    // a counts file implies `windowmasker`; listing it needs one
+    // A counts file implies windowmasker, and listing windowmasker needs one.
     if has_winmask && !c.algos.contains(&Algo::WindowMasker) {
         c.algos.push(Algo::WindowMasker);
     }
@@ -1122,8 +1098,8 @@ fn mask_config(a: &args::Args, o: &CoreOptions, has_winmask: bool) -> Result<cra
         None => c.algos.retain(|&x| x != Algo::Dust),
     }
     if let Some(d) = o.dust.filter(|_| a.get("dust").is_some_and(|v| v != "yes")) {
-        // SDUST's own ranges: level >= 2, window >= 8 (sdust.c needs W > 3);
-        // BLAST's silent clamping does not apply to it
+        // SDUST needs level >= 2 and window >= 8 (sdust.c needs W > 3).
+        // BLAST's silent clamping of DUST parameters does not apply.
         if d.level < 2 || d.window < 8 {
             if has(&c, Algo::Sdust) {
                 return Err(format!("sdust needs level >= 2 and window >= 8 (got {} {})", d.level, d.window));
@@ -1196,11 +1172,8 @@ fn mask_config(a: &args::Args, o: &CoreOptions, has_winmask: bool) -> Result<cra
     Ok(c)
 }
 
-
-// ---- the query layer from the command line
-
-/// The query records of a run: RMBlast's reader for the rmblastn program,
-/// else blastn's.
+/// Reads the run's query records, with RMBlast's reader for rmblastn and
+/// blastn's otherwise.
 pub fn read_for(r: &Resolved) -> Result<Vec<crate::query::layer::QueryRecord>, String> {
     if r.program == Program::Rmblastn {
         let raw = if r.query == "-" {
@@ -1246,7 +1219,7 @@ mod tests {
         let q = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
         let base = ["-db", "x", "-query", q, "-matrix", "25p41g.matrix", "-gapopen", "25", "-gapextend", "5",
                     "-outfmt", "6"];
-        // blastn's default task (megablast) and any other non-rmblastn task: refused
+        // Refused for every other task, including the default megablast.
         for task in [None, Some("blastn"), Some("dc-megablast"), Some("blastn-short")] {
             let mut v = base.to_vec();
             if let Some(t) = task {
@@ -1256,14 +1229,14 @@ mod tests {
             assert_eq!(e.class, Class::Input, "{task:?}");
             assert!(e.msg.contains("requires -task rmblastn"), "{}", e.msg);
         }
-        // the rmblastn program with another task: refused too
+        // Also refused in the rmblastn program with another task.
         let mut v = base.to_vec();
         v.extend(["-task", "megablast"]);
         assert!(resolve_program(Program::Rmblastn, &v).is_err());
-        // -complexity_adjust and the matrix statistics likewise
+        // Same for -complexity_adjust and the matrix statistics.
         let v = ["-db", "x", "-query", q, "-complexity_adjust", "-outfmt", "6"];
         assert!(resolve_program(Program::Blastn, &v).unwrap_err().msg.contains("-complexity_adjust"));
-        // with -task rmblastn: accepted
+        // Accepted with -task rmblastn.
         let mut v = base.to_vec();
         v.extend(["-task", "rmblastn"]);
         assert!(resolve_program(Program::Blastn, &v).is_ok());
@@ -1278,16 +1251,16 @@ mod tests {
         assert_eq!(r.task, Task::Rmblastn);
         assert_eq!((r.core.reward, r.core.penalty, r.core.mask_level), (0, 0, -1));
         assert_eq!(r.core.matrix.as_deref(), Some("25p41g.matrix"));
-        // blastn -task rmblastn takes the same defaults
+        // blastn -task rmblastn gets the same defaults.
         let mut b = rm.to_vec();
         b.extend(["-task", "rmblastn"]);
         let rb = resolve_program(Program::Blastn, &b).unwrap();
         assert_eq!(rb.core.dump(), r.core.dump());
-        // gap costs not given with a matrix: 0 / 0, refused by validation
+        // Without gap costs a matrix gives 0/0, which validation refuses.
         let no_gaps: Vec<&str> =
             rm.iter().copied().filter(|a| !["-gapopen", "25", "-gapextend", "5"].contains(a)).collect();
         assert_eq!(resolve_program(Program::Rmblastn, &no_gaps).unwrap_err().class, Class::Options);
-        // RMBlast's -xdrop_ungap cast error, rmblastn only
+        // RMBlast's -xdrop_ungap cast error, rmblastn only.
         let mut x: Vec<&str> =
             rm.iter().copied().filter(|a| !["-min_raw_gapped_score", "27"].contains(a)).collect();
         x.extend(["-xdrop_ungap", "20"]);

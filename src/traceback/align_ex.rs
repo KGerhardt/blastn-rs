@@ -1,5 +1,5 @@
-//! `ALIGN_EX` (the gapped DP with traceback), `BLAST_GappedAlignmentWithTraceback`,
-//! the start-point search and the subject trimming, and the DPs as lane tasks.
+//! `ALIGN_EX` (gapped DP with traceback), `BLAST_GappedAlignmentWithTraceback`,
+//! the start-point search, subject trimming, and the DPs as lane-engine tasks.
 
 #![allow(unused_imports)]
 use super::*;
@@ -12,21 +12,20 @@ pub(crate) struct Cell {
     best_gap: i32,
 }
 
-/// ALIGN_EX calls reaching an ambiguous A (query) row, and such rows
-/// (feature `kstats`).
+/// ALIGN_EX calls that reach an ambiguous query row, and the number of such
+/// rows.
 #[cfg(feature = "kstats")]
 pub static TB_AMB: (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64) =
     (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0));
-/// Shapes of every `ALIGN_EX` call (feature `kstats`): (rows, cells, widest
-/// row, best score, A letters, B letters).
+/// Shape of every `ALIGN_EX` call as (rows, cells, widest row, best score,
+/// A letters, B letters).
 #[cfg(feature = "kstats")]
 pub static TB_SHAPES: std::sync::Mutex<Vec<(u32, u32, u32, i32, i32, i32)>> = std::sync::Mutex::new(Vec::new());
 
-/// `ALIGN_EX`: X-drop DP with traceback from a corner, `m_len` letters of A
-/// (`a(i)`, i in 1..=m_len) against `n_len` of B (`b(j)` for the column
-/// entered at j, j in 0..=n_len). Returns (best score, A letters, B
-/// letters) and appends the walk from the best cell back to the corner to
-/// `edit`.
+/// `ALIGN_EX`, X-drop DP with traceback from a corner. Aligns `m_len`
+/// letters of A, `a(i)` for i in 1..=m_len, against `n_len` letters of B,
+/// `b(j)` for j in 0..=n_len. Returns (best score, A letters, B letters) and
+/// appends the path from the best cell back to the corner to `edit`.
 pub(crate) fn align_ex(m: &[[i32; 16]; 16], m_len: i32, n_len: i32, a: impl Fn(i32) -> u8, b: impl Fn(i32) -> u8,
             gap_open: i32, gap_extend: i32, x_dropoff: i32, edit: &mut Prelim) -> (i32, i32, i32) {
     let goe = gap_open + gap_extend;
@@ -34,7 +33,7 @@ pub(crate) fn align_ex(m: &[[i32; 16]; 16], m_len: i32, n_len: i32, a: impl Fn(i
     if n_len <= 0 || m_len <= 0 {
         return (0, 0, 0);
     }
-    // traceback rows: row a covers B offsets start[a].. (cells written)
+    // Traceback row a covers B offsets from start[a].
     let mut rows: Vec<Vec<u8>> = Vec::new();
     let mut start: Vec<i32> = Vec::new();
     let mut sa: Vec<Cell> = vec![Cell { best: 0, best_gap: 0 }; n_len as usize + 2];
@@ -72,7 +71,7 @@ pub(crate) fn align_ex(m: &[[i32; 16]; 16], m_len: i32, n_len: i32, a: impl Fn(i
         let row_m = &m[a(a_index) as usize];
         let mut row: Vec<u8> = Vec::with_capacity((b_size - first_b) as usize + 8);
         let orig_first = first_b;
-        // cells come in order, so a write is almost always the next slot
+        // Cells come in order, so a write is almost always the next slot.
         let put = |row: &mut Vec<u8>, bi: i32, v: u8| {
             let k = (bi - orig_first) as usize;
             if row.len() == k {
@@ -167,7 +166,7 @@ pub(crate) fn align_ex(m: &[[i32; 16]; 16], m_len: i32, n_len: i32, a: impl Fn(i
         TB_AMB.0.fetch_add((st_amb > 0) as u64, std::sync::atomic::Ordering::Relaxed);
         TB_AMB.1.fetch_add(st_amb, std::sync::atomic::Ordering::Relaxed);
     }
-    // the optimal path, from the best cell back to the corner
+    // Walk the optimal path from the best cell back to the corner.
     let (mut ai, mut bi) = (a_off, b_off);
     let mut script = OP_SUB;
     while ai > 0 || bi > 0 {
@@ -190,17 +189,16 @@ pub(crate) fn align_ex(m: &[[i32; 16]; 16], m_len: i32, n_len: i32, a: impl Fn(i
     (best_score, a_off, b_off)
 }
 
-/// `BLAST_GappedAlignmentWithTraceback` (blastn, not out-of-frame): left
-/// extension through the start point, right extension after it, the two
-/// edit blocks joined (`Blast_PrelimEditBlockToGapEditScript`), and leading
-/// or trailing gaps pruned from the script (their cost given back).
+/// `BLAST_GappedAlignmentWithTraceback` for blastn. Extends left through the
+/// start point and right after it, joins the two edit blocks, and prunes
+/// leading or trailing gaps, giving back their cost.
 ///
-/// `q(k)` is query code k of the context for k in -1..=q_len (the ends are
-/// sentinels); `s(k)` subject code k for k in -1..=s_len.
+/// `q(k)` is valid for k in -1..=q_len and `s(k)` for k in -1..=s_len. The
+/// end positions are sentinels.
 pub fn gapped_alignment(m: &[[i32; 16]; 16], q: impl Fn(i32) -> u8, q_len: i32, s: impl Fn(i32) -> u8, s_len: i32,
                         q_start: i32, s_start: i32, gap_open: i32, gap_extend: i32, x_dropoff: i32) -> Aligned {
     let (mut rev, mut fwd) = (Prelim::default(), Prelim::default());
-    // left: A letters q_start down to 0, B columns s_start down to -1
+    // Left: A letters q_start down to 0, B columns s_start down to -1.
     let left = align_ex(m, q_start + 1, s_start + 1, |i| q(q_start + 1 - i), |j| s(s_start - j), gap_open, gap_extend,
                         x_dropoff, &mut rev);
     let right = (q_start < q_len && s_start < s_len).then(|| {
@@ -210,10 +208,10 @@ pub fn gapped_alignment(m: &[[i32; 16]; 16], q: impl Fn(i32) -> u8, q_len: i32, 
     join(left, rev, right.map(|r| (r, fwd)), q_start, s_start, gap_open, gap_extend)
 }
 
-/// `gapped_alignment`'s two `ALIGN_EX` DPs as lane-engine tasks (rows A
-/// the query, `s`; columns B the subject, `q`): the context starts at
-/// query buffer index `cs + 1`, the subject is `sb` read from `shift`
-/// (`s(k) = sb[shift + k + 1]`). The right one is `None` when skipped.
+/// The two `ALIGN_EX` DPs of `gapped_alignment` as lane-engine tasks. Note
+/// the task's `s` field is the query (rows) and `q` the subject (columns).
+/// The context starts at query buffer index `cs + 1`, and subject code k is
+/// `sb[shift + k + 1]`. The right task is `None` when skipped.
 pub(crate) fn tb_tasks(q: &Query, cs: usize, q_len: i32, sb: &[u8], shift: i32, s_len: i32, q_start: i32, s_start: i32,
                        x_dropoff: i32) -> (DpTask, Option<DpTask>) {
     let at = |k: i32| sb.as_ptr().wrapping_add((shift + k + 1) as usize);
@@ -229,8 +227,8 @@ pub(crate) fn tb_tasks(q: &Query, cs: usize, q_len: i32, sb: &[u8], shift: i32, 
     (left, right)
 }
 
-/// One `ALIGN_EX` task on the literal DP (the lane engine's fallback):
-/// (best score, B letters, A letters), the walk appended to `edit`.
+/// Runs one task on the scalar `ALIGN_EX`, the lane engine's fallback.
+/// Returns (best score, B letters, A letters) and appends the path to `edit`.
 ///
 /// # Safety
 /// The task's sources must be valid for its rows and columns.
@@ -241,8 +239,8 @@ pub(crate) unsafe fn align_ex_task(p: &TbParams, tk: &DpTask, edit: &mut Prelim)
     (best, bl, al)
 }
 
-/// The rest of `gapped_alignment` once its DPs ran: `left` and `right`
-/// are (best score, A letters, B letters) with their walks.
+/// The rest of `gapped_alignment` after its DPs have run. `left` and
+/// `right` are (best score, A letters, B letters).
 pub(crate) fn join(left: (i32, i32, i32), rev: Prelim, right: Option<((i32, i32, i32), Prelim)>, q_start: i32, s_start: i32,
         gap_open: i32, gap_extend: i32) -> Aligned {
     let (mut score_left, pl_q, pl_s) = left;
@@ -255,8 +253,8 @@ pub(crate) fn join(left: (i32, i32, i32), rev: Prelim, right: Option<((i32, i32,
         se = s_start + pr_s + 1;
         fwd = f;
     }
-    // join: rev as is (its walk ran backwards over reversed sequences, so
-    // it reads forwards), then fwd reversed, merging the meeting runs
+    // rev already reads forwards because it walked reversed sequences
+    // backwards. Append fwd reversed and merge the runs where they meet.
     let merge = !rev.ops.is_empty() && !fwd.ops.is_empty() && fwd.last_op() == rev.last_op();
     let mut esp: EditScript = rev.ops;
     if !fwd.ops.is_empty() {
@@ -267,7 +265,7 @@ pub(crate) fn join(left: (i32, i32, i32), rev: Prelim, right: Option<((i32, i32,
         }
         esp.extend(it.copied());
     }
-    // prune leading and trailing gaps
+    // Prune leading and trailing gaps.
     while let Some(&(op, num)) = esp.first() {
         if op == OP_SUB {
             break;
@@ -295,13 +293,11 @@ pub(crate) fn join(left: (i32, i32, i32), rev: Prelim, right: Option<((i32, i32,
     Aligned { score: score_left + score_right, q_start: qs, q_stop: qe, s_start: ss, s_stop: se, edit: esp }
 }
 
-/// `BlastGetStartForGappedAlignmentNucl`: keep the HSP's gapped start if a
-/// run of more than 10 identities passes through it (counted forwards then
-/// backwards from it, the start itself counted twice, as in BLAST);
-/// otherwise move it to the middle of the first run of more than 15
-/// identities along the HSP's start diagonal, or else of the longest run.
-/// `q`/`s` index the context and subject (base k at `q(k)`, `s(k)`; reads
-/// may reach index -1).
+/// `BlastGetStartForGappedAlignmentNucl`. Keeps the HSP's gapped start if a
+/// run of more than 10 identities passes through it. As in BLAST, the start
+/// itself is counted twice. Otherwise moves it to the middle of the first run
+/// of more than 15 identities on the start diagonal, or of the longest run.
+/// Reads may reach index -1.
 pub fn start_for_gapped(q: impl Fn(i32) -> u8, s: impl Fn(i32) -> u8, q_off: i32, q_end: i32, s_off: i32, s_end: i32,
                         q_gs: i32, s_gs: i32) -> (i32, i32) {
     let mut run = 10i32;
@@ -365,19 +361,16 @@ pub fn start_for_gapped(q: impl Fn(i32) -> u8, s: impl Fn(i32) -> u8, q_off: i32
     if max_score > 0 { (max_offset, max_offset + s0 - q0) } else { (q_gs, s_gs) }
 }
 
-/// window of `offsets_for_gapped` (HSP_MAX_WINDOW)
 pub(crate) const HSP_MAX_WINDOW: i32 = 11;
 
-/// `BlastGetOffsetsForGappedAlignment` (not position-based), for HSPs whose
-/// gapped start is (0, 0): the middle of a short HSP; else the end of the
-/// best-scoring 11-letter window along its start diagonal (first best
-/// wins), if positive; else near the HSP's end, if the window ending there
-/// scores positive; else None (BLAST deletes the HSP).
+/// `BlastGetOffsetsForGappedAlignment` for HSPs whose gapped start is
+/// (0, 0). Uses the middle of a short HSP, else the end of the best-scoring
+/// 11-letter window on the start diagonal if positive, else a point near the
+/// HSP's end if the last window scores positive. Returns None when BLAST
+/// would delete the HSP.
 ///
-/// Not seen in any captured call (a (0, 0) start needs a seed at the start
-/// of both the query strand and the subject whose ungapped extension is
-/// under 8 bases, which cannot reach the ungapped cutoff), so this port is
-/// checked against the C source only, not against BLAST's output.
+/// We have never seen this path in real runs, since a (0, 0) start cannot
+/// reach the ungapped cutoff. It is checked against the C source only.
 pub fn offsets_for_gapped(m: &[[i32; 16]; 16], q: impl Fn(i32) -> u8, s: impl Fn(i32) -> u8, h: &TbHsp)
                           -> Option<(i32, i32)> {
     let (q_len, s_len) = (h.q_end - h.q_off, h.s_end - h.s_off);
@@ -408,9 +401,9 @@ pub fn offsets_for_gapped(m: &[[i32; 16]; 16], q: impl Fn(i32) -> u8, s: impl Fn
 pub(crate) const MAX_SUBJECT_OFFSET: i32 = 90000;
 pub(crate) const MAX_TOTAL_GAPS: i32 = 3000;
 
-/// `AdjustSubjectRange`: for subjects of 90 kb or more, the part of the
-/// subject the alignment can reach. Returns (start, length, shift) with the
-/// start relative to the shift.
+/// `AdjustSubjectRange`. For subjects of 90 kb or more, limits the DP to the
+/// part the alignment can reach. Returns (start, length, shift), with start
+/// relative to shift.
 pub fn adjust_subject_range(s_start: i32, s_len: i32, q_start: i32, q_len: i32) -> (i32, i32, i32) {
     if s_len < MAX_SUBJECT_OFFSET {
         return (s_start, s_len, 0);
@@ -441,12 +434,9 @@ mod tests {
         }
     }
 
-    /// The lane engine's traceback mode, every backend and width this CPU
-    /// runs, against the literal `ALIGN_EX` (score, end cell and walk) on
-    /// random matrices, gap costs and X-drops, related query/subject pairs
-    /// with ambiguity codes on both sides (query rows on one are evicted),
-    /// both directions, in batches (lanes refilled mid-flight), with some
-    /// X-drops large enough to force evictions on band width.
+    /// Every lane backend this CPU supports must match scalar `ALIGN_EX` on
+    /// random matrices, gap costs, X-drops and related sequences with
+    /// ambiguity codes. Some X-drops are large enough to force evictions.
     #[test]
     fn lane_traceback_matches_align_ex() {
         use crate::extend::gapped::lanes as gapped_simd;
@@ -473,8 +463,8 @@ mod tests {
                                complexity: None, reward: 0, expect: 10.0, karlin: vec![None; 2],
                                eff_searchsp: vec![0; 2], round_down: false , greedy: None, percent_identity: 0.0,
                                tries: true, per_query: false };
-            // subject: random bases, a few ambiguity codes; query: a mutated
-            // slice of it
+            // Random subject with a few ambiguity codes, and a mutated slice
+            // of it as the query.
             let s_len = rng.range(20, 2500) as usize;
             let subj: Vec<u8> = (0..s_len)
                 .map(|_| if rng.below(300) == 0 { rng.range(4, 14) as u8 } else { rng.below(4) as u8 })
@@ -503,7 +493,7 @@ mod tests {
             for _ in 0..rng.range(1, 60) {
                 let c = &q.contexts[rng.below(q.contexts.len() as u64) as usize];
                 let q_start = rng.below(c.len as u64) as i32;
-                // near the matching diagonal mostly
+                // Mostly near the matching diagonal.
                 let s_start = if rng.below(4) == 0 {
                     rng.below(s_len as u64) as i32
                 } else {
@@ -558,8 +548,7 @@ mod tests {
         eprintln!("{total} traceback DPs identical over every backend here ({walked} edit runs); {ev}");
     }
 
-    /// BLAST's value for 20p53g.matrix (the EP line of the median EDTA
-    /// call's digest).
+    /// Expected value is what rmblastn reports for 20p53g.matrix.
     #[test]
     fn complexity_lambda_matches_blast() {
         let path = concat!(env!("HOME"), "/rmfast-work/src/RepeatMasker/Matrices/ncbi/nt/20p53g.matrix");

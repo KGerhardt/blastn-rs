@@ -1,12 +1,8 @@
-//! The scheduler (docs/plan.md M9, docs/parallel_proposals/scheduling.md):
-//! the calling thread walks the work items in order and commits each, so
-//! output never depends on the thread count or on which item finishes
-//! first; helper jobs on the pool run items ahead of it and the caller
-//! takes (or validates) their results. No thread waits at a barrier, and
-//! with no idle worker the caller simply runs the serial loop.
-
-// ---------------------------------------------------------------------------
-// caller-first (docs/parallel_proposals/scheduling.md, plan M9 step 6)
+//! Work scheduling. The calling thread walks the work items in order and
+//! commits each one, so output does not depend on the thread count or on
+//! which item finishes first. Helper jobs on the pool run items ahead of
+//! the caller and the caller takes their results. There are no barriers,
+//! and when no worker is idle the caller just runs the serial loop.
 
 thread_local! {
     /// How many items of parallel streams this thread is running inside.
@@ -29,23 +25,18 @@ impl Drop for ItemGuard {
     }
 }
 
-/// Whether this thread is inside an item that runs alongside others (a
-/// stream with helpers). Join-based parallelism (`par_iter`, parallel
-/// sorts) must not start there: a thread waiting in a join runs other
-/// queued work, which may be another item's whole search, and stalls its
-/// own item behind it. See [`crate::seq::pool::join_ok`].
+/// Whether this thread is inside an item of a stream with helpers.
+/// Join-based parallelism must not start there, because a thread waiting
+/// in a join may pick up another item's whole search and stall its own.
 pub(crate) fn in_item() -> bool {
     IN_ITEM.with(|c| c.get() > 0)
 }
 
-/// `f` run as one of `pool`'s workers when called from outside it (and
-/// outside any item): the run's parts then all start on workers, so every
-/// part's nested streams may have helpers. A thread outside the pool runs
-/// the nested streams of its own part serially (see [`caller_first`]);
-/// with fewer parts in flight than threads, that part was the run's tail
-/// while idle workers helped the others (w03, 33 parts at T=64: the
-/// caller's part 335 s, the others 160-186 s). Called where the pool is
-/// idle (a run's top level), so the injected job starts at once.
+/// Runs `f` on one of `pool`'s workers when called from outside the pool.
+/// A thread outside the pool runs its nested streams serially (see
+/// [`caller_first`]), which made its part the slowest of the run. Call this
+/// at the top level of a run, where the pool is idle and the job starts
+/// at once.
 pub(crate) fn on_pool<R: Send>(pool: Option<&rayon::ThreadPool>, f: impl FnOnce() -> R + Send) -> R {
     match pool {
         Some(p) if p.current_thread_index().is_none() && !in_item() => p.install(f),
@@ -58,7 +49,7 @@ const REAL: u8 = 1;
 const SPEC: u8 = 2;
 const DONE: u8 = 3;
 const FAILED: u8 = 4;
-/// done and committed ahead of the caller ([`caller_first_unordered`])
+/// Done and committed ahead of the caller ([`caller_first_unordered`]).
 const TAKEN: u8 = 5;
 
 struct Slot<X> {
@@ -68,22 +59,22 @@ struct Slot<X> {
 
 struct Shared<X> {
     slots: Box<[Slot<X>]>,
-    /// the item the caller is on
+    /// The item the caller is on.
     head: std::sync::atomic::AtomicUsize,
     window: usize,
-    /// no more claims (the stream ended or failed)
+    /// No more claims; the stream ended or failed.
     closed: std::sync::atomic::AtomicBool,
-    /// helper jobs spawned and not yet exited
+    /// Helper jobs spawned and not yet exited.
     live: std::sync::atomic::AtomicUsize,
-    /// some helper job has started: the pool has had an idle worker
+    /// Set once a helper starts, meaning the pool had an idle worker.
     started: std::sync::atomic::AtomicBool,
     park: (std::sync::Mutex<()>, std::sync::Condvar),
 }
 
 impl<X> Shared<X> {
-    /// Claim a free item in the window to run ahead of the caller: the highest
-    /// (helpers, keeping away from the caller) or the lowest past the head
-    /// (the caller helping while it waits).
+    /// Claims a free item in the window. Helpers take the highest, to stay
+    /// away from the caller. The caller, while waiting, takes the lowest
+    /// past the head.
     fn claim(&self, highest: bool) -> Option<usize> {
         use std::sync::atomic::Ordering::*;
         if self.closed.load(Acquire) {
@@ -95,8 +86,7 @@ impl<X> Shared<X> {
         if highest { (h + 1..end).rev().find(|&k| try_k(k)) } else { (h + 1..end).find(|&k| try_k(k)) }
     }
 
-    /// Run item `k` ahead of the caller (claimed SPEC) and publish the
-    /// result.
+    /// Runs claimed item `k` ahead of the caller and publishes the result.
     fn run_spec<F: Fn(usize) -> X>(&self, k: usize, spec: &F) {
         use std::sync::atomic::Ordering::*;
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -116,49 +106,41 @@ impl<X> Shared<X> {
     }
 }
 
-/// Counts of how a stream's items were run (`BLAST_RS_TIMING`).
+/// Counts of how a stream's items were run, reported with BLAST_RS_TIMING.
 #[derive(Default, Debug, Clone, Copy)]
 pub(crate) struct CfStats {
-    /// items the caller ran for real
+    /// Pieces the caller ran itself.
     pub(crate) real: u64,
-    /// items a helper (or the waiting caller) ran ahead and the caller then
-    /// took
+    /// Items run ahead of the caller, by a helper or the waiting caller.
     pub(crate) spec: u64,
-    /// of those, run by the caller while it waited for the head item
+    /// Of those, the ones the caller ran while waiting for the head item.
     pub(crate) caller_spec: u64,
-    /// times the caller parked on a running head item
+    /// Times the caller parked on a head item a helper was running.
     pub(crate) waits: u64,
-    /// helper jobs spawned
     pub(crate) jobs: u64,
-    /// items the caller ran merged into a preceding real run
+    /// Items the caller merged into a preceding piece.
     pub(crate) merged: u64,
-    /// nanoseconds the caller spent parked on a head item a helper ran
+    /// Time the caller spent parked, in nanoseconds.
     pub(crate) wait_ns: u64,
 }
 
-/// Run items `0..n`, the calling thread first (docs/parallel_proposals/
-/// scheduling.md §2): the caller walks the items in order and calls
-/// `step(k..m, None)` to run items k..m itself as one piece and commit
-/// them, or `step(k..k+1, Some(x))` with item k's result from a helper to
-/// commit. Item boundaries never change output: a merged range is what the
-/// items run in order would give. Up to `helpers` helper
-/// jobs on `pool` run items ahead of the caller, within `window` of it,
-/// highest first (away from the caller, which runs the front), with
-/// `spec(k)`; a job that no idle worker picks up never
-/// runs, and with no helpers this is the serial loop. Item 0 is always the
-/// caller's. When the caller reaches an item a helper is still running, it
-/// runs another free item ahead while it waits (no idle caller).
-/// Run merging (§2.4): once item 0 is done, if no helper job has started
-/// (no idle worker: a busy pool), the caller claims the free items after
-/// the one it is on, up to the window, and runs them as one piece; small
-/// items cut for threads that never came then cost what one item costs.
-/// The first error from `step` stops the stream; helpers then stop
-/// claiming. A helper that panics leaves its item to the caller.
+/// Runs items `0..n` with the calling thread in charge. The caller walks
+/// the items in order and calls `step(k..m, None)` to run and commit items
+/// k..m itself as one piece, or `step(k..k+1, Some(x))` to commit a result
+/// a helper produced with `spec(k)`. Merging items into one piece must give
+/// the same output as running them one by one.
 ///
-/// Spawns are scoped, so `spec` may borrow the caller's frame: from a pool
-/// worker they go to its own deque (only idle workers steal them, and at
-/// the end the caller pops its own unstarted ones); from outside the pool
-/// they go to the pool's injector.
+/// Up to `helpers` jobs on `pool` run items ahead of the caller, within
+/// `window` of it, starting from the far end. Jobs no idle worker picks up
+/// never run, so with a busy pool this is the serial loop. Item 0 always
+/// belongs to the caller. If the caller reaches an item a helper is still
+/// running, it runs another free item while it waits. If no helper has
+/// started after item 0, the caller merges following items into its
+/// pieces, so small items cut for threads that never came cost little.
+///
+/// The first error from `step` stops the stream. A helper that panics
+/// leaves its item to the caller. Spawns are scoped, so `spec` may borrow
+/// from the caller's frame.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn caller_first<X, F, C>(pool: Option<&rayon::ThreadPool>, helpers: usize, n: usize, window: usize,
                                     spec: F, step: C) -> Result<CfStats, String>
@@ -170,12 +152,10 @@ where
     caller_first_in(pool, helpers, n, window, false, spec, step)
 }
 
-/// [`caller_first`] for a consumer that takes items in any order: a
-/// helper's finished item is committed (`step(k..k+1, Some(x))`) as soon
-/// as the caller is between pieces or parked, not when the caller reaches
-/// it, and helpers claim anywhere ahead of the caller (no window). The
-/// caller's own pieces still run and commit as in [`caller_first`]; every
-/// item is committed exactly once.
+/// [`caller_first`] for a consumer that accepts items in any order. A
+/// helper's result is committed as soon as the caller is between pieces or
+/// parked, and helpers may claim anywhere ahead of the caller. Every item
+/// is still committed exactly once.
 pub(crate) fn caller_first_unordered<X, F, C>(pool: Option<&rayon::ThreadPool>, helpers: usize, n: usize, spec: F,
                                               step: C) -> Result<CfStats, String>
 where
@@ -196,16 +176,14 @@ where
 {
     use std::sync::atomic::Ordering::*;
     let mut stats = CfStats::default();
-    // A thread outside the pool, inside an item of a stream with helpers
-    // (the caller's own part): its spawns would go to the injector, which
-    // busy workers look at only when they run out of their own work, and
-    // the scope's end would wait until each was taken. Its nested streams
-    // run serially instead (the pool's workers are on the other items).
-    // The engine starts its parts on workers ([`on_pool`]), so this is a
-    // library caller's case.
+    // A thread outside the pool that is inside an item of a stream with
+    // helpers runs its nested streams serially. Its spawns would go to the
+    // injector, which busy workers only check when out of work, and the
+    // scope would wait for each to be taken. The engine avoids this case
+    // with on_pool, so it only arises for library callers.
     let pool = pool.filter(|p| helpers > 0 && n > 1 && (p.current_thread_index().is_some() || !in_item()));
     let Some(pool) = pool else {
-        // one thread: one piece
+        // One thread: run everything as one piece.
         if n > 0 {
             stats.real += 1;
             stats.merged += n as u64 - 1;
@@ -245,7 +223,8 @@ where
             }
         };
         spawn_up_to(&mut stats);
-        // eager: commit every finished helper item ahead of the caller
+        // Unordered mode: commit every finished helper item ahead of the
+        // caller.
         let any_done = |k: usize| (k + 1..n.min(k + 1 + sh.window)).any(|j| sh.slots[j].state.load(Acquire) == DONE);
         let drain = |k: usize, stats: &mut CfStats, step: &mut C| -> Result<(), String> {
             for j in k + 1..n.min(k + 1 + sh.window) {
@@ -282,7 +261,8 @@ where
                         DONE => break slot.out.lock().unwrap_or_else(|e| e.into_inner()).take(),
                         FAILED => break None,
                         _ => {
-                            // a helper runs the head item: run another one meanwhile
+                            // A helper is running the head item. Run another
+                            // one meanwhile.
                             if let Some(j) = sh.claim(false) {
                                 stats.caller_spec += 1;
                                 sh.run_spec(j, spec);
@@ -299,7 +279,7 @@ where
                                 if slot.state.load(Acquire) != SPEC {
                                     break;
                                 }
-                                // eager: commit what finished meanwhile
+                                // Unordered mode: commit what finished meanwhile.
                                 drain(k, &mut stats, &mut step)?;
                             }
                             stats.wait_ns += t.elapsed().as_nanos() as u64;
@@ -312,10 +292,10 @@ where
                 } else {
                     stats.real += 1;
                     if k > 0 && !sh.started.load(Acquire) {
-                        // no helper has started (the pool is busy): one
-                        // more item with this one, then look again (a
-                        // whole window taken here ran serially on the
-                        // caller after the pool had freed up)
+                        // No helper has started, so the pool is busy. Take
+                        // one more item and check again. Taking a whole
+                        // window here left it running serially on the
+                        // caller after the pool had freed up.
                         let end = n.min(k + 2);
                         while m < end && sh.slots[m].state.compare_exchange(FREE, REAL, AcqRel, Relaxed).is_ok() {
                             m += 1;
@@ -338,23 +318,21 @@ where
     out.map(|()| stats)
 }
 
-/// What a [`stream`]'s source gives: jobs, nothing yet, or the end.
+/// What a [`stream`]'s source returns.
 pub(crate) enum More<J> {
     Jobs(Vec<J>),
     Later,
     End,
 }
 
-/// Runs jobs that arrive while earlier ones run (the parts of a query file
-/// read in windows), unordered: each job hands its results on itself.
-/// Whichever thread finds fewer than `low` jobs waiting asks `more` for
-/// the next ones (one thread at a time; `more(true)`: it has nothing to
-/// run, so the source may wait for them), and every thread runs waiting
-/// jobs in arrival order: the caller, and up to `helpers` helper jobs on
-/// `pool`, spawned as jobs arrive; a helper that finds nothing waiting
-/// waits for the source if no other thread does, else leaves. No barrier
-/// between arrivals, and no thread busy with a job holds the next ones up.
-/// The first error stops the stream: no job starts after it.
+/// Runs jobs that keep arriving while earlier ones run, such as parts of a
+/// query file read in windows. Jobs pass on their own results, so order
+/// does not matter. Any thread that finds fewer than `low` jobs queued
+/// asks `more` for more, one thread at a time. `more(true)` means the
+/// asking thread has nothing to run, so the source may block. The caller
+/// and up to `helpers` helper jobs run queued jobs in arrival order. A
+/// helper with nothing to do waits on the source if no other thread is,
+/// and otherwise exits. The first error stops the stream.
 pub(crate) fn stream<J, M, R>(pool: Option<&rayon::ThreadPool>, helpers: usize, low: usize, more: M, run: R)
                               -> Result<CfStats, String>
 where
@@ -365,11 +343,10 @@ where
     stream_with(pool, helpers, low, more, run, true)
 }
 
-/// [`stream`], `helpers_wait` false: a helper that finds nothing waiting
-/// leaves instead of waiting for the source (only the caller waits), for a
-/// source that may block on someone outside the pool: helpers parked on
-/// sources of several streams sharing one pool could take every worker and
-/// stall them all (MaskerAide's mode-3 lanes).
+/// [`stream`] with `helpers_wait` false: idle helpers exit instead of
+/// waiting on the source. Use this when the source may block on something
+/// outside the pool, since helpers of several streams parked on their
+/// sources could otherwise hold every worker.
 pub(crate) fn stream_with<J, M, R>(pool: Option<&rayon::ThreadPool>, helpers: usize, low: usize, mut more: M, run: R,
                                    helpers_wait: bool)
                               -> Result<CfStats, String>
@@ -382,7 +359,7 @@ where
     let mut stats = CfStats::default();
     let pool = pool.filter(|p| helpers > 0 && (p.current_thread_index().is_some() || !in_item()));
     let Some(pool) = pool else {
-        // one thread: the jobs in order
+        // One thread: run the jobs in order.
         loop {
             match more(true)? {
                 More::Jobs(v) => {
@@ -432,7 +409,7 @@ where
                 }
             }
         }
-        // the helpers finish their jobs before the scope ends
+        // Helpers finish their current jobs before the scope ends.
         sh.stop.store(true, Release);
     });
     stats.spec += sh.spec.load(Relaxed);
@@ -446,16 +423,16 @@ where
 /// What a source may wait for in [`Stream::refill`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Wait {
-    /// neither the source's lock nor its jobs
+    /// Wait for nothing.
     No,
-    /// the lock, and the jobs when nothing waits (the caller)
+    /// Wait for the lock, and for jobs if none are queued. Used by the
+    /// caller.
     Lock,
-    /// the jobs when nothing waits, if no other thread holds the source (a
-    /// helper)
+    /// Wait for jobs if none are queued and no other thread holds the
+    /// source. Used by helpers.
     IfFree,
 }
 
-/// [`stream`]'s shared state.
 struct Stream<'r, J, M, R> {
     queue: std::sync::Mutex<std::collections::VecDeque<J>>,
     more: std::sync::Mutex<M>,
@@ -468,9 +445,7 @@ struct Stream<'r, J, M, R> {
     run: &'r R,
     helpers: usize,
     low: usize,
-    /// helpers may wait on the source when nothing is waiting (else they
-    /// leave: a caller's source that can block must never hold a pool
-    /// worker)
+    /// Whether idle helpers may wait on the source rather than exit.
     helpers_wait: bool,
 }
 
@@ -508,8 +483,8 @@ where
         }
     }
 
-    /// Asks the source for jobs until `low` wait (or it has none ready);
-    /// true if any came.
+    /// Asks the source for jobs until `low` are queued or none are ready.
+    /// Returns true if any were added.
     fn refill(&self, wait: Wait) -> bool {
         use std::sync::atomic::Ordering::*;
         if self.ended.load(Acquire) || self.stop.load(Acquire) {
@@ -543,7 +518,7 @@ where
         added
     }
 
-    /// Helpers up to `helpers`, at most one per waiting job.
+    /// Spawns helpers up to `helpers`, at most one per queued job.
     fn spawn_up_to<'s>(&'s self, s: &rayon::Scope<'s>)
     where
         'r: 's,
@@ -574,8 +549,8 @@ where
                     self.spec.fetch_add(1, Relaxed);
                     self.one(j);
                 }
-                // nothing waiting: wait for the source unless another
-                // thread does
+                // Nothing queued. Wait on the source unless another thread
+                // already is.
                 None => {
                     if !self.refill(if self.helpers_wait { Wait::IfFree } else { Wait::No }) {
                         break;
@@ -588,9 +563,8 @@ where
     }
 }
 
-/// `f(i)` for every `i` in `0..n`, in order, on the caller plus up to
-/// `helpers` helper jobs ([`caller_first`] over blocks of items, so a busy
-/// pool costs the caller nothing but its own work).
+/// Collects `f(i)` for `i` in `0..n`, in order, using [`caller_first`]
+/// over blocks of items.
 pub(crate) fn fill<T: Send>(pool: Option<&rayon::ThreadPool>, helpers: usize, n: usize,
                             f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let blocks = if helpers == 0 || pool.is_none() { 1 } else { n.min(8 * (helpers + 1)) };
@@ -611,10 +585,10 @@ pub(crate) fn fill<T: Send>(pool: Option<&rayon::ThreadPool>, helpers: usize, n:
     out
 }
 
-/// The one-core chaos schedule (`BLAST_RS_SCHED=chaos`): a pseudo-random
-/// half of items 1.. run as helpers would, in a pseudo-random order first, then
-/// every item is stepped in order as [`caller_first`] would, the others in
-/// merged runs of pseudo-random length.
+/// Single-threaded randomized schedule for testing (BLAST_RS_SCHED=chaos).
+/// A random half of items 1.. are run first in random order as helpers
+/// would run them. Then all items are stepped in order as in
+/// [`caller_first`], the rest in merged pieces of random length.
 pub(crate) fn chaos<X, F, C>(seed: u64, n: usize, spec: F, mut step: C) -> Result<CfStats, String>
 where
     F: Fn(usize) -> X,
@@ -644,8 +618,8 @@ where
             k += 1;
             continue;
         }
-        // a merged caller run: up to the next helper-run item, at most a
-        // pseudo-random length
+        // Merged caller piece, up to the next helper-run item and at most
+        // a random length.
         let cap = 1 + (rnd() % 4) as usize;
         let mut m = k + 1;
         while m < n && m - k < cap && done[m].is_none() {
@@ -661,7 +635,7 @@ where
 
 static CF: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
-/// Add a stream's counts to the run's (`BLAST_RS_TIMING`).
+/// Adds a stream's counts to the run totals.
 pub(crate) fn record(s: &CfStats) {
     use std::sync::atomic::Ordering::Relaxed;
     for (c, v) in CF.iter().zip([s.real, s.spec, s.caller_spec, s.waits, s.jobs, s.merged, s.wait_ns]) {
@@ -669,15 +643,14 @@ pub(crate) fn record(s: &CfStats) {
     }
 }
 
-/// Adds counts in [`recorded`]'s order (a worker process's).
+/// Adds counts from a worker process, in [`recorded`]'s order.
 pub(crate) fn add_recorded(v: &[u64]) {
     for (c, &x) in CF.iter().zip(v) {
         c.fetch_add(x, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
-/// The run's caller-first counts: real, spec, caller_spec, waits, jobs,
-/// merged, and the caller's parked time (ns).
+/// Run totals in [`CfStats`] field order.
 pub(crate) fn recorded() -> [u64; 7] {
     std::array::from_fn(|i| CF[i].load(std::sync::atomic::Ordering::Relaxed))
 }

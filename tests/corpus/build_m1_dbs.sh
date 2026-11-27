@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
-# build_m1_dbs.sh <corpus dir> [makeblastdb]: extra databases for the M1
-# (database layer) gate, built with stock makeblastdb 2.17.0 into
-# <corpus>/db_m1. Inputs come from the corpus (build_dbs.sh, make_corpus.py).
+# build_m1_dbs.sh <corpus dir> [makeblastdb]
+# Extra databases for the database-layer tests, built with stock makeblastdb
+# 2.17.0 into <corpus>/db_m1 from the corpus FASTA files.
 set -euo pipefail
 C=${1:?usage: build_m1_dbs.sh <corpus dir> [makeblastdb]}
 MK=${2:-$HOME/rmfast-work/tools/ncbi-blast-2.17.0/ncbi-blast-2.17.0+/bin/makeblastdb}
 D=$C/db_m1; mkdir -p "$D"
 mk() { "$MK" -dbtype nucl "$@" > /dev/null; }
-# format version 4
+# Format version 4.
 mk -in "$C/dbfa/viral.fa" -out "$D/viral_v4" -title viral_v4 -blastdb_version 4
 mk -in "$C/dbfa/bact3.fa" -out "$D/bact3_v4" -title bact3_v4 -blastdb_version 4
-# multi-volume with -parse_seqids
+# Multi-volume with -parse_seqids.
 mk -in "$C/dbfa/bact.fa" -out "$D/bact_mv_ps" -title bact_mv_ps -parse_seqids -max_file_sz 4MB
-# adversarial records: IUPAC codes, lower case, odd titles, duplicates
+# Awkward records: IUPAC codes, lower case, odd titles, duplicates.
 python3 -I - "$D/adv.fa" "$D/longid.fa" <<'PY'
 import random, sys
 rng = random.Random(7)
@@ -46,12 +46,12 @@ with open(sys.argv[2], 'w') as f:
 PY
 mk -in "$D/adv.fa" -out "$D/adv" -title adv
 mk -in "$D/longid.fa" -out "$D/longid" -title longid
-# empty title line and a record with no sequence are rejected or kept as makeblastdb decides
+# Empty title line; whatever makeblastdb does with it is the reference.
 printf '>\nACGTACGTAC\n>notempty\nACGT\n' > "$D/empty_title.fa"
 mk -in "$D/empty_title.fa" -out "$D/empty_title" -title empty_title || echo "makeblastdb refused empty_title.fa" >&2
 
 # -parse_seqids with every Seq-id kind, several ids per line, Ctrl-A joined
-# definition lines (one OID, several Blast-def-lines), bare accessions
+# definition lines and bare accessions.
 python3 -I - "$D/ids.fa" <<'PY'
 import random, sys
 rng = random.Random(11)
@@ -68,14 +68,14 @@ with open(sys.argv[1], 'w') as f:
     for i, x in enumerate(ids):
         f.write('>%s title for %d\n%s\n' % (x, i, seq(80 + i)))
     f.write('>ref|NM_200001.1|\n' + seq(90) + '\n')
-    # records with a gi-only id last: stock makeblastdb 2.17.0 aborts when one
-    # is followed by another record ("Input id list not in ascending oid
-    # order", CWriteDB_LMDB::x_CreateOidToSeqidsLookupFile)
+    # gi-only ids go last. Stock makeblastdb 2.17.0 aborts when one is
+    # followed by another record ("Input id list not in ascending oid order",
+    # CWriteDB_LMDB::x_CreateOidToSeqidsLookupFile).
     f.write('>gb|AB100001.1| first title\x01ref|NM_100001.1| second title\x01gi|444 third\n' + seq(120) + '\n')
     f.write('>gi|123456 title gi only\n' + seq(95) + '\n')
 PY
 mk -in "$D/ids.fa" -out "$D/ids_ps" -title ids_ps -parse_seqids || echo "makeblastdb refused ids.fa" >&2
-# gnl ids, and Ctrl-A deflines that start with an id and no title
+# gnl ids, and Ctrl-A deflines with an id but no title.
 printf '>gnl|MYDB|42 numeric tag\nACGTACGTACGTAGCTAGCTAGCATCG\n>gnl|MYDB|7 another\nTTGACCAGTAGCATGCATGCAGT\n>lcl|99 numeric local\nGGGATTACAGATTACA\n>gnl|MYDB|tag_one string tag\nACGATCGATCGATTTT\n>gnl|X|a\001gnl|X|b\001lcl|c no title variety\nACGTTGCAACGTTGCAAC\n' > "$D/ids2.fa"
 mk -in "$D/ids2.fa" -out "$D/ids2_ps" -title ids2_ps -parse_seqids
 ls "$D" | sed -n 's/\.nin$//p; s/\.nal$/ (alias)/p'

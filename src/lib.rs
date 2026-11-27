@@ -1,10 +1,9 @@
-//! blast_rs: NCBI BLAST 2.17's blastn and RMBlast's rmblastn in Rust, one
-//! search engine for every task, byte-identical to BLAST (docs/plan.md,
-//! docs/decisions.md; the documents are indexed in docs/README.md).
+//! blast_rs: NCBI BLAST 2.17's blastn and RMBlast's rmblastn in Rust. All
+//! tasks share one search engine, and output matches BLAST's.
 //!
-//! Public API used by other tools (kept stable; pinned by tests/api.rs):
-//! [`rmblastn::call`], [`rmblastn::Libraries`], [`rmblastn::version`],
-//! [`makeblastdb::run`].
+//! The stable API used by other tools is [`rmblastn::call`],
+//! [`rmblastn::Libraries`], [`rmblastn::version`] and [`makeblastdb::run`]
+//! (covered by tests/api.rs).
 
 pub mod alloc;
 pub mod cli;
@@ -21,15 +20,15 @@ pub mod repeatmasker;
 #[cfg(feature = "store")]
 pub mod results;
 pub mod scoring;
-/// One library entry for every search (blastn tasks, rmblastn).
+/// Library entry point for all searches.
 #[cfg(feature = "store")]
 pub mod search;
 pub mod seed;
 pub mod seq;
 pub mod traceback;
 
-// the stable public paths (MaskerAide)
+// Stable public paths used by MaskerAide.
 pub use db::makeblastdb;
-/// The rayon a caller builds its pool with for `rmblastn::call_in`.
+/// Re-exported so callers of `rmblastn::call_in` build their pool with the same rayon.
 pub use rayon;
 pub use repeatmasker::rmblastn;

@@ -1,20 +1,17 @@
-//! dbcheck: a `-db` string as blast-rs's database layer opens it, printed
-//! for comparison with BLAST (tests/gates/db.py):
+//! Prints how blast-rs opens a `-db` string, for comparison with BLAST.
 //!
 //!   dbcheck '<-db string>' [--chunks] [--ids] [--seqs]
 //!
-//! Lines: `title`, `num_seqs`, `total_length`, `max_len`, `version`, `volume <path>`
-//! (as `blastdbcmd -info` reports them), the totals the search reads (`D ...`, as
-//! instrument_dbtotals.py prints them) and, with --seqs, one line per
-//! searched OID: `<oid> <length> <sequence>` (blastdbcmd -outfmt
-//! '%o %l %s'). Errors go to stderr with exit status 2.
+//! Prints the fields `blastdbcmd -info` reports, the totals the search reads
+//! (`D` line) and, with --seqs, `<oid> <length> <sequence>` per searched OID
+//! like `blastdbcmd -outfmt '%o %l %s'`. Errors go to stderr with exit
+//! status 2.
 
 use blast_rs::db::seqdb::SeqDb;
 use std::io::{self, Write};
 
-/// `dbcheck --subject <fasta> [--loc a-b] [--lcase]`: the D line and one
-/// S line per subject, as instrument_dbtotals.py / instrument_subjects.py
-/// print them for `blastn -subject`.
+/// `dbcheck --subject <fasta> [--loc a-b] [--lcase]` prints the D line and
+/// one S line per subject, as seen by `blastn -subject`.
 fn subject_mode(a: &[String]) {
     use blast_rs::db::subjects;
     let path = &a[1];
@@ -45,7 +42,7 @@ fn subject_mode(a: &[String]) {
              t.num_seqs_stats, t.max_len, t.min_len, t.avg_len, t.used_total_length, t.used_num_seqs);
     for (oid, s) in subj.iter().enumerate() {
         if s.is_empty() {
-            continue; // the engine skips subjects shorter than its minimum
+            continue; // the engine skips subjects below its minimum length
         }
         let ranges = if s.seq_ranges.is_empty() {
             "-".to_string()
@@ -54,12 +51,12 @@ fn subject_mode(a: &[String]) {
         };
         println!("S\t{oid}\t{}\t{:016x}\t{:016x}\t{}\t{}\t{ranges}", s.len(), subjects::fnv1a(&s.packed),
                  subjects::fnv1a(&s.blastna), if s.seq_ranges.is_empty() { 0 } else { 1 }, s.seq_ranges.len());
-        // then its chunks, as the engine scans them right after
+        // Then its chunks, in the order the engine scans them.
         print_chunks(oid, s.len() as i32, &s.seq_ranges);
     }
 }
 
-/// K lines: a subject's chunks as instrument_chunks.py prints them.
+/// Prints a subject's chunks as K lines.
 fn print_chunks(oid: usize, len: i32, soft: &[(i32, i32)]) {
     for c in blast_rs::db::seqdb::chunks(len, soft) {
         let r = c.ranges.iter().map(|(l, r)| format!("{l}-{r}")).collect::<Vec<_>>().join(",");
@@ -104,8 +101,8 @@ fn main() {
         }
     }
     if a.iter().any(|x| x == "--ids") {
-        // per definition line of each searched OID, as blastdbcmd -outfmt
-        // '%o %T %i %a %g %t' writes them (CBlastDeflineUtil)
+        // One line per defline of each searched OID, matching
+        // blastdbcmd -outfmt '%o %T %i %a %g %t'.
         use blast_rs::db::defline::{SeqId, worst_rank};
         for oid in (0..db.num_oids()).filter(|&i| db.included(i)) {
             match db.deflines(oid) {

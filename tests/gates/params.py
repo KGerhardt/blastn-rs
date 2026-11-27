@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""M3 steps 5-6 gate: a batch's derived search parameters (cutoffs, X-drops,
-hit-saving cutoffs, effective lengths) against BLAST's, for blastn.
+"""Compares a batch's derived search parameters (cutoffs, X-drops,
+hit-saving cutoffs, effective lengths) with BLAST's, for blastn.
 
     python3 -I tests/gates/params.py [--filter REGEX]
 
-Oracle: the instrumented blastn (blastn.digest, RMB_DIGEST) on a query and
-a -subject that it hits, so every stage runs. From the digest, the first
-batch's lines (docs/spec/scoring_stats.md §4, §6):
+The reference is instrumented blastn run on a query and a -subject it hits,
+so every stage runs. The first batch's digest lines are compared:
   P   per context: ungapped cutoff, X-drop      (BlastInitialWordParameters)
   E   per context: search space, adjustment, valid, hit cutoff, gapped block
   EP  gap_x_dropoff_final, round_down           (traceback)
@@ -15,9 +14,8 @@ batch's lines (docs/spec/scoring_stats.md §4, §6):
       tabular output); blast-rs recomputes the last two from the score
       with its own parameters and formatting
 normalised to `paramcheck`'s form. A case passes when every line BLAST
-prints is identical to blast-rs's (lines BLAST doesn't print, e.g. G/EP of
-an ungapped search, aren't compared). Options in OURS_ONLY go to blast-rs
-alone (-warts-and-all).
+prints matches blast-rs's; lines BLAST does not print, such as G/EP for an
+ungapped search, are skipped. Options in OURS_ONLY go to blast-rs alone.
 """
 import os
 import random
@@ -63,7 +61,8 @@ def fixtures():
         'long': seq(3000),
     }
     paths = {}
-    # many partial copies, 5-35% diverged, both strands: weak to strong HSPs
+    # Many partial copies, 5-35% diverged, on both strands, giving weak to
+    # strong HSPs.
     noisy = seq(1200)
     rc = lambda x: x[::-1].translate(str.maketrans('ACGT', 'TGCA'))
     parts = []
@@ -75,7 +74,7 @@ def fixtures():
     big = seq(120_000)   # a bit score above 99999 needs a ~100 kb alignment
     paths['big'] = (fasta('q_big', [big]), fasta('s_big', [seq(500) + big + seq(500)]))
     for k, s in q.items():
-        # subjects: the query (lightly mutated) in random flanks, and filler
+        # Subjects: the lightly mutated query in random flanks, plus filler.
         subj = [seq(300) + mutate(s, 0.03) + seq(500), seq(2000), seq(120) + s[: max(20, len(s) // 2)] + seq(90)]
         paths[k] = (fasta('q_' + k, [s]), fasta('s_' + k, subj))
     return paths
@@ -119,7 +118,8 @@ CASES = [
     ('overflow_warts', 'long', ['-task', 'megablast', '-dbsize', '1000000000000000', '-warts-and-all']),
     ('strand_plus', 'uni', ['-task', 'blastn', '-strand', 'plus']),
     ('strand_minus', 'gc', ['-task', 'megablast', '-strand', 'minus']),
-    # e-values and bit scores over many HSPs (formatting bands, round_down)
+    # E-values and bit scores over many HSPs, covering formatting bands and
+    # round_down.
     ('noisy_blastn', 'noisy', ['-task', 'blastn', '-evalue', '1000']),
     ('noisy_short', 'noisy', ['-task', 'blastn-short', '-evalue', '1000']),
     ('noisy_mb', 'noisy', ['-task', 'megablast', '-evalue', '1000']),

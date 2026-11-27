@@ -1,4 +1,4 @@
-//! Developer tools (feature `devtools`): readers for the instrumented
-//! BLAST oracles' digest files.
+//! Developer tools (feature `devtools`), currently a reader for digest
+//! files from an instrumented rmblastn.
 
 pub mod digest;

@@ -1,18 +1,15 @@
 #!/usr/bin/env python3
-"""run_gates.py: build once, then run a set of gates one after another (never
-two at once), printing each gate's verdict line and wall time.
+"""Build once, then run a set of comparison scripts one at a time, printing
+each one's result line and wall time.
 
     run_gates.py [quick|full|windowcheck] [--only NAME,...] [--no-build]
 
-quick (a few minutes): build, lib tests, frontend, ka, check_cli
-alu_chr21_1M. full: every component gate and the three RepeatMasker
-replays. windowcheck: the replays with BLAST_RS_WINDOW_CHECK. The e2e gate
-(e2e.py) is not in any set: local changes are checked by localized
-before/after comparisons (docs/plan.md, gate tiers). The verdict of each
-gate is its exit status; the table repeats each gate's last output line.
-Builds: `--features devtools` (gate checkers) into BLAST_RS_TARGET (default
-~/rmfast-work/build/blast_rs-target) and `--features devtools,tantan,ultra`
-into BLAST_RS_TARGET_FX for the mask gate.
+quick takes a few minutes: lib tests, frontend, ka and one RepeatMasker
+replay. full runs every component check and three RepeatMasker replays.
+windowcheck runs the replays with BLAST_RS_WINDOW_CHECK. e2e.py is not in
+any set. Each script's exit status is its result.
+Builds with `--features devtools` into BLAST_RS_TARGET, and with
+`--features devtools,tantan,ultra` into BLAST_RS_TARGET_FX for mask.py.
 """
 import os, subprocess, sys, time
 
@@ -44,8 +41,8 @@ CONF = ("conformance", ["bash", "-c", f"JOBS=4 {' '.join(NICE)} bash {HERE}/conf
                         f"{HOME}/rmfast-work/build/blastrs-warts.sh >/dev/null && bash {HERE}/conformance.sh cmp a gates"])
 SETS = {
     "quick": [LIB, ("frontend", NICE + ["bash", f"{HERE}/frontend.sh"]), G("ka"), cli("alu_chr21_1M")],
-    # windowed subject decoding checked against whole-subject decoding
-    # (BLAST_RS_WINDOW_CHECK) on the RepeatMasker replays
+    # Checks windowed subject decoding against whole-subject decoding on the
+    # RepeatMasker replays.
     "windowcheck": [("check_cli alu_chr21_1M windowcheck", ["env", "BLAST_RS_WINDOW_CHECK=1"] + cli("alu_chr21_1M")[1]),
                     ("check_cli gator_slice windowcheck", ["env", "BLAST_RS_WINDOW_CHECK=1"] + cli("gator_slice")[1])],
     "full": [TESTS, G("qlayer"), G("params"), G("ka"), G("db"), G("subject"), G("dust"), G("mask"), G("winmask"),

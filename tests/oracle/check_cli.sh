@@ -1,13 +1,11 @@
 #!/bin/bash
-# check_cli.sh <run> <out.tsv>: every captured rmblastn call of <run> replayed
-# through blast-rs's rmblastn binary exactly as RepeatMasker invoked it (its
-# arguments, BLASTMAT; the query from the blob store), stdout compared byte
-# for byte with rmblastn's captured output (.out.zst).
+# check_cli.sh <run> <out.tsv>
+# Replays every captured rmblastn call of <run> through blast-rs's rmblastn
+# with the original arguments and BLASTMAT, and compares stdout with the
+# captured RMBlast output.
 #
-# Environment: ORACLE (the captured runs' working directory, default
-# ~/rmfast-work/oracle/blastprof: the calls' -db paths are relative to it),
-# RMBLASTN (default $BLAST_RS_BIN/rmblastn, BLAST_RS_BIN default
-# ~/rmfast-work/build/blast_rs-target/release).
+# ORACLE is the directory the captured -db paths are relative to. RMBLASTN
+# or BLAST_RS_BIN selects the binary.
 run=$1; out=$(realpath -m "$2")
 B=${RMBLASTN:-${BLAST_RS_BIN:-$HOME/rmfast-work/build/blast_rs-target/release}/rmblastn}
 E=$HOME/rmfast-work/runs/$run/oracle/engine

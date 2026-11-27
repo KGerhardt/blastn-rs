@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
-# run_case.sh <blastn> <result dir> <matrix line>: one conformance case.
-# Writes <id>.out (stdout), <id>.err (stderr), <id>.rc (exit status and
-# seconds) and <id>.cmd (the command line, one argument per line).
-# With DIGEST=1, also <id>.dg: the RMB_DIGEST stage digests (needs an
-# instrumented build, e.g. ~/rmfast-work/tools/rmblast-src/blastn.digest).
+# run_case.sh <blastn> <result dir> <matrix line>
+# Runs one conformance case and writes <id>.out, <id>.err, <id>.rc (exit
+# status and seconds) and <id>.cmd (one argument per line). With DIGEST=1 it
+# also writes per-stage digests to <id>.dg, which needs instrumented builds.
 set -uo pipefail
 PROG=$1 RES=$2 LINE=$3
 C=${CORPUS:-$HOME/rmfast-work/blastn-corpus}
 COLS="qseqid qgi qacc qaccver qlen sseqid sallseqid sgi sallgi sacc saccver sallacc slen qstart qend sstart send qseq sseq evalue bitscore score length pident nident mismatch positive gapopen gaps ppos frames qframe sframe btop stitle salltitles sstrand qcovs qcovhsp qcovus"
-# tabs to a non-whitespace separator: read would merge empty tab fields
+# read would merge empty tab-separated fields, so switch to another separator.
 IFS=$'\x1f' read -r id task query target outfmt args tag <<< "${LINE//$'\t'/$'\x1f'}"
 cmd=("$PROG" -task "$task" -query "$C/$query")
 case $target in

@@ -1,29 +1,25 @@
-//! The HSP writers and pipes other than the collector: culling
-//! (`hspfilter_culling.c`) and best-hit (`hspfilter_besthit.c`), as BLAST
-//! 2.17 runs them for blastn (docs/spec/traceback_output.md §2.2, §2.6).
+//! Culling (`hspfilter_culling.c`) and best-hit (`hspfilter_besthit.c`)
+//! writers and pipes, as BLAST 2.17 runs them for blastn.
 //!
-//! A writer takes each subject's preliminary HSP list (all queries of the
-//! batch) and, at stream close, hands back per-query hit lists. A pipe runs
-//! the same algorithm over the traced results. Queries are blastn's: two
-//! contexts each, odd = minus strand. HSP query offsets are context-relative.
+//! A writer takes each subject's preliminary HSP list and returns per-query
+//! hit lists when the stream closes. A pipe runs the same algorithm over
+//! traced results. Each query has two contexts, odd being the minus strand,
+//! and HSP query offsets are context-relative.
 //!
-//! Default mode corrects three BLAST shortcuts (docs/decisions.md, warts
-//! register); `-warts-and-all` keeps BLAST's code paths:
-//! - culling compares a new HSP with *every* stored HSP that overlaps it
-//!   (an interval index by length class), in both directions, with
-//!   `s_DominateTest`; BLAST's interval tree misses dominators stored below
-//!   the node where the descent stops and marks down a whole subtree the new
-//!   HSP covers without the test;
-//! - best-hit never rebuilds its lists (BLAST's export/re-import at
-//!   `2*count` prunes nothing and drops the overhang widening).
+//! By default we fix two BLAST shortcuts, and `-warts-and-all` restores them.
+//! Culling compares a new HSP with every stored HSP that overlaps it, using an
+//! interval index by length class. BLAST's interval tree misses dominators
+//! stored below the node where its descent stops, and marks down whole
+//! subtrees the new HSP covers without running `s_DominateTest`. Best-hit
+//! never rebuilds its lists. BLAST's export and re-import at `2*count` prunes
+//! nothing and loses the overhang widening.
 
 use std::collections::{BTreeSet, HashMap};
 
 use super::list::{best_evalue as min_evalue, cmp_lists, sort_by_evalue, sort_by_score, HitHeap, List, ListHsp};
 
-/// `Blast_HitListSortByEvalue` / the per-query part of
-/// `Blast_HSPResultsSortByEvalue`: sort when more than one list, then drop
-/// empty lists from the end (`s_BlastHitListPurge`).
+/// `Blast_HitListSortByEvalue`, then `s_BlastHitListPurge` to drop empty
+/// lists from the end.
 fn sort_lists<H: ListHsp>(lists: &mut Vec<List<H>>) {
     if lists.len() > 1 {
         lists.sort_by(cmp_lists);
@@ -32,8 +28,8 @@ fn sort_lists<H: ListHsp>(lists: &mut Vec<List<H>>) {
     lists.truncate(keep);
 }
 
-/// Groups HSPs into lists by OID, lists in first-seen order and HSPs in
-/// sequence order (`s_ExportToHitlist`, the culling final's insertion).
+/// Groups HSPs into lists by OID, keeping first-seen list order and input
+/// HSP order, as `s_ExportToHitlist` does.
 fn group_by_oid<H: ListHsp>(items: impl Iterator<Item = (u32, H)>) -> Vec<List<H>> {
     let mut at: HashMap<u32, usize> = HashMap::new();
     let mut lists: Vec<List<H>> = Vec::new();
@@ -50,10 +46,9 @@ fn group_by_oid<H: ListHsp>(items: impl Iterator<Item = (u32, H)>) -> Vec<List<H
     lists
 }
 
-// ---------------------------------------------------------------------------
-// culling
+// Culling
 
-/// `LinkedHSP`; the HSP itself is in `Culling::store`.
+/// `LinkedHSP`. The HSP itself lives in `Culling::store`.
 struct Linked {
     cid: usize,
     sid: u32,
@@ -64,8 +59,8 @@ struct Linked {
     s_off: i32,
 }
 
-/// `CTreeNode`. `list` holds the node's linked list with its head at the
-/// END (adding to the front is a push).
+/// `CTreeNode`. `list` stores BLAST's linked list reversed, head last, so
+/// adding to the front is a push.
 struct Node {
     begin: i32,
     end: i32,
@@ -76,25 +71,25 @@ struct Node {
 
 const NUM_HSP_TO_FORK: usize = 20;
 
-/// Length classes of the exact index: class `c` holds lengths in
+/// Length classes of the exact index. Class `c` holds lengths in
 /// `[2^c, 2^(c+1))`.
 const LEN_CLASSES: usize = 32;
 
-/// The culling forest (one interval tree per query), or the exact index.
+/// Culling state: BLAST's interval trees, one per query, or the exact index.
 pub(crate) struct Culling<H> {
     max: i32,
     store: Vec<Option<H>>,
     links: Vec<Linked>,
     nodes: Vec<Node>,
     trees: Vec<Option<usize>>,
-    /// default mode: per context, per length class, `(begin, link)`
+    /// Exact index, per context and length class, keyed by `(begin, link)`.
     index: Option<Vec<Vec<BTreeSet<(i32, usize)>>>>,
 }
 
 impl<H: ListHsp> Culling<H> {
-    /// `num_contexts` = `last_context + 1`; `max` = the culling limit (the
-    /// prelim writer's is already raised by 3 when over 1).
-    /// `warts`: BLAST's tree; otherwise the exact index.
+    /// `num_contexts` is `last_context + 1`. `max` is the culling limit,
+    /// already raised by 3 for the preliminary writer when over 1. `warts`
+    /// selects BLAST's tree instead of the exact index.
     pub(crate) fn new(num_contexts: usize, max: i32, warts: bool) -> Self {
         Culling {
             max,
@@ -111,17 +106,17 @@ impl<H: ListHsp> Culling<H> {
         (31 - len.leading_zeros()) as usize
     }
 
-    /// The exact save: `a` is rejected when `merit` stored HSPs dominate
-    /// it; otherwise every stored HSP it dominates loses one merit (freed
-    /// at 0) and `a` is stored.
+    /// Exact save. `a` is rejected when `merit` stored HSPs dominate it.
+    /// Otherwise each stored HSP it dominates loses one merit, and is freed
+    /// at 0, and `a` is stored.
     fn save_exact(&mut self, a: usize) -> bool {
         let (cid, ab, ae) = (self.links[a].cid, self.links[a].begin, self.links[a].end);
         let index = self.index.as_mut().unwrap();
         if index[cid].is_empty() {
             index[cid] = (0..LEN_CLASSES).map(|_| BTreeSet::new()).collect();
         }
-        // every stored HSP overlapping [ab, ae): class c lengths are under
-        // 2^(c+1), so begins lie in (ab - 2^(c+1), ae)
+        // Find stored HSPs overlapping [ab, ae). Class c lengths are under
+        // 2^(c+1), so their begins lie in (ab - 2^(c+1), ae).
         let mut cands: Vec<usize> = Vec::new();
         for (c, set) in index[cid].iter().enumerate() {
             if set.is_empty() {
@@ -158,7 +153,7 @@ impl<H: ListHsp> Culling<H> {
         true
     }
 
-    /// `s_DominateTest`: does `p` dominate `y`?
+    /// `s_DominateTest`. True if `p` dominates `y`.
     fn dominates(&self, p: usize, y: usize) -> bool {
         let (p, y) = (&self.links[p], &self.links[y]);
         let (b1, b2, e1, e2) = (p.begin as i64, y.begin as i64, p.end as i64, y.end as i64);
@@ -199,7 +194,7 @@ impl<H: ListHsp> Culling<H> {
         true
     }
 
-    /// `s_ProcessHSPList`: returns the list's remaining length.
+    /// `s_ProcessHSPList`. Returns the list's remaining length.
     fn process_list(&mut self, node: usize, y: usize) -> usize {
         let list = std::mem::take(&mut self.nodes[node].list);
         let mut kept = Vec::with_capacity(list.len());
@@ -237,7 +232,7 @@ impl<H: ListHsp> Culling<H> {
         self.nodes[n].left.is_none() && self.nodes[n].right.is_none()
     }
 
-    /// `s_MarkDownCTree`: false when the node is freed.
+    /// `s_MarkDownCTree`. Returns false when the node is freed.
     fn mark_down_tree(&mut self, n: usize) -> bool {
         if let Some(l) = self.nodes[n].left {
             if !self.mark_down_tree(l) {
@@ -252,7 +247,7 @@ impl<H: ListHsp> Culling<H> {
         !(self.mark_down_list(n) == 0 && self.is_leaf(n))
     }
 
-    /// `s_ProcessCTree`: false when the node is freed.
+    /// `s_ProcessCTree`. Returns false when the node is freed.
     fn process_tree(&mut self, n: usize, x: usize) -> bool {
         let (xb, xe) = (self.links[x].begin, self.links[x].end);
         if xb <= self.nodes[n].begin && xe >= self.nodes[n].end {
@@ -404,13 +399,13 @@ impl<H: ListHsp> Culling<H> {
         }
     }
 
-    /// `s_BlastHSPCullingFinal`: per query, the surviving HSPs as lists by
-    /// OID (rip order), each sorted by score, without a capacity limit.
+    /// `s_BlastHSPCullingFinal`. Returns the surviving HSPs per query as
+    /// lists by OID, each sorted by score, with no capacity limit.
     pub(crate) fn finish(mut self, num_queries: usize) -> Vec<Vec<List<H>>> {
         let mut out: Vec<Vec<List<H>>> = (0..num_queries).map(|_| Vec::new()).collect();
         let mut by_cid: Vec<Vec<usize>> = (0..self.trees.len()).map(|_| Vec::new()).collect();
         if self.index.is_some() {
-            // arrival order
+            // Exact index: arrival order.
             for (i, l) in self.links.iter().enumerate() {
                 if self.store[i].is_some() {
                     by_cid[l.cid].push(i);
@@ -457,8 +452,7 @@ impl<H: ListHsp> Culling<H> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// best-hit
+// Best-hit
 
 /// `LinkedHSP_BH`
 struct BhEntry<H> {
@@ -469,10 +463,10 @@ struct BhEntry<H> {
     len: i32,
 }
 
-/// The best-hit lists (one per query, sorted by `begin`).
+/// Best-hit state: one list per query, sorted by `begin`.
 pub(crate) struct BestHit<H> {
     warts: bool,
-    /// per query, the widest stored `end - begin` (never lowered)
+    /// Widest stored `end - begin` per query. Never lowered.
     span: Vec<i32>,
     overhang: f64,
     score_edge: f64,
@@ -481,8 +475,8 @@ pub(crate) struct BestHit<H> {
     max: Vec<usize>,
 }
 
-/// `BlastQueryInfoGetQueryLength` (blastn): the plus context's length, else
-/// the minus context's.
+/// `BlastQueryInfoGetQueryLength` for blastn. Plus context length, or the
+/// minus context's if the plus strand was not searched.
 fn query_length(qid: usize, qlen: &dyn Fn(i32) -> i32) -> i32 {
     let l = qlen(2 * qid as i32);
     if l <= 0 { qlen(2 * qid as i32 + 1) } else { l }
@@ -503,7 +497,7 @@ impl<H: ListHsp> BestHit<H> {
         }
     }
 
-    /// `s_ExportToHitlist` (into a hit list large enough never to prune)
+    /// `s_ExportToHitlist`, into a hit list large enough never to prune.
     fn export(&mut self, qid: usize) -> Vec<List<H>> {
         let list = std::mem::take(&mut self.lists[qid]);
         group_by_oid(list.into_iter().map(|e| (e.sid, e.h)))
@@ -540,9 +534,9 @@ impl<H: ListHsp> BestHit<H> {
             let evalue_a = h.evalue();
             let den_a = 1.0 * score_a as f64 / len_a as f64 / param_s;
 
-            // is the new hit bad? Only entries containing it can make it so;
-            // they start at or after `end - span` (BLAST scans from the head,
-            // skipping while `end < A.end`: the same verdict)
+            // Is the new hit bad? Only entries containing it can make it so,
+            // and those start at or after `end - span`. BLAST scans from the
+            // head instead, which gives the same verdict.
             let best = &self.lists[qid];
             let lo = end - self.span[qid];
             let mut i = best.partition_point(|p| p.begin < lo);
@@ -559,7 +553,7 @@ impl<H: ListHsp> BestHit<H> {
                 continue;
             }
 
-            // does it make old hits bad?
+            // Does it make old hits bad?
             let ov = (2.0 * len_a as f64 * po / (1.0 - 2.0 * po)) as i32;
             let allowed_begin = begin - ov;
             let allowed_end = end + ov;
@@ -583,7 +577,6 @@ impl<H: ListHsp> BestHit<H> {
                 }
             }
 
-            // insert it
             let pos = best.partition_point(|p| p.begin < begin);
             best.insert(pos, BhEntry { h, sid: oid, begin, end, len: len_a });
             self.span[qid] = self.span[qid].max(end - begin);
@@ -594,8 +587,8 @@ impl<H: ListHsp> BestHit<H> {
         }
     }
 
-    /// `s_BlastHSPBestHitFinal`: per query, lists by OID (each sorted by
-    /// score), sorted by e-value, into a hit list of `prelim_hitlist_size`.
+    /// `s_BlastHSPBestHitFinal`. Per query, lists by OID sorted by score,
+    /// then by e-value into a hit list of `prelim_hitlist_size`.
     pub(crate) fn finish(mut self) -> Vec<Vec<List<H>>> {
         let mut out: Vec<Vec<List<H>>> = Vec::new();
         for qid in 0..self.lists.len() {
@@ -658,8 +651,8 @@ mod tests {
         }
     }
 
-    /// Culling by definition (Berman et al. merit with hspfilter_culling.c's
-    /// pairwise test): compare each arrival with every survivor.
+    /// Culling by definition, using Berman et al. merit and the pairwise test
+    /// from hspfilter_culling.c against every survivor.
     fn reference(items: &[(u32, Hsp)], max: i32, qlen: i32) -> Vec<(u32, Hsp)> {
         let plus = |h: &Hsp| -> (i64, i64) {
             if h.context % 2 == 1 { ((qlen - h.q_end) as i64, (qlen - h.q_off) as i64) } else { (h.q_off as i64, h.q_end as i64) }

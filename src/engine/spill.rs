@@ -1,13 +1,11 @@
-//! Spilling a finished part's hit lists to disk while it waits for its
-//! commit ([`super::run_plan`]): a helper's part that finishes ahead of
-//! the caller keeps its batches until the caller reaches it, and a slow
-//! head part can leave many parts' results waiting. Past a size threshold
-//! a part's batches go to a file in the spill directory (by default where
-//! the output goes: work files stay in the working directory, never on
-//! node-local tmp) and are read back at the commit, so memory stays
-//! bounded by the parts in flight. The file holds the hit lists exactly
-//! (a private binary layout, read back by this process only) and is
-//! removed when read back or dropped.
+//! Spills finished parts' hit lists to disk while they wait to be
+//! committed in order. A slow head part can leave many finished parts
+//! waiting, so past a size threshold a part's batches go to a file and are
+//! read back at commit. This keeps memory bounded by the parts in flight.
+//!
+//! The spill directory defaults to the output's directory rather than a
+//! node-local tmp. The file uses a private binary layout and is removed
+//! when read back or dropped.
 
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::ops::Range;
@@ -19,22 +17,20 @@ use crate::traceback::TbHsp;
 /// Where and when held parts spill.
 #[derive(Clone, Debug)]
 pub struct Spill {
-    /// the directory for the spill files
     pub dir: PathBuf,
-    /// a part's held hit lists spill once their estimated size reaches
-    /// this many bytes (0: every held part)
+    /// Spill a held part once its estimated size reaches this many bytes.
+    /// 0 spills every held part.
     pub bytes: usize,
 }
 
 impl Spill {
-    /// The default threshold (64 MiB per held part), or
-    /// `BLAST_RS_SPILL_BYTES` (tests).
+    /// 64 MiB per held part, or BLAST_RS_SPILL_BYTES.
     pub fn default_bytes() -> usize {
         std::env::var("BLAST_RS_SPILL_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(64 << 20)
     }
 
-    /// The spill directory beside `out` (a file path; `-` or empty: the
-    /// working directory).
+    /// Spill into the directory of output file `out`, or the working
+    /// directory when `out` is `-` or empty.
     pub fn beside(out: &str) -> Spill {
         let dir = match Path::new(out).parent() {
             Some(p) if !out.is_empty() && out != "-" && !p.as_os_str().is_empty() => p.to_path_buf(),
@@ -44,10 +40,10 @@ impl Spill {
     }
 }
 
-/// A part's batches: `(records, hit lists)` in commit order.
+/// A part's `(records, hit lists)` batches in commit order.
 pub(crate) type Batches = Vec<(Range<usize>, Vec<QueryHits>)>;
 
-/// The estimated heap size of `hits` (what holding them costs).
+/// Estimated heap size of `hits`.
 pub(crate) fn size_of(hits: &[QueryHits]) -> usize {
     hits.iter()
         .map(|q| {
@@ -62,7 +58,7 @@ pub(crate) fn size_of(hits: &[QueryHits]) -> usize {
         .sum()
 }
 
-/// A spilled part: its file, removed on drop.
+/// A spilled part's file, removed on drop.
 pub(crate) struct SpillFile {
     path: PathBuf,
     w: Option<BufWriter<std::fs::File>>,
@@ -96,13 +92,13 @@ impl SpillFile {
         format!("spill file {}: {e}", self.path.display())
     }
 
-    /// Reads the batches back in order, each to `f`; the file is removed.
+    /// Reads the batches back in order into `f` and removes the file.
     pub(crate) fn replay(mut self, f: &mut dyn FnMut(Range<usize>, Vec<QueryHits>) -> Result<(), String>)
                          -> Result<(), String> {
         let w = self.w.take().expect("spill file open");
         w.into_inner().map_err(|e| self.err(e.into_error()))?;
         let file = std::fs::File::open(&self.path).map_err(|e| self.err(e))?;
-        // unlinked at once: the open handle reads on
+        // Unlink now; the open handle can still read.
         let _ = std::fs::remove_file(&self.path);
         let mut rd = BufReader::with_capacity(1 << 20, file);
         let mut len = [0u8; 8];
@@ -280,7 +276,7 @@ mod tests {
             assert_eq!(r, r2);
             assert!(eq(h, h2));
         }
-        // dropped unread: removed too
+        // dropped unread, also removed
         let f = SpillFile::create(&s).unwrap();
         let path = f.path.clone();
         drop(f);

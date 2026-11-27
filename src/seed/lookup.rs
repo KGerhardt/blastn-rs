@@ -1,23 +1,13 @@
-//! Exact-mode seeding: the word hits rmblastn's `BlastNaWordFinder` passes to
-//! the diagonal logic, in the same order, found by merging sorted k-mer
-//! tables (FastGA's approach) instead of scanning with a query lookup table.
+//! Lookup table choice and word extension for contiguous blastn, following
+//! BLAST 2.17 (lookup_wrap.c, blast_nalookup.c, blast_nascan.c,
+//! na_ungapped.c).
 //!
-//! BLAST 2.17 (`lookup_wrap.c`, `blast_nalookup.c`, `blast_lookup.c`,
-//! `blast_nascan.c`, `na_ungapped.c`) builds one of three query lookup
-//! tables. For all three:
-//! - The table holds every `lut`-long word of each context with no
-//!   ambiguous base (contexts shorter than the word size are skipped).
-//! - The subject is scanned at positions 0, step, 2*step, ... up to
-//!   `len - lut`, where `step = word_size - lut + 1`.
-//! - When `lut < word_size`, each hit must extend to a full exact word
-//!   before it is reported; see [`Extender`].
-//!
-//! They differ in the order of hits at one scan position (megablast:
-//! decreasing q_off, its chains run from the last inserted offset back;
-//! small and standard: increasing) and in how words are extended.
-//!
-//! The library side is indexed once: every position sorted by its next 16
-//! bases, so one index serves any `lut <= 16`.
+//! BLAST builds one of three query lookup tables. Each holds every `lut`-long
+//! word with no ambiguous base, and the subject is scanned every
+//! `word_size - lut + 1` positions. When `lut < word_size` a hit must extend
+//! to a full exact word (see `Extender`). The tables differ in how words are
+//! extended and in hit order at one position: megablast gives decreasing
+//! query offsets, the small and standard tables increasing ones.
 
 use crate::seq::packed::base_at;
 use crate::query::{Context, Query};
@@ -33,22 +23,19 @@ pub enum LutType {
 /// How a lookup hit is extended to a full word (`BlastChooseNaExtend`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Extender {
-    /// `lut == word_size`: the hit is the word (`s_BlastNaExtendDirect`).
+    /// `lut == word_size`, no extension (`s_BlastNaExtendDirect`).
     Direct,
-    /// Megablast and standard tables: exact matches against the blastna
-    /// query, left first, then right for the rest (`s_BlastNaExtend`;
-    /// `s_BlastNaExtendAligned` counts the same bases).
+    /// Megablast and standard tables (`s_BlastNaExtend`; the aligned variant
+    /// gives the same result).
     Exact,
-    /// Small table, lut and step multiples of 4, at most 4 bases to add:
-    /// one byte left, one byte right (`s_BlastSmallNaExtendAlignedOneByte`).
+    /// Small table with byte-aligned lut and step and at most 4 bases to add
+    /// (`s_BlastSmallNaExtendAlignedOneByte`).
     SmallOneByte,
-    /// Small table otherwise (`s_BlastSmallNaExtend`): runs left and right of
-    /// the next 4-aligned subject offset must total the word size.
+    /// Other small-table cases (`s_BlastSmallNaExtend`).
     Small,
 }
 
-/// `BlastChooseNaLookupTable` for contiguous blastn. Returns the type and the
-/// table width.
+/// `BlastChooseNaLookupTable` for contiguous blastn. Returns (type, lut).
 pub fn choose_lookup(word_size: usize, approx_entries: usize, max_q_off: usize) -> (LutType, usize) {
     use LutType::*;
     let e = approx_entries;
@@ -97,10 +84,8 @@ pub struct SeedParams {
     pub step: usize,
 }
 
-/// `s_BlastNaExtend`: from a `lut`-long exact match at (q_off, s_off), find
-/// `word_size - lut` more exact matches against the blastna query (whose
-/// sentinels and ambiguity codes never match), left first. Returns the
-/// word's start.
+/// `s_BlastNaExtend`: extends a `lut` match to `word_size`, left first.
+/// Sentinels and ambiguity codes never match. Returns the word's start.
 #[inline]
 pub fn extend_exact(q: &Query, packed: &[u8], s_len: usize, q_off: usize, s_off: usize, p: &SeedParams) -> Option<(usize, usize)> {
     let ext_to = p.word_size - p.lut;
@@ -119,13 +104,11 @@ pub fn extend_exact(q: &Query, packed: &[u8], s_len: usize, q_off: usize, s_off:
     Some((q_off - left, s_off - left))
 }
 
-/// Bases a word-wise check reads at once: a big-endian `u64` of packed
-/// bases shifted to its start holds at least 29.
+/// Bases checkable from one u64 read at any alignment.
 const WORD_BASES: usize = 29;
 
-/// The `n <= WORD_BASES` bases of a 2-bit packed sequence starting at base
-/// `start`, first base in the high bits of the result's top `2 * n` bits
-/// (the bits below are garbage). Bytes past `p` read as 0.
+/// Packed bases from `start`, first base in the top bits. Only the top
+/// 2 * WORD_BASES bits are valid. Bytes past the end read as 0.
 #[inline(always)]
 fn bases_at(p: &[u8], start: usize) -> u64 {
     let i = start / 4;
@@ -136,11 +119,9 @@ fn bases_at(p: &[u8], start: usize) -> u64 {
     x << (2 * (start % 4))
 }
 
-/// `extend_exact`'s query side word-wise: the blastna buffer 2-bit packed
-/// (base `k` = `buf[k]`) and a bitmap of the buffer indexes that never
-/// match (sentinels and ambiguity codes, read as 0 in the packed copy).
-/// Each side's check is then one XOR and a zero count instead of a loop
-/// over bases.
+/// Query packed 2 bits per base, plus a bitmap of positions that never
+/// match (sentinels and ambiguity codes). Lets `extend` compare a whole
+/// side with one XOR instead of a loop over bases.
 pub struct PackedQuery {
     packed: Vec<u8>,
     never: Vec<u64>,
@@ -151,16 +132,15 @@ impl PackedQuery {
         Self::new_in(q, &mut crate::seq::keep::Keep::default())
     }
 
-    /// [`Self::new`] in buffers from `keep` ([`Self::recycle`] hands them
-    /// back).
+    /// Like `new`, reusing buffers from `keep`.
     pub fn new_in(q: &Query, keep: &mut crate::seq::keep::Keep) -> Self {
         let n = q.buf.len();
-        // 8 bytes / one word of slack: every read stays in bounds
+        // 8 bytes and one word of slack keep every read in bounds
         let mut packed = keep.take(n.div_ceil(4) + 8, crate::seed::sparse::huge_vec::<u8>);
         packed.resize(n.div_ceil(4) + 8, 0);
         let mut never = keep.take(n.div_ceil(64) + 1, crate::seed::sparse::huge_vec::<u64>);
         never.resize(n.div_ceil(64) + 1, 0);
-        // branch-free: a never-matching code packs as 0
+        // never-matching codes pack as 0
         for (b, four) in packed.iter_mut().zip(q.buf.chunks(4)) {
             *b = four.iter().enumerate().fold(0u8, |b, (k, &c)| b | (c & (((c < 4) as u8).wrapping_neg() & 3)) << (6 - 2 * k));
         }
@@ -175,8 +155,7 @@ impl PackedQuery {
         keep.give(self.never);
     }
 
-    /// The never-match bits of buffer indexes `start..start + n` (`n <=
-    /// 64`), index `start + k` at bit `k`.
+    /// Never-match bits for indexes `start..start + n`, n <= 64.
     #[inline(always)]
     fn never_bits(&self, start: usize, n: usize) -> u64 {
         let (w, o) = (start / 64, start % 64);
@@ -185,8 +164,7 @@ impl PackedQuery {
         (lo | hi) & (u64::MAX >> (64 - n))
     }
 
-    /// Prefetch what `extend` reads for a hit at `q_off` (the packed bytes
-    /// and never-match words around both sides).
+    /// Prefetches what `extend` will read for a hit at `q_off`.
     #[inline(always)]
     pub fn prefetch(&self, q_off: usize, p: &SeedParams) {
         use crate::seed::sparse::prefetch;
@@ -197,9 +175,7 @@ impl PackedQuery {
         prefetch(self.never.as_ptr().wrapping_add(l / 64));
     }
 
-    /// [`extend_exact`], same result: up to `word_size - lut` (at most
-    /// [`WORD_BASES`]) exact matches left of the `lut`-long match at
-    /// (q_off, s_off), then the rest right.
+    /// Word-wise `extend_exact`, same result.
     #[inline(always)]
     pub fn extend(&self, q: &Query, packed: &[u8], s_len: usize, q_off: usize, s_off: usize, p: &SeedParams)
                   -> Option<(usize, usize)> {
@@ -207,9 +183,7 @@ impl PackedQuery {
         if ext_to == 0 {
             return Some((q_off, s_off));
         }
-        // the left window: subject s_off - ext_to.., buffer q_off + 1 -
-        // ext_to..=q_off (q_off k is buf[k + 1]); near either start the
-        // base loop
+        // fall back to the base loop near either start or for long extensions
         if ext_to > WORD_BASES || s_off < ext_to || q_off + 1 < ext_to {
             return extend_exact(q, packed, s_len, q_off, s_off, p);
         }
@@ -219,7 +193,7 @@ impl PackedQuery {
         let mut left = if x == 0 { n } else { x.trailing_zeros() as usize / 2 };
         let bad = self.never_bits(ql, n);
         if bad != 0 {
-            // the highest never-match index caps the run from the right
+            // the rightmost never-match position caps the run
             left = left.min(n - 1 - (63 - bad.leading_zeros() as usize));
         }
         if left < ext_to {
@@ -237,23 +211,19 @@ impl PackedQuery {
     }
 }
 
-/// The query as `BlastCompressBlastnaSequence` sees it: each blastna code
-/// masked to two bits (so N, code 14, reads as G), and 0 outside the buffer.
-/// The small-table extenders read it past a context's ends (the sentinel
-/// as a base, a neighbouring query's bases, 0 past the buffer) and skip a
-/// check at the buffer's end, so in a batch a query's seeds depend on its
-/// neighbours. `per_query` (the default mode) reads each query's own
-/// buffer, as alone: [`Self::frame`].
+/// The query as `BlastCompressBlastnaSequence` sees it: codes masked to two
+/// bits (so N reads as G) and 0 outside the buffer.
+///
+/// BLAST's small-table extenders read past a context's ends into sentinels
+/// and neighbouring queries, so a query's seeds depend on its batch
+/// neighbours. With `per_query` (our default) each query is read in its own
+/// frame, as if searched alone.
 pub struct CompressedQuery<'a> {
     q: &'a Query,
     len: isize,
     per_query: bool,
-    /// `compressed_nuc_seq` precomputed (kernel agenda S7): q_off p's byte
-    /// of bases p..p+4 (codes masked to two bits), for every p whose four
-    /// bases lie in the buffer; [`Self::byte`] reads it when they also lie
-    /// in the frame, where it equals the per-base fold. Built on first use
-    /// (about 1 byte per query position): only the small-table extenders
-    /// read it, so other searches never allocate it
+    /// Precomputed `compressed_nuc_seq`, one byte per query position. Built
+    /// lazily because only the small-table extenders use it.
     bytes: std::sync::OnceLock<Vec<u8>>,
 }
 
@@ -262,7 +232,6 @@ impl<'a> CompressedQuery<'a> {
         CompressedQuery { q, len: q.blast_len() as isize, per_query: false, bytes: std::sync::OnceLock::new() }
     }
 
-    /// `compressed_nuc_seq` for every q_off whose four bases lie in the buffer
     #[cold]
     fn build_bytes(q: &Query) -> Vec<u8> {
         let len = q.blast_len();
@@ -271,14 +240,12 @@ impl<'a> CompressedQuery<'a> {
             .collect()
     }
 
-    /// Each query read in its own frame (the query searched alone).
+    /// Reads each query in its own frame, as if searched alone.
     pub fn per_query(q: &'a Query) -> Self {
         CompressedQuery { per_query: true, ..Self::new(q) }
     }
 
-    /// The buffer the extenders see for a hit in context `ctx`: (first
-    /// q_off, length) — the setup's, or with `per_query` the context's
-    /// query's ([`Query::query_frame`]).
+    /// (first offset, length) of the buffer the extenders see for `ctx`.
     #[inline]
     fn frame(&self, ctx: usize) -> (isize, isize) {
         if self.per_query {
@@ -293,7 +260,7 @@ impl<'a> CompressedQuery<'a> {
     fn base(&self, (lo, len): (isize, isize), p: isize) -> u8 {
         if p < lo || p >= lo + len { 0 } else { self.q.buf[p as usize + 1] & 3 }
     }
-    /// `compressed_nuc_seq[p]`: bases p..p+4, base p in the high bits
+    /// `compressed_nuc_seq[p]`: bases p..p+4, base p highest.
     #[inline]
     fn byte(&self, f: (isize, isize), p: isize) -> u8 {
         if p >= f.0 && p + 4 <= f.0 + f.1 && p + 4 <= self.len {
@@ -301,41 +268,38 @@ impl<'a> CompressedQuery<'a> {
         }
         self.byte_slow(f, p)
     }
-    /// [`Self::byte`] base by base (the frame's edges; the reference)
+    /// Base-by-base `byte`, used at frame edges.
     #[inline]
     fn byte_slow(&self, f: (isize, isize), p: isize) -> u8 {
         (0..4).fold(0, |b, k| b << 2 | self.base(f, p + k))
     }
 }
 
-/// Subject byte `i` (four bases); the database's final count byte is in
-/// range, anything past it reads as 0.
+/// Subject byte `i`; anything past the end reads as 0.
 #[inline]
 fn s_byte(packed: &[u8], i: usize) -> u8 {
     packed.get(i).copied().unwrap_or(0)
 }
 
-/// `s_ExactMatchExtendLeft`: matching bases at the low (right) end of a byte
-/// XOR.
+/// `s_ExactMatchExtendLeft`: matching bases at the low end of a byte XOR.
 #[inline]
 fn matches_left(x: u8) -> usize {
     if x == 0 { 4 } else { x.trailing_zeros() as usize / 2 }
 }
 
-/// `s_ExactMatchExtendRight`: matching bases at the high (left) end.
+/// `s_ExactMatchExtendRight`: matching bases at the high end.
 #[inline]
 fn matches_right(x: u8) -> usize {
     if x == 0 { 4 } else { x.leading_zeros() as usize / 2 }
 }
 
-/// The context holding `q_off`, and the compressed query's frame for it.
 fn context_of<'q>(q: &'q Query, cq: &CompressedQuery, q_off: usize) -> (&'q Context, (isize, isize)) {
     let k = q.context_at(q_off);
     (&q.contexts[k], cq.frame(k))
 }
 
-/// `s_BlastSmallNaExtendAlignedOneByte`: the hit starts on a byte boundary in
-/// the subject; look one byte left and, if still short, one byte right.
+/// `s_BlastSmallNaExtendAlignedOneByte`: checks one byte left, then one byte
+/// right if still short.
 #[inline]
 pub fn extend_small_one_byte(q: &Query, cq: &CompressedQuery, packed: &[u8], s_len: usize,
                          q_off: usize, s_off: usize, p: &SeedParams) -> Option<(usize, usize)> {
@@ -358,10 +322,8 @@ pub fn extend_small_one_byte(q: &Query, cq: &CompressedQuery, packed: &[u8], s_l
     Some((q_off - left, s_off - left))
 }
 
-/// `s_BlastSmallNaExtend`: from the first 4-aligned subject offset right of
-/// the hit's start, count exact matches left (at most `word_size - lut`
-/// past the hit, and not before the subject or the context start) and right
-/// (not past the subject or the context end); they must total the word size.
+/// `s_BlastSmallNaExtend`: counts matches left and right of the next
+/// 4-aligned subject offset; together they must reach the word size.
 #[inline]
 pub fn extend_small(q: &Query, cq: &CompressedQuery, packed: &[u8], s_len: usize,
                 q_off: usize, s_off: usize, p: &SeedParams) -> Option<(usize, usize)> {
@@ -386,9 +348,8 @@ pub fn extend_small(q: &Query, cq: &CompressedQuery, packed: &[u8], s_len: usize
 mod tests {
     use super::*;
 
-    /// The precomputed compressed bytes equal the per-base fold at every
-    /// position (outside the buffer and across frame edges included), in
-    /// the batch's frame and each query's own.
+    /// Precomputed bytes match the per-base fold everywhere, in both frame
+    /// modes.
     #[test]
     fn compressed_bytes_match_fold() {
         let mut x = 0x9E37_79B9_7F4A_7C15u64;
@@ -415,11 +376,8 @@ mod tests {
         }
     }
 
-    /// The small-table extenders on a setup of several queries with a
-    /// per-query compressed query give, at every word match, what they give
-    /// on each query alone (shifted), with words at both ends of every
-    /// context; BLAST's batch reading (`CompressedQuery::new`) differs
-    /// there.
+    /// With per-query frames the small-table extenders give the same result
+    /// as each query searched alone. BLAST's batch frame does not.
     #[test]
     fn small_extenders_per_query_as_alone() {
         let mut x = 0x243f6a8885a308d3u64;
@@ -435,8 +393,7 @@ mod tests {
             let seqs: Vec<Vec<u8>> = (0..n).map(|_| (0..20 + rnd() % 60).map(|_| (rnd() % 4) as u8).collect()).collect();
             let (plus, minus) = [(true, true), (true, false), (false, true)][round % 3];
             let q = Query::from_seqs_strands(&seqs, plus, minus);
-            // subject: every context's bases, each copy with random
-            // flanks and a mutation or two
+            // subject: each context with random flanks and a few mutations
             let mut sb: Vec<u8> = Vec::new();
             for c in &q.contexts {
                 for _ in 0..1 + rnd() % 3 {
@@ -484,13 +441,11 @@ mod tests {
                 }
             }
         }
-        // the batch reading does differ somewhere (the test sees the case)
+        // make sure the test hits a case where the batch frame differs
         assert!(differs_in_batch > 0);
     }
 
-    /// `PackedQuery::extend` agrees with `extend_exact` at every hit
-    /// position, for word sizes whose extension is word-wise and beyond,
-    /// with ambiguity codes, sentinels and both buffer ends in play.
+    /// `PackedQuery::extend` agrees with `extend_exact`.
     #[test]
     fn packed_extend_matches_exact() {
         let mut x = 0x9e3779b97f4a7c15u64;
@@ -507,7 +462,7 @@ mod tests {
                 .collect();
             let q = Query::from_seqs(&seqs);
             let pq = PackedQuery::new(&q);
-            // the subject: the query's bases (q_off k at k) with mutations
+            // subject: the query's bases with mutations
             let slen = q.buf.len() - 2;
             let subj: Vec<u8> = (0..slen).map(|k| if rnd() % 50 == 0 { (rnd() % 4) as u8 } else { q.buf[k + 1] & 3 }).collect();
             let mut packed = vec![0u8; slen.div_ceil(4)];

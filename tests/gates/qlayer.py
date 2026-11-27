@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""qlayer.py: query batching and context layout (docs/spec/query_layer.md
-§2, §4) — blast-rs's qlayercheck against the instrumented blastn's `P`
-lines (batch, context, offset, length).
+"""Compares query batching and context layout (batch, context, offset,
+length) between blast-rs's qlayercheck and the `P` lines of instrumented
+blastn.
 
     qlayer.py [--filter REGEX]
 
@@ -59,14 +59,14 @@ def cases():
     for q in ["r40", "mixlen", "short", "big"]:
         for bs in ["5000", "1", "100000", "-1"]:
             out.append((f"bs{bs}/{q}", "blastn", q, "viral", [], {"BATCH_SIZE": bs}))
-    for cs in ["3300", "5000", "-5"]:  # below ~1000 it splits (split gate)
+    for cs in ["3300", "5000", "-5"]:  # smaller sizes split the query
         for q in ["r40", "short"]:
             out.append((f"cs{cs}/{q}", "blastn", q, "viral", [], {"CHUNK_SIZE": cs}))
     out.append(("cs3300/mega", "megablast", "r40", "viral", [], {"CHUNK_SIZE": "3300"}))
     for st in ["plus", "minus"]:
         for q in ["r40", "mixlen"]:
             out.append((f"strand_{st}/{q}", "blastn", q, "viral", ["-strand", st], {"BATCH_SIZE": "20000"}))
-    for loc in ["101-250", "1-30", "250-1000"]:  # from == len: empty, digest aborts
+    for loc in ["101-250", "1-30", "250-1000"]:  # from == len would be empty and abort
         out.append((f"loc{loc}/r40", "blastn", "r40", "viral", ["-query_loc", loc], {"BATCH_SIZE": "3000"}))
         out.append((f"loc{loc}/mixlen", "blastn", "mixlen", "viral", ["-query_loc", loc], {}))
     out.append(("16Sdb/mixlen", "megablast", "mixlen", "16Sdb", [], {}))

@@ -1,8 +1,7 @@
-//! Number formatting as BLAST's tabular output prints it: e-values and bit
-//! scores (C's `%.Ne` and fixed widths).
+//! E-value and bit score formatting as BLAST's tabular output prints them.
 
-/// C's `%.Ne`: Rust's mantissa (same half-to-even rounding of the exact
-/// binary value), with C's signed, at-least-two-digit exponent.
+/// C's `%.Ne`. Rust rounds the mantissa the same way; only the exponent
+/// needs C's sign and two-digit minimum.
 fn c_exp(x: f64, digits: usize) -> String {
     let s = format!("{x:.digits$e}");
     let (m, e) = s.split_once('e').unwrap();
@@ -10,7 +9,7 @@ fn c_exp(x: f64, digits: usize) -> String {
     format!("{m}e{}{:02}", if e < 0 { '-' } else { '+' }, e.abs())
 }
 
-/// A tabular e-value (`CBlastTabularInfo::SetScores`; docs/spec/traceback_output.md §3.4).
+/// E-value as printed by `CBlastTabularInfo::SetScores`.
 pub fn tabular_evalue(e: f64) -> String {
     if e < 1.0e-180 {
         "0.0".into()
@@ -27,7 +26,7 @@ pub fn tabular_evalue(e: f64) -> String {
     }
 }
 
-/// A tabular bit score (docs/spec/traceback_output.md §3.4).
+/// Bit score as printed by `CBlastTabularInfo::SetScores`.
 pub fn tabular_bit_score(b: f64) -> String {
     if b > 99999.0 {
         c_exp(b, 3)

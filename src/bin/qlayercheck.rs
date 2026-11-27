@@ -1,14 +1,12 @@
-//! qlayercheck: the query batches and context layout blastn would use for a
-//! command line, as the digest's `P` lines show them (batch, context,
-//! offset, length; tests/gates/qlayer.py compares them):
+//! Prints the query batches and context layout blastn would use for a
+//! command line, in the form of the digest's `P` lines:
 //!
 //!   P  batch  context  offset  length
 //!
-//! Each prelim setup is numbered like the digest's: a batch, or each chunk
-//! of a split batch. With `$BATCH_SIZE` every batch is printed; with the
-//! batch-size mixer batches are followed while the previous one was split
-//! (its chunks report 0 extensions), since otherwise the next size depends
-//! on the search.
+//! Setups are numbered as in the digest, one per batch or per chunk of a
+//! split batch. With `$BATCH_SIZE` every batch is printed. Otherwise the next
+//! batch size depends on the search, so batches are only followed while the
+//! previous one was split, since its chunks report 0 extensions.
 
 use blast_rs::query::batch::{Batcher, take_batch};
 use blast_rs::{cli, cli::frontend::{Program, Strand, Target, Task}, query::layer as query_layer};
@@ -25,7 +23,7 @@ fn main() {
     let r = cli::resolve_or_exit(Program::Blastn, &argv);
     let (recs, _rep) = query_layer::read(&r.query, r.query_loc).unwrap_or_else(|e| die(e));
     let lo = query_layer::LayerOptions::from_resolved(&r);
-    // GetDbTotalLength: the database's total length, or the -subject set's
+    // GetDbTotalLength, for the database or the -subject set.
     let total = match &r.target {
         Target::Db(name) => SeqDb::open(name).unwrap_or_else(|e| die(e)).totals().total_length,
         Target::Subject { path, range } => {
@@ -38,8 +36,8 @@ fn main() {
     };
     let mega = matches!(r.task, Task::Megablast | Task::DcMegablast);
     let mut batcher = Batcher::new(mega, total).unwrap_or_else(|e| die(e));
-    // batching reads whole records: full lengths; records dropped by
-    // -query_loc are read but add nothing and are not in the batch
+    // Batching counts full record lengths. Records dropped by -query_loc are
+    // read but count as 0 and are not in the batch.
     let lens: Vec<usize> = recs.iter().map(|x| if x.range.is_some() { x.residues.len() } else { 0 }).collect();
     let out = std::io::stdout();
     let mut out = std::io::BufWriter::new(out.lock());
@@ -55,7 +53,7 @@ fn main() {
         let kept: Vec<&query_layer::QueryRecord> = recs[at..at + n].iter().filter(|x| x.range.is_some()).collect();
         let mut split = false;
         if !kept.is_empty() {
-            // the digest prints from first_context (1 with -strand minus)
+            // The digest starts at first_context, which is 1 with -strand minus.
             let first = usize::from(r.strand == Strand::Minus);
             let lens: Vec<usize> = kept.iter().map(|x| x.len()).collect();
             let plan = query_layer::plan_chunks(&lens, chunk, overlap, r.core.gapped_calculation);

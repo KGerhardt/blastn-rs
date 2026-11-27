@@ -1,7 +1,7 @@
-//! BLAST database definition lines: the `Blast-def-line-set` that
-//! makeblastdb stores per OID in `.nhr` (NCBI ASN.1, BER with indefinite
-//! lengths and explicit context tags), decoded, and Seq-ids written in
-//! FASTA form as BLAST writes them (`CSeq_id::AsFastaString`).
+//! BLAST database definition lines. makeblastdb stores a `Blast-def-line-set`
+//! per OID in the .nhr file as BER-encoded ASN.1 with indefinite lengths and
+//! explicit context tags. This module decodes it and writes Seq-ids in FASTA
+//! form like `CSeq_id::AsFastaString`.
 //!
 //! ```text
 //! Blast-def-line-set ::= SEQUENCE OF Blast-def-line
@@ -40,8 +40,7 @@ pub enum SeqId {
     Embl(TextseqId),
     Pir(TextseqId),
     Swissprot(TextseqId),
-    /// country, number (or application number), document type, the
-    /// patent's sequence number
+    /// `number` is the application number when `application` is set.
     Patent { country: String, number: String, application: bool, doc_type: Option<String>, seqid: i64 },
     Other(TextseqId),
     General { db: String, tag: ObjectId },
@@ -68,8 +67,8 @@ pub struct Defline {
 
 // ---------------------------------------------------------------- BER
 
-/// One BER element: its tag byte and its content (constructed: the
-/// children's encodings; primitive: the value bytes).
+/// One BER element. For a constructed element `content` holds the encoded
+/// children, otherwise the value bytes.
 struct Tlv<'a> {
     tag: u8,
     body: &'a [u8],
@@ -94,8 +93,8 @@ impl<'a> Reader<'a> {
         self.at += 1;
         Ok(v)
     }
-    /// The next element; for an indefinite length, its content runs to
-    /// the matching end-of-contents (00 00), which is consumed.
+    /// For an indefinite length the content runs to the matching
+    /// end-of-contents (00 00), which is consumed.
     fn next(&mut self) -> R<Tlv<'a>> {
         let tag = self.byte()?;
         if tag & 0x1f == 0x1f {
@@ -278,7 +277,7 @@ fn ints(t: &Tlv) -> R<Vec<i64>> {
     Reader::children(inner(t)?.body)?.iter().map(int).collect()
 }
 
-/// Decode one OID's header record.
+/// Decodes one OID's header record from the .nhr file.
 pub fn decode(rec: &[u8]) -> R<Vec<Defline>> {
     let set = Reader::new(rec).next()?;
     if set.tag != 0x30 {
@@ -316,8 +315,7 @@ fn obj(o: &ObjectId) -> String {
     }
 }
 
-/// `CTextseq_id::AsFastaString`: accession, `.version` if non-zero, `|`,
-/// name.
+/// `CTextseq_id::AsFastaString`.
 fn text(prefix: &str, t: &TextseqId, out: &mut String) {
     out.push_str(prefix);
     out.push('|');
@@ -334,7 +332,6 @@ fn text(prefix: &str, t: &TextseqId, out: &mut String) {
 }
 
 impl SeqId {
-    /// The Textseq-id inside, for the kinds that have one.
     pub fn textseq(&self) -> Option<&TextseqId> {
         match self {
             SeqId::Genbank(t) | SeqId::Embl(t) | SeqId::Pir(t) | SeqId::Swissprot(t) | SeqId::Other(t)
@@ -344,8 +341,7 @@ impl SeqId {
         }
     }
 
-    /// FASTA form (`CSeq_id::AsFastaString`), e.g. `ref|NC_045512.2|`,
-    /// `gnl|BL_ORD_ID|0`, `gi|123`.
+    /// `CSeq_id::AsFastaString`, e.g. `ref|NC_045512.2|` or `gnl|BL_ORD_ID|0`.
     pub fn fasta(&self) -> String {
         let mut s = String::new();
         match self {
@@ -369,8 +365,8 @@ impl SeqId {
             SeqId::Ddbj(t) => text("dbj", t, &mut s),
             SeqId::Prf(t) => text("prf", t, &mut s),
             SeqId::Pdb { mol, chain, chain_id } => {
-                // CPDB_seq_id::AsFastaString: the chain id, else the chain
-                // character (default ' '); '|' and NUL are special
+                // As CPDB_seq_id::AsFastaString. The chain character defaults
+                // to ' ', and '|' and NUL are written specially.
                 match (chain_id, chain.unwrap_or(32) as u8) {
                     (Some(c), _) => write!(s, "pdb|{mol}|{c}").unwrap(),
                     (None, b'|') => write!(s, "pdb|{mol}|").unwrap(),
@@ -387,7 +383,7 @@ impl SeqId {
         s
     }
 
-    /// `CSeq_id::BaseTextScore` (with accessions not preferred over gis).
+    /// `CSeq_id::BaseTextScore`, without preferring accessions over gis.
     fn base_text_score(&self) -> i32 {
         match self {
             SeqId::Other(_) | SeqId::Swissprot(_) | SeqId::Pir(_) | SeqId::Pdb { .. } | SeqId::Genbank(_)
@@ -400,7 +396,7 @@ impl SeqId {
         }
     }
 
-    /// `CSeq_id::TextScore` (= `WorstRank`): lower is preferred.
+    /// `CSeq_id::TextScore` (`WorstRank`). Lower is preferred.
     pub fn text_score(&self) -> i32 {
         let mut score = self.base_text_score() * 10;
         if let SeqId::General { db, .. } = self {
@@ -421,8 +417,7 @@ impl SeqId {
         score
     }
 
-    /// `CSeq_id::GetLabel(eContent)`, with `.version` when `with_version`
-    /// (`GetSeqIdString`).
+    /// `CSeq_id::GetLabel(eContent)`, or `GetSeqIdString` with `with_version`.
     pub fn label_content(&self, with_version: bool) -> String {
         if let Some(t) = self.textseq() {
             let mut s = match (&t.accession, &t.name) {
@@ -452,8 +447,7 @@ impl SeqId {
         }
     }
 
-    /// blastdbcmd's `GetBareId`: the FASTA form for gi, prf and pir, else
-    /// the content label with version.
+    /// blastdbcmd's `GetBareId`.
     pub fn bare_id(&self) -> String {
         match self {
             SeqId::Gi(_) | SeqId::Prf(_) | SeqId::Pir(_) => self.fasta(),
@@ -462,16 +456,12 @@ impl SeqId {
     }
 }
 
-/// The Seq-ids of a FASTA id string (`CSeq_id::ParseFastaIds` with
-/// `fParseRawID`, as blastn's `-parse_deflines` reads deflines): typed ids
-/// (`gi|9|ref|NC_1.1|name`, `lcl|x`, `gnl|db|tag`, `gb|`, `emb|`, `dbj|`,
-/// `pir|`, `sp|`, `tr|`, `prf|`, `pdb|mol|chain`, `pat|cc|num|seq`, `tpg|`,
-/// `tpe|`, `tpd|`, `gpp|`, `nat|`, `bbs|`, `bbm|`, `gim|`), a bare RefSeq
-/// accession (`NC_045512.2`, two letters and `_`), or else a local id.
+/// Parses a FASTA id string like `CSeq_id::ParseFastaIds` with `fParseRawID`,
+/// as -parse_deflines does. Typed ids, bare RefSeq accessions and local ids
+/// are handled.
 ///
-/// Not ported (refused): bare accessions of other kinds (`AB123456`), which
-/// BLAST types with NCBI's accession table (`accguide2.inc`), and id ranges
-/// (`q1:10-50`).
+/// Refused: other bare accessions such as `AB123456`, which BLAST types from
+/// NCBI's accession table (`accguide2.inc`), and id ranges such as `q1:10-50`.
 pub fn parse_fasta_ids(tok: &str) -> Result<Vec<SeqId>, String> {
     let refuse = |why: &str| {
         Err(format!("-parse_deflines: the id {tok:?} {why}; write it as a typed FASTA id (e.g. gb|{tok}|) or leave out -parse_deflines"))
@@ -491,7 +481,7 @@ pub fn parse_fasta_ids(tok: &str) -> Result<Vec<SeqId>, String> {
     if parts.len() > 1 && known(&parts[0].to_ascii_lowercase()) {
         return parse_typed(&parts).ok_or(()).or_else(|_| refuse("is not a valid FASTA id"));
     }
-    // a raw id: a RefSeq accession, an other accession (refused), or local
+    // Raw id: RefSeq accession, other accession (refused) or local id.
     if let Some(t) = bare_refseq(tok) {
         return Ok(vec![SeqId::Other(t)]);
     }
@@ -525,7 +515,7 @@ fn textseq_of(acc: &str, name: Option<&str>) -> TextseqId {
     TextseqId { accession, version, name: name.filter(|n| !n.is_empty()).map(String::from), release: None }
 }
 
-/// `NC_045512.2`: two letters, `_`, alphanumerics, an optional version.
+/// RefSeq shape, e.g. `NC_045512.2`.
 fn bare_refseq(s: &str) -> Option<TextseqId> {
     let b = s.as_bytes();
     if b.len() > 3 && b[0].is_ascii_alphabetic() && b[1].is_ascii_alphabetic() && b[2] == b'_' {
@@ -538,8 +528,8 @@ fn bare_refseq(s: &str) -> Option<TextseqId> {
     None
 }
 
-/// Letters then digits (with an optional version): the shapes of GenBank,
-/// EMBL, DDBJ, WGS, PDB-less protein accessions.
+/// Letters then digits with an optional version, as in GenBank, EMBL, DDBJ
+/// and WGS accessions.
 fn looks_like_accession(s: &str) -> bool {
     let a = acc_ver(s).0.unwrap_or_default();
     let letters = a.bytes().take_while(|c| c.is_ascii_alphabetic()).count();
@@ -607,8 +597,7 @@ fn parse_typed(parts: &[&str]) -> Option<Vec<SeqId>> {
     Some(out)
 }
 
-/// `FindBestChoice(ids, CSeq_id::WorstRank)`: the first id with the lowest
-/// text score.
+/// `FindBestChoice(ids, CSeq_id::WorstRank)`.
 pub fn worst_rank(ids: &[SeqId]) -> Option<&SeqId> {
     let mut best: Option<&SeqId> = None;
     for id in ids {
@@ -619,10 +608,8 @@ pub fn worst_rank(ids: &[SeqId]) -> Option<&SeqId> {
     best
 }
 
-/// The FASTA definition line as `blastdbcmd -outfmt %f -long_seqids
-/// -ctrl_a` writes it (without the `>`): per definition line its Seq-ids
-/// joined by `|`, then a space and the title if there is one; definition
-/// lines joined by Ctrl-A.
+/// The defline as `blastdbcmd -outfmt %f -long_seqids -ctrl_a` writes it,
+/// without the `>`.
 pub fn fasta_defline(set: &[Defline]) -> Vec<u8> {
     let mut out = Vec::new();
     for (i, d) in set.iter().enumerate() {

@@ -1,9 +1,9 @@
-//! makeblastdb: a drop-in for BLAST's `makeblastdb -dbtype nucl` as
-//! RepeatMasker runs it, writing a byte-identical database (apart from the
-//! build time). What is supported: `blast_rs::makeblastdb`.
+//! Drop-in for `makeblastdb -dbtype nucl` as RepeatMasker runs it. The
+//! output matches BLAST's apart from the build time. See
+//! `blast_rs::makeblastdb` for what is supported.
 //!
-//! `BLAST_RS_BUILD_TIME=YYYY-MM-DDTHH:MM` fixes the recorded build time (for
-//! comparing databases byte for byte).
+//! `BLAST_RS_BUILD_TIME=YYYY-MM-DDTHH:MM` fixes the recorded build time so
+//! databases can be compared byte for byte.
 
 use blast_rs::makeblastdb::{self, BuildTime};
 use std::{env, process::exit};

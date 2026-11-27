@@ -1,7 +1,6 @@
-//! Extension: the ungapped stage (`ungapped`: BLAST's word finder and
-//! diagonal state; `xdrop_simd`: its SIMD X-drop kernel) and the gapped
-//! stage (`gapped`: the X-drop DP, the containment tree, the wave
-//! scheduler, the SIMD lanes and the greedy aligner).
+//! Hit extension. `ungapped` is the word finder and diagonal state, with
+//! its SIMD X-drop kernel in `xdrop_simd`. `gapped` holds the X-drop DP,
+//! the containment tree, the SIMD lanes and the greedy aligner.
 
 pub mod edit;
 pub mod gapped;

@@ -1,5 +1,5 @@
-//! `NStr::HtmlDecode`'s entity table (NCBI C++ Toolkit corelib/ncbistr.cpp,
-//! `s_HtmlEntities`), in its order: the first name match wins.
+//! Entity table used by `NStr::HtmlDecode` (`s_HtmlEntities` in NCBI C++
+//! Toolkit corelib/ncbistr.cpp). Order matters because the first match wins.
 
 pub(crate) const HTML_ENTITIES: &[(u32, &str)] = &[
     (9, "Tab"), (10, "NewLine"), (33, "excl"), (34, "quot"), (35, "num"), (36, "dollar"), (37, "percnt"), (38, "amp"),

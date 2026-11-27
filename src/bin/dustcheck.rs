@@ -1,13 +1,11 @@
-//! dustcheck: the DUST masks blastn would compute for each query of a blastn
-//! command line (`-dust`, `-query_loc`, `-strand`, `-warts-and-all`), one row
-//! per interval:
+//! Prints the DUST masks blastn would compute for each query of a blastn
+//! command line, one row per interval.
 //!
 //!   Query_<n>  from  to        (0-based, inclusive, full-query coordinates)
 //!
-//! tests/gates/dust.py compares them with `blastn -outfmt 11`'s masks
-//! (which merge abutting intervals and omit whole-query masks; the gate
-//! normalises both sides). With DUSTCHECK_MODE=sdust the SDUST mode runs
-//! instead (level and window from `-dust`, the linker ignored).
+//! `blastn -outfmt 11` merges abutting intervals and omits whole-query masks,
+//! so compare after normalising. DUSTCHECK_MODE=sdust runs SDUST instead,
+//! taking level and window from `-dust` and ignoring the linker.
 
 use blast_rs::{cli, cli::frontend::{Program, Strand}};
 use blast_rs::query::mask::{self, dust};

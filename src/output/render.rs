@@ -1,25 +1,22 @@
-//! One HSP as the tabular columns read it (docs/plans/decode_free_output.md
-//! steps 2–4): the alignment's shape from the traceback's edit script (no
-//! letters), the column walk the coverage columns need, and the aligned
-//! letters rendered in printed order into reused buffers, only for the
-//! columns that print or compare letters.
+//! Per-HSP data for the tabular columns, computed from the traceback's edit
+//! script. Aligned letters are only rendered when a requested column needs
+//! them, into buffers reused across HSPs.
 //!
-//! Every function here equals the reference [`super::tabular::Row`] it
-//! replaces (unit tests below; `BLAST_RS_OUTPUT_CHECK=1` asserts it on
-//! real runs).
+//! Each function must agree with the reference [`super::tabular::Row`].
+//! The unit tests check this, and `BLAST_RS_OUTPUT_CHECK=1` checks it at
+//! run time.
 
 use crate::seq::alphabet::{BLASTNA as LETTER, iupac_complement as complement};
 use crate::traceback::{OP_DEL, OP_INS, OP_SUB, TbHsp};
 
-/// The edit script's runs that make columns, in context order.
+/// Edit script runs that produce alignment columns, in context order.
 #[inline]
 fn runs(h: &TbHsp) -> impl Iterator<Item = (u8, i32)> + '_ {
     h.edit.as_deref().unwrap_or(&[]).iter().copied().filter(|&(op, n)| n > 0 && matches!(op, OP_SUB | OP_DEL | OP_INS))
 }
 
-/// (length, gaps, gap openings) of the alignment: columns; query-gap and
-/// subject-gap columns; runs of query-gap and of subject-gap columns,
-/// counted separately even when adjacent (`Row::gapopen`).
+/// Returns (length, gaps, gap openings). Adjacent query-gap and subject-gap
+/// runs count as two openings, as in `Row::gapopen`.
 pub fn shape(h: &TbHsp) -> (i32, i32, i32) {
     let (mut len, mut gaps, mut opens, mut prev) = (0, 0, 0, OP_SUB);
     for (op, n) in runs(h) {
@@ -35,8 +32,8 @@ pub fn shape(h: &TbHsp) -> (i32, i32, i32) {
     (len, gaps, opens)
 }
 
-/// `cigar` (`Row::cigar(false)`): M/I/D runs along the subject's forward
-/// strand, which is the edit script's own order.
+/// The `cigar` column: M/I/D runs along the subject's forward strand,
+/// which is the edit script's order.
 pub fn cigar_m(h: &TbHsp, out: &mut Vec<u8>) {
     let mut run: Option<(u8, i32)> = None;
     for (op, n) in runs(h) {
@@ -65,11 +62,10 @@ fn push_run(out: &mut Vec<u8>, n: i32, op: u8) {
     out.push(op);
 }
 
-/// The printed coordinates of an HSP: (minus strand, qstart, qend, sstart,
-/// send), 1-based; the query on its plus strand (qstart <= qend), the
-/// subject's sstart > send on a minus strand. `lf`, `ql`: the searched
-/// query range's start and length; `so`: the searched subject range's
-/// offset (`-subject_loc`).
+/// Printed coordinates (minus strand, qstart, qend, sstart, send), 1-based.
+/// The query is reported on its plus strand; on a minus-strand HSP
+/// sstart > send. `lf` and `ql` are the searched query range's start and
+/// length, `so` the subject offset from `-subject_loc`.
 #[inline]
 pub fn coords(h: &TbHsp, lf: usize, ql: usize, so: i32) -> (bool, i32, i32, i32, i32) {
     let minus = h.context % 2 == 1;
@@ -79,9 +75,8 @@ pub fn coords(h: &TbHsp, lf: usize, ql: usize, so: i32) -> (bool, i32, i32, i32,
     (minus, qs, qe, ss, se)
 }
 
-/// One HSP's columns in context order as `Row` held them: (query position
-/// on the plus strand, subject position), `None` at a gap. Walked on demand
-/// (only the coverage columns ask).
+/// An HSP's columns in context order as (plus-strand query position,
+/// subject position), `None` at a gap. Only the coverage columns use it.
 #[derive(Clone, Copy)]
 pub struct Cols<'a> {
     h: &'a TbHsp,
@@ -118,7 +113,7 @@ impl<'a> Cols<'a> {
         })
     }
 
-    /// The Seq-align's query range (plus strand, inclusive).
+    /// Query range on the plus strand, inclusive.
     pub fn q_range(&self) -> (u32, u32) {
         self.iter().filter_map(|c| c.0).fold((u32::MAX, 0), |(a, b), x| (a.min(x), b.max(x)))
     }
@@ -127,8 +122,8 @@ impl<'a> Cols<'a> {
         self.iter().filter_map(|c| c.1).fold((u32::MAX, 0), |(a, b), x| (a.min(x), b.max(x)))
     }
 
-    /// The query position in the column holding subject position `spos`,
-    /// or −1 at a query gap (`Row::query_at_subject`).
+    /// Query position aligned to subject position `spos`, or -1 at a
+    /// query gap.
     pub fn query_at_subject(&self, spos: u32) -> i64 {
         match self.iter().find(|c| c.1 == Some(spos)) {
             Some((Some(q), _)) => q as i64,
@@ -140,13 +135,11 @@ impl<'a> Cols<'a> {
         self.iter().position(|c| c.1 == Some(spos)).unwrap_or(0)
     }
 
-    /// The query positions in columns `lo..=hi`.
     pub fn query_in(&self, lo: usize, hi: usize) -> impl Iterator<Item = u32> + 'a {
         self.iter().skip(lo).take(hi + 1 - lo).filter_map(|c| c.0)
     }
 }
 
-/// Query residue → printed letter (`BLASTNA[encode(c)]`).
 static QLETTER: std::sync::LazyLock<[u8; 256]> =
     std::sync::LazyLock::new(|| std::array::from_fn(|c| LETTER[crate::query::encode(c as u8) as usize]));
 
@@ -156,16 +149,13 @@ pub fn query_letter(c: u8) -> u8 {
     QLETTER[c as usize]
 }
 
-/// A subject base hard-masked by `-db_hard_mask`, in a rendered window
-/// (one past blastna's 16 codes; [`crate::db::target::Target::hard_mask_window`]).
-/// It prints as `N` and is never an identity: the search scored these bases
-/// as masked, so the printed alignment and its counts say so too
-/// (blast_bugs.md 1.8). Only default mode writes it; `-warts-and-all`
-/// prints the real bases, as stock does.
+/// Code for a subject base hard-masked by `-db_hard_mask`, one past the 16
+/// blastna codes. The search scored these bases as masked, so they print as
+/// `N` and never count as identities. Under `-warts-and-all` the real bases
+/// are printed instead, as stock BLAST does.
 pub const MASKED: u8 = 16;
 
-/// Subject blastna code (or [`MASKED`]) → printed letter on the plus and
-/// the minus strand.
+/// Printed subject letter by blastna code, for the plus and minus strand.
 static SLETTER: std::sync::LazyLock<[[u8; 17]; 2]> = std::sync::LazyLock::new(|| {
     let at = |c: usize, minus: bool| -> u8 {
         if c == MASKED as usize {
@@ -179,10 +169,9 @@ static SLETTER: std::sync::LazyLock<[[u8; 17]; 2]> = std::sync::LazyLock::new(||
     [std::array::from_fn(|c| at(c, false)), std::array::from_fn(|c| at(c, true))]
 });
 
-/// One HSP's columns in printed order, as [`Rendered::render`] writes them
-/// (same arguments), handed to `f(query letter, subject letter)` one by one
-/// without building the strings: a minus-strand HSP is walked from its end,
-/// its subject complemented. `-` marks a gap.
+/// Calls `f(query letter, subject letter)` for each column in printed order,
+/// without building strings. Takes the same arguments as
+/// [`Rendered::render`]. `-` marks a gap.
 pub fn columns(h: &TbHsp, res: &[u8], lf: usize, ql: usize, s: &[u8], base: i32, mut f: impl FnMut(u8, u8)) {
     let minus = h.context % 2 == 1;
     let (ql_t, sl_t) = (&*QLETTER, &SLETTER[minus as usize]);
@@ -213,7 +202,7 @@ pub fn columns(h: &TbHsp, res: &[u8], lf: usize, ql: usize, s: &[u8], base: i32,
         }
         return;
     }
-    // printed column j is context column n - 1 - j: walk from the end
+    // Printed column j is context column n - 1 - j, so walk from the end.
     let (mut qi, mut si) = (h.q_off, h.s_off);
     for (op, num) in runs(h) {
         if op != OP_DEL {
@@ -245,22 +234,21 @@ pub fn columns(h: &TbHsp, res: &[u8], lf: usize, ql: usize, s: &[u8], base: i32,
     }
 }
 
-/// One HSP's aligned letters in printed order (the query on its plus
-/// strand; a minus-strand HSP reversed, its subject complemented), in
-/// buffers reused from HSP to HSP.
+/// An HSP's aligned letters in printed order. The query is shown on its plus
+/// strand, so a minus-strand HSP is reversed and its subject complemented.
 #[derive(Default)]
 pub struct Rendered {
     pub qa: Vec<u8>,
     pub sa: Vec<u8>,
-    /// per column: the subject base is [`MASKED`] (empty when no column is)
+    /// Per column, whether the subject base is masked. Empty if none are.
     pub masked: Vec<bool>,
     pub minus: bool,
 }
 
 impl Rendered {
-    /// `res`: the query record's residues; `lf`, `ql`: the searched range's
-    /// start and length; `s`: the subject from position `base` (blastna, a
-    /// sentinel before: position k is `s[k - base + 1]`).
+    /// `lf` and `ql` are the searched query range's start and length. `s`
+    /// holds the subject in blastna from position `base`, after one sentinel
+    /// byte, so position k is `s[k - base + 1]`.
     pub fn render(&mut self, h: &TbHsp, res: &[u8], lf: usize, ql: usize, s: &[u8], base: i32) {
         let minus = h.context % 2 == 1;
         let n = shape(h).0 as usize;
@@ -280,9 +268,9 @@ impl Rendered {
             }
         };
         let (ql_t, sl_t) = (&*QLETTER, &SLETTER[minus as usize]);
-        // context column k prints at k (plus) or n - 1 - k (minus); a
-        // minus-strand query letter, complemented twice, is the plus
-        // strand's own (iupac_complement is an involution)
+        // Context column k prints at k on the plus strand and n - 1 - k on
+        // the minus strand. A minus-strand query letter is complemented
+        // twice, so the plus-strand letter is used directly.
         let q_at = |p: i32| -> u8 {
             if minus { ql_t[res[lf + ql - 1 - p as usize] as usize] } else { ql_t[res[lf + p as usize] as usize] }
         };
@@ -324,8 +312,7 @@ impl Rendered {
         !self.masked.is_empty() && self.masked[k]
     }
 
-    /// Whether column `k` is an identity (equal letters, not a gap, not
-    /// [`MASKED`]).
+    /// Equal letters, not a gap and not [`MASKED`].
     #[inline]
     fn same(&self, k: usize) -> bool {
         self.qa[k] == self.sa[k] && self.qa[k] != b'-' && !self.is_masked(k)
@@ -335,7 +322,7 @@ impl Rendered {
         (0..self.qa.len()).filter(|&k| self.same(k)).count() as i32
     }
 
-    /// The `btop` column (a masked column is always a letter pair).
+    /// The `btop` column. A masked column is always written as a letter pair.
     pub fn btop(&self, out: &mut Vec<u8>) {
         let mut run = 0;
         for (k, (&q, &s)) in self.qa.iter().zip(&self.sa).enumerate() {
@@ -355,8 +342,8 @@ impl Rendered {
         }
     }
 
-    /// `cigar_eqx` (`Row::cigar(true)`): =/X/I/D runs along the subject's
-    /// forward strand (printed order reversed on a minus strand).
+    /// The `cigar_eqx` column: =/X/I/D runs along the subject's forward
+    /// strand, so printed order is reversed on a minus strand.
     pub fn cigar_eqx(&self, out: &mut Vec<u8>) {
         let n = self.qa.len();
         let mut run: Option<(u8, i32)> = None;
@@ -393,8 +380,8 @@ mod tests {
     use super::*;
     use crate::output::tabular::Row;
 
-    /// Random HSPs (both strands, every op, adjacent same-op and zero
-    /// runs, empty scripts) against the reference `Row`.
+    /// Random HSPs, including zero-length runs and empty scripts, against
+    /// the reference `Row`.
     #[test]
     fn matches_row() {
         let mut x: u64 = 0x2545_f491_4f6c_dd1d;
@@ -414,8 +401,8 @@ mod tests {
             let (lf, extra) = (next(5) as usize, next(5) as usize);
             let q_off = next(4) as i32;
             let ql = (q_off + nq) as usize + extra;
-            // residues as the query reader keeps them (IUPAC uppercase, else
-            // N); subject codes 0..=14 (no gap code inside an HSP)
+            // Query residues as the reader stores them; subject codes 0..=14
+            // since there is no gap code inside an HSP.
             let res: Vec<u8> = (0..lf + ql + 3).map(|_| b"ACGTRYMKWSBDHVN"[next(15) as usize]).collect();
             let s_off = next(10) as i32;
             let base = s_off - next(3) as i32;
@@ -459,10 +446,9 @@ mod tests {
         }
     }
 
-    /// Hard-masked subject bases (`MASKED`, default mode under
-    /// `-db_hard_mask`): printed as N, never identities, always a btop
-    /// letter pair and an X in cigar_eqx, even against a query N; on both
-    /// strands.
+    /// Hard-masked subject bases print as N, are never identities, and are
+    /// always a btop letter pair and an X in cigar_eqx, even against a
+    /// query N.
     #[test]
     fn masked_subject_bases() {
         // query ACGTN, subject A C G T T with positions 1..=4 masked

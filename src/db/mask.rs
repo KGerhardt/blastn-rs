@@ -1,61 +1,47 @@
-//! Database mask data: `-db_soft_mask` / `-db_hard_mask` (completion
-//! audit item 11), as BLAST 2.17's SeqDB stores and blastn applies it.
+//! Database masks for -db_soft_mask and -db_hard_mask, stored as BLAST
+//! 2.17's SeqDB stores them and applied as blastn applies them.
 //!
-//! **Storage** (`CWriteDB_Impl::SetMaskData`, `seqdbcol.cpp`,
-//! `seqdbimpl.cpp`): a per-volume column titled `BlastDb/MaskData`, an
-//! index file `.n?a` (`?` the first letter `a`..`z` whose files exist) and
-//! a data file, `.n?c` (little-endian ranges, read on a little-endian
-//! host) or else `.n?b`. The index holds a big-endian header, the title
-//! and date, key/value metadata (`"<local id>" -> "<program>:<options>"`
-//! or `"100:<options>:<name>:<description>"`), and `num_oids + 1`
-//! big-endian data offsets. A sequence's blob: a big-endian count, then
-//! per algorithm its local id, the number of ranges and the half-open
-//! `[from, to)` pairs. SeqDB copies the pairs raw (`SReadInt4`), so they
-//! are read as native (little-endian) words whichever file is used.
+//! Storage (`CWriteDB_Impl::SetMaskData`, seqdbcol.cpp, seqdbimpl.cpp): each
+//! volume has a column titled `BlastDb/MaskData` with an index file `.n?a`
+//! and a data file `.n?c` or `.n?b`. The index has a big-endian header, the
+//! title and date, key/value metadata mapping local algorithm ids to their
+//! descriptions, and `num_oids + 1` big-endian data offsets. Each sequence's
+//! blob is a big-endian count, then per algorithm its local id, the number of
+//! ranges and half-open `[from, to)` pairs. SeqDB copies the pairs raw
+//! (`SReadInt4`), so they are read as little-endian words in either file.
 //!
-//! **Algorithm ids** (`CSeqDB_IdRemapper::AddMapping`): volumes' local ids
-//! are mapped to global ids; a description seen before keeps its first
-//! id, a new description whose local id is taken gets a synthetic id from
-//! 100 up. The option is a number (`s_IsNumericId`) or a name, looked up
-//! by the description's name field (the whole value for program masks).
+//! Algorithm ids (`CSeqDB_IdRemapper::AddMapping`): local ids are mapped to
+//! global ids. A description seen before keeps its first id, and a new one
+//! whose local id is taken gets a synthetic id from 100 up. The option is a
+//! number or a name matched against the description's name field.
 //!
-//! **Use** (`seqsrc_seqdb.cpp` `s_SeqDbGetSequence`, `blast_engine.c`
-//! `s_BackupSubject` / `s_GetNextSubjectChunk`):
-//! - every fetched subject gets `mask_type` and the scan ranges between
-//!   its masks, `(0, m0.from), (m0.to, m1.from), …, (mk.to, len)`
-//!   (`BlastSeqBlkSetSeqRanges`; `[(0, len)]` without masks), so the scan
-//!   always takes the masked (generic) path;
-//! - soft: the ranges are the soft ranges (`seqdb::chunks`); the bases
-//!   stay as they are everywhere else;
-//! - hard: the ranges are hard ranges: each is chunked on its own
-//!   (`hard_chunks`), so seeds, ungapped and preliminary gapped
-//!   extensions stay inside one unmasked stretch (from its 4-aligned
-//!   start); every full-sequence fetch (ungapped re-evaluation,
-//!   traceback) gets the masked bases replaced by ncbi4na 14, blastna 10
-//!   (`B`; `s_SeqDBMaskSequence`). The formatter reads the database
-//!   itself, so `sseq`, `btop` and identities computed from the letters
-//!   show the real bases, while scores and the traceback's identity count
-//!   (`nident`/`pident` without sequence columns) see `B`.
+//! Use (`s_SeqDbGetSequence`, `s_BackupSubject`, `s_GetNextSubjectChunk`):
+//! every subject gets scan ranges between its masks, so the scan always
+//! takes the masked path. Soft masks only set those ranges. With hard masks
+//! each unmasked stretch is chunked on its own, so seeds and preliminary
+//! extensions stay inside it, and full-sequence fetches for re-evaluation and
+//! traceback see masked bases as `B` (`s_SeqDBMaskSequence`). The formatter
+//! reads the database itself, so `sseq`, `btop` and identities computed from
+//! letters show the real bases, while scores and the traceback's identity
+//! count see `B`.
 
 use crate::db::seqdb::{Chunk, DBSEQ_CHUNK_OVERLAP, MAX_DBSEQ_LEN, SeqDb, chunks};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The prefix of an options error (BLAST's `BLAST options error: `, exit
-/// status 1).
+/// Prefix of BLAST's options errors, which exit with status 1.
 pub const OPTIONS_ERROR: &str = "BLAST options error: ";
 const DB_ERROR: &str = "BLAST Database error: ";
 
-/// `-db_soft_mask` / `-db_hard_mask` as given.
+/// -db_soft_mask or -db_hard_mask as given.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DbMaskArg {
-    /// the filtering algorithm: an id or a name
+    /// Algorithm id or name.
     pub algo: String,
     pub hard: bool,
 }
 
-/// One volume's mask column.
 struct Column {
     index: Vec<u8>,
     data: Vec<u8>,
@@ -96,8 +82,8 @@ fn with_ext(base: &Path, ext: &str) -> PathBuf {
 }
 
 impl Column {
-    /// `CSeqDBColumn::x_ReadFields` / `x_ReadMetaData`; `Ok(None)` when
-    /// the column has another title.
+    /// `CSeqDBColumn::x_ReadFields` and `x_ReadMetaData`. Returns `Ok(None)`
+    /// when the column has another title.
     fn open(index_path: &Path, data_path: &Path, num_oids: u32) -> Result<Option<Column>, String> {
         let index = fs::read(index_path).map_err(|e| format!("{}: {e}", index_path.display()))?;
         if be32(&index, 0)? != 1 {
@@ -137,8 +123,8 @@ impl Column {
         Ok(Some(Column { index, data, offsets_at, meta }))
     }
 
-    /// A volume's mask column (`CSeqDBVol::x_OpenAllColumns`): the first
-    /// `.n?a` with a data file whose title is `BlastDb/MaskData`.
+    /// The first `.n?a` with a data file titled `BlastDb/MaskData`
+    /// (`CSeqDBVol::x_OpenAllColumns`).
     fn find(vol: &Path, num_oids: u32) -> Result<Option<Column>, String> {
         for c in 'a'..='z' {
             let ia = with_ext(vol, &format!(".n{c}a"));
@@ -160,8 +146,7 @@ impl Column {
         Ok(None)
     }
 
-    /// The ranges of local algorithm `algo` for local OID `i`
-    /// (`s_ReadRanges`); `None`: the sequence has no mask data at all.
+    /// `s_ReadRanges`. `None` means the sequence has no mask data at all.
     fn blob(&self, i: usize) -> Option<&[u8]> {
         let s = be32(&self.index, self.offsets_at + 4 * i).ok()? as usize;
         let e = be32(&self.index, self.offsets_at + 4 * i + 4).ok()? as usize;
@@ -195,12 +180,12 @@ fn read_ranges(blob: &[u8], algo: i32) -> Vec<(u32, u32)> {
 struct Remap {
     id_to_desc: BTreeMap<i32, String>,
     desc_to_id: HashMap<String, i32>,
-    /// per volume: global id -> local id
+    /// Per volume, global id to local id.
     vol: HashMap<usize, HashMap<i32, i32>>,
     next_id: i32,
 }
 
-/// The name part of a description (`items[2]` of a 4-field value).
+/// Name field of a 4-field description, or the whole description.
 fn real_desc(desc: &str) -> &str {
     let items: Vec<&str> = desc.split(':').collect();
     if items.len() == 4 { items[2] } else { desc }
@@ -230,7 +215,7 @@ impl Remap {
     }
 }
 
-/// `NStr::StringToNumeric<int>` (base 10, no surrounding spaces).
+/// `NStr::StringToNumeric<int>`.
 fn numeric_id(s: &str) -> Option<i32> {
     let d = s.strip_prefix(['+', '-']).unwrap_or(s);
     if d.is_empty() || !d.bytes().all(|c| c.is_ascii_digit()) {
@@ -242,19 +227,19 @@ fn numeric_id(s: &str) -> Option<i32> {
 /// The database masks one search applies.
 pub struct DbMasks {
     pub hard: bool,
-    /// the global algorithm id
+    /// Global algorithm id.
     pub algo: i32,
-    /// per volume: its mask column and the algorithm's local id there
+    /// Per volume, the mask column and the algorithm's local id in it.
     vols: Vec<(Option<Column>, Option<i32>)>,
     oid_start: Vec<usize>,
 }
 
 impl DbMasks {
-    /// Resolves the option against the database (`CSearchDatabase`,
-    /// `SeqDbBlastSeqSrcInit`, `CBlastFormat`): `Ok(None)` when BLAST
-    /// proceeds without masking (with its warning; an id of -1 or a name
-    /// no algorithm has); an id above 0 the database lacks is an options
-    /// error (exit 1), any other unknown id a database error (exit 2).
+    /// Resolves the option against the database as `CSearchDatabase`,
+    /// `SeqDbBlastSeqSrcInit` and `CBlastFormat` do. Returns `Ok(None)` where
+    /// BLAST warns and searches unmasked (id -1 or an unknown name). An
+    /// unknown id above 0 is an options error, any other unknown id a
+    /// database error.
     pub fn open(db: &SeqDb, arg: &DbMaskArg) -> Result<Option<DbMasks>, String> {
         let mut remap = Remap { next_id: 100, ..Default::default() };
         let mut vols = Vec::with_capacity(db.volumes.len());
@@ -294,11 +279,10 @@ impl DbMasks {
                 format!("{DB_ERROR}Filtering algorithm ID {id} is not supported.")
             });
         }
-        // a volume without the algorithm is an error in both modes: stock
-        // masks its sequences with a stale cached id (another algorithm's
-        // masks, or uninitialised memory; blast_bugs.md 1.14), which has no
-        // stable behaviour to reproduce, and searching it unmasked would
-        // silently ignore the option for part of the database
+        // A volume without the algorithm is always an error. BLAST masks its
+        // sequences with a stale cached id, which has no stable behaviour to
+        // reproduce, and searching it unmasked would silently ignore the
+        // option for part of the database.
         for (vi, v) in vols.iter_mut().enumerate() {
             v.1 = remap.vol.get(&vi).and_then(|m| m.get(&id)).copied();
             if v.1.is_none() {
@@ -311,8 +295,7 @@ impl DbMasks {
         Ok(Some(DbMasks { hard: arg.hard, algo: id, vols, oid_start }))
     }
 
-    /// The algorithm's masks of `oid`, half-open, as stored
-    /// (`CSeqDBImpl::GetMaskData`).
+    /// Half-open mask ranges of `oid` as stored (`CSeqDBImpl::GetMaskData`).
     pub fn masks(&self, oid: usize) -> Vec<(u32, u32)> {
         let v = self.oid_start.partition_point(|&s| s <= oid) - 1;
         let (Some(col), Some(algo)) = &self.vols[v] else { return Vec::new() };
@@ -322,15 +305,14 @@ impl DbMasks {
         }
     }
 
-    /// The subject's chunks with each one's merge overlap, for a subject
-    /// of `len` bases.
+    /// The subject's chunks, each with its merge overlap.
     pub fn chunks(&self, oid: usize, len: i32) -> Vec<(Chunk, i32)> {
         let r = seq_ranges(&self.masks(oid), len);
         if self.hard { hard_chunks(len, &r) } else { with_overlaps(chunks(len, &r)) }
     }
 
-    /// The traceback's subject (blastna between sentinels): hard-masked
-    /// bases replaced by `B` (`s_SeqDBMaskSequence` with ncbi4na 14).
+    /// Replaces hard-masked bases with `B` in a blastna subject between
+    /// sentinels (`s_SeqDBMaskSequence`).
     pub fn apply_hard(&self, oid: usize, blastna: &mut [u8]) {
         if !self.hard {
             return;
@@ -350,9 +332,7 @@ impl DbMasks {
     }
 }
 
-/// The scan ranges `BlastSeqBlkSetSeqRanges` makes of a database
-/// sequence's masks: the gaps between them, the first from 0 and the last
-/// to the end.
+/// The gaps between masks as scan ranges, like `BlastSeqBlkSetSeqRanges`.
 pub fn seq_ranges(masks: &[(u32, u32)], len: i32) -> Vec<(i32, i32)> {
     let mut r = Vec::with_capacity(masks.len() + 1);
     let mut left = 0;
@@ -364,8 +344,7 @@ pub fn seq_ranges(masks: &[(u32, u32)], len: i32) -> Vec<(i32, i32)> {
     r
 }
 
-/// The merge overlap of each chunk without hard masking: none for the
-/// first chunk, `DBSEQ_CHUNK_OVERLAP` after it (`s_BlastSearchEngineOneContext`).
+/// Merge overlap per chunk without hard masking (`s_BlastSearchEngineOneContext`).
 pub fn with_overlaps(cks: Vec<Chunk>) -> Vec<(Chunk, i32)> {
     cks.into_iter()
         .map(|c| {
@@ -375,11 +354,11 @@ pub fn with_overlaps(cks: Vec<Chunk>) -> Vec<(Chunk, i32)> {
         .collect()
 }
 
-/// `s_GetNextSubjectChunk` with hard masking: each hard range is chunked
-/// on its own from its 4-aligned start, scanned from its true start
-/// (`residual`); the merge overlap is 0 only where the chunk's offset is
-/// the left end of the range the chunker is now on (BLAST reads one range
-/// past the list after the last one; taken as unequal).
+/// `s_GetNextSubjectChunk` with hard masking. Each range is chunked on its
+/// own from its 4-aligned start and scanned from its true start. The merge
+/// overlap is 0 only where the chunk starts at the left end of the current
+/// range. After the last range BLAST reads one entry past the list, which
+/// we treat as unequal.
 pub fn hard_chunks(len: i32, hard: &[(i32, i32)]) -> Vec<(Chunk, i32)> {
     let n = hard.len();
     let mut out = Vec::new();
@@ -430,7 +409,7 @@ mod tests {
         let c = hard_chunks(1000, &[(0, 1000)]);
         assert_eq!(c.len(), 1);
         assert_eq!(c[0].0.ranges, vec![(0, 1000)]);
-        // a mask at 102..203: the second range starts at 200, scanned from 3
+        // mask at 102..203: the second range starts at 200, scanned from 3
         let c = hard_chunks(1000, &seq_ranges(&[(102, 203)], 1000));
         assert_eq!(c.len(), 2);
         assert_eq!((c[0].0.offset, c[0].0.length, c[0].0.ranges.clone()), (0, 102, vec![(0, 102)]));

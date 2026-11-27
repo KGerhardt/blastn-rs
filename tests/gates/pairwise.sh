@@ -1,21 +1,17 @@
 #!/bin/bash
-# pairwise.sh <bin-dir>: the pairwise report gate (docs/plans/alignment_output.md
-# §3). Per case: stock `blastn -outfmt 0` against `blastres view <store>
-# -outfmt 0` of blast-rs's default-output search (same task and options;
-# the store kept by the text run), byte for byte. Localized: small
-# databases, no e2e.
+# pairwise.sh <bin-dir>
+# Compares stock `blastn -outfmt 0` with `blastres view -outfmt 0` of the
+# results file blast-rs keeps for the same search. Uses small databases only.
 #
-# Fixtures: tests/gates/pairwise_data.py (organelle-derived subjects with
-# plain and -parse_seqids deflines, queries for every task), built into
-# $DATA (default ~/rmfast-work/pairwise/data) when missing; the small athal
-# and 16S databases (~/rmfast-work/datasets/small/db) and the ambiguity
-# corpus (~/rmfast-work/blastn-corpus/db_amb) when present.
+# Fixtures come from pairwise_data.py and are built into $DATA when missing.
+# Larger local databases (athal, 16S, ambiguity corpus) are used if present.
 #
-# A case: "<search options>|<stock-only options>|<view options>|<blast-rs
-# search options>". The stock run is `blastn <search> <stock-only> -outfmt
-# 0`; blast-rs's is `blastn <search> <blast-rs-only> -out x.tsv` then
-# `blastres view x.tsv.parquet -outfmt 0 <view>`. (Stock's hit list is
-# max(-num_descriptions, -num_alignments); tabular's -max_target_seqs.)
+# A case is "<search options>|<stock-only options>|<view options>|<blast-rs
+# search options>". Stock runs `blastn <search> <stock-only> -outfmt 0`;
+# blast-rs runs `blastn <search> <blast-rs-only> -out x.tsv` and then
+# `blastres view x.tsv.parquet -outfmt 0 <view>`. Stock's hit list size is
+# max(-num_descriptions, -num_alignments), which tabular output expresses
+# as -max_target_seqs.
 set -u
 B=$(realpath "$1")
 W=~/rmfast-work
@@ -65,12 +61,12 @@ if [ -f "$A/athal/athal.nin" ] && [ -f "$W/alnout/q10.fa" ]; then
   CASES+=("-task megablast -query $W/alnout/q10.fa -db $A/athal/athal|-num_alignments 3|-num_alignments 3")
 fi
 if [ -f "$A/ncbi16s/16S_ribosomal_RNA.nin" ]; then
-  # three 16S records, the second reversed: hits across many subjects
+  # Three 16S records, which hit many subjects.
   if [ ! -f "$DATA/q16s.fa" ]; then
     "$STOCK/blastdbcmd" -db "$A/ncbi16s/16S_ribosomal_RNA" -entry all -outfmt '%f' 2>/dev/null \
       | awk '/^>/{n++} n>=1 && n<=3' > "$DATA/q16s.fa"
   fi
-  # records with several definition lines (identical sequences merged)
+  # Records with several definition lines (merged identical sequences).
   if [ ! -f "$DATA/qmulti.fa" ]; then
     "$STOCK/blastdbcmd" -db "$A/ncbi16s/16S_ribosomal_RNA" -entry all -outfmt '%f' -ctrl_a 2>/dev/null \
       | awk 'BEGIN{RS=">"} /\x01/ {n++; if(n==1||n==150) printf ">%s", $0}' | sed '/^>/s/\x01.*//' > "$DATA/qmulti.fa"
@@ -99,7 +95,8 @@ for ci in "${!CASES[@]}"; do
     bad=$((bad+1)); echo "DIFFER: case $ci: $search | $stockonly"; diff $T/s.txt $T/v.txt | head -${DIFFLINES:-6}
   fi
 done
-# refusals: the search; a report whose hit list is not the run's
+# Must refuse: -outfmt 0 on the search itself, and a report whose hit list
+# differs from the run's.
 if "$B/blastn" -query q.fa -db pw -outfmt 0 >/dev/null 2>&1; then
   bad=$((bad+1)); echo "DIFFER: blastn -outfmt 0 is not refused"
 else ok=$((ok+1)); fi

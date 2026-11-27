@@ -1,7 +1,6 @@
-//! Working with result files (docs/plans/output_db.md): open a Parquet,
-//! Arrow IPC or SQLite result file (the format is detected), or read BLAST
-//! text output into the same tables; filter, summarise, convert, merge,
-//! and render back to any text format.
+//! Reading result files. Opens Parquet, Arrow IPC or SQLite results (the
+//! format is detected) or imports BLAST text output into the same tables,
+//! and filters, summarises, converts, merges and renders them as text.
 //!
 //! ```no_run
 //! use blast_rs::results::{Results, Filter};
@@ -13,13 +12,11 @@
 //! # Ok::<(), String>(())
 //! ```
 //!
-//! - [`Results`]: an opened file (or imported text), its metadata and
-//!   tables; [`Filter`]: what to keep;
-//! - [`best_hits`], [`subject_summary`], [`query_coverage`]: the usual
-//!   questions, as tables;
-//! - [`convert`], [`merge`]: between formats, several runs into one file;
-//! - [`view`]: back to `-outfmt 6/7/10/20` text, SAM or PAF;
-//! - [`import`]: BLAST tabular (6, 7, 10; stock BLAST's too), SAM, PAF.
+//! [`Results`] is an opened file and [`Filter`] selects rows and columns.
+//! [`best_hits`], [`subject_summary`] and [`query_coverage`] answer common
+//! questions as tables. [`convert`] and [`merge`] write new files, [`view()`]
+//! renders `-outfmt 6/7/10/20`, SAM or PAF, and [`import()`] reads BLAST
+//! tabular, SAM and PAF text.
 
 mod analysis;
 pub mod import;
@@ -41,13 +38,13 @@ use std::path::{Path, PathBuf};
 use crate::output::store::build::Builders;
 pub use crate::output::store::{Format, schema};
 
-/// Which rows and columns to read. Every condition must hold; ids match
-/// any of the file's id columns (`qseqid`, `qaccver`, `qacc` for queries;
-/// `sseqid`, `saccver`, `sacc` for subjects).
+/// Which rows and columns to read. All conditions must hold. Ids match any
+/// of the file's id columns (qseqid, qaccver or qacc for queries, and the
+/// s* equivalents for subjects).
 #[derive(Clone, Debug, Default)]
 pub struct Filter {
-    /// the columns to return (all when `None`); derived columns `cigar`
-    /// and `cigar_eqx` may be named when the file has `btop`
+    /// Columns to return, or all. `cigar` and `cigar_eqx` can be requested
+    /// when the file has `btop`.
     pub columns: Option<Vec<String>>,
     pub queries: Option<Vec<String>>,
     pub subjects: Option<Vec<String>>,
@@ -55,10 +52,10 @@ pub struct Filter {
     pub min_bitscore: Option<f64>,
     pub min_pident: Option<f64>,
     pub min_length: Option<u32>,
-    /// HSPs overlapping this query interval (1-based, inclusive)
+    /// Keep HSPs overlapping this query interval (1-based, inclusive).
     pub query_range: Option<(u32, u32)>,
-    /// HSPs overlapping this subject interval (1-based, inclusive, either
-    /// strand)
+    /// Keep HSPs overlapping this subject interval (1-based, inclusive,
+    /// either strand).
     pub subject_range: Option<(u32, u32)>,
 }
 
@@ -69,7 +66,6 @@ impl Filter {
             && self.subject_range.is_none()
     }
 
-    /// The columns the conditions read.
     fn needs(&self, schema: &SchemaRef) -> Vec<String> {
         let mut v: Vec<&str> = Vec::new();
         if self.queries.is_some() {
@@ -99,7 +95,6 @@ impl Filter {
         v.into_iter().filter(|c| schema.index_of(c).is_ok()).map(String::from).collect()
     }
 
-    /// The rows of `b` that pass.
     fn mask(&self, b: &RecordBatch) -> Result<BooleanArray, String> {
         let n = b.num_rows();
         let mut keep = vec![true; n];
@@ -160,7 +155,7 @@ impl Filter {
         Ok(BooleanArray::from(keep))
     }
 
-    /// An SQL condition for SQLite files (parameters in order).
+    /// The filter as an SQL WHERE clause plus its parameters.
     fn sql(&self, schema: &SchemaRef) -> (String, Vec<rusqlite::types::Value>) {
         use rusqlite::types::Value as V;
         let mut w: Vec<String> = Vec::new();
@@ -208,15 +203,13 @@ impl Filter {
     }
 }
 
-/// Where a [`Results`]' rows are.
 enum Backing {
     File(Format),
-    /// imported text, or tables built in memory (`queries` `None`: no
-    /// queries table)
+    /// Imported text or tables built in memory.
     Memory { hits: Vec<RecordBatch>, queries: Option<Vec<RecordBatch>> },
 }
 
-/// A result file opened for reading (or text read into the same tables).
+/// An opened result file, or imported text held in the same tables.
 pub struct Results {
     path: PathBuf,
     backing: Backing,
@@ -224,22 +217,20 @@ pub struct Results {
     meta: HashMap<String, String>,
 }
 
-/// Rows per batch read.
 const BATCH: usize = 1 << 16;
 
 type BatchIter = Box<dyn Iterator<Item = Result<RecordBatch, String>>>;
 
-/// A table's rows in query order as units, each read on its own (any
-/// thread; [`Results::ordered_hit_units`]).
+/// A table's rows in query order, split into units that can be read
+/// independently on any thread.
 pub(crate) struct OrderedUnits {
     path: PathBuf,
     src: UnitSrc,
 }
 
 enum UnitSrc {
-    /// (row group, its first row, rows)
+    /// (row group, first row, row count)
     Parquet(parquet::arrow::arrow_reader::ArrowReaderMetadata, Vec<(usize, usize, usize)>),
-    /// record batch indexes
     Arrow(Vec<usize>),
 }
 
@@ -251,7 +242,6 @@ impl OrderedUnits {
         }
     }
 
-    /// Unit `k`'s rows.
     pub(crate) fn read(&self, k: usize) -> Result<Vec<RecordBatch>, String> {
         let path = &self.path;
         match &self.src {
@@ -278,8 +268,8 @@ impl OrderedUnits {
 }
 
 impl Results {
-    /// Opens a Parquet, Arrow IPC or SQLite result file (detected from its
-    /// first bytes). For BLAST text, see [`import`].
+    /// Opens a Parquet, Arrow IPC or SQLite result file, detected from its
+    /// first bytes. For BLAST text, see [`import()`].
     pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = path.as_ref().to_path_buf();
         let fmt = Format::detect(&path)?;
@@ -320,15 +310,14 @@ impl Results {
         Ok(Results { path, backing: Backing::File(fmt), schema, meta })
     }
 
-    /// Tables already in memory (e.g. imported text): `hits` and `queries`
-    /// batches (`None`: no queries table) with the [`schema`] columns, and
-    /// the file metadata.
+    /// Wraps tables already in memory. Batches must use the [`schema`]
+    /// columns.
     pub fn from_batches(schema: SchemaRef, hits: Vec<RecordBatch>, queries: Option<Vec<RecordBatch>>,
                         meta: HashMap<String, String>) -> Self {
         Results { path: PathBuf::new(), backing: Backing::Memory { hits, queries }, schema: strip_meta(&schema), meta }
     }
 
-    /// The file's format (`None`: in memory).
+    /// The file format, or None for in-memory tables.
     pub fn format(&self) -> Option<Format> {
         match self.backing {
             Backing::File(f) => Some(f),
@@ -340,18 +329,18 @@ impl Results {
         &self.path
     }
 
-    /// The `hits` columns (no metadata).
+    /// The hits table schema, without metadata.
     pub fn schema(&self) -> SchemaRef {
         self.schema.clone()
     }
 
-    /// The file-level metadata: `blast_rs.schema_version`, `blast_rs.runs`
-    /// (a JSON array, one object per run) and, in Parquet, Arrow's own keys.
+    /// File-level metadata, including `blast_rs.schema_version` and
+    /// `blast_rs.runs` (a JSON array with one object per run).
     pub fn metadata(&self) -> &HashMap<String, String> {
         &self.meta
     }
 
-    /// The runs' metadata objects, in `run` order.
+    /// Per-run metadata objects, in run order.
     pub fn runs(&self) -> Vec<serde_json::Value> {
         self.meta
             .get(schema::KEY_RUNS)
@@ -359,10 +348,10 @@ impl Results {
             .unwrap_or_default()
     }
 
-    /// The hits rows passing `f`, batch by batch, in file order.
+    /// Iterates over the hits rows passing `f`, in file order.
     pub fn scan(&self, f: &Filter) -> Result<BatchIter, String> {
-        // the columns to read: the requested ones (derived ones need btop
-        // and sstrand), and what the filter reads
+        // Read the requested columns, btop and sstrand for derived ones,
+        // and whatever the filter needs.
         let derived = ["cigar", "cigar_eqx"];
         let mut want: Vec<String> = match &f.columns {
             Some(c) => {
@@ -401,14 +390,14 @@ impl Results {
         })))
     }
 
-    /// [`Self::scan`] collected.
+    /// Like [`Self::scan`], collected.
     pub fn read(&self, f: &Filter) -> Result<Vec<RecordBatch>, String> {
         self.scan(f)?.collect()
     }
 
-    /// Whether the file has the `queries` table (written with
-    /// `-query-table`; Parquet and Arrow: the companion `<file>.queries`).
-    /// Without it, only queries with hits are known.
+    /// Whether the file has a queries table (written with -query-table; a
+    /// companion `<file>.queries` for Parquet and Arrow). Without it only
+    /// queries with hits are known.
     pub fn has_queries(&self) -> bool {
         match &self.backing {
             Backing::Memory { queries, .. } => queries.is_some(),
@@ -421,8 +410,7 @@ impl Results {
         }
     }
 
-    /// The `queries` table (empty when the file has none: see
-    /// [`Self::has_queries`]).
+    /// The queries table, empty if the file has none.
     pub fn queries(&self) -> Result<Vec<RecordBatch>, String> {
         if !self.has_queries() {
             return Ok(Vec::new());
@@ -449,16 +437,15 @@ impl Results {
         }
     }
 
-    /// The `hits` rows in BLAST's order (query by query), read segment by
-    /// segment through the file's order index ([`schema::KEY_ORDER`]):
-    /// one segment in memory at a time, no sort. `None`: the file has no
-    /// index (not written by a search, converted, merged, SQLite).
+    /// The hits in BLAST's query order, read one segment at a time through
+    /// the file's order index ([`schema::KEY_ORDER`]) without sorting.
+    /// Returns None when the file has no index, which is the case for
+    /// SQLite and for converted or merged files.
     pub fn ordered_hits(&self) -> Result<Option<BatchIter>, String> {
         self.ordered_table("hits")
     }
 
-    /// The `queries` table in query order, as [`Self::ordered_hits`]
-    /// (`None` also when the file has no queries table).
+    /// The queries table in query order, like [`Self::ordered_hits`].
     pub fn ordered_queries(&self) -> Result<Option<BatchIter>, String> {
         match self.backing {
             Backing::File(Format::Parquet | Format::Arrow) if self.has_queries() => {
@@ -468,7 +455,6 @@ impl Results {
         }
     }
 
-    /// This file's rows in record order by the index's `table` segments.
     fn ordered_table(&self, table: &str) -> Result<Option<BatchIter>, String> {
         let Some(u) = self.ordered_units(table)? else { return Ok(None) };
         Ok(Some(Box::new((0..u.len()).flat_map(move |k| -> BatchIter {
@@ -479,15 +465,14 @@ impl Results {
         }))))
     }
 
-    /// The hits table in query order as units read independently (on any
-    /// thread), in order: [`Self::ordered_hits`]'s rows, cut up.
+    /// [`Self::ordered_hits`] split into units that can be read
+    /// independently.
     pub(crate) fn ordered_hit_units(&self) -> Result<Option<OrderedUnits>, String> {
         self.ordered_units("hits")
     }
 
-    /// `table`'s rows in record order by the index's segments, as units:
-    /// Parquet row groups (sliced into at most [`BATCH`] rows) or Arrow
-    /// record batches.
+    /// Units are Parquet row groups, sliced to at most [`BATCH`] rows, or
+    /// Arrow record batches.
     fn ordered_units(&self, table: &str) -> Result<Option<OrderedUnits>, String> {
         let Some(idx) = self.meta.get(schema::KEY_ORDER) else { return Ok(None) };
         if self.runs().len() > 1 {
@@ -497,8 +482,7 @@ impl Results {
         let segs: Vec<[u64; 4]> = serde_json::from_value(v.get(table).cloned().unwrap_or(serde_json::Value::Array(vec![])))
             .map_err(|e| format!("{}: order index: {e}", self.path.display()))?;
         let bad = || format!("{}: the order index does not match the file's layout", self.path.display());
-        // each segment as a run of whole units (row groups, record batches)
-        // of the given sizes, in file order
+        // Map each index segment to a run of whole units in file order.
         let plan = |units: &[u64], size: &dyn Fn(&[u64; 4]) -> u64| -> Result<Vec<(u64, Range<usize>)>, String> {
             let (mut u, mut plan) = (0usize, Vec::new());
             for s in &segs {
@@ -527,7 +511,7 @@ impl Results {
                 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
                 use parquet::file::metadata::PageIndexPolicy;
                 let f = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-                // the page index lets a slice of a row group skip its pages
+                // The page index lets a row group slice skip pages.
                 let o = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
                 let md = ArrowReaderMetadata::load(&f, o).map_err(|e| e.to_string())?;
                 let groups: Vec<u64> = md.metadata().row_groups().iter().map(|g| g.num_rows() as u64).collect();
@@ -542,7 +526,7 @@ impl Results {
             }
             Backing::File(Format::Arrow) => {
                 let n = ipc_reader(&path, None)?.num_batches();
-                // record batches: the index counts them, not their rows
+                // For Arrow the index counts record batches, not rows.
                 let units = plan(&vec![1; n], &|s| s[3])?.into_iter().flat_map(|(_, bs)| bs).collect();
                 Ok(Some(OrderedUnits { path, src: UnitSrc::Arrow(units) }))
             }
@@ -550,7 +534,6 @@ impl Results {
         }
     }
 
-    /// The hits column names.
     pub fn column_names(&self) -> Vec<String> {
         self.schema.fields().iter().map(|f| f.name().clone()).collect()
     }
@@ -571,7 +554,7 @@ impl Results {
                 let b = parquet_builder(&self.path)?;
                 let mask = parquet::arrow::ProjectionMask::roots(b.parquet_schema(), idx.iter().copied());
                 let r = b.with_projection(mask).with_batch_size(BATCH).build().map_err(|e| e.to_string())?;
-                // the projection keeps file order; put the columns in `cols` order
+                // The projection keeps file order, so reorder to match cols.
                 let order = cols.to_vec();
                 Ok(Box::new(r.map(move |b| reorder(&b.map_err(|e| e.to_string())?, &order))))
             }
@@ -597,8 +580,8 @@ fn reorder(b: &RecordBatch, cols: &[String]) -> Result<RecordBatch, String> {
     b.project(&idx).map_err(|e| e.to_string())
 }
 
-/// `b` with exactly `cols`: derived `cigar`/`cigar_eqx` computed from
-/// `btop` and `sstrand`.
+/// Selects `cols` from `b`, computing `cigar` and `cigar_eqx` from btop and
+/// sstrand.
 fn finish_cols(b: &RecordBatch, cols: &[String]) -> Result<RecordBatch, String> {
     use arrow_array::ArrayRef;
     let mut fields = Vec::new();
@@ -678,7 +661,6 @@ fn sqlite_read(db: &rusqlite::Connection, table: &str, cols: &[String], cond: &s
     Ok(out)
 }
 
-/// A column of `b` as `u32` values (`None`: absent).
 pub(crate) fn u32s(b: &RecordBatch, c: &str) -> Option<arrow_array::UInt32Array> {
     b.column_by_name(c).map(|a| a.as_primitive::<UInt32Type>().clone())
 }

@@ -1,11 +1,10 @@
-//! One rmblastn call as RepeatMasker makes it, in process: its argument
-//! vector and query FASTA in, its standard output (tabular rows) out,
-//! byte-identical to RMBlast's `rmblastn`. Callers that run many searches
-//! (MaskerAide, a separate tool) call it directly and keep opened
-//! libraries in a [`Libraries`] cache.
+//! In-process rmblastn calls. A call takes the argument vector and query
+//! FASTA and returns what RMBlast's `rmblastn` would write to stdout.
+//! Callers that run many searches keep opened libraries in a
+//! [`Libraries`] cache.
 //!
-//! The search is the one engine (`blastn::engine`, task rmblastn) with
-//! BLAST's front end: rmblastn's options, verdicts and exit codes.
+//! The search runs on the shared engine with rmblastn's option handling,
+//! messages and exit codes.
 
 use crate::{engine::Target, cli::frontend::Resolved};
 pub use super::hits::{Dec2, RmAlignment, RmHit, RmHits, RmQuery, RmSubject};
@@ -18,29 +17,26 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// What `rmblastn -version` prints: RepeatMasker reads the version after
+/// What `rmblastn -version` prints. RepeatMasker parses the version after
 /// "rmblastn:" and needs 2.13 or later for tabular output.
 pub fn version() -> String {
     format!("rmblastn: 2.17.1+\n Package: blast 2.17.0 (blast_rs {})", env!("CARGO_PKG_VERSION"))
 }
 
-/// Opened libraries, shared by every call (and thread) that opens the same
-/// target: the same `-db` path with the same database filters (`-gilist`,
-/// `-seqidlist`, taxonomy lists, `-db_soft_mask`/`-db_hard_mask`, and
-/// `-warts-and-all`, which changes how filters apply). A database or list
-/// file rebuilt at the same path (size or modification time changed) is
-/// opened again, and the entries for its old version are dropped.
+/// Cache of opened libraries, shared across calls and threads. Calls share
+/// an entry when they use the same `-db` with the same database filters. A
+/// database or list file whose size or modification time has changed is
+/// reopened and the stale entries are dropped.
 #[derive(Default)]
 pub struct Libraries {
     targets: Mutex<HashMap<TargetKey, Arc<Target>>>,
 }
 
-/// What `Target::open` builds a database target from.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct TargetKey {
     db: String,
     stamp: Option<Stamp>,
-    /// the filter options as resolved, and the stamps of the files they name
+    /// The resolved filter options plus stamps of the files they name.
     filters: String,
 }
 
@@ -71,7 +67,7 @@ impl TargetKey {
 }
 
 impl Libraries {
-    /// The engine's target for this call's `-db`, opened on first use.
+    /// The target for this call's `-db`, opened on first use.
     pub(crate) fn target(&self, r: &Resolved) -> Result<Arc<Target>, String> {
         let name = match &r.target {
             crate::cli::frontend::Target::Db(n) => n.clone(),
@@ -83,13 +79,13 @@ impl Libraries {
         }
         let t = Arc::new(Target::open(r)?);
         let mut m = self.targets.lock().unwrap();
-        // a rebuilt database: its old version's entries go
+        // Drop entries for an older build of the same database.
         m.retain(|k, _| k.db != key.db || k.stamp == key.stamp);
         Ok(m.entry(key).or_insert(t).clone())
     }
 }
 
-/// The value of option `name` ("-name value" or "-name=value").
+/// Value of option `name`, given as "-name value" or "-name=value".
 fn opt<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -103,56 +99,49 @@ fn opt<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     None
 }
 
-/// The call's output file (`-out`), if any; else its rows go to stdout.
+/// The `-out` file, if any.
 pub fn out_path(args: &[String]) -> Option<&str> {
     opt(args, "-out")
 }
 
-/// The call's query: `Some(path)` for `-query <file>`, `None` for
-/// standard input (`-query -` or no `-query`).
+/// The `-query` file, or `None` for standard input.
 pub fn query_path(args: &[String]) -> Option<&str> {
     opt(args, "-query").filter(|&p| p != "-")
 }
 
-/// One call: `args` as rmblastn gets them (without the program name), the
-/// matrix directory (`$BLASTMAT`), and the query FASTA text. Returns the
-/// tabular rows, or the error rmblastn would exit on.
+/// Runs one rmblastn call. `args` excludes the program name, `matrix_dir`
+/// is what `$BLASTMAT` would be, and `query` is FASTA text. Returns the
+/// tabular output, or the error rmblastn would exit with.
 ///
-/// With `-num_threads N` (> 1) the search uses up to N threads: the calling
-/// thread and helpers from the process's pool of N workers.
+/// With `-num_threads N` the calling thread is joined by helpers from the
+/// process's pool of N workers.
 pub fn call(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries) -> Result<Vec<u8>, String> {
     call_with(args, matrix_dir, query, libs, None, Text)
 }
 
-/// [`call`] with helpers from the caller's `pool` instead (re-exported as
-/// `blast_rs::rayon`): up to `-num_threads` threads, the calling thread
-/// included, and never more helpers than the pool has idle workers to
-/// spare. Helper jobs that no idle worker picks up never run: the call
-/// then costs its one-thread time on the calling thread, so many calls
-/// can share one pool (each with `-num_threads` up to the pool size)
-/// without oversubscribing it. Output is the same as [`call`]'s.
+/// [`call`] taking helper threads from the caller's `pool` (rayon is
+/// re-exported as `blast_rs::rayon`). Only idle workers help, so many calls
+/// can share one pool without oversubscribing it. Output is the same as
+/// [`call`].
 pub fn call_in(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries, pool: &rayon::ThreadPool)
                -> Result<Vec<u8>, String> {
     call_with(args, matrix_dir, query, libs, Some(pool), Text)
 }
 
-/// [`call`] returning the rows as typed hits ([`RmHits`]) instead of text:
-/// the same search, option verdicts and errors; every value is the one
-/// the row prints ([`RmHits::write_tabular`] prints `call`'s bytes). The
-/// alignments are kept when `-outfmt` lists `qseq`, `sseq` or `btop`.
-/// `-out` is refused (the hits are returned) and so is an `-outfmt` other
-/// than 6.
+/// [`call`] returning typed hits instead of text. Alignments are kept when
+/// `-outfmt` lists `qseq`, `sseq` or `btop`. Requires `-outfmt 6` and
+/// rejects `-out`.
 pub fn call_hits(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries) -> Result<RmHits, String> {
     call_with(args, matrix_dir, query, libs, None, Hits)
 }
 
-/// [`call_hits`] with helpers from the caller's `pool`, as [`call_in`].
+/// [`call_hits`] using the caller's `pool`, as in [`call_in`].
 pub fn call_hits_in(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries, pool: &rayon::ThreadPool)
                     -> Result<RmHits, String> {
     call_with(args, matrix_dir, query, libs, Some(pool), Hits)
 }
 
-/// One call of [`call_many`]: what [`call`] takes.
+/// One call for [`call_many`].
 #[derive(Clone, Copy)]
 pub struct Call<'a> {
     pub args: &'a [String],
@@ -160,20 +149,17 @@ pub struct Call<'a> {
     pub query: &'a [u8],
 }
 
-/// Many calls on one pool, results in the order given. Each worker of
-/// `pool` takes the next call not yet started and runs it with
-/// [`call_in`]; only when no call is left to start do idle workers help
-/// inside the calls still running (each up to its `-num_threads`). So new
-/// calls come first (one thread per call, no speculation) and the tail of
-/// a few long calls is spread over the idle workers. Calls start longest
-/// first by an input-size estimate (query length times the library's
-/// `.nsq` size), which keeps that tail short. Output is the same as
-/// running the calls one by one.
+/// Runs many calls on one pool and returns results in input order. Each
+/// worker starts the next unstarted call; once none are left, idle workers
+/// help the calls still running, up to each call's `-num_threads`. Calls
+/// start largest first, estimated as query length times the library's
+/// `.nsq` size, to keep the tail short. Output matches running the calls one
+/// by one.
 pub fn call_many(calls: &[Call], libs: &Libraries, pool: &rayon::ThreadPool) -> Vec<Result<Vec<u8>, String>> {
     many(calls, libs, pool, Text)
 }
 
-/// [`call_many`] returning typed hits ([`call_hits`]).
+/// [`call_many`] returning typed hits.
 pub fn call_hits_many(calls: &[Call], libs: &Libraries, pool: &rayon::ThreadPool) -> Vec<Result<RmHits, String>> {
     many(calls, libs, pool, Hits)
 }
@@ -186,16 +172,14 @@ fn many<S: Sink>(calls: &[Call], libs: &Libraries, pool: &rayon::ThreadPool, sin
         .collect()
 }
 
-/// [`call_many`] streaming: `done(i, result)` gets call `i`'s output as soon
-/// as that call finishes, on the worker that ran it, in completion order
-/// (not call order), so a caller can write or consume each output and
-/// nothing accumulates. Scheduling as in [`call_many`].
+/// Streaming [`call_many`]. `done(i, result)` runs on the worker as soon as
+/// call `i` finishes, in completion order, so results need not accumulate.
 pub fn call_each(calls: &[Call], libs: &Libraries, pool: &rayon::ThreadPool,
                  done: impl Fn(usize, Result<Vec<u8>, String>) + Sync) {
     each(calls, libs, pool, Text, done)
 }
 
-/// [`call_each`] returning typed hits ([`call_hits`]).
+/// [`call_each`] returning typed hits.
 pub fn call_hits_each(calls: &[Call], libs: &Libraries, pool: &rayon::ThreadPool,
                       done: impl Fn(usize, Result<RmHits, String>) + Sync) {
     each(calls, libs, pool, Hits, done)
@@ -228,10 +212,9 @@ fn each<S: Sink>(calls: &[Call], libs: &Libraries, pool: &rayon::ThreadPool, sin
     });
 }
 
-/// What a call returns: tabular text, or typed hits.
+/// Tabular text or typed hits.
 trait Sink: Copy + Sync {
     type Out: Send;
-    /// typed hits (else text)
     const HITS: bool;
     fn finish(text: Vec<u8>, hits: RmHits) -> Self::Out;
     fn shrink(o: Self::Out) -> Self::Out;
@@ -266,10 +249,9 @@ impl Sink for Hits {
     }
 }
 
-/// One call writing a result database (`-outfmt "parquet|arrow|sqlite
-/// [columns]"`, or an `-out` with a database extension;
-/// [`crate::output::store`]) instead of returning rows: `args` as the
-/// command line gave them (recorded in the file), the search as [`call`]'s.
+/// Runs a call that writes a result database (`-outfmt parquet|arrow|sqlite`,
+/// or an `-out` with a database extension) instead of returning rows.
+/// `args` are recorded in the file.
 #[cfg(feature = "store")]
 pub fn call_store(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries) -> Result<(), String> {
     use crate::{engine, cli::frontend, query::layer as query_layer, output::store, seq::pool::Threads};
@@ -293,13 +275,11 @@ pub fn call_store(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libra
     sw.finish()
 }
 
-/// One call keeping its result database `kept` (Parquet; with the
-/// queries table under `-outfmt 7`), as the rmblastn binary's text output
-/// does (docs/plans/output_spill.md): with `stream`, the text rows also go
-/// to `stream` as the search commits them (query order); without, the
-/// caller renders the text from `kept` afterwards ([`crate::results::view`]
-/// with [`crate::cli::frontend::OutFmt::spec`]). `args`: the call's
-/// command line (its `-out` is not opened here).
+/// Runs a call that keeps its results in the Parquet file `kept`, as the
+/// rmblastn binary does for text output. With `stream`, text rows are also
+/// written there in query order as batches finish; otherwise the caller
+/// renders text from `kept` afterwards ([`crate::results::view`]). `-out`
+/// is not opened here.
 #[cfg(feature = "store")]
 pub fn call_kept(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries, kept: &str,
                  mut stream: Option<&mut dyn std::io::Write>) -> Result<(), String> {
@@ -341,10 +321,9 @@ pub fn call_kept(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Librar
     sw.finish()
 }
 
-/// [`call_store`] reading the query from `-query`'s file in windows as the
-/// search goes (the rmblastn binary; RMBlast's reader), rows built on the
-/// search threads and written in completion order (the file's order index
-/// puts them back in query order).
+/// [`call_store`] reading `-query` from file in windows as the search goes.
+/// Rows are written in completion order; the file's order index restores
+/// query order.
 #[cfg(feature = "store")]
 pub fn call_store_file(args: &[String], matrix_dir: &Path, libs: &Libraries) -> Result<(), String> {
     use crate::{cli::frontend, output::store};
@@ -360,9 +339,7 @@ pub fn call_store_file(args: &[String], matrix_dir: &Path, libs: &Libraries) -> 
     store::drain::search(&r, Some(&tgt), sw, &spec)
 }
 
-/// [`call_kept`] without `stream`, reading the query from `-query`'s file
-/// in windows as the search goes (the rmblastn binary's text output: the
-/// caller renders the text from `kept`).
+/// [`call_kept`] without `stream`, reading `-query` from file in windows.
 #[cfg(feature = "store")]
 pub fn call_kept_file(args: &[String], matrix_dir: &Path, libs: &Libraries, kept: &str) -> Result<(), String> {
     use crate::{cli::frontend, output::store};
@@ -378,9 +355,7 @@ pub fn call_kept_file(args: &[String], matrix_dir: &Path, libs: &Libraries, kept
     store::drain::search(&r, Some(&tgt), sw, &spec)
 }
 
-/// [`call_kept`] with `stream`, reading the query from `-query`'s file in
-/// windows (searched a window at a time, the text rows streamed and the
-/// rows written in query order).
+/// [`call_kept`] with `stream`, reading `-query` from file in windows.
 #[cfg(feature = "store")]
 pub fn call_kept_file_stream(args: &[String], matrix_dir: &Path, libs: &Libraries, kept: &str,
                              stream: &mut dyn std::io::Write) -> Result<(), String> {
@@ -413,28 +388,19 @@ pub fn call_kept_file_stream(args: &[String], matrix_dir: &Path, libs: &Librarie
     sw.finish()
 }
 
-/// One search over a library caller's records (docs/plans/library_api.md
-/// S4), in the default mode's streamed windows: `queries` are borrowed
-/// ([`QueryRef`]: a defline and residues in the caller's memory, read with
-/// RMBlast's rules; or [`Query::Owned`], handed over) and pulled a window at
-/// a time as the search goes; the iterator may block until the caller has
-/// the next record, and [`Query::Flush`] cuts the window in progress (a
-/// caller that feeds the search as its own work allows). Nothing of the
-/// caller's data is copied beyond the windows in flight.
+/// Searches records supplied by the caller, pulling them a window at a time.
+/// `queries` may borrow the caller's memory ([`QueryRef`]) or hand over
+/// owned records ([`Query::Owned`]). The iterator may block until the next
+/// record is ready, and [`Query::Flush`] ends the current window early.
+/// Only the windows in flight are copied.
 ///
-/// - `hits(first, n, h)` gets the typed hits ([`call_hits`]'s) of the next
-///   `n` records in the order given, starting at record `first` (0-based),
-///   complete and in order: finished batches are held until every earlier
-///   record's are in, while the search threads move on. It runs on the
-///   writer thread; `h.queries` lists those records (less any `-query_loc`
-///   leaves empty), every row in BLAST's order.
-/// - `kept`: the result database (Parquet), built on the search threads,
-///   as the rmblastn program keeps it ([`call_kept_file`]).
-/// - `pool`: helpers from the caller's pool, as [`call_in`]; else the
-///   process's.
+/// `hits(first, n, h)` receives the typed hits of records `first..first+n`
+/// (0-based) strictly in input order; finished batches wait until all
+/// earlier ones are delivered. `kept` is the Parquet result file, as
+/// [`call_kept_file`] writes it. Without `pool`, the process's pool is used.
 ///
-/// `args` as [`call_hits`] takes them (`-query` ignored, `-out` refused,
-/// `-outfmt 6`). Returns the number of records.
+/// `args` follow [`call_hits`]: `-query` is ignored, `-out` is rejected and
+/// `-outfmt 6` is required. Returns the number of records.
 #[cfg(feature = "store")]
 pub fn search<'a>(args: &[String], matrix_dir: &Path, libs: &Libraries, pool: Option<&rayon::ThreadPool>,
                   queries: impl Iterator<Item = impl Into<Query<'a>>> + Send + 'a, kept: &str,
@@ -464,8 +430,8 @@ pub fn search<'a>(args: &[String], matrix_dir: &Path, libs: &Libraries, pool: Op
     let meta = store::run_metadata("rmblastn", &r, args, &db_arg, &spec.columns);
     let mut sw = store::StoreWriter::new(&r, &spec, meta).map_err(|e| format!("{kept}: {e}"))?;
     let builders = store::drain::Builders::new(&sw, r.threads)?;
-    // a batch's typed hits, on its search thread (one thread: the batch is
-    // already one of many running at once)
+    // Typed hits are built on the batch's search thread. One thread is
+    // enough since many batches already run at once.
     let one = Threads::process(1)?;
     let each = |t: &engine::Target, w: &crate::query::window::QueryWindow, range: std::ops::Range<usize>,
                 qh: &[engine::QueryHits]| -> Result<(store::writer::StoreBatch, usize, usize, RmHits), String> {
@@ -474,7 +440,7 @@ pub fn search<'a>(args: &[String], matrix_dir: &Path, libs: &Libraries, pool: Op
         tabular::TabularWriter::new(&r, &db_arg).with_threads(one.clone()).hits_batch(&mut b, t, w, range.clone(), qh)?;
         Ok((rows, range.start, range.len(), b.out))
     };
-    // finished batches waiting for an earlier one, by first record
+    // Finished batches waiting for an earlier one, keyed by first record.
     let mut held: std::collections::BTreeMap<usize, (usize, RmHits)> = Default::default();
     let mut next = 0usize;
     let mut sink = |t: &engine::Target, (rows, first, n, h): (store::writer::StoreBatch, usize, usize, RmHits)|
@@ -489,7 +455,7 @@ pub fn search<'a>(args: &[String], matrix_dir: &Path, libs: &Libraries, pool: Op
     };
     let records = engine::run_source_drained(&r, &tgt, th, engine::RunOptions::default(), Box::new(queries.map(Into::into)), &mut (),
                                              &each, &mut sink, 2 * r.threads.max(1))?;
-    // every record's batch is in: nothing may be left held
+    // All batches are in, so nothing should still be held.
     if let Some((&first, _)) = held.iter().next() {
         return Err(format!("search: records {next}..{first} never came back"));
     }
@@ -497,7 +463,7 @@ pub fn search<'a>(args: &[String], matrix_dir: &Path, libs: &Libraries, pool: Op
     Ok(records)
 }
 
-/// `-db`'s text in the output (`# Database:`, the store's metadata).
+/// How `-db` appears in `# Database:` lines and store metadata.
 fn db_arg(r: &Resolved) -> String {
     match &r.target {
         crate::cli::frontend::Target::Db(n) => n.trim().to_string(),
@@ -505,8 +471,7 @@ fn db_arg(r: &Resolved) -> String {
     }
 }
 
-/// A `-procs` worker process of the rmblastn program
-/// ([`crate::engine::procs`]): `r` as the program resolved it.
+/// Body of a `-procs` worker process ([`crate::engine::procs`]).
 #[cfg(feature = "store")]
 pub fn procs_worker(mut r: Resolved, matrix_dir: &Path, libs: &Libraries) -> Result<(), String> {
     r.matrix_dir = Some(matrix_dir.to_string_lossy().into_owned());
@@ -514,12 +479,11 @@ pub fn procs_worker(mut r: Resolved, matrix_dir: &Path, libs: &Libraries) -> Res
     crate::output::store::drain::worker(r, Some(&tgt))
 }
 
-/// [`call_hits`] for a library session ([`crate::output::store::session`]):
-/// the hits, and the call's rows for the session's store, which the caller
-/// appends ([`Session::append`](crate::output::store::session::Session::append))
-/// when and in the order it chooses (MaskerAide: at its ordered emitter).
-/// The session's columns are the first call's `-outfmt` list; a call with
-/// another list is refused.
+/// [`call_hits`] that also returns the call's rows for a session store
+/// ([`crate::output::store::session`]). The caller appends them with
+/// [`Session::append`](crate::output::store::session::Session::append) in
+/// whatever order it likes. All calls in a session must use the same
+/// `-outfmt` columns as the first.
 #[cfg(feature = "store")]
 pub fn call_hits_rows(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries,
                       session: &crate::output::store::session::Session)
@@ -528,7 +492,7 @@ pub fn call_hits_rows(args: &[String], matrix_dir: &Path, query: &[u8], libs: &L
     Ok((h, rows.expect("rows for a session")))
 }
 
-/// [`call_hits_rows`] with helpers from the caller's `pool`, as [`call_in`].
+/// [`call_hits_rows`] using the caller's `pool`, as in [`call_in`].
 #[cfg(feature = "store")]
 pub fn call_hits_rows_in(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries, pool: &rayon::ThreadPool,
                          session: &crate::output::store::session::Session)
@@ -542,7 +506,6 @@ fn call_with<S: Sink>(args: &[String], matrix_dir: &Path, query: &[u8], libs: &L
     call_rows(args, matrix_dir, query, libs, pool, sink, None).map(|r| r.0)
 }
 
-/// A call's store rows (a library session's), and the session.
 #[cfg(feature = "store")]
 type RowsOut = crate::output::store::session::CallRows;
 #[cfg(feature = "store")]
@@ -552,7 +515,7 @@ type RowsOut = ();
 #[cfg(not(feature = "store"))]
 type SessionArg = ();
 
-/// One call; with a `session`, its store rows are built too.
+/// Runs one call, also building store rows when `session` is given.
 fn call_rows<S: Sink>(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries,
                       pool: Option<&rayon::ThreadPool>, _sink: S, session: Option<&SessionArg>)
                       -> Result<(S::Out, Option<RowsOut>), String> {
@@ -587,7 +550,7 @@ fn call_rows<S: Sink>(args: &[String], matrix_dir: &Path, query: &[u8], libs: &L
     if !hits {
         tw.start(&mut out);
     }
-    // a session's rows, built as the batches commit (query order)
+    // Session rows, built in query order as batches commit.
     #[cfg(feature = "store")]
     let (mut store_rows, mut batches, meta) = match session {
         Some(s) => {

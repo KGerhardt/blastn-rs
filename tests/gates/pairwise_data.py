@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Fixtures for tests/gates/pairwise.sh (the -outfmt 0 gate): a small
-subject set made from the A. thaliana organelle genomes in the small athal
-database, edited deterministically (substitutions, indels, ambiguity codes,
-low-complexity inserts, reverse complements), with deflines that exercise
-the pairwise report's wrapping and id rules; and query files.
+"""Fixtures for tests/gates/pairwise.sh. Builds a small subject set from the
+A. thaliana organelle genomes, edited deterministically (substitutions,
+indels, ambiguity codes, low-complexity inserts, reverse complements), with
+deflines that exercise the pairwise report's wrapping and id rules, plus
+query files.
 
     python3 -I tests/gates/pairwise_data.py <out-dir>
 
@@ -11,8 +11,7 @@ Writes <out-dir>/subj.fa (deflines without parse-able ids),
 <out-dir>/subj_ids.fa (the same sequences with typed ids, for a
 -parse_seqids database), q.fa (search queries), qshort.fa (blastn-short
 queries), qdc.fa (diverged queries for dc-megablast) and qlong.fa (long
-queries the search splits). Needs
-BLASTDB_ATHAL (default ~/rmfast-work/datasets/small/db/athal/athal) and
+queries the search splits). Needs the athal database (BLASTDB_ATHAL) and
 stock blastdbcmd (BLAST_BIN).
 """
 import os
@@ -124,13 +123,13 @@ def main():
         ('s3 short no hits', ''.join(rng.choice('ACGT') for _ in range(22))),
         ('s4 short one mismatch', mutate(rng, cp[3000:3030], 0.04)),
     ])
-    # long queries: split into chunks by the search (statistics from the
-    # whole query), many HSPs per subject
+    # Long queries that the search splits into chunks, with many HSPs per
+    # subject.
     fasta(f'{out}/qlong.fa', [
         ('L1 chloroplast 30 kb, edited', mutate(rng, cp[100000:130000], 0.01, 20)),
         ('L2 mito 25 kb minus', mutate(rng, rc(mt[20000:45000]), 0.005, 10)),
     ])
-    # long gaps: whole alignment lines of gap in one row
+    # Long gaps that fill whole alignment lines in one row.
     fasta(f'{out}/qgap.fa', [
         ('g1 subject insertion', cp[80000:80700]),
         ('g2 query insertion', cp[81000:81300] + ''.join(rng.choice('ACGT') for _ in range(130)) + cp[81300:81600]),

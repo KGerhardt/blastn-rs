@@ -1,15 +1,13 @@
-//! kacheck: blast-rs's reward/penalty statistics for one sequence, printed
-//! like the C harness `~/rmfast-work/build/ka_harness/ka` (which calls
-//! BLAST's own `BlastSetup_ScoreBlkInit`), for a line-by-line comparison
-//! (tests/gates/ka.py).
+//! Prints blast-rs's reward/penalty Karlin-Altschul statistics for one
+//! sequence, in the same format as a small C harness around BLAST's
+//! `BlastSetup_ScoreBlkInit`, so the two can be compared line by line.
 //!
 //!   kacheck reward penalty gap_open gap_extend gapped seqfile [dblen nseqs]
 //!
-//! The sequence is read as the harness reads it (every non-space character
-//! outside `>` lines, IUPAC → blastna); context 0 is the plus strand and
-//! context 1 the reverse complement. MATRIX=1 also prints the matrix;
-//! DBSIZE and SEARCHSP stand for -dbsize and -searchsp; WARTS=1 for
-//! -warts-and-all (BLAST's wrapping search space).
+//! Every non-space character outside `>` lines is read as IUPAC and
+//! converted to blastna. Context 0 is the plus strand and context 1 the
+//! reverse complement. MATRIX=1 also prints the matrix. DBSIZE and SEARCHSP
+//! act as -dbsize and -searchsp, and WARTS=1 as -warts-and-all.
 
 use blast_rs::cli::options::fmt_g17 as g;
 use blast_rs::scoring::ka::*;
@@ -39,7 +37,7 @@ fn main() {
     let contexts = [raw.clone(), minus];
 
     let mat = RpMatrix::new(reward, penalty);
-    // ungapped blocks for valid contexts
+    // Ungapped blocks for valid contexts.
     let mut sfp: Vec<Option<ScoreFreq>> = Vec::new();
     let mut kbp: Vec<Option<Karlin>> = Vec::new();
     let std = std_freqs();
@@ -63,7 +61,6 @@ fn main() {
     }
     let any_valid = kbp.iter().any(Option::is_some);
     let mut status = if any_valid { 0 } else { 1 };
-    // gapped blocks
     let mut gap_lines: Vec<String> = Vec::new();
     let mut round_down = false;
     if gapped {
@@ -101,7 +98,7 @@ fn main() {
     if let Some(k) = ideal {
         println!("ideal {} {} {} {}", g(k.lambda), g(k.k), g(k.log_k), g(k.h));
     }
-    // effective lengths through the engine's derivation (params::derive_batch)
+    // Effective lengths through the engine's own derivation.
     let dblen: i64 = a.get(6).map_or(1_000_000, |x| x.parse().unwrap());
     let nseqs: i32 = a.get(7).map_or(1, |x| x.parse().unwrap());
     let env_i64 = |k: &str| std::env::var(k).ok().map_or(0, |v| v.parse::<i64>().unwrap());
@@ -123,7 +120,7 @@ fn main() {
     let ctx: Vec<params::ContextIn> = contexts.iter()
         .map(|s| params::ContextIn { counts: params::residue_counts(s), len: s.len() })
         .collect();
-    // the harness computes effective lengths only when setup succeeded
+    // The C harness computes effective lengths only when setup succeeded.
     let eff = params::derive_batch(&sc, &ctx, &space).ok().filter(|_| status == 0 || !gapped);
     for c in 0..2 {
         if let Some(sf) = &sfp[c] {

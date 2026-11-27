@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""threads.py: M9 threading benchmark (design: docs/parallel_proposals/measurement.md).
+"""Threading benchmark: wall time, parallel efficiency and CPU per thread count.
 
     threads.py run [quick|full] [--only W,..] [--threads 1,2,4,8] [--reps N]
                    [--ceiling measure|skip|reuse:DIR] [--bin DIR] [--build] [--note TEXT]
@@ -7,10 +7,10 @@
     threads.py calibrate [quick|full]   one 1-thread run per workload; estimated run time
     threads.py compare DIR_A DIR_B      per (workload, T): change in wall, E, CPU
 
-Results go to $BENCH_ROOT/threads/<stamp>-<rev>/ (BENCH_ROOT default
-~/rmfast-work/bench): runs.tsv (one row per run), summary.tsv, summary.md,
-env.json; `latest` links the newest. One process tree at a time, at most
---max-threads (8) busy threads, nice 10, under $BENCH_ROOT/.lock.
+Results go to $BENCH_ROOT/threads/<stamp>-<rev>/ as runs.tsv (one row per
+run), summary.tsv, summary.md and env.json; `latest` links the newest. Runs
+one process tree at a time with at most --max-threads (8) busy threads,
+nice 10, holding $BENCH_ROOT/.lock.
 """
 import argparse, fcntl, glob, hashlib, json, os, random, shutil, statistics as st, subprocess, sys, time
 from collections import defaultdict
@@ -24,14 +24,14 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 HZ = os.sysconf("SC_CLK_TCK")
 PHASES = ["read queries", "open target", "setup", "lookup", "units", "traceback", "output", "total"]
 PH = [p.replace(" ", "_") for p in PHASES]
-HEAVY = "1790303248847426255-881844-3359"  # gator_slice's heaviest rmblastn call
+HEAVY = "1790303248847426255-881844-3359"  # the heaviest captured rmblastn call
 QUICK_T, FULL_T = [1, 2, 4, 8], [1, 2, 3, 4, 6, 8]
 
 
-# ---------------------------------------------------------------- workloads
+# Workloads
 
 class Job:
-    """One process: argv without -threads; env additions; cwd."""
+    """One process: argv without -threads, extra environment, and cwd."""
     def __init__(self, name, argv, env=None, cwd=None):
         self.name, self.argv, self.env, self.cwd = name, argv, env or {}, cwd
 
@@ -68,7 +68,7 @@ def derived():
 
 
 def rm_calls(binr, run, perf=False, keep=None):
-    """RepeatMasker's captured rmblastn calls of <run>, as check_cli.sh replays them."""
+    """Captured RepeatMasker rmblastn calls of <run>, replayed as check_cli.sh does."""
     E = f"{W}/runs/{run}/oracle/engine"
     jobs = []
     for m in sorted(glob.glob(f"{E}/rmblastn/*.meta")):
@@ -128,10 +128,10 @@ def workloads(bin_dir):
     ]
 
 
-# ---------------------------------------------------------------- measuring
+# Measuring
 
 def proc_busy():
-    """Busy CPU-seconds of the whole (WSL) machine since boot."""
+    """Busy CPU-seconds of the whole machine since boot."""
     with open("/proc/stat") as f:
         v = list(map(int, f.readline().split()[1:9]))
     return (sum(v) - v[3] - v[4]) / HZ  # minus idle and iowait
@@ -172,7 +172,8 @@ def spawn(job, T, out):
 
 
 def reaped(p, fo, fe, status, ru, out):
-    """The run's record once wait4 has reaped it (p must stay referenced until then)."""
+    """Build the run's record after wait4 has reaped it. p must stay referenced
+    until then."""
     p.returncode = os.waitstatus_to_exitcode(status)
     fo.close()
     fe.seek(0)
@@ -200,7 +201,7 @@ SUM = ["wall", "user", "sys", "cpu", "foreign", "spec_units", "spec_recomputed"]
 
 
 def run_threads(wl, T, odir, ref):
-    """Every job of the workload in order, each with -threads T."""
+    """Run every job of the workload in order with -threads T."""
     rows = [run_job(j, T, f"{odir}/out/{wl['name']}.{k}") for k, j in enumerate(wl["jobs"])]
     a = {k: sum(r[k] for r in rows) for k in SUM}
     a.update(rss_kb=max(r["rss_kb"] for r in rows), rc=max(abs(r["rc"]) for r in rows), n=len(rows))
@@ -212,10 +213,10 @@ def run_threads(wl, T, odir, ref):
 
 
 def run_parallel(wl, T, odir, ref, deadline=None, order=None):
-    """T one-thread processes at once. Copies (deadline set): every slot reruns job 0
-    until an iteration ends after the deadline, so the machine holds T busy processes
-    throughout [start, deadline]; only iterations ending before it count. Pool
-    (order set): the workload's jobs from a shared queue, longest first."""
+    """Run T one-thread processes at once. With a deadline, every slot reruns
+    job 0 until an iteration ends past the deadline, keeping T processes busy
+    throughout; only iterations ending before it count. With an order, slots
+    take the workload's jobs from a shared queue, longest first."""
     jobs, queue = wl["jobs"], list(order or [])
     running, its = {}, []
     b0, s0 = proc_busy(), self_cpu()
@@ -254,7 +255,7 @@ def run_parallel(wl, T, odir, ref, deadline=None, order=None):
         per = defaultdict(list)
         for r in use:
             per[r["slot"]].append(r)
-        # throughput of each slot (jobs/s), and CPU per iteration
+        # Throughput of each slot (jobs/s) and CPU per iteration.
         a["rate_mean"] = st.mean(len(v) / sum(r["wall"] for r in v) for v in per.values())
         a["cpu_iter"] = st.mean(r["cpu"] for r in use)
         a["partial"] = int(flag)
@@ -262,7 +263,7 @@ def run_parallel(wl, T, odir, ref, deadline=None, order=None):
 
 
 def quiet_wait(limit, max_wait):
-    """Wait until the machine's other load is under `limit` CPUs (1 s samples)."""
+    """Wait until other load on the machine is under `limit` CPUs, sampled each second."""
     t_end = time.monotonic() + max_wait
     while True:
         b0, s0 = proc_busy(), self_cpu()
@@ -273,7 +274,7 @@ def quiet_wait(limit, max_wait):
 
 
 def probe():
-    """A fixed single-thread compute loop: clock and placement drift sentinel."""
+    """A fixed single-thread compute loop, to detect clock and placement drift."""
     t0 = time.perf_counter()
     x = 0
     for i in range(3_000_000):
@@ -281,7 +282,7 @@ def probe():
     return time.perf_counter() - t0
 
 
-# ---------------------------------------------------------------- driver
+# Driver
 
 def fs_type(path):
     best, typ = "", "?"
@@ -353,7 +354,8 @@ def run(args):
                             for c in COLS) + "\n")
         tsv.flush()
 
-    # warm-up: page cache, the 1-thread reference md5s, the job order for pools
+    # Warm-up: fills the page cache, records the 1-thread reference md5s and
+    # the job order for pools.
     quiet_wait(args.noise, args.max_wait)
     ref, order, w1est, rss1 = {}, {}, {}, {}
     for wl in wls:
@@ -425,7 +427,7 @@ def run(args):
     sys.exit(0 if ok else 1)
 
 
-# ---------------------------------------------------------------- statistics
+# Statistics
 
 def read_runs(odir):
     lines = open(f"{odir}/runs.tsv").read().splitlines()
@@ -441,8 +443,8 @@ def read_runs(odir):
 
 
 def interval(xs):
-    """Median and an order-statistic interval for it: min..max for n <= 6
-    (n = 5: ≈ 94%), 2nd..(n-1)th from n = 7 (≈ 87%)."""
+    """Median with an order-statistic interval: min..max for n <= 6 (about
+    94% at n = 5), 2nd..(n-1)th from n = 7 (about 87%)."""
     s = sorted(xs)
     return st.median(s), (s[1], s[-2]) if len(s) >= 7 else (s[0], s[-1])
 
@@ -519,7 +521,7 @@ def summarize(odir, Ts):
     return ok
 
 
-# ---------------------------------------------------------------- other commands
+# Other commands
 
 def select(args, bin_dir):
     wls = [wl for wl in workloads(bin_dir) if (args.tier[0] in wl["tiers"])]
@@ -551,7 +553,8 @@ def calibrate(args):
     for wl in wls:
         rows = [run_job(j, 1, f"{tmp}/o") for j in wl["jobs"]]
         w = sum(r["wall"] for r in rows)
-        # a round costs ~ w × Σ 1/(T·E) with E ≈ 0.7 guessed, plus the ceiling
+        # A round costs about w * sum(1 / (T * E)) with E guessed at 0.7, plus
+        # the ceiling measurement.
         est = reps * w * sum(1 / (T * (1 if T == 1 else 0.7)) for T in Ts) + max(6, 3.5 * w) * (len(Ts) - 1)
         total += est
         ph = {p: sum(r[p] for r in rows) for p in PH}

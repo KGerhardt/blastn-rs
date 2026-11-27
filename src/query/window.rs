@@ -1,47 +1,38 @@
-//! `-query` read in windows: the records of a run arrive in contiguous
-//! windows ([`QueryReader`]), so a run holds a window of records at a time
-//! instead of the whole file. A [`QueryWindow`] is indexed by the records'
-//! run-wide indices (record `n` at index `n - 1`), so everything downstream
-//! (the parts, the sinks, the store's order index) keeps global indices.
+//! Reads -query in contiguous windows so a run never holds the whole file.
+//! A `QueryWindow` is indexed by run-wide record index (record n at n - 1),
+//! so code downstream never deals with window-local indices.
 
 use std::ops::{Index, Range};
 
 use crate::query::layer::{QueryRecord, cut};
 use crate::{db::subjects, seq::fasta};
 
-/// A contiguous run of a query file's records, indexed by their run-wide
-/// index (`recs[i]` is record `i + 1`).
+/// A contiguous window of query records.
 pub struct QueryWindow {
     base: usize,
     recs: Vec<QueryRecord>,
-    /// `-parse_deflines`: each record's ids, numbered in file order over
-    /// the run ([`crate::output::tabular::IdState`])
+    /// -parse_deflines ids, numbered over the whole run.
     ids: Option<Vec<crate::output::tabular::QueryIds>>,
 }
 
 impl QueryWindow {
-    /// Records `base..base + recs.len()`.
     pub fn new(base: usize, recs: Vec<QueryRecord>) -> Self {
         debug_assert!(recs.iter().enumerate().all(|(i, r)| r.n == base + i + 1));
         QueryWindow { base, recs, ids: None }
     }
 
-    /// The first record's index.
     pub fn start(&self) -> usize {
         self.base
     }
 
-    /// One past the last record's index.
     pub fn end(&self) -> usize {
         self.base + self.recs.len()
     }
 
-    /// The records' indices.
     pub fn range(&self) -> Range<usize> {
         self.start()..self.end()
     }
 
-    /// The records, in order.
     pub fn records(&self) -> &[QueryRecord] {
         &self.recs
     }
@@ -54,8 +45,7 @@ impl QueryWindow {
         self.recs
     }
 
-    /// `-parse_deflines` ids of the records (set by the run before the
-    /// window is searched).
+    /// -parse_deflines ids, set by the run before the window is searched.
     pub fn parsed_ids(&self) -> Option<&[crate::output::tabular::QueryIds]> {
         self.ids.as_deref()
     }
@@ -65,7 +55,7 @@ impl QueryWindow {
         self.ids = Some(ids);
     }
 
-    /// Appends the next window's records (`next` starts where this ends).
+    /// `next` must start where this window ends.
     pub(crate) fn append(&mut self, next: QueryWindow) {
         assert_eq!(next.base, self.end(), "windows append in order");
         self.recs.extend(next.recs);
@@ -91,28 +81,25 @@ impl Index<Range<usize>> for QueryWindow {
     }
 }
 
-/// A query record borrowed from a library caller ([`crate::rmblastn::search`]):
-/// its defline (the text after `>`, no line end) and its residues as a
-/// FASTA file's sequence lines hold them, in one slice (line breaks don't
-/// matter to the reader). Read with RMBlast's rules, as a query file is.
+/// A query record borrowed from a library caller. `title` is the defline
+/// without `>`; `residues` is raw sequence text, read with rmblastn's rules
+/// (line breaks are ignored).
 #[derive(Clone, Copy, Debug)]
 pub struct QueryRef<'a> {
     pub title: &'a [u8],
     pub residues: &'a [u8],
 }
 
-/// What a library caller's record source yields ([`crate::rmblastn::search`]).
+/// Item type of a library caller's query source (`crate::rmblastn::search`).
 #[derive(Clone, Debug)]
 pub enum Query<'a> {
-    /// a record in the caller's memory
+    /// A record in the caller's memory.
     Ref(QueryRef<'a>),
-    /// a record handed over (a caller whose sequences live elsewhere, e.g.
-    /// on other threads, for no longer than the hand-off)
+    /// A record handed over by value.
     Owned { title: Vec<u8>, residues: Vec<u8> },
-    /// no more records for now: the window in progress is cut here and
-    /// searched instead of waiting to fill (a caller feeding the search as
-    /// its own work allows, e.g. batches that wait on this search's hits).
-    /// Never changes a record's hits, only how windows are cut.
+    /// No more records for now. The current window is searched without
+    /// waiting to fill, so a caller that waits on this search's hits does
+    /// not deadlock. Changes only window boundaries, never hits.
     Flush,
 }
 
@@ -122,27 +109,22 @@ impl<'a> From<QueryRef<'a>> for Query<'a> {
     }
 }
 
-/// One step of a [`SourceReader`].
 enum Pulled {
     Rec(QueryRecord),
     Flush,
     End,
 }
 
-/// Windows of query records from a caller's iterator of [`QueryRef`]s
-/// (RMBlast's reader rules, `-query_loc` applied), numbered in the order
-/// given. Each window's records are owned copies, freed with the window;
-/// nothing else of the caller's data is copied. The iterator may block
-/// until the caller has the next record.
+/// Windows of query records from a caller's iterator, read with rmblastn's
+/// rules. Records are copied into the window. The iterator may block until
+/// the caller has the next record.
 pub(crate) struct SourceReader<'a> {
     it: Box<dyn Iterator<Item = Query<'a>> + Send + 'a>,
     loc: Option<crate::query::Range>,
-    /// records made so far
     n: usize,
     peeked: Option<QueryRecord>,
-    /// the last window ended on a flush: until the next record, asking
-    /// for more would wait on the caller (who may be waiting on this
-    /// search)
+    /// The last window ended on a flush. Until a new record arrives, asking
+    /// for more could block on a caller that is waiting on this search.
     pub(crate) flushed: bool,
 }
 
@@ -179,9 +161,8 @@ impl<'a> SourceReader<'a> {
         Pulled::Rec(r)
     }
 
-    /// Whether the caller has no more records. After a flush the answer is
-    /// "not known": false, without asking the caller again (it may be
-    /// waiting on this search, and a source yields one flush per lull).
+    /// After a flush this returns false without polling the caller again,
+    /// since the caller may be waiting on this search.
     pub(crate) fn at_end(&mut self) -> bool {
         if self.peeked.is_some() || self.flushed {
             return false;
@@ -196,8 +177,8 @@ impl<'a> SourceReader<'a> {
         }
     }
 
-    /// The next window: records until their [`weight`] reaches `min` or the
-    /// caller flushes (at least one record), or `None` at the end.
+    /// Records until their `weight` reaches `min` or the caller flushes.
+    /// Always at least one record; `None` at the end.
     pub(crate) fn window(&mut self, min: usize) -> Option<QueryWindow> {
         let base = self.n - usize::from(self.peeked.is_some());
         let (mut recs, mut w) = (Vec::new(), 0usize);
@@ -220,21 +201,19 @@ impl<'a> SourceReader<'a> {
     }
 }
 
-/// The weight a record adds to a window: its residues and title bytes (and
-/// one, so empty records count).
+/// Residue and title bytes, plus one so empty records count.
 pub fn weight(r: &QueryRecord) -> usize {
     r.residues.len() + r.title.len() + 1
 }
 
-/// Reads `-query` one record at a time with the reader of the program
-/// (blastn's NCBI FASTA rules, or RMBlast's), applying `-query_loc`; the
-/// records and their numbering are [`crate::cli::frontend::read_for`]'s.
+/// Streams -query records with blastn's or rmblastn's reader rules and
+/// applies -query_loc. Must give the same records and numbering as
+/// `crate::cli::frontend::read_for`.
 pub struct QueryReader {
     src: Src,
     loc: Option<crate::query::Range>,
-    /// records read so far
     n: usize,
-    /// the next record, read ahead (to know whether the input ends)
+    /// Read ahead so `at_end` can answer.
     peeked: Option<QueryRecord>,
 }
 
@@ -244,7 +223,7 @@ enum Src {
 }
 
 impl QueryReader {
-    /// Opens `path` (`-`: standard input); `rmblast`: RMBlast's reader.
+    /// "-" reads stdin. `rmblast` selects rmblastn's reader rules.
     pub fn open(path: &str, rmblast: bool, loc: Option<crate::query::Range>) -> Result<Self, String> {
         let src = if rmblast {
             let r: Box<dyn std::io::BufRead + Send> = if path == "-" {
@@ -260,8 +239,8 @@ impl QueryReader {
         Ok(QueryReader { src, loc, n: 0, peeked: None })
     }
 
-    /// Reads `src` (`what`: its name in messages); `rmblast`: RMBlast's
-    /// reader. Its first record is record `first + 1`.
+    /// `what` names the source in messages. The first record is numbered
+    /// `first + 1`.
     pub fn from_reader(src: Box<dyn std::io::Read + Send>, what: &str, rmblast: bool, loc: Option<crate::query::Range>,
                        first: usize) -> Result<Self, String> {
         let src = if rmblast {
@@ -273,7 +252,6 @@ impl QueryReader {
         Ok(QueryReader { src, loc, n: first, peeked: None })
     }
 
-    /// The next record, or `None` at the end.
     pub fn next_record(&mut self) -> Result<Option<QueryRecord>, String> {
         if let Some(r) = self.peeked.take() {
             return Ok(Some(r));
@@ -281,7 +259,6 @@ impl QueryReader {
         self.read_one()
     }
 
-    /// Whether every record has been read.
     pub fn at_end(&mut self) -> Result<bool, String> {
         if self.peeked.is_none() {
             self.peeked = self.read_one()?;
@@ -289,8 +266,8 @@ impl QueryReader {
         Ok(self.peeked.is_none())
     }
 
-    /// The next window: records until their [`weight`] reaches `min`
-    /// (at least one), or `None` at the end.
+    /// Records until their `weight` reaches `min` (at least one), or `None`
+    /// at the end.
     pub fn window(&mut self, min: usize) -> Result<Option<QueryWindow>, String> {
         let base = self.n - usize::from(self.peeked.is_some());
         let (mut recs, mut w) = (Vec::new(), 0usize);
@@ -308,8 +285,8 @@ impl QueryReader {
                 if *done {
                     break None;
                 }
-                // straight from the parser's buffer into the record (the
-                // warnings, which a query's reader drops, not made)
+                // Build the record straight from the parser's buffer. The
+                // query reader drops warnings, so none are generated.
                 match raw.next_with(|id, seq| nucl.push_parts(id, fasta::lines(seq), seq.len(), None)) {
                     Some(x) => {
                         if let Some(r) = x?? {
@@ -353,9 +330,9 @@ impl QueryReader {
     }
 }
 
-/// A place to start reading a query file again: record `index`'s first
-/// byte, the residues of the records before it, and (`-parse_deflines`)
-/// the records without an id before it.
+/// Restart point in a query file. `offset` is record `index`'s first byte,
+/// `cum` the residues before it and `anon` the records without an id before
+/// it (for -parse_deflines numbering).
 #[derive(Clone, Copy, Debug)]
 pub struct Checkpoint {
     pub offset: u64,
@@ -364,17 +341,15 @@ pub struct Checkpoint {
     pub anon: usize,
 }
 
-/// What [`prescan`] finds: the records, their residues, and a checkpoint
-/// every `every` records (the first at record 0).
+/// Record count, total residues and a checkpoint every `every` records.
 pub struct Prescan {
     pub records: usize,
     pub total: u128,
     pub checks: Vec<Checkpoint>,
 }
 
-/// Whether `path` can be read again from a checkpoint: a regular,
-/// uncompressed FASTA/FASTQ file (offsets of a compressed file are into
-/// its decompressed stream; standard input reads once).
+/// True for a regular uncompressed FASTA/FASTQ file. Compressed files and
+/// stdin cannot be reopened at a byte offset.
 pub fn seekable(path: &str) -> bool {
     use std::io::Read;
     if path == "-" || !std::fs::metadata(path).map(|m| m.is_file()).unwrap_or(false) {
@@ -384,18 +359,14 @@ pub fn seekable(path: &str) -> bool {
     std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut b)).is_ok() && matches!(b[0], b'>' | b'@')
 }
 
-/// Reads a [`seekable`] query file once with blastn's reader (the records,
-/// their errors, and `-parse_deflines`' checks of every id: `ids`),
-/// keeping only a [`Checkpoint`] every `every` records (32 bytes each).
+/// Reads a seekable query file once with blastn's reader, reporting record
+/// errors and checking ids, and keeps a checkpoint every `every` records.
 pub fn prescan(path: &str, ids: Option<&mut crate::output::tabular::IdState>, every: usize)
                -> Result<Prescan, String> {
     collect(Starts::open(path, false, ids)?, every)
 }
 
-/// [`prescan`] with RMBlast's reader (`read_bytes_rmblast`: a record
-/// starts at each `>` line, and every non-white-space character of its
-/// other lines is a residue). Any regular file can be read again from a
-/// checkpoint (the reader takes the bytes as they are).
+/// Like `prescan`, with rmblastn's reader rules.
 pub fn prescan_rmblast(path: &str, ids: Option<&mut crate::output::tabular::IdState>, every: usize)
                        -> Result<Prescan, String> {
     collect(Starts::open(path, true, ids)?, every)
@@ -412,30 +383,25 @@ fn collect(mut s: Starts, every: usize) -> Result<Prescan, String> {
     Ok(Prescan { records, total, checks })
 }
 
-/// A query file's record starts, read once in order (blastn's reader, or
-/// RMBlast's), each as a [`Checkpoint`] to read again from; the records
-/// read with their errors, and `-parse_deflines`' checks of every id
-/// (`ids`). [`prescan`] keeps some; `engine::procs` cuts the file into
-/// units at them as it goes.
+/// Walks a query file once, yielding a checkpoint at each record start.
+/// Records are still validated and ids checked along the way. Used by
+/// `prescan` and by `engine::procs` to cut the file into units.
 pub struct Starts<'i> {
     src: StartSrc,
     ids: Option<&'i mut crate::output::tabular::IdState>,
-    /// records done and their residues
+    /// Records finished, and their total residues in `cum`.
     done: usize,
     cum: u128,
-    /// records started
     started: usize,
 }
 
 enum StartSrc {
     Ncbi { raw: fasta::RawStream, nucl: subjects::NuclReader, end: bool },
-    /// RMBlast's: the reader, the offset read to, the line buffer, and the
-    /// record being read (its title and residues)
+    /// `cur` is the title and residue count of the record being read.
     Rmblast { rd: Box<dyn std::io::BufRead + Send>, off: u64, line: Vec<u8>, cur: Option<(Vec<u8>, usize)>, end: bool },
 }
 
 impl<'i> Starts<'i> {
-    /// Opens `path` (`rmblast`: RMBlast's reader, else blastn's).
     pub fn open(path: &str, rmblast: bool, ids: Option<&'i mut crate::output::tabular::IdState>)
                 -> Result<Self, String> {
         let src = if rmblast {
@@ -448,8 +414,8 @@ impl<'i> Starts<'i> {
         Ok(Starts { src, ids, done: 0, cum: 0, started: 0 })
     }
 
-    /// The records read and their residues (all of them once
-    /// [`Self::next_start`] gave `None`).
+    /// Records read and their residues; complete once `next_start` returns
+    /// `None`.
     pub fn done(&self) -> (usize, u128) {
         (self.done, self.cum)
     }
@@ -471,8 +437,7 @@ impl<'i> Starts<'i> {
         c
     }
 
-    /// The next record's start (the records before it read), or `None`
-    /// at the end (every record read).
+    /// Start of the next record, or `None` once every record is read.
     pub fn next_start(&mut self) -> Result<Option<Checkpoint>, String> {
         use std::io::BufRead;
         loop {
@@ -534,8 +499,6 @@ impl<'i> Starts<'i> {
 }
 
 impl QueryReader {
-    /// Reads `path` from checkpoint `c` (`rmblast`: RMBlast's reader, else
-    /// blastn's).
     pub fn open_at(path: &str, c: &Checkpoint, rmblast: bool, loc: Option<crate::query::Range>) -> Result<Self, String> {
         use std::io::Seek;
         let mut f = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
@@ -543,8 +506,7 @@ impl QueryReader {
         QueryReader::from_reader(Box::new(f), path, rmblast, loc, c.index)
     }
 
-    /// Reads `len` bytes of `path` from checkpoint `c` (`None`: to the
-    /// end): a unit of a file cut at record starts ([`Starts`]).
+    /// Reads `len` bytes from checkpoint `c`, or to the end when `None`.
     pub fn open_range(path: &str, c: &Checkpoint, len: Option<u64>, rmblast: bool, loc: Option<crate::query::Range>)
                       -> Result<Self, String> {
         use std::io::{Read, Seek};
@@ -566,7 +528,7 @@ mod tests {
         (a.n, &a.title, &a.residues, &a.lcase, &a.range) == (b.n, &b.title, &b.residues, &b.lcase, &b.range)
     }
 
-    /// Windows of every size give the whole-file readers' records.
+    /// Any window size gives the same records as the whole-file readers.
     #[test]
     fn windows_read_as_the_whole_file() {
         let text: &[u8] = b">a t\nACgt\nnN-X1;zz\nAC\n>?5\nGG\n>\n>b\r\nacgtACGTNNnn\r\n!x\nTT\n>c d\n\n>e\nRYKM\nuu\n";
@@ -610,7 +572,7 @@ mod tests {
             assert_eq!(c.cum, want[..c.index].iter().map(|r| r.residues.len() as u128).sum::<u128>());
             assert!(got.iter().zip(&want[c.index..]).all(|(a, b)| same(a, b)) && got.len() == want.len() - c.index);
         }
-        // RMBlast's reader likewise
+        // same for rmblastn's reader
         let want = crate::query::layer::read_bytes_rmblast(text, None);
         let pre = prescan_rmblast(p, None, 2).unwrap();
         assert_eq!(pre.records, want.len());
@@ -622,7 +584,7 @@ mod tests {
             assert!(got.iter().zip(&want[c.index..]).all(|(a, b)| same(a, b)) && got.len() == want.len() - c.index);
         }
         let _ = std::fs::remove_file(&path);
-        // a malformed first data line: the whole-file reader's message
+        // a malformed first data line gives the whole-file reader's error
         let bad: &[u8] = b">a\n%%%%%\n";
         let want = crate::query::layer::read_bytes(bad, None).unwrap_err();
         let mut rd = QueryReader::from_reader(Box::new(std::io::Cursor::new(bad.to_vec())), "t", false, None, 0).unwrap();
@@ -634,9 +596,7 @@ mod tests {
 mod source_tests {
     use super::*;
 
-    /// A caller's records read as RMBlast reads the same FASTA text: titles,
-    /// residues (U, IUPAC, anything else N), lower-case runs, `-query_loc`,
-    /// numbering, and windows cut by weight.
+    /// Caller records read the same as the equivalent FASTA text.
     #[test]
     fn source_reader_matches_the_fasta_reader() {
         let recs: Vec<(&[u8], &[u8])> = vec![
@@ -675,9 +635,9 @@ mod source_tests {
         }
     }
 
-    /// Owned records read as borrowed ones; a flush cuts the window in
-    /// progress (and is skipped before a window's first record); at_end
-    /// answers a flush with "not at end" without waiting.
+    /// Owned records match borrowed ones, flushes cut windows (and are
+    /// skipped before a window's first record), and at_end after a flush
+    /// does not poll the caller.
     #[test]
     fn owned_records_and_flush() {
         let recs: Vec<(Vec<u8>, Vec<u8>)> =
@@ -699,13 +659,12 @@ mod source_tests {
             src.window(usize::MAX).unwrap().into_records()
         };
         let mut src = SourceReader::new(Box::new(items(&[1, 4]).into_iter()), None);
-        // the leading flush: "not at end", nothing consumed but the flush
+        // a leading flush is not the end
         assert!(!src.at_end());
         let sizes: Vec<usize> = std::iter::from_fn(|| src.window(usize::MAX)).map(|w| w.records().len()).collect();
         assert_eq!(sizes, vec![2, 3, 1]);
         assert!(src.at_end());
-        // after a window cut by a flush, at_end asks nothing of the caller:
-        // a source that panics when asked again
+        // after a flush, at_end must not poll this source again
         let mut once = vec![Query::Owned { title: b"a".to_vec(), residues: b"ACGT".to_vec() }, Query::Flush].into_iter();
         let it = std::iter::from_fn(move || Some(once.next().expect("asked again after a flush")));
         let mut src = SourceReader::new(Box::new(it), None);

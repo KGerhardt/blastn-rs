@@ -1,31 +1,20 @@
 #!/bin/bash
-# store.sh <bin-dir> [--quick]: the result-database identity gate
-# (docs/plans/output_db.md, Progress). Localized: a few searches, no e2e.
+# store.sh <bin-dir> [--quick]
+# Checks the result-database formats on a few small searches:
+# 1. `blastres view` of a stored search prints the same text as the search
+#    for -outfmt 6, 7, 10 and 20 and several column lists, from Parquet,
+#    Arrow and SQLite. SAM and PAF match `alnconvert`. qseq/sseq rebuilt
+#    from btop match the search. Without -query-table no queries table is
+#    written and the rows are unchanged.
+# 2. Parquet -> Arrow -> SQLite -> Parquet is lossless.
+# 3. Importing BLAST text (ours and stock) and viewing it gives the text back.
+# 4. Default text output (rendered from the result file at the end) equals
+#    -stream output.
+# 5. Captured RepeatMasker rmblastn calls give RMBlast's output when stored
+#    and viewed, imported, or printed directly.
 #
-# 1. view: `blastn -outfmt "parquet C" -query-table` rendered by `blastres
-#    view -outfmt "K C"` equals `blastn -outfmt "K C"` byte for byte (K = 6,
-#    7, 10, 20; several column lists C; Arrow and SQLite files too), and SAM /
-#    PAF equal `alnconvert` of the direct text (SAM with the query FASTA);
-#    qseq/sseq rebuilt from btop and the query file equal the search's, and
-#    `-outfmt bb` equals its column list; without -query-table (the
-#    default) no queries table is written, -outfmt 6 is the same and -outfmt
-#    7 keeps every row (only the comment lines degrade);
-# 2. round trip: Parquet -> Arrow -> SQLite -> Parquet is lossless
-#    (`blastres compare`);
-# 3. import: text (blast-rs's and stock BLAST's) -> `blastres import` ->
-#    view in the same format and columns gives the text back;
-# 4. text output: the default (the search writes its result database,
-#    the text is rendered from it at the end, docs/plans/output_spill.md)
-#    equals -stream (text streamed during the run) byte for byte;
-# 5. rmblastn: captured RepeatMasker calls (`-outfmt=parquet …` instead of
-#    6) viewed back equal RMBlast's captured output; the captured output
-#    imported and viewed back equals itself; the binary's text output
-#    (final pass, -stream) equals it too.
-#
-# Environment: STOCK (stock BLAST bin dir, default
-# ~/rmfast-work/tools/rmblast-2.17.1/bin), SCRATCH (the dir holding
-# g3k.fa and part/q16s.fa; cases needing it are skipped when absent),
-# REPLAYS (number of rmblastn calls, default 12).
+# Environment: STOCK (stock BLAST bin dir), SCRATCH (extra larger queries;
+# skipped when unset), REPLAYS (number of rmblastn calls, default 12).
 set -u
 B=$(realpath "$1"); QUICK=${2:-}
 W=~/rmfast-work; C=$W/blastn-corpus; A=$C/db_amb
@@ -56,7 +45,7 @@ COLS=(
 )
 [ "$QUICK" = --quick ] && CASES=("${CASES[@]:0:2}")
 
-# text runs to stdout keep <query>.vs.<db>.parquet in the working directory
+# Text runs to stdout leave <query>.vs.<db>.parquet in the working directory.
 cd $T
 for ci in "${!CASES[@]}"; do
   read -ra args <<< "${CASES[$ci]}"
@@ -69,12 +58,12 @@ for ci in "${!CASES[@]}"; do
       nice "$B/blastn" "${args[@]}" -outfmt "$K $cols" -stream -out $T/st.parquet > $T/st.txt
       check "final pass = stream $K case $ci cols $k" $T/t.txt $T/st.txt
       "$B/blastres" view $T/x.parquet -outfmt "$K $cols" > $T/v.txt; check "view $K case $ci cols $k" $T/t.txt $T/v.txt
-      # text -> database -> the same text
+      # Text -> database -> the same text.
       "$B/blastres" import $T/t.txt $T/i.parquet -from "$K $cols" && "$B/blastres" view $T/i.parquet -outfmt "$K $cols" > $T/iv.txt
       check "import $K case $ci cols $k" $T/t.txt $T/iv.txt
-      # stock BLAST's text
+      # Stock BLAST's text.
       if [ -x "$STOCK/blastn" ] && [ $k != 3 ]; then
-        # (cigar and cigar_eqx are blast-rs columns)
+        # cigar and cigar_eqx are blast-rs-only columns.
         sc=${cols//cigar_eqx/}; sc=${sc//cigar/}
         nice "$STOCK/blastn" "${args[@]}" -outfmt "$K $sc" > $T/s.txt 2>/dev/null
         "$B/blastres" import $T/s.txt $T/si.sqlite -from "$K $sc" && "$B/blastres" view $T/si.sqlite -outfmt "$K $sc" > $T/sv.txt
@@ -87,7 +76,7 @@ for ci in "${!CASES[@]}"; do
         nice "$B/blastn" "${args[@]}" -outfmt "$f $cols" -query-table -out $T/x.$f
         "$B/blastres" view $T/x.$f -outfmt "6 $cols" > $T/v.txt; check "view $f case $ci" $T/t.txt $T/v.txt
       done
-      # the default: no queries table; the same rows
+      # Without -query-table: no queries table, same rows.
       for f in parquet sqlite; do
         rm -f $T/n.$f $T/n.$f.queries
         nice "$B/blastn" "${args[@]}" -outfmt "$f $cols" -out $T/n.$f
@@ -102,20 +91,19 @@ for ci in "${!CASES[@]}"; do
         && "$B/blastres" convert $T/r.sqlite $T/r.parquet && "$B/blastres" compare $T/x.parquet $T/r.parquet > $T/d.txt \
         && ok=$((ok+1)) || { bad=$((bad+1)); echo "ROUND TRIP: case $ci"; head -3 $T/d.txt; }
       "$B/blastres" compare $T/x.arrow $T/x.sqlite > /dev/null || true
-      # SAM / PAF: the alignment converter on the same columns
+      # SAM / PAF against alnconvert on the same columns.
       ac="6 qseqid sseqid qlen slen qstart qend sstart send sstrand evalue bitscore score qseq sseq"
       nice "$B/blastn" "${args[@]}" -outfmt "$ac" > $T/a.txt
-      # (SAM's SEQ: blastres takes it from the search's recorded query
-      # file, alnconvert from --query-fasta)
+      # blastres takes SAM's SEQ from the recorded query file, alnconvert
+      # from --query-fasta.
       qf=""; for ((a = 0; a < ${#args[@]}; a++)); do [ "${args[$a]}" = -query ] && qf=${args[$((a+1))]}; done
       for f in sam paf; do
         qa=(); [ $f = sam ] && [ -n "$qf" ] && qa=(--query-fasta "$qf")
         "$B/alnconvert" --from tabular --fields "$ac" --to $f "${qa[@]}" < $T/a.txt > $T/a.$f 2>/dev/null
         "$B/blastres" view $T/x.parquet -outfmt $f > $T/v.$f; check "view $f case $ci" $T/a.$f $T/v.$f
       done
-      # qseq / sseq rebuilt from btop and the query file
-      # (docs/plans/alignment_output.md §2): a default store (no qseq,
-      # sseq) viewed with them equals the search's own text
+      # qseq / sseq rebuilt from btop and the query file must match the
+      # search's own text.
       nice "$B/blastn" "${args[@]}" -outfmt "6 std qseq sseq" > $T/q.txt
       nice "$B/blastn" "${args[@]}" -outfmt bb -out $T/bb.txt
       "$B/blastres" view $T/bb.txt.parquet -outfmt "6 std qseq sseq" > $T/qv.txt; check "rebuilt qseq sseq case $ci" $T/q.txt $T/qv.txt
@@ -125,7 +113,7 @@ for ci in "${!CASES[@]}"; do
   done
 done
 
-# rmblastn: captured RepeatMasker calls
+# Captured RepeatMasker rmblastn calls.
 E=$W/runs/alu_chr21_1M/oracle/engine
 n=0
 if [ -d "$E" ]; then
@@ -142,7 +130,7 @@ if [ -d "$E" ]; then
       case "${args[$i]}" in -outfmt=6*) cols=${args[$i]#-outfmt=6 }; args[$i]="-outfmt=parquet $cols";; esac
     done
     zstd -dcq $E/rmblastn/$c.out.zst > $T/cap.txt
-    # the text output: the final pass and -stream, both = RMBlast's
+    # Text output, both rendered at the end and with -stream.
     text=()
     for a in "${args[@]}"; do case "$a" in -outfmt=parquet*) text+=("-outfmt=6 $cols");; *) text+=("$a");; esac; done
     BLASTMAT=$mat "$B/rmblastn" "${text[@]}" -store $T/rmk.parquet > $T/t.txt

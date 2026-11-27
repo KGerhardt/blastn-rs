@@ -1,4 +1,4 @@
-//! The preliminary HSP writers (`CSetupFactory::CreateHspWriter`) and the
+//! Preliminary HSP writers (`CSetupFactory::CreateHspWriter`) and the
 //! traceback pipes.
 
 #![allow(unused_imports)]
@@ -8,7 +8,6 @@ use crate::extend::gapped::{self as gapped, Hsp};
 use crate::traceback::TbHsp;
 use crate::cli::options::CoreOptions;
 
-/// The preliminary stage's HSP writer (`CSetupFactory::CreateHspWriter`).
 pub(crate) enum Writer {
     Collector(Vec<HitHeap<PHsp>>),
     Culling(hspfilter::Culling<PHsp>),
@@ -19,9 +18,9 @@ impl Writer {
     pub(crate) fn new(o: &CoreOptions, num_queries: usize, warts: bool) -> Self {
         let phl = prelim_hitlist_size(o.hitlist_size, o.gapped_calculation);
         match (o.best_hit, o.culling) {
-            // best-hit with score_edge 0 drops the whole filter here
+            // Best-hit with score_edge 0 is not applied in this stage.
             (Some(b), _) if b.score_edge != 0.0 => {
-                // overhang disabled in the preliminary stage
+                // Overhang is disabled in the preliminary stage.
                 Writer::BestHit(hspfilter::BestHit::new(num_queries, 0.0, b.score_edge, phl, warts))
             }
             (Some(_), _) => Writer::collector(num_queries, phl),
@@ -38,10 +37,8 @@ impl Writer {
     pub(crate) fn write(&mut self, oid: u32, list: Vec<PHsp>, qlen: &dyn Fn(i32) -> i32) {
         match self {
             Writer::Collector(heaps) => {
-                // s_BlastHSPCollectorRun: each query's part into its hit
-                // list, queries ascending, each part in list order (a
-                // stable sort by query: the cost follows the list, not the
-                // number of queries)
+                // s_BlastHSPCollectorRun. A stable sort by query keeps list
+                // order within each query and costs O(list), not O(queries).
                 let mut list = list;
                 list.sort_by_key(|p| p.h.context / 2);
                 let mut it = list.into_iter().peekable();
@@ -69,8 +66,7 @@ impl Writer {
     }
 }
 
-/// The traceback pipes (`CSetupFactory::CreateHspPipe`) on the traced hit
-/// lists, per query.
+/// Traceback pipes (`CSetupFactory::CreateHspPipe`) on the traced hit lists.
 pub(crate) fn tback_pipe(o: &CoreOptions, warts: bool, lists: Vec<Vec<List<TbHsp>>>,
               qlen: &dyn Fn(i32) -> i32) -> Vec<Vec<List<TbHsp>>> {
     let nq = lists.len();

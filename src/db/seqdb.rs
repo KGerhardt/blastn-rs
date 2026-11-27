@@ -1,17 +1,14 @@
-//! BLAST nucleotide databases as BLAST 2.17's SeqDB opens them for a search
-//! (M1 of docs/plan.md; the rules are in docs/spec/seqdb_semantics.md):
-//! a `-db` string of one or more names, each a volume (`.nin` / `.nsq` /
-//! `.nhr`, format 4 or 5) or an alias file (`.nal`) listing others; the
-//! volumes in SeqDB's OID order; the alias-file overrides of the totals
-//! (`NSEQ`, `LENGTH`, `STATS_NSEQ`, `STATS_TOTLEN`, `TITLE`) and OID ranges
-//! (`FIRST_OID` / `LAST_OID`); and the totals BLAST's search reads.
+//! BLAST nucleotide databases, opened as BLAST 2.17's SeqDB opens them (see
+//! docs/spec/seqdb_semantics.md). A -db string names volumes (format 4 or 5)
+//! or alias files, which are resolved into SeqDB's OID order together with
+//! the alias-file overrides of totals, titles and OID ranges.
 //!
 //! Volumes are memory-mapped, so a database far larger than memory opens
 //! without reading it.
 //!
-//! Not supported (refused with an error): the alias keys that filter
-//! sequences by list (`GILIST`, `TILIST`, `SEQIDLIST`, `TAXIDLIST`,
-//! `OIDLIST`), `MIN_SEQ_LENGTH`, and group alias files (`index.alx`).
+//! Refused with an error: alias keys TILIST, TAXIDLIST, OIDLIST and
+//! MIN_SEQ_LENGTH, and group alias files (index.alx). GILIST and SEQIDLIST
+//! are accepted only through [`SeqDb::open_filtered`].
 
 use memmap2::Mmap;
 use std::{
@@ -25,11 +22,10 @@ fn bad(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
-/// `BLAST_SEQSRC_MINLENGTH`: the minimum subject length the search uses
-/// when no alias file sets one.
+/// `BLAST_SEQSRC_MINLENGTH`, used when no alias file sets a minimum length.
 pub const SEQSRC_MINLENGTH: i32 = 10;
 
-/// File contents, memory-mapped (an empty file is not mappable).
+/// Memory-mapped file contents. Empty files cannot be mapped.
 enum Bytes {
     Map(Mmap),
     Empty,
@@ -50,8 +46,8 @@ fn map(path: &Path) -> io::Result<Bytes> {
     if f.metadata()?.len() == 0 {
         return Ok(Bytes::Empty);
     }
-    // SAFETY: the database files are read-only inputs; BLAST makes the same
-    // assumption (it maps them too)
+    // SAFETY: database files are read-only inputs. BLAST maps them under the
+    // same assumption.
     Ok(Bytes::Map(unsafe { Mmap::map(&f)? }))
 }
 
@@ -64,19 +60,19 @@ fn with_ext(base: &Path, ext: &str) -> PathBuf {
 /// Page advice for [`Volume::advise_nsq`].
 #[derive(Clone, Copy, Debug)]
 pub enum NsqAdvice {
-    /// read soon (`MADV_WILLNEED`)
+    /// `MADV_WILLNEED`.
     WillNeed,
-    /// done: out of the mapping (`MADV_DONTNEED`) and the page cache
-    /// (`POSIX_FADV_DONTNEED`)
+    /// Drop from the mapping (`MADV_DONTNEED`) and the page cache
+    /// (`POSIX_FADV_DONTNEED`).
     DontNeed,
-    /// the mapping's page tables filled now (`MADV_POPULATE_READ`, Linux
-    /// 5.14+; else the bytes read through the page cache)
+    /// `MADV_POPULATE_READ` on Linux 5.14+, otherwise read the bytes through
+    /// the page cache.
     PopulateRead,
 }
 
 /// One volume: `<path>.nin`, `.nsq`, `.nhr`.
 pub struct Volume {
-    /// base path (no extension), as resolved
+    /// Base path without extension.
     pub path: PathBuf,
     pub version: u32,
     pub title: Vec<u8>,
@@ -85,8 +81,8 @@ pub struct Volume {
     pub total_len: u64,
     pub max_len: u32,
     nin: Bytes,
-    /// byte offsets in `.nin` of the header, sequence and ambiguity offset
-    /// arrays (num_oids + 1 big-endian words each)
+    /// Positions in .nin of the header, sequence and ambiguity offset
+    /// arrays, each num_oids + 1 big-endian words.
     hdr_at: usize,
     seq_at: usize,
     amb_at: usize,
@@ -144,7 +140,7 @@ impl Volume {
             return Err(bad(format!("{}.nin truncated", path.display())));
         }
         if let Some(l) = lmdb {
-            // version 5 needs its LMDB (.ndb) to open, as SeqDB does
+            // SeqDB refuses a version 5 volume without its LMDB (.ndb) file
             let ndb = path.parent().unwrap_or(Path::new(".")).join(String::from_utf8_lossy(&l).as_ref());
             if !ndb.exists() {
                 return Err(bad(format!("File {} not found", ndb.display())));
@@ -161,38 +157,32 @@ impl Volume {
         u32::from_be_bytes(self.nin[at + 4 * i..at + 4 * i + 4].try_into().unwrap()) as usize
     }
 
-    /// Length in bases of local OID `i`.
     pub fn seq_len(&self, i: usize) -> usize {
         let (a, b) = (self.word(self.seq_at, i), self.word(self.amb_at, i));
         (b - a - 1) * 4 + (self.nsq[b - 1] & 3) as usize
     }
 
-    /// An upper bound on local OID `i`'s length (at most 4 bases over) from
-    /// the `.nin` offsets alone: no `.nsq` read. For planning (units, part
-    /// counts), never for the search.
+    /// Upper bound on the length, at most 4 bases over, from the .nin offsets
+    /// alone. For work planning only, never for the search.
     #[inline]
     pub fn span_len(&self, i: usize) -> usize {
         (self.word(self.amb_at, i) - self.word(self.seq_at, i)) * 4
     }
 
-    /// The `.nsq` file's size.
     pub fn nsq_len(&self) -> usize {
         self.nsq.len()
     }
 
-    /// The `.nsq` path.
     pub fn nsq_path(&self) -> PathBuf {
         with_ext(&self.path, ".nsq")
     }
 
-    /// Local OID `i`'s `.nsq` bytes (sequence and ambiguities), from the
-    /// `.nin` offsets.
+    /// Byte range of local OID `i` in .nsq, including ambiguity data.
     pub fn nsq_range(&self, i: usize) -> std::ops::Range<usize> {
         self.word(self.seq_at, i)..self.word(self.seq_at, i + 1)
     }
 
-    /// Page advice on `.nsq` bytes `r` (best effort: errors ignored; a
-    /// stretch-major pass, `engine::bigdb`).
+    /// Best-effort page advice on .nsq bytes `r`. Errors are ignored.
     pub fn advise_nsq(&self, r: std::ops::Range<usize>, advice: NsqAdvice) {
         let Bytes::Map(m) = &self.nsq else { return };
         let r = r.start.min(m.len())..r.end.min(m.len());
@@ -211,13 +201,13 @@ impl Volume {
                 self.pread_nsq(r);
             }
             NsqAdvice::DontNeed => {
-                // SAFETY: a read-only shared file mapping: dropped pages are
-                // read from the file again on the next access
+                // SAFETY: the mapping is read-only and shared, so dropped
+                // pages are read from the file again on the next access.
                 let _ = unsafe { m.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, r.start, r.len()) };
                 #[cfg(target_os = "linux")]
                 if let Ok(f) = fs::File::open(self.nsq_path()) {
                     use std::os::fd::AsRawFd;
-                    // SAFETY: an open descriptor; fadvise only advises
+                    // SAFETY: the descriptor is open and fadvise only advises.
                     unsafe {
                         libc::posix_fadvise(f.as_raw_fd(), r.start as libc::off_t, r.len() as libc::off_t,
                                             libc::POSIX_FADV_DONTNEED);
@@ -227,7 +217,7 @@ impl Volume {
         }
     }
 
-    /// `.nsq` bytes `r` faulted into the mapping: one load per 4 kB page.
+    /// Faults .nsq bytes `r` into the mapping with one load per 4 kB page.
     pub fn touch_nsq(&self, r: std::ops::Range<usize>) {
         let b: &[u8] = &self.nsq;
         let r = r.start.min(b.len())..r.end.min(b.len());
@@ -240,8 +230,7 @@ impl Volume {
         std::hint::black_box(s);
     }
 
-    /// `.nsq` bytes `r` read through the page cache in large `pread`s
-    /// (best effort).
+    /// Best-effort read of .nsq bytes `r` into the page cache with large preads.
     pub fn pread_nsq(&self, r: std::ops::Range<usize>) {
         use std::os::unix::fs::FileExt;
         let Ok(f) = fs::File::open(self.nsq_path()) else { return };
@@ -256,26 +245,26 @@ impl Volume {
         }
     }
 
-    /// The 2-bit packed sequence through its final byte (whose low two bits
-    /// hold the number of bases in it).
+    /// The 2-bit packed sequence. The low two bits of the final byte hold the
+    /// number of bases in it.
     pub fn packed(&self, i: usize) -> &[u8] {
         &self.nsq[self.word(self.seq_at, i)..self.word(self.amb_at, i)]
     }
 
-    /// The ambiguity runs: (position, length, ncbi4na code).
+    /// Ambiguity runs as (position, length, ncbi4na code).
     pub fn ambiguities(&self, i: usize) -> Vec<(u32, u32, u8)> {
         decode_ambiguities(&self.nsq[self.word(self.amb_at, i)..self.word(self.seq_at, i + 1)])
     }
 
-    /// The header record (`Blast-def-line-set`, BER).
+    /// The BER-encoded `Blast-def-line-set`.
     pub fn header(&self, i: usize) -> &[u8] {
         &self.nhr[self.word(self.hdr_at, i)..self.word(self.hdr_at, i + 1)]
     }
 }
 
-/// Ambiguity runs as SeqDB decodes them (`s_SeqDBRebuildDNA_NA8`):
-/// big-endian words, the first a count whose top bit marks the long format
-/// (two words per run).
+/// Decodes ambiguity runs like `s_SeqDBRebuildDNA_NA8`. The first big-endian
+/// word is the count, and its top bit selects the long format with two words
+/// per run.
 pub fn decode_ambiguities(raw: &[u8]) -> Vec<(u32, u32, u8)> {
     let w: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_be_bytes(c.try_into().unwrap())).collect();
     let mut out = Vec::new();
@@ -300,9 +289,8 @@ use crate::seq::alphabet::{NCBI4NA_IUPAC, NCBI4NA_TO_BLASTNA};
 
 // ---------------------------------------------------------------- names
 
-/// `SeqDB_SplitQuoted`: names separated by spaces; `"..."` groups text with
-/// spaces (an opening quote also ends the current name); tabs stay inside
-/// names; empty names are dropped.
+/// `SeqDB_SplitQuoted`. Names are separated by spaces, double quotes group
+/// text with spaces, and tabs stay inside names.
 pub fn split_names(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -326,17 +314,16 @@ pub fn split_names(s: &str) -> Vec<String> {
     if !cur.is_empty() {
         out.push(cur);
     }
-    // SeqDB_ConvertOSPath: both separators become the OS one
+    // as SeqDB_ConvertOSPath
     out.into_iter().map(|n| n.replace('\\', "/")).collect()
 }
 
-/// A directory as SeqDB normalises it (links followed), or as given.
+/// Follows links as SeqDB does, falling back to the path as given.
 fn normalize(p: &Path) -> PathBuf {
     fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
-/// A base path with its directory normalised, so that two names for the
-/// same volume compare equal.
+/// Normalises the directory part so two names for the same volume compare equal.
 fn normalize_base(p: &Path) -> PathBuf {
     match (p.parent(), p.file_name()) {
         (Some(d), Some(f)) if !d.as_os_str().is_empty() => normalize(d).join(f),
@@ -345,9 +332,8 @@ fn normalize_base(p: &Path) -> PathBuf {
     }
 }
 
-/// The BLAST database search path: cwd, `$BLASTDB`, then `.ncbirc`'s
-/// `[BLAST] BLASTDB` (`CSeqDBAtlas::GenerateSearchPath`), each split on
-/// `:` with empty parts dropped.
+/// The database search path: the current directory, $BLASTDB, then BLASTDB
+/// from .ncbirc (`CSeqDBAtlas::GenerateSearchPath`).
 pub fn search_path() -> Vec<PathBuf> {
     let mut v = vec![normalize(Path::new("."))];
     let mut add = |s: &str| {
@@ -364,16 +350,14 @@ pub fn search_path() -> Vec<PathBuf> {
     v
 }
 
-/// The taxonomy name database (`taxdb.bti` / `.btd`), found on the search
-/// path (`SeqDB_ResolveDbPath`; the database's own directory is not
-/// searched).
+/// The taxonomy name database (taxdb.bti and .btd), found on the search path
+/// like `SeqDB_ResolveDbPath`. The database's own directory is not searched.
 pub struct TaxDb {
     /// (taxid, offset into the data file)
     index: Vec<(i64, u32)>,
     data: Vec<u8>,
 }
 
-/// One taxid's names: scientific, common, BLAST name, super kingdom.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaxNames {
     pub sci: String,
@@ -383,7 +367,7 @@ pub struct TaxNames {
 }
 
 impl TaxDb {
-    /// `CTaxDBFileInfo`: `None` when missing or invalid.
+    /// `CTaxDBFileInfo`. `None` when missing or invalid.
     pub fn open() -> Option<TaxDb> {
         let bti = search_path().into_iter().map(|d| d.join("taxdb.bti")).find(|p| p.is_file())?;
         let btd = bti.with_extension("btd");
@@ -401,8 +385,7 @@ impl TaxDb {
         Some(TaxDb { index, data })
     }
 
-    /// `CSeqDBTaxInfo::GetTaxNames` (its search; a record ends where the
-    /// next begins, the last at the data file's end).
+    /// `CSeqDBTaxInfo::GetTaxNames`, including its binary search.
     pub fn names(&self, taxid: i64) -> Option<TaxNames> {
         let n = self.index.len();
         if n == 0 {
@@ -451,8 +434,8 @@ impl TaxDb {
     }
 }
 
-/// `BLASTDB` from the `[BLAST]` section of `.ncbirc` (current directory,
-/// then `$NCBI`, then the home directory).
+/// BLASTDB from the `[BLAST]` section of the first .ncbirc found in the
+/// current directory, $NCBI or the home directory.
 fn ncbirc_blastdb() -> Option<String> {
     let mut dirs = vec![PathBuf::from(".")];
     if let Ok(n) = std::env::var("NCBI") {
@@ -481,8 +464,8 @@ fn ncbirc_blastdb() -> Option<String> {
     None
 }
 
-/// The first search-path entry holding `name.nal` or `name.nin` (absolute
-/// names: themselves only).
+/// The first search-path entry holding `name.nal` or `name.nin`. Absolute
+/// names are only checked as given.
 fn find_on_path(name: &str, roads: &[PathBuf]) -> Option<PathBuf> {
     let p = Path::new(name);
     let exists = |b: &Path| with_ext(b, ".nal").exists() || with_ext(b, ".nin").exists();
@@ -494,13 +477,13 @@ fn find_on_path(name: &str, roads: &[PathBuf]) -> Option<PathBuf> {
 
 // ---------------------------------------------------------------- aliases
 
-/// One alias file (or the synthetic top node for the `-db` string).
+/// One alias file, or the synthetic top node for the -db string.
 struct AliasNode {
-    /// the `.nal` file (the top node: none)
+    /// None for the top node.
     file: Option<PathBuf>,
     values: BTreeMap<String, String>,
     subs: Vec<AliasNode>,
-    /// direct volumes, deduplicated within the node
+    /// Direct volumes, deduplicated within the node.
     vols: Vec<PathBuf>,
 }
 
@@ -529,8 +512,8 @@ const LIST_FILTERS: &[&str] = &["GILIST", "TILIST", "SEQIDLIST", "TAXIDLIST", "O
 struct Resolver {
     roads: Vec<PathBuf>,
     cwd: PathBuf,
-    /// `GILIST` / `SEQIDLIST` keys accepted (the search applies them,
-    /// [`SeqDb::apply_filters`]); otherwise refused like the other lists
+    /// Accept GILIST and SEQIDLIST keys, to be applied later by
+    /// [`SeqDb::apply_filters`].
     allow_lists: bool,
 }
 
@@ -564,29 +547,29 @@ impl Resolver {
         for x in names {
             let xp = Path::new(&x);
             let has_dir = xp.parent().is_some_and(|d| !d.as_os_str().is_empty());
-            // (0) the alias names itself: the volume beside it
+            // SeqDB's lookup order. An alias naming itself means the volume beside it.
             if !has_dir && xp.file_name() == Some(own.as_os_str()) {
                 push_vol(&mut node.vols, dir.join(xp));
                 continue;
             }
-            // (1) an alias beside this one (or at an absolute path)
+            // an alias beside this one, or at an absolute path
             let q = if xp.is_absolute() { xp.to_path_buf() } else { dir.join(xp) };
             if with_ext(&q, ".nal").exists() {
                 node.subs.push(self.alias(&q, ancestors)?);
                 continue;
             }
-            // (2) a volume of that base name in the working directory
+            // a volume of that base name in the working directory
             let local = self.cwd.join(xp.file_name().unwrap_or_default());
             if with_ext(&local, ".nin").exists() {
                 push_vol(&mut node.vols, local);
                 continue;
             }
-            // (3) a volume beside this alias
+            // a volume beside this alias
             if with_ext(&q, ".nin").exists() {
                 push_vol(&mut node.vols, q);
                 continue;
             }
-            // (4) anywhere on the search path
+            // anywhere on the search path
             if let Some(b) = find_on_path(&x, &self.roads) {
                 if with_ext(&b, ".nal").exists() {
                     node.subs.push(self.alias(&b, ancestors)?);
@@ -615,40 +598,33 @@ fn push_vol(vols: &mut Vec<PathBuf>, p: PathBuf) {
 
 // ---------------------------------------------------------------- database
 
-/// A database as one search sees it.
 pub struct SeqDb {
-    /// the `-db` string, trimmed (outfmt 7's `# Database:` line)
+    /// The -db string, trimmed. Printed in outfmt 7's `# Database:` line.
     pub name: String,
-    /// volumes in OID order
+    /// Volumes in OID order.
     pub volumes: Vec<Volume>,
-    /// global OID of each volume's first sequence, plus the total
+    /// Global OID of each volume's first sequence, plus the total.
     oid_start: Vec<usize>,
-    /// included OID ranges `[start, end)` when an alias restricts them
-    /// (`FIRST_OID` / `LAST_OID`); `None`: every OID
+    /// Half-open OID ranges when an alias sets FIRST_OID/LAST_OID.
     pub oid_ranges: Option<Vec<(usize, usize)>>,
     top: AliasNode,
-    /// a `-gilist` / `-seqidlist` (or negative) filter: per OID, the kept
-    /// definition lines
     filter: Option<FilterState>,
-    /// `-db_soft_mask` / `-db_hard_mask` (`crate::db::mask`)
     pub masks: Option<crate::db::mask::DbMasks>,
-    /// the searched OIDs in order, built once (after the filters) and
-    /// shared by every search of this database
+    /// Built once, after filters are applied.
     oids: std::sync::OnceLock<Vec<usize>>,
-    /// each subject's override runs (`Target::runs_shared`), built once per
-    /// run and shared by every thread: keyed by (oid, with hard masks)
+    /// Keyed by (oid, with hard masks). See `Target::runs_shared`.
     pub(crate) run_cache: RunCache,
 }
 
-/// Subjects' ambiguity (and hard-mask) runs, built on first use; memory is
-/// the size of their ambiguity tables, never of the sequences.
+/// Subjects' ambiguity and hard-mask runs, built on first use. Its size is
+/// that of the ambiguity tables, never of the sequences.
 pub(crate) type RunCache = std::sync::RwLock<std::collections::HashMap<(u32, bool), std::sync::Arc<[(u32, u32, u8)]>>>;
 
 /// Which definition lines an id list keeps.
 struct FilterState {
-    /// per OID: kept (at least one defline left)
+    /// Per OID, true if at least one defline is left.
     included: Vec<bool>,
-    /// OIDs with some deflines dropped: the keep mask
+    /// Keep masks for OIDs with some deflines dropped.
     partial: HashMap<usize, Vec<bool>>,
     total_length: i64,
     num_seqs: i32,
@@ -658,9 +634,8 @@ struct FilterState {
 
 pub use crate::db::filter::{DeflineFilter, IdFilter, IdListKind};
 
-/// The totals BLAST's search reads from its sequence source
-/// (`seqsrc_seqdb.cpp`), and the two its statistics use
-/// (`BLAST_GapAlignSetUp`).
+/// Totals the search reads from its sequence source (seqsrc_seqdb.cpp),
+/// plus the two used for statistics (`BLAST_GapAlignSetUp`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Totals {
     pub total_length: i64,
@@ -670,28 +645,28 @@ pub struct Totals {
     pub max_len: i32,
     pub min_len: i32,
     pub avg_len: i32,
-    /// statistics: STATS_TOTLEN if positive, else the total length
+    /// STATS_TOTLEN if positive, else the total length.
     pub used_total_length: i64,
-    /// statistics: STATS_NSEQ if positive, else the number of sequences
+    /// STATS_NSEQ if positive, else the number of sequences.
     pub used_num_seqs: i32,
 }
 
 
 impl SeqDb {
-    /// The OIDs a search visits, in order (built on first use, after the
-    /// filters are applied).
+    /// The OIDs a search visits, in order. Built on first use, so apply
+    /// filters before calling it.
     pub fn searched_oids(&self) -> &[usize] {
         self.oids.get_or_init(|| (0..self.num_oids()).filter(|&o| self.included(o)).collect())
     }
 
-    /// Open a `-db` string with the search path BLAST would use. Alias
-    /// files with sequence lists are refused (see [`SeqDb::open_filtered`]).
+    /// Opens a -db string using BLAST's search path. Alias files with
+    /// sequence lists are refused (see [`SeqDb::open_filtered`]).
     pub fn open(db: &str) -> io::Result<Self> {
         Self::open_with(db, false)
     }
 
-    /// [`SeqDb::open`] accepting alias files' `GILIST` / `SEQIDLIST`; the
-    /// caller then applies them with [`SeqDb::apply_filters`].
+    /// Like [`SeqDb::open`] but accepts GILIST and SEQIDLIST in alias files.
+    /// The caller then applies them with [`SeqDb::apply_filters`].
     pub fn open_filtered(db: &str) -> io::Result<Self> {
         Self::open_with(db, true)
     }
@@ -714,7 +689,7 @@ impl SeqDb {
                 continue;
             }
             // a top-level name with a directory skips the working-directory
-            // lookup ("skip local")
+            // lookup, as SeqDB's "skip local" does
             let local = r.cwd.join(Path::new(x).file_name().unwrap_or_default());
             if !x.contains('/') && with_ext(&local, ".nin").exists() {
                 push_vol(&mut top.vols, local);
@@ -722,7 +697,7 @@ impl SeqDb {
                 push_vol(&mut top.vols, base);
             }
         }
-        // every leaf volume once, sorted by base name, then full path
+        // each leaf volume once, sorted by base name, then full path
         let mut all = Vec::new();
         collect_vols(&top, &mut all);
         all.sort_by(|a, b| (volume_sort_name(a), a).cmp(&(volume_sort_name(b), b)));
@@ -744,25 +719,24 @@ impl SeqDb {
         Ok(db)
     }
 
-    /// Number of OIDs (all volumes, before any alias range).
+    /// Number of OIDs in all volumes, ignoring alias ranges.
     pub fn num_oids(&self) -> usize {
         *self.oid_start.last().unwrap()
     }
 
-    /// The index of the volume holding global OID `oid`, and the OID's
-    /// index there.
+    /// (volume index, local OID) for global OID `oid`.
     pub fn locate_index(&self, oid: usize) -> (usize, usize) {
         let v = self.oid_start.partition_point(|&s| s <= oid) - 1;
         (v, oid - self.oid_start[v])
     }
 
-    /// The volume holding global OID `oid`, and its index there.
+    /// (volume, local OID) for global OID `oid`.
     pub fn locate(&self, oid: usize) -> (&Volume, usize) {
         let v = self.oid_start.partition_point(|&s| s <= oid) - 1;
         (&self.volumes[v], oid - self.oid_start[v])
     }
 
-    /// Whether `oid` is searched (alias OID ranges, an id list).
+    /// Whether `oid` passes the alias OID ranges and any id list.
     pub fn included(&self, oid: usize) -> bool {
         let in_range = match &self.oid_ranges {
             None => oid < self.num_oids(),
@@ -771,9 +745,8 @@ impl SeqDb {
         in_range && self.filter.as_ref().is_none_or(|f| f.included[oid])
     }
 
-    /// The alias files' sequence lists: per alias node with `GILIST` or
-    /// `SEQIDLIST`, the OID ranges below it, the kind and the file (relative
-    /// paths from the alias file's directory).
+    /// For each alias node with GILIST or SEQIDLIST, the OID ranges below
+    /// it, the list kind and the list file resolved from the alias's directory.
     fn alias_lists(&self) -> Vec<(Vec<(usize, usize)>, IdListKind, PathBuf)> {
         fn walk(db: &SeqDb, n: &AliasNode, out: &mut Vec<(Vec<(usize, usize)>, IdListKind, PathBuf)>) {
             for (key, kind) in [("GILIST", IdListKind::Gi), ("SEQIDLIST", IdListKind::Seqid)] {
@@ -795,15 +768,15 @@ impl SeqDb {
         out
     }
 
-    /// Applies the id lists: the alias files' (each on the sequences below
-    /// its alias) and the command line's `user` list. A definition line
-    /// stays when every list that applies keeps it; a sequence is searched
-    /// while it has one left; the totals then cover the sequences left
-    /// (`CSeqDBImpl::x_ScanTotals`). `warts`: BLAST scans them with
-    /// approximate lengths (`GetSeqLengthApprox`: the packed bytes × 4 plus
-    /// `oid & 3` for the last byte, a speed shortcut that shifts the
-    /// statistics), and drops `gi|` entries from v5 seqidlists; by default
-    /// the exact lengths, and gi entries match gis.
+    /// Applies the alias files' id lists, each to the sequences below its
+    /// alias, and the command-line `user` lists. A definition line stays when
+    /// every applicable list keeps it, and a sequence is searched while it
+    /// has one left. Totals are then recomputed over the remaining sequences
+    /// (`CSeqDBImpl::x_ScanTotals`).
+    ///
+    /// With `warts`, totals use BLAST's approximate lengths
+    /// (`GetSeqLengthApprox`), which shift the statistics, and v5 seqidlists
+    /// drop `gi|` entries. By default lengths are exact and gi entries match gis.
     pub fn apply_filters(&mut self, user: &[&dyn DeflineFilter], warts: bool) -> Result<(), String> {
         self.oids = std::sync::OnceLock::new();
         let mut alias: Vec<(Vec<(usize, usize)>, IdFilter)> = Vec::new();
@@ -832,7 +805,7 @@ impl SeqDb {
                 .map(|(_, f)| *f)
                 .collect();
             if applies.is_empty() {
-                // no list covers this sequence: kept whole
+                // no list covers this sequence, so keep it whole
                 st.included[oid] = true;
             } else {
                 let dls = self.deflines(oid)?;
@@ -865,14 +838,13 @@ impl SeqDb {
         v.seq_len(i)
     }
 
-    /// [`Volume::span_len`] of a global OID: planning only.
+    /// [`Volume::span_len`] for a global OID. For planning only.
     pub fn span_len(&self, oid: usize) -> usize {
         let (v, i) = self.locate(oid);
         v.span_len(i)
     }
 
-    /// The sequence in IUPAC letters, ambiguity codes restored (blastdbcmd's
-    /// `%s`).
+    /// The sequence in IUPAC letters with ambiguity codes, as blastdbcmd's `%s`.
     pub fn iupac(&self, oid: usize) -> Vec<u8> {
         let (v, i) = self.locate(oid);
         let n = v.seq_len(i);
@@ -885,8 +857,8 @@ impl SeqDb {
         s
     }
 
-    /// The sequence in blastna with its true ambiguity codes, between two
-    /// sentinels (15): what the traceback reads (`sequence_start`).
+    /// The sequence in blastna with true ambiguity codes, between two
+    /// sentinels (15). This is what the traceback reads (`sequence_start`).
     pub fn blastna(&self, oid: usize) -> Vec<u8> {
         let (v, i) = self.locate(oid);
         let n = v.seq_len(i);
@@ -902,9 +874,8 @@ impl SeqDb {
         s
     }
 
-    /// [`Self::blastna`] for subject positions `from..to` only (clamped to
-    /// the sequence): the 2-bit bases and the ambiguity runs overlapping
-    /// the window, between sentinels; position k is `window[k - from + 1]`.
+    /// [`Self::blastna`] for positions `from..to` only, clamped to the
+    /// sequence. Position k is `window[k - from + 1]`.
     pub fn blastna_window(&self, oid: usize, from: usize, to: usize) -> Vec<u8> {
         let (v, i) = self.locate(oid);
         let n = v.seq_len(i);
@@ -928,9 +899,8 @@ impl SeqDb {
         v.header(i)
     }
 
-    /// The decoded definition lines of `oid`, with `gnl|BL_ORD_ID|n`
-    /// rewritten to the global OID, as SeqDB returns them (only those an id
-    /// list keeps).
+    /// The definition lines of `oid` that the id lists keep, with
+    /// `gnl|BL_ORD_ID|n` rewritten to the global OID as SeqDB does.
     pub fn deflines(&self, oid: usize) -> Result<Vec<crate::db::defline::Defline>, String> {
         use crate::db::defline::{ObjectId, SeqId};
         let mut set = crate::db::defline::decode(self.header(oid))?;
@@ -950,8 +920,7 @@ impl SeqDb {
         Ok(set)
     }
 
-    /// The database title (`CSeqDB::GetTitle`): alias TITLEs or volume
-    /// titles, joined with "; " (empty ones skipped), cut at a NUL.
+    /// `CSeqDB::GetTitle`.
     pub fn title(&self) -> Vec<u8> {
         let mut parts = Vec::new();
         self.walk_titles(&self.top, &mut parts);
@@ -962,20 +931,18 @@ impl SeqDb {
         t
     }
 
-    /// `CSeqDB::GetNumSeqs` (alias NSEQ, else the volumes' counts).
+    /// `CSeqDB::GetNumSeqs`.
     pub fn num_seqs(&self) -> i64 {
         self.walk_sum(&self.top, "NSEQ", &|v| v.num_oids as i64)
     }
 
-    /// `CSeqDB::GetTotalLength` (alias LENGTH, else the volumes' lengths).
+    /// `CSeqDB::GetTotalLength`.
     pub fn total_length(&self) -> i64 {
         self.walk_sum(&self.top, "LENGTH", &|v| v.total_len as i64)
     }
 
-    /// The "Volumes" `blastdbcmd -info` lists (`FindVolumePaths`,
-    /// non-recursive): the top level's volumes, each top-level alias's
-    /// volumes and its sub-aliases' `.nal` files, in volume order. Display
-    /// only; the search uses [`SeqDb::volumes`].
+    /// The "Volumes" list of `blastdbcmd -info` (non-recursive
+    /// `FindVolumePaths`). For display only; the search uses [`SeqDb::volumes`].
     pub fn info_volumes(&self) -> Vec<PathBuf> {
         let mut v: Vec<PathBuf> = self.top.vols.clone();
         for n in &self.top.subs {
@@ -987,14 +954,14 @@ impl SeqDb {
         v
     }
 
-    /// `CSeqDB::GetMaxLength`: the longest volume maximum.
+    /// `CSeqDB::GetMaxLength`.
     pub fn max_len(&self) -> u32 {
         self.volumes.iter().map(|v| v.max_len).max().unwrap_or(0)
     }
 
     pub fn totals(&self) -> Totals {
         if let Some(f) = &self.filter {
-            // an id list: the sequences left
+            // totals over the sequences an id list left
             let (total_length, num_seqs) = (f.total_length, f.num_seqs);
             return Totals {
                 total_length,
@@ -1027,9 +994,8 @@ impl SeqDb {
         }
     }
 
-    /// `CSeqDBAliasNode::WalkNodes` for a summed key: a node with the key
-    /// contributes its value (and hides what is below it); otherwise its
-    /// sub-aliases, then its volumes.
+    /// `CSeqDBAliasNode::WalkNodes` for a summed key. A node that sets the
+    /// key overrides everything below it.
     fn walk_sum(&self, node: &AliasNode, key: &str, vol: &dyn Fn(&Volume) -> i64) -> i64 {
         if let Some(v) = node.values.get(key) {
             return v.trim().parse::<i64>().unwrap_or(0);
@@ -1056,9 +1022,8 @@ impl SeqDb {
         }
     }
 
-    /// The OIDs a node includes: the union of its sub-aliases' and its own
-    /// volumes' OIDs, restricted by its FIRST_OID / LAST_OID (1-based,
-    /// inclusive, global OID space).
+    /// The OIDs below a node, restricted by its FIRST_OID/LAST_OID, which
+    /// are 1-based and inclusive.
     fn node_ranges(&self, node: &AliasNode) -> Vec<(usize, usize)> {
         let mut r: Vec<(usize, usize)> = node.subs.iter().flat_map(|n| self.node_ranges(n)).collect();
         for p in &node.vols {
@@ -1085,8 +1050,8 @@ impl SeqDb {
     }
 }
 
-/// `SeqDB_CompareVolume`'s first key: the file name without its directory
-/// and without a `.nal` / `.nin` / `.ndb`-style extension.
+/// First sort key of `SeqDB_CompareVolume`, the file name without directory
+/// or database extension.
 fn volume_sort_name(p: &Path) -> String {
     let f = p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
     for ext in [".nal", ".nin", ".ndb", ".pal", ".pin", ".pdb"] {
@@ -1124,27 +1089,25 @@ mod tests {
 
 // ---------------------------------------------------------------- chunks
 
-/// `MAX_DBSEQ_LEN`: subjects longer than this are searched in chunks.
+/// Subjects longer than this are searched in chunks.
 pub const MAX_DBSEQ_LEN: i32 = 5_000_000;
-/// `DBSEQ_CHUNK_OVERLAP`: consecutive chunks overlap by this much.
 pub const DBSEQ_CHUNK_OVERLAP: i32 = 100;
 
 /// One chunk of a subject, as the preliminary search scans it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Chunk {
-    /// BLAST's `subject->chunk` (counts chunks skipped as wholly masked)
+    /// BLAST's `subject->chunk`. Wholly masked chunks are skipped but
+    /// still counted.
     pub index: i32,
-    /// start in the subject
     pub offset: i32,
     pub length: i32,
-    /// scan ranges in chunk coordinates
+    /// Scan ranges in chunk coordinates.
     pub ranges: Vec<(i32, i32)>,
 }
 
-/// A subject's chunks as `s_GetNextSubjectChunk` (`blast_engine.c`)
-/// produces them for a nucleotide search with the default overlap.
-/// `soft`: the subject's soft-masking scan ranges (`-subject
-/// -lcase_masking`; empty when unmasked).
+/// A subject's chunks as `s_GetNextSubjectChunk` (blast_engine.c) produces
+/// them for a nucleotide search. `soft` holds the soft-masking scan ranges,
+/// empty when unmasked.
 pub fn chunks(len: i32, soft: &[(i32, i32)]) -> Vec<Chunk> {
     let masked = !soft.is_empty();
     let full = [(0, len)];
@@ -1171,8 +1134,8 @@ pub fn chunks(len: i32, soft: &[(i32, i32)]) -> Vec<Chunk> {
             out.push(Chunk { index, offset, length, ranges: vec![(residual, length)] });
             continue;
         }
-        // soft masking: the ranges overlapping the chunk, walking on from
-        // where the previous chunk stopped
+        // ranges overlapping the chunk, continuing from where the previous
+        // chunk stopped
         let end = offset + length;
         let mut i = sm;
         while soft[i].1 < offset {
@@ -1184,7 +1147,7 @@ pub fn chunks(len: i32, soft: &[(i32, i32)]) -> Vec<Chunk> {
         }
         sm = i.saturating_sub(1);
         if i == start {
-            continue; // wholly masked: skipped, its index used
+            continue; // wholly masked, skipped but its index is used
         }
         let mut ranges: Vec<(i32, i32)> = soft[start..i].iter().map(|&(l, r)| (l - offset, r - offset)).collect();
         if ranges[0].0 < 0 {

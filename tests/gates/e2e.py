@@ -1,20 +1,19 @@
 #!/usr/bin/env python3
-"""e2e.py: end-to-end blastn against stock BLAST 2.17.0: the same
-command line through both, `-outfmt 6` output compared byte for byte.
+"""End-to-end comparison of blastn with stock BLAST 2.17.0: the same command
+line through both, with `-outfmt 6` output compared exactly.
 
     e2e.py [--filter REGEX] [--jobs N] [--sample N] [--no-cache]
 
-Stock BLAST's results are cached (CACHE, default ~/rmfast-work/blastn-e2e-cache)
-under a hash of the stock binary, the command line, the case's environment
-and every input it reads (files named in the arguments, each database's
-directory, BLASTDB / BLASTMAT): stock reruns only when one of them changes.
---no-cache ignores and overwrites cached entries.
+Stock results are cached in CACHE, keyed by a hash of the stock binary, the
+command line, the case's environment and every input it reads (named files,
+each database's directory, BLASTDB / BLASTMAT). --no-cache ignores and
+overwrites cached entries.
 
-Cases blast-rs refuses as not yet implemented are listed as SKIP (not a
-pass). blast-rs always runs with `-warts-and-all` here, so stock BLAST stays
-the oracle for every stage, including those where the default corrects a
-BLAST defect (docs/decisions.md); the flag is never passed to stock. Fixtures: the blastn corpus and the seed gate's generated queries
-(~/rmfast-work/seed_scan_gate; run seed_scan.py once to create them).
+Cases blast-rs rejects as not implemented are listed as SKIP, not as a pass.
+blast-rs always runs with `-warts-and-all` here so stock BLAST remains the
+reference even where blast-rs corrects a BLAST defect by default. Fixtures
+are the blastn corpus and the queries seed_scan.py generates; run it once
+first.
 """
 import glob, hashlib, json, os, re, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
@@ -92,9 +91,9 @@ def cases():
         out.append((f"megablast/16Sdb/{lab}", "megablast", "16S", "16S", ex))
         out.append((f"megablast/c100k_chr21/{lab}", "megablast", "c100k", "chr21", ex))
     out.append(("megablast/ws16/c100k_chr21", "megablast", "c100k", "chr21", ["-word_size", "16"]))
-    # -perc_identity (DP: in the traceback loop and after re-evaluation;
-    # greedy: after re-evaluation) and hard masking (identities on the
-    # unmasked query)
+    # -perc_identity, applied in the DP traceback loop and after
+    # re-evaluation, or only after re-evaluation for greedy; and hard
+    # masking, where identities count on the unmasked query.
     for task in TASKS:
         for lab, ex in [("pid80", ["-perc_identity", "80"]), ("pid95", ["-perc_identity", "95"]),
                         ("pid100", ["-perc_identity", "100"]),
@@ -103,14 +102,14 @@ def cases():
                         ("hard_pid", ["-soft_masking", "false", "-perc_identity", "90"])]:
             for q, t in [("trN", "chr21"), ("16S", "16S"), ("lcmix", "chr21")]:
                 out.append((f"{task}/{lab}/{q}/{t}", task, q, t, ex))
-    # alignments across a 5 Mb subject chunk boundary (Blast_HSPListsMerge)
+    # Alignments across a 5 Mb subject chunk boundary (Blast_HSPListsMerge).
     for task in TASKS:
         for q in ["pbound", "pbound20k"]:
             out.append((f"{task}/{q}/bact", task, q, "bact", []))
             out.append((f"{task}/{q}/bact/minus", task, q, "bact", ["-strand", "minus"]))
     out.append(("blastn/locmix", "blastn", "locmix", "chr21", ["-query_loc", "37-900"]))
-    # -ungapped (docs/history/ungapped_plan.md): re-evaluation with ambiguities, no
-    # sum statistics, prelim qcov reap, no traceback
+    # -ungapped: re-evaluation with ambiguities, no sum statistics, the
+    # preliminary qcov reap, no traceback.
     u = ["-ungapped"]
     for task in TASKS:
         for q, t in [("sars2", "viral"), ("sars2", "subj:sars1"), ("16S", "viral"), ("trN", "chr21"),
@@ -143,8 +142,8 @@ def cases():
             for lab, ex in [("", []), ("minus", ["-strand", "minus"]), ("sbh", ["-subject_besthit"]),
                             ("cull2", ["-culling_limit", "2"])]:
                 out.append((f"ug/{task}/{q}/bact/{lab}", task, q, "bact", u + ex))
-    # s_FilterBlastResults: -max_hsps, -qcov_hsp_perc, -subject_besthit
-    # (best-hit also runs per subject chunk in the preliminary stage)
+    # s_FilterBlastResults: -max_hsps, -qcov_hsp_perc, -subject_besthit.
+    # Best-hit also runs per subject chunk in the preliminary stage.
     filt = [("mh1", ["-max_hsps", "1"]), ("mh3", ["-max_hsps", "3"]),
             ("qc5", ["-qcov_hsp_perc", "5"]), ("qc50", ["-qcov_hsp_perc", "50"]),
             ("qc99", ["-qcov_hsp_perc", "99"]), ("sbh", ["-subject_besthit"]),
@@ -158,7 +157,7 @@ def cases():
                 out.append((f"{task}/{lab}/{q}/{t}", task, q, t, ex))
         for q in ["pbound", "pbound20k"]:
             out.append((f"{task}/sbh/{q}/bact", task, q, "bact", ["-subject_besthit"]))
-    # culling and best-hit: the prelim writer and the traceback pipe
+    # Culling and best-hit, in the preliminary writer and the traceback pipe.
     cb = [("cull1", ["-culling_limit", "1"]), ("cull2", ["-culling_limit", "2"]),
           ("cull5", ["-culling_limit", "5"]), ("cull1_mts3", ["-culling_limit", "1", "-max_target_seqs", "3"]),
           ("cull2_minus", ["-culling_limit", "2", "-strand", "minus"]),
@@ -169,8 +168,8 @@ def cases():
           ("bh_plus", ["-best_hit_overhang", "0.2", "-strand", "plus"]),
           ("cull_bh", ["-culling_limit", "2", "-best_hit_overhang", "0.1"]),
           ("cull2_sbh_mh3", ["-culling_limit", "2", "-subject_besthit", "-max_hsps", "3"])]
-    # (blast-rs corrects three of BLAST's culling/best-hit shortcuts by
-    # default, decisions.md; BLAST's output is the -warts-and-all mode)
+    # blast-rs corrects three of BLAST's culling/best-hit shortcuts by
+    # default; -warts-and-all gives BLAST's output.
     w = ["-warts-and-all"]
     for task in TASKS:
         for lab, ex in cb:
@@ -190,8 +189,8 @@ def cases():
 
 
 def spot_cases():
-    """The completion audit's spot checks (item 15) as gate cases: options
-    and inputs so far checked by hand."""
+    """Spot checks of options and inputs that were previously only checked
+    by hand."""
     out = []
     cols = ["-outfmt", "6 std qlen slen sstrand btop"]
     opts = [("subject_loc", "sars2", "subj:sars1", ["-subject_loc", "2001-15000"]),
@@ -230,8 +229,8 @@ def spot_cases():
 
 
 def filter_lists():
-    """Id lists for the filter cases (text, and binary via blastdb_aliastool),
-    written once next to the seed gate's fixtures."""
+    """Id lists for the filter cases, text and binary (via
+    blastdb_aliastool), written once next to seed_scan.py's fixtures."""
     d = os.path.join(SG, "lists")
     os.makedirs(d, exist_ok=True)
     tool = os.path.join(os.path.dirname(STOCK), "blastdb_aliastool")
@@ -253,7 +252,7 @@ def filter_lists():
         p = os.path.join(d, out)
         if not os.path.exists(p):
             subprocess.run([tool, f"{flag}_in", os.path.join(d, src), f"{flag}_out", p], capture_output=True)
-    # alias databases carrying the lists (GILIST / SEQIDLIST keys)
+    # Alias databases carrying the lists (GILIST / SEQIDLIST keys).
     for name, flag, lst in [("sub_seq", "-seqidlist", "seq.bsl"), ("sub_gi", "-gilist", "gi.bgl"),
                             ("sub_seqtxt", "-seqidlist", "seq3.txt")]:
         if not os.path.exists(os.path.join(d, name + ".nal")):
@@ -266,9 +265,9 @@ def filter_lists():
 
 
 def filter_cases():
-    """Database id lists (docs/history/db_filters_plan.md): positive and negative,
-    gi and seqid, text and binary, multi-defline sequences; every id/title
-    column and e-values (statistics over the filtered set)."""
+    """Database id lists: positive and negative, gi and seqid, text and
+    binary, multi-defline sequences. Checks every id/title column and the
+    e-values, whose statistics cover the filtered set."""
     out = []
     d = filter_lists()
     cols = ("6 qseqid sseqid saccver sgi sallseqid sallacc sallgi staxid staxids stitle salltitles evalue bitscore "
@@ -282,9 +281,9 @@ def filter_cases():
             for mts in ["5", "50"]:
                 out.append((f"flt/{task}/{opt}/{f}/mts{mts}", task, "16S", "16S",
                             ["-outfmt", cols, f"-{opt}", os.path.join(d, f), "-max_target_seqs", mts]))
-    # alias files with lists (alone, with a command-line list, beside an
-    # unfiltered database; a seqidlist alias beside a database without
-    # accession indexes fails in stock: a departure, not gated)
+    # Alias files with lists: alone, with a command-line list, and beside an
+    # unfiltered database. A seqidlist alias beside a database without
+    # accession indexes fails in stock and is a known departure, not tested.
     for task in ["blastn", "megablast"]:
         for t in ["alias_sub_seq", "alias_sub_gi", "alias_sub_seqtxt", "alias_gi_viral"]:
             for q in ["16S", "sars2"]:
@@ -293,9 +292,8 @@ def filter_cases():
                     ["-outfmt", cols, "-seqidlist", os.path.join(d, "seq3.txt")]))
         out.append((f"flt/alias/{task}/sub_seq-neg", task, "16S", "alias_sub_seq",
                     ["-outfmt", cols, "-negative_seqidlist", os.path.join(d, "seq3.txt")]))
-    # taxonomy filters (expansion through taxonomy4blast.sqlite3 on BLASTDB;
-    # without it, stock drops every taxid: ours reproduces it under
-    # -warts-and-all)
+    # Taxonomy filters, expanded through taxonomy4blast.sqlite3 on BLASTDB.
+    # Without it stock drops every taxid, which -warts-and-all reproduces.
     tx = os.path.join(d, "tax.txt")
     if not os.path.exists(tx):
         open(tx, "w").write("224325\n2\n")
@@ -317,13 +315,17 @@ def filter_cases():
 
 
 def dbmask_fixtures():
-    """The masked databases (docs/history/completion_audit.md item 11), built once
-    with the stock tools from the corpus FASTA: chr_masked (2 sequences,
-    dust), chr8_multi / chr8_v4 (8 sequences; dust 11, windowmasker 30,
-    lower case 40; format 5 and 4), chr8_named (`-mask_id` names, ids 100
-    and 101), chr8_mv (3 volumes), bact_edge (dust plus masks at position 0,
-    the end and around the 5 Mb chunk boundary of NC_002516.2, adjacent and
-    one-base masks), and the query dmq.fa (mutated chr21 slices)."""
+    """Masked databases, built once with the stock tools from the corpus
+    FASTA.
+
+    chr_masked: 2 sequences, dust.
+    chr8_multi / chr8_v4: 8 sequences with dust 11, windowmasker 30 and lower
+        case 40, in formats 5 and 4.
+    chr8_named: `-mask_id` names, ids 100 and 101.
+    chr8_mv: 3 volumes.
+    bact_edge: dust plus masks at position 0, at the end and around the 5 Mb
+        chunk boundary of NC_002516.2, including adjacent and one-base masks.
+    dmq.fa: the query, mutated chr21 slices."""
     import random
     bin_ = os.path.dirname(STOCK)
     t = lambda n: os.path.join(bin_, n)
@@ -401,9 +403,9 @@ def dbmask_fixtures():
 
 
 def dbmask_cases():
-    """Database masks (`-db_soft_mask` / `-db_hard_mask`): soft and hard,
-    every task, several algorithms and databases (two formats, names,
-    volumes, the 5 Mb chunk boundary); the errors (exit codes compared)."""
+    """Database masks (`-db_soft_mask` / `-db_hard_mask`), soft and hard, for
+    every task and several algorithms and databases (two formats, names,
+    volumes, the 5 Mb chunk boundary), plus error exit codes."""
     dbmask_fixtures()
     out = []
     cols = "6 std sseq qseq btop nident"
@@ -422,7 +424,7 @@ def dbmask_cases():
                         ["-outfmt", cols, f"-db_{kind}_mask", "30", "-ungapped"]))
             out.append((f"dbm/{task}/{kind}/minus/trN", task, "trN", "dm_multi",
                         ["-outfmt", cols, f"-db_{kind}_mask", "11", "-strand", "minus"]))
-            # identities without sequence columns: the traceback's count
+            # Identities without sequence columns, from the traceback's count.
             out.append((f"dbm/{task}/{kind}/noseq/trN", task, "trN", "dm_chr",
                         ["-outfmt", "6 std nident positive", f"-db_{kind}_mask", "11"]))
             out.append((f"dbm/{task}/{kind}/noseq_std/trN", task, "trN", "dm_chr",
@@ -431,7 +433,7 @@ def dbmask_cases():
                         ["-outfmt", "7 std nident", f"-db_{kind}_mask", "dustA"]))
             out.append((f"dbm/{task}/{kind}/mts2/dmq", task, "dmq", "dm_multi",
                         ["-outfmt", cols, f"-db_{kind}_mask", "40", "-max_target_seqs", "2"]))
-    # errors and fallbacks: exit codes compared
+    # Errors and fallbacks; exit codes are compared.
     for lab, db, ex in [("both", "dm_chr", ["-db_soft_mask", "11", "-db_hard_mask", "11"]),
                         ("unknown5", "dm_chr", ["-db_soft_mask", "5"]), ("unknown5h", "dm_multi", ["-db_hard_mask", "5"]),
                         ("zero", "dm_chr", ["-db_soft_mask", "0"]), ("neg5", "dm_chr", ["-db_hard_mask", "-5"]),
@@ -445,16 +447,20 @@ def dbmask_cases():
 
 
 def amb_fixtures():
-    """Ambiguous subjects long enough for windowed decoding (>= 90 kb), built
-    once with the stock tools (docs/plans/decode_free_traceback.md step 0):
-    amb_short (NC_002516.2, 6.26 Mb: IUPAC runs of 1-15, all 11 codes, about
-    1 per 90 bases, runs at 0, at the end and straddling the 5 Mb chunk
-    boundary: makeblastdb's short format), amb_long (the same genome with N
-    runs of 16, 4095, 4096, 4097, 10000: long format, split runs), amb_big
-    (the four bact genomes, ~20 Mb, sprinkled codes: long format by length,
-    positions past 2^24), amb_60k (60 kb, the whole-subject path); amb_dust
-    the same database with dust masks (-db_hard_mask). The query ambq.fa:
-    unambiguous slices of the original genomes over ambiguous regions."""
+    """Ambiguous subjects long enough for windowed decoding (>= 90 kb),
+    built once with the stock tools into the database amb.
+
+    amb_short: NC_002516.2 (6.26 Mb) with IUPAC runs of 1-15 using all 11
+        codes, about 1 per 90 bases, including runs at 0, at the end and
+        across the 5 Mb chunk boundary. Uses makeblastdb's short format.
+    amb_long: the same genome with N runs of 16, 4095, 4096, 4097 and 10000,
+        which use the long format and get split.
+    amb_big: the four bact genomes (~20 Mb) with sprinkled codes, long format
+        by length, positions past 2^24.
+    amb_60k: 60 kb, for the whole-subject path.
+    amb_dust: the same database with dust masks, for -db_hard_mask.
+    ambq.fa: unambiguous slices of the original genomes over ambiguous
+        regions."""
     import random
     os.makedirs(AM, exist_ok=True)
     if os.path.exists(f"{AM}/amb_dust.nin") and os.path.exists(Q["ambq"]):
@@ -505,7 +511,7 @@ def amb_fixtures():
     run(os.path.join(bin_, "dustmasker"), "-in", "amb.fa", "-outfmt", "maskinfo_asn1_bin", "-out", "amb.dust.asnb")
     run(os.path.join(bin_, "makeblastdb"), "-in", "amb.fa", "-dbtype", "nucl", "-out", "amb_dust",
         "-mask_data", "amb.dust.asnb")
-    # queries: original (unambiguous) bases over ambiguous subject regions
+    # Queries: the original unambiguous bases over ambiguous subject regions.
     off_big = sum(len(gen[n]) for n in list(gen)[:3])  # NC_002516.2 starts here in amb_big
     qs = [("q_short_a", pa[150000:153000]), ("q_short_edge", pa[4998000:5002000]), ("q_short_end", pa[-2500:]),
           ("q_short_head", pa[:2500]), ("q_long_16", pa[199000:201500]), ("q_long_4095", pa[399000:405000]),
@@ -539,8 +545,8 @@ TAX10 = "staxid ssciname scomname sblastname sskingdom staxids sscinames scomnam
 
 
 def tabular_cases():
-    """M7 (docs/history/tabular_plan.md): every column, -outfmt 7, taxonomy names
-    (taxdb found through BLASTDB, or missing), delimiters, column lists."""
+    """Tabular output: every column, -outfmt 7, taxonomy names (taxdb on
+    BLASTDB or missing), delimiters and column lists."""
     out = []
     def add(label, task, q, t, extra, **env):
         out.append((f"tab/{label}", task, q, t, extra, {k: str(v) for k, v in env.items()}))
@@ -576,8 +582,8 @@ def tabular_cases():
                       ("unknown", "6 qseqid Sseqid foo evalue"), ("show_gis", "6 qseqid qgi sgi")]:
         extra = ["-outfmt", spec.replace("\\t", "\t")] + (["-show_gis"] if lab == "show_gis" else [])
         add(f"cols/{lab}", "blastn", "trN", "chr21", extra)
-    # CSV (-outfmt 10, 20 with a header), quoted taxonomy names, clashing
-    # delimiters (refused by both), batches written as they finish
+    # CSV (-outfmt 10, and 20 with a header), quoted taxonomy names, clashing
+    # delimiters that both reject, and batches written as they finish.
     cdb2 = os.path.dirname(DB["16S"])
     for lab, spec in [("10", "10"), ("20", "20"), ("10tax", f"10 qseqid sseqid stitle {TAX10} evalue"),
                       ("20tax", f"20 qseqid {TAX10}"), ("6comma", f"6 delim=, qseqid {TAX10}"),
@@ -587,8 +593,8 @@ def tabular_cases():
     add("csv/20/nohits", "blastn", "locmix", "viral", ["-outfmt", "20 std"])
     add("csv/10/multibatch", "megablast", "trN", "chr21", ["-outfmt", f"10 {ALL40}"], BATCH_SIZE=7000)
     add("tab/7/multibatch", "megablast", "trN", "chr21", ["-outfmt", f"7 {ALL40}"], BATCH_SIZE=7000)
-    # -parse_deflines: typed query and subject ids (bare accessions other
-    # than RefSeq are refused, so the fixtures type them)
+    # -parse_deflines with typed query and subject ids. Bare accessions other
+    # than RefSeq are rejected, so the fixtures type them.
     pd = ["-parse_deflines"]
     for task in ["blastn", "megablast"]:
         for fmt in ["6", "7"]:
@@ -599,9 +605,9 @@ def tabular_cases():
 
 
 def split_cases():
-    """Query splitting (docs/spec/query_split_plan.md §3): batches over the chunk
-    size, forced small with BLAST's CHUNK_SIZE / BATCH_SIZE /
-    OVERLAP_CHUNK_SIZE (passed to both programs)."""
+    """Query splitting: batches over the chunk size, forced small with
+    BLAST's CHUNK_SIZE / BATCH_SIZE / OVERLAP_CHUNK_SIZE, which are passed
+    to both programs."""
     out = []
     def add(label, task, q, t, extra, **env):
         out.append((f"split/{label}", task, q, t, extra, {k: str(v) for k, v in env.items()}))
@@ -650,7 +656,7 @@ def split_cases():
     for lab, ex in filt:
         add(f"trN/chr21/{lab}", "blastn", "trN", "chr21", ex, CHUNK_SIZE=2500, BATCH_SIZE=100000)
         add(f"16S/16S/{lab}", "blastn", "16S", "16S", ex, CHUNK_SIZE=1200)
-    # chunk-count boundary: T = 2(C - 100) +- 1 for the 9000 bp query
+    # Chunk-count boundary: T = 2(C - 100) +- 1 for the 9000 bp query.
     for cs in [4599, 4600, 4601]:
         add(f"e9000/bact/n2/{cs}", "blastn", "e9000", "bact", [], CHUNK_SIZE=cs)
     for task in ["blastn", "megablast"]:
@@ -683,8 +689,9 @@ def _stat_dir(h, d):
 
 
 def stock_key(sa, env):
-    """A hash of everything stock BLAST's result depends on (files by
-    path, size and mtime: fixtures are regenerated, never edited in place)."""
+    """Hash of everything stock BLAST's result depends on. Files are keyed by
+    path, size and mtime, since fixtures are regenerated, never edited in
+    place."""
     h = hashlib.sha256()
     _stat(h, STOCK)
     h.update("\0".join(sa).encode() + b"\1")
@@ -697,13 +704,14 @@ def stock_key(sa, env):
         if os.path.isfile(x):
             _stat(h, x)
         elif glob.glob(glob.escape(x) + ".*"):
-            # a database: its whole directory (alias files name others there)
+            # For a database, hash its whole directory, since alias files
+            # name other files there.
             _stat_dir(h, os.path.dirname(os.path.abspath(x)))
     return h.hexdigest()
 
 
 def run_stock(sa, env):
-    """(returncode, stdout, stderr) of stock BLAST, from the cache when the key matches."""
+    """Stock BLAST's (returncode, stdout, stderr), cached by key."""
     key = stock_key(sa, env)
     base = os.path.join(CACHE, key[:2], key)
     if not NO_CACHE and os.path.exists(base + ".json"):

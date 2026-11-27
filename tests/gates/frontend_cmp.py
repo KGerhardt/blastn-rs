@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare blast-rs's blastn front end with BLAST's, case by case (M0.6 gate).
+"""Compare blast-rs's blastn option handling with BLAST's, case by case.
 
     python3 -I frontend_cmp.py <matrix.tsv> <blast dir> <ours dir> [<stock dir>]
 
@@ -11,9 +11,9 @@ exit code instead (stock BLAST; RMBlast differs on empty FASTA records).
 BLAST's verdict, from its exit code and whether it dumped options:
   1 without O: arg / input   1 with O: options   3 without O: input-engine
   3 with O: engine           255: other          0 or a crash with O: accept
-Each case is one of: match; departure (blast-rs refuses on purpose:
-no-statistics); not-ported (outside blast-rs's scope); MISMATCH (verdict
-or options differ). Exit status 1 on any MISMATCH.
+Each case is a match, a departure (blast-rs refuses on purpose, e.g. no
+statistics), not-ported (outside blast-rs's scope), or a MISMATCH in
+verdict or options. Exits 1 on any MISMATCH.
 """
 import os
 import re
@@ -21,8 +21,7 @@ import sys
 
 matrix, bdir, odir = sys.argv[1:4]
 sdir = sys.argv[4] if len(sys.argv) > 4 else None
-# cases blast-rs handles differently on purpose (docs/plan.md,
-# "Deliberate departures"), as a regex on the case line
+# Cases blast-rs handles differently on purpose, as a regex on the case line.
 departure_re = re.compile(os.environ['DEPARTURES']) if os.environ.get('DEPARTURES') else None
 
 
@@ -68,8 +67,8 @@ for line in open(matrix):
                 _, ov, omsg = (l.rstrip('\n').split('\t', 2) + [''])[:3]
     ovn = {'arg': 'arg/input', 'input': 'arg/input'}.get(ov, ov)
     why = []
-    # a listed departure resolves options differently, so its O line is
-    # not compared; a no-statistics refusal resolves them as BLAST does
+    # A listed departure resolves options differently, so its O line is not
+    # compared. A no-statistics refusal resolves them as BLAST does.
     listed = bool(departure_re and departure_re.search(line))
     if ov == 'not-ported':
         kind = 'not-ported'

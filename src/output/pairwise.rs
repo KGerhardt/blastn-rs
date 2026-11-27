@@ -1,20 +1,16 @@
-//! BLAST's pairwise report (`-outfmt 0`), byte for byte as blastn 2.17
-//! writes it for a database search (docs/plans/alignment_output.md §3):
-//! the text pieces of NCBI's formatter, ported
-//! (`CBlastFormat::PrintProlog` / `PrintOneResultSet` / `PrintEpilog`,
+//! BLAST's pairwise report (`-outfmt 0`) as blastn 2.17 writes it for a
+//! database search. Ported from NCBI's formatter: `CBlastFormat`,
 //! `CShowBlastDefline`, `CDisplaySeqalign`, `CAlignFormatUtil`, and the
-//! corelib helpers they call: `NStr::Wrap`, `NStr::HtmlDecode`,
-//! `CDeflineGenerator`'s title cleanup).
+//! corelib helpers they use.
 //!
-//! This module only formats: [`crate::results::pairwise`] gathers a
-//! stored run's facts (rows, query records, masks, statistics, subject
-//! definition lines) and calls it.
+//! This module only formats. `crate::results::pairwise` collects the
+//! data from a stored run and calls it.
 
 use crate::db::defline::{Defline, SeqId, worst_rank};
 use std::io::Write;
 
-/// `kFormatLineLength` (blast_format.hpp): the header, description and
-/// query-title width.
+/// `kFormatLineLength` (blast_format.hpp), the width of the header,
+/// descriptions and query title.
 pub const FORMAT_LINE: usize = 68;
 /// `kDfltLineLength`: alignment columns per line.
 pub const ALIGN_LINE: usize = 60;
@@ -91,7 +87,7 @@ pub fn wrap_flat(s: &[u8], width: usize) -> Vec<Vec<u8>> {
     out
 }
 
-/// `x_WrapOutputLine` into `out`: each line and a newline.
+/// `x_WrapOutputLine`, writing each line to `out`.
 fn put_wrapped(out: &mut Vec<u8>, s: &[u8], width: usize) {
     for l in wrap_flat(s, width) {
         out.extend_from_slice(&l);
@@ -99,8 +95,8 @@ fn put_wrapped(out: &mut Vec<u8>, s: &[u8], width: usize) {
     }
 }
 
-/// `s_WrapOutputLine` (showalign.cpp): past each 60th character, a newline
-/// after the next white space.
+/// `s_WrapOutputLine` (showalign.cpp). After each 60th character, breaks
+/// at the next white space.
 fn put_wrap60(out: &mut Vec<u8>, s: &[u8]) {
     const L: usize = 60;
     if s.len() <= L {
@@ -137,7 +133,7 @@ pub fn with_commas(n: i64) -> String {
     if n < 0 { format!("-{s}") } else { s }
 }
 
-/// C's `%.Ne` (C's signed, at-least-two-digit exponent).
+/// C's `%.Ne`.
 fn c_exp(x: f64, digits: usize) -> String {
     let s = format!("{x:.digits$e}");
     let (m, e) = s.split_once('e').unwrap();
@@ -150,7 +146,7 @@ pub fn g3(x: f64) -> String {
     let s = if x == 0.0 {
         "0.00".to_string()
     } else {
-        // the exponent after rounding to 3 significant digits
+        // Exponent after rounding to 3 significant digits.
         let e: i32 = c_exp(x, 2).split_once('e').unwrap().1.parse().unwrap();
         if !(-4..3).contains(&e) {
             c_exp(x, 2)
@@ -161,14 +157,14 @@ pub fn g3(x: f64) -> String {
     format!("{s:>8} ")
 }
 
-/// C++ ostream's default output of a double (`%g`, 6 significant digits)
-/// for the gap extension (an integer or a half).
+/// C++ ostream's default double output. Only used for the gap extension,
+/// which is an integer or a half, so Rust's `{}` prints the same.
 fn ostream_double(x: f64) -> String {
     format!("{x}")
 }
 
-/// `CAlignFormatUtil::GetScoreString`: (e-value, bit score, total bit
-/// score).
+/// `CAlignFormatUtil::GetScoreString`. Returns (e-value, bit score, total
+/// bit score).
 pub fn score_strings(evalue: f64, bits: f64, total: f64) -> (String, String, String) {
     let e = if evalue < 1.0e-180 {
         "0.0".to_string()
@@ -227,12 +223,12 @@ fn push_utf8(out: &mut Vec<u8>, u: u32) {
     }
 }
 
-/// `NStr::HtmlDecode` (encoding guessed as `CUtf8::GuessEncoding` does).
-/// `None`: the encoding cannot be guessed (NCBI throws; the description
-/// then reads "Unknown").
+/// `NStr::HtmlDecode`, guessing the encoding like `CUtf8::GuessEncoding`.
+/// Returns `None` if the encoding cannot be guessed. NCBI throws there and
+/// the description reads "Unknown".
 pub fn html_decode(s: &[u8]) -> Option<Vec<u8>> {
-    // eEncoding_Ascii / UTF8 bytes are kept; ISO 8859-1 and Windows-1252
-    // bytes are converted
+    // ASCII and UTF-8 are kept as is. ISO 8859-1 and Windows-1252 are
+    // converted.
     let utf8 = std::str::from_utf8(s).is_ok();
     let convert: Option<bool> = if utf8 {
         None
@@ -388,8 +384,8 @@ fn clean_and_compress(s: &[u8]) -> Vec<u8> {
 }
 
 /// `CDeflineGenerator::GenerateDefline(handle, fLeavePrefixSuffix)` for a
-/// BLAST database sequence: its title cleaned (no source data to build one
-/// from: an untitled sequence gives ""). `None`: the title's encoding
+/// BLAST database sequence, which reduces to cleaning its title. An
+/// untitled sequence gives "". Returns `None` if the title's encoding
 /// cannot be guessed.
 pub fn generated_defline(title: &[u8]) -> Option<Vec<u8>> {
     let trim_end = |s: &mut Vec<u8>, set: &[u8]| {
@@ -408,7 +404,7 @@ pub fn generated_defline(title: &[u8]) -> Option<Vec<u8>> {
 
 // ---------------------------------------------------------------- report pieces
 
-/// The run-level facts of the report.
+/// Run-level values printed in the report.
 pub struct RunFacts {
     pub megablast: bool,
     pub db_title: Vec<u8>,
@@ -477,7 +473,8 @@ pub struct Ka {
     pub h: f64,
 }
 
-/// One query's statistics (`CBlastAncillaryData`: its first valid context).
+/// One query's statistics, from the first valid context
+/// (`CBlastAncillaryData`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct QueryStats {
     pub ungapped: Option<Ka>,
@@ -485,7 +482,8 @@ pub struct QueryStats {
     pub searchsp: i64,
 }
 
-/// `AcknowledgeBlastQuery`: "Query= " and the title wrapped, the length.
+/// `AcknowledgeBlastQuery`. Prints "Query= ", the wrapped title and the
+/// length.
 pub fn query_head(out: &mut Vec<u8>, title: &[u8], len: usize) {
     out.extend_from_slice(b"\n\nQuery= ");
     put_wrapped(out, title, FORMAT_LINE);
@@ -518,9 +516,9 @@ pub fn no_hits(out: &mut Vec<u8>) {
     out.extend_from_slice(b"\n\n***** No hits found *****\n\n\n");
 }
 
-/// One HSP as the report reads it: coordinates (BLAST's, 1-based; the
-/// subject's reversed on the minus strand), scores, and the aligned
-/// strings (query on its plus strand, gaps `-`).
+/// One HSP for the report. Coordinates are 1-based, with the subject's
+/// reversed on the minus strand. The aligned strings show the query on its
+/// plus strand.
 pub struct Hsp {
     pub qstart: u32,
     pub qend: u32,
@@ -534,7 +532,7 @@ pub struct Hsp {
     pub sa: Vec<u8>,
 }
 
-/// One subject: its definition lines, length and HSPs in rank order.
+/// One subject with its HSPs in rank order.
 pub struct Subject {
     pub deflines: Vec<Defline>,
     pub len: usize,
@@ -546,17 +544,16 @@ fn is_ord_id(id: &SeqId) -> bool {
     f.contains("gnl|BL_ORD_ID") || f.contains("lcl|Subject_")
 }
 
-/// The definition line holding the Seq-align's id (the first with a gi,
-/// else the first) and its display id (`GetDisplayIds`).
+/// The definition line that supplies the Seq-align's id (the first with a
+/// gi, else the first), and its display id as `GetDisplayIds` picks it.
 fn display(dls: &[Defline]) -> Option<(&Defline, &SeqId)> {
     let k = dls.iter().position(|d| d.seqids.iter().any(|s| matches!(s, SeqId::Gi(_)))).unwrap_or(0);
     let d = dls.get(k)?;
     Some((d, worst_rank(&d.seqids)?))
 }
 
-/// `CShowBlastDefline::DisplayBlastDefline` (text, `x_InitDeflineTable` +
-/// `x_DisplayDefline`) over the first `nd` subjects, and the blank line
-/// `x_DisplayDeflines` adds.
+/// `CShowBlastDefline::DisplayBlastDefline` in text mode for the first `nd`
+/// subjects, plus the blank line `x_DisplayDeflines` adds.
 pub fn descriptions(out: &mut Vec<u8>, subjects: &[Subject], nd: usize) {
     const LINE: usize = FORMAT_LINE;
     struct Info {
@@ -570,8 +567,8 @@ pub fn descriptions(out: &mut Vec<u8>, subjects: &[Subject], nd: usize) {
     let mut max_total = 5usize; // "Total"
     let mut infos = Vec::with_capacity(shown.len());
     for (i, s) in shown.iter().enumerate() {
-        // GetSeqAlignSetCalcParams: the best-scoring HSP's bits and
-        // e-value (the first strictly higher), the bits' sum
+        // As GetSeqAlignSetCalcParams: bits and e-value of the first
+        // best-scoring HSP, and the summed bits.
         let (mut hb, mut he, mut total) = (0.0f64, 0.0f64, 0.0f64);
         for h in &s.hsps {
             total += h.bits;
@@ -583,8 +580,8 @@ pub fn descriptions(out: &mut Vec<u8>, subjects: &[Subject], nd: usize) {
         let (e, b, t) = score_strings(he, hb, total);
         max_score = max_score.max(b.len());
         max_eval = max_eval.max(e.len());
-        // x_InitDeflineTable's last hit (every subject shown) sets the
-        // score width from its total's when that is the widest total
+        // When every subject is shown, x_InitDeflineTable lets the last
+        // hit's total set the score width if it is the widest total.
         if i + 1 == shown.len() && subjects.len() <= nd {
             if t.len() > max_total {
                 max_score = t.len();
@@ -592,7 +589,7 @@ pub fn descriptions(out: &mut Vec<u8>, subjects: &[Subject], nd: usize) {
         } else {
             max_total = max_total.max(t.len());
         }
-        // the line text: the id (unless an ordinal one) and the title
+        // Id (skipped for ordinal ids) and title.
         let mut text = Vec::new();
         if let Some((d, id)) = display(&s.deflines) {
             if !is_ord_id(id) {
@@ -636,7 +633,7 @@ pub fn descriptions(out: &mut Vec<u8>, subjects: &[Subject], nd: usize) {
     out.push(b'\n');
 }
 
-/// `x_PrintDefLine`: each definition line (`>` for the first), the length.
+/// `x_PrintDefLine`.
 fn subject_head(out: &mut Vec<u8>, s: &Subject) {
     let start = out.len();
     for (k, d) in s.deflines.iter().enumerate() {
@@ -661,8 +658,8 @@ fn subject_head(out: &mut Vec<u8>, s: &Subject) {
     let _ = writeln!(out, "Length={}", s.len);
 }
 
-/// An alignment as a Dense-seg: segment lengths and each row's starts
-/// (lowest coordinate, 0-based; -1 in a gap).
+/// An alignment as a Dense-seg. Starts are 0-based lowest coordinates, -1
+/// in a gap.
 struct DenseSeg {
     lens: Vec<usize>,
     starts: [Vec<i64>; 2],
@@ -688,7 +685,7 @@ impl DenseSeg {
                 q += 1;
             }
             if b != b'-' {
-                // a minus-strand segment starts at its lowest coordinate
+                // A minus-strand segment starts at its lowest coordinate.
                 if h.minus {
                     *ds.starts[1].last_mut().unwrap() = s;
                 }
@@ -698,8 +695,8 @@ impl DenseSeg {
         ds
     }
 
-    /// `CAlnVec::GetWholeAlnSeqString`'s screen coordinates (`scrn_lefts`,
-    /// `scrn_rights`) for `row`, `w` columns per line.
+    /// Screen coordinates (`scrn_lefts`, `scrn_rights`) as
+    /// `CAlnVec::GetWholeAlnSeqString` computes them, `w` columns per line.
     fn screens(&self, row: usize, w: i64) -> Vec<(i64, i64)> {
         let plus = self.plus[row];
         let starts = &self.starts[row];
@@ -768,9 +765,8 @@ impl DenseSeg {
     }
 }
 
-/// One HSP's block (`x_DisplayAlnvecInfo` without the definition lines):
-/// score, identities and strand lines, the alignment rows, and the blank
-/// line after. `masks`: the query's masked intervals (0-based, inclusive).
+/// One HSP's block, as `x_DisplayAlnvecInfo` prints it after the definition
+/// lines. `masks` are the query's masked intervals, 0-based and inclusive.
 fn hsp_block(out: &mut Vec<u8>, h: &Hsp, masks: &[(u32, u32)], line: usize) {
     let n = h.qa.len();
     let (e, b, _) = score_strings(h.evalue, h.bits, 0.0);
@@ -790,7 +786,7 @@ fn hsp_block(out: &mut Vec<u8>, h: &Hsp, masks: &[(u32, u32)], line: usize) {
                      percent_match(gaps, n));
     let _ = writeln!(out, " Strand=Plus/{}\n", if h.minus { "Minus" } else { "Plus" });
 
-    // the query row's masked columns (x_FillLocList, x_OutputSeq: lower case)
+    // Masked query columns print in lower case (x_FillLocList, x_OutputSeq).
     let mut qrow = h.qa.clone();
     if !masks.is_empty() {
         let (q0, q1) = (h.qstart - 1, h.qend - 1);
@@ -855,8 +851,8 @@ fn hsp_block(out: &mut Vec<u8>, h: &Hsp, masks: &[(u32, u32)], line: usize) {
     out.push(b'\n');
 }
 
-/// `PrintOneResultSet` for a query with hits, from the descriptions to the
-/// last alignment (the footer is [`query_foot`]'s).
+/// `PrintOneResultSet` for a query with hits, up to the last alignment.
+/// The footer is written by [`query_foot`].
 pub fn query_hits(out: &mut Vec<u8>, subjects: &[Subject], masks: &[(u32, u32)], f: &RunFacts, line: usize) {
     descriptions(out, subjects, f.num_descriptions);
     out.push(b'\n');

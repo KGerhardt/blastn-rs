@@ -1,25 +1,26 @@
-//! The preliminary stage's per-chunk work: one subject chunk's seeds,
-//! and initial HSPs, between the scan and the gapped waves.
+//! Preliminary search: seeding, ungapped and gapped extension per subject
+//! chunk, grouped into units that threads can run independently and that
+//! are committed in BLAST's order.
 
 #![allow(unused_imports)]
 use super::*;
 
-/// One subject chunk between the two phases of a unit (`run_unit`).
+/// One subject chunk between the scan and the gapped phase of a unit.
 pub(crate) struct ChunkWork {
     pub(crate) offset: i32,
     pub(crate) overlap: i32,
     pub(crate) clen: usize,
     pub(crate) inits: Vec<InitHsp>,
-    /// the chunk's gapped DP results (tries, HSPs), once its DPs ran
+    /// Gapped DP results (tries, HSPs), once they have run.
     pub(crate) dp: Option<(Vec<gapped::Try>, Vec<Hsp>)>,
 }
 
-/// Readable padding around an unpacked subject chunk (the SIMD ungapped
-/// kernel reads fixed-width blocks past both ends).
+/// Readable padding around an unpacked subject chunk. The SIMD ungapped
+/// kernel reads fixed-width blocks past both ends.
 pub(crate) const PAD: usize = crate::seq::packed::PAD;
 
-/// A subject chunk's 2-bit bases unpacked to one byte each, with `PAD`
-/// zero bytes before and after.
+/// Unpacks a chunk's 2-bit bases to one byte each, with `PAD` zero bytes
+/// on both sides.
 pub(crate) fn unpack_padded(packed: &[u8], len: usize) -> Vec<u8> {
     let mut v = Vec::with_capacity(len + 2 * PAD);
     v.resize(PAD, 0);
@@ -28,21 +29,21 @@ pub(crate) fn unpack_padded(packed: &[u8], len: usize) -> Vec<u8> {
     v
 }
 
-/// What every unit of one setup shares.
+/// State shared by every unit of one setup.
 pub(crate) struct Ctx<'a> {
     pub(crate) r: &'a Resolved,
     pub(crate) tgt: &'a Target,
     pub(crate) setup: &'a QueryBatch,
     pub(crate) bp: &'a BatchParams,
-    /// the setup's tables, one per seed class
+    /// One lookup table per seed class.
     pub(crate) lookups: &'a [Lookup],
     pub(crate) cq: &'a CompressedQuery<'a>,
     pub(crate) gs: &'a GapSetup,
     pub(crate) matrix: [[i32; 16]; 16],
     pub(crate) opts: RunOptions,
-    /// the observer reads digests and stage events (they are recorded)
+    /// Record digests and stage events for the observer.
     pub(crate) events: bool,
-    /// the gapped DPs run in SIMD waves
+    /// Run the gapped DPs in SIMD waves.
     pub(crate) lanes: bool,
 }
 
@@ -51,13 +52,12 @@ pub(crate) struct Ctx<'a> {
 pub(crate) struct Scratch {
     pub(crate) ws: gapped::Workspace,
     pub(crate) lanes: crate::extend::gapped::lanes::Engine,
-    /// the traceback's decoded subject windows, reused across groups
+    /// The traceback's decoded subject windows, reused across groups.
     pub(crate) wins: crate::seq::packed::SubjArena,
 }
 
-/// One subject chunk's results: the word finder's counts and digests
-/// (recorded always: the digest batch numbering and the saved total count
-/// every chunk), and the gapped stage's event when the observer wants it.
+/// One subject chunk's results. Counts are always recorded because the
+/// digest batch numbering and the saved total need every chunk.
 #[derive(Debug)]
 pub(crate) struct ChunkOut {
     pub(crate) nseeds: u64,
@@ -68,36 +68,33 @@ pub(crate) struct ChunkOut {
     pub(crate) gapped: Option<(Vec<InitHsp>, Vec<gapped::Try>, Vec<Hsp>)>,
 }
 
-/// One subject's results, in the order the commit applies them.
+/// One subject's results.
 #[derive(Debug)]
 pub(crate) struct SubjOut {
     pub(crate) oid: usize,
     pub(crate) chunks: Vec<ChunkOut>,
-    /// the prelim event (observer)
+    /// Prelim HSPs for the observer.
     pub(crate) prelim: Option<Vec<Hsp>>,
-    /// the list for the HSP writer
+    /// The list for the HSP writer.
     pub(crate) list: Option<Vec<PHsp>>,
 }
 
-/// Units: consecutive subjects, up to this many bases or subjects each.
-/// Boundaries depend on the target only (never on scheduling); the gapped
-/// stage's SIMD waves run over one unit.
+/// A unit is a run of consecutive subjects, up to this many bases or
+/// subjects. Unit boundaries never depend on scheduling.
 const UNIT_BASES: usize = 64 << 20;
 const UNIT_SUBJECTS: usize = 4096;
-/// the smallest unit when units are cut for threads (keeps SIMD waves full)
+/// Smallest unit when cutting for threads, to keep SIMD waves full.
 pub(crate) const MIN_UNIT_BASES: usize = 256 << 10;
 
-/// The setup's subjects cut into units, each a list of [`Piece`]s.
-/// `BLAST_RS_UNIT_BASES` overrides the unit size (tests: many small units;
-/// output never depends on it).
-/// With `threads` > 1 units are smaller (about four per thread over the
-/// target, at least `MIN_UNIT_BASES`), so the pool has work to spread, and
-/// a subject longer than a unit is cut at its chunk boundaries (BLAST's
-/// subject chunks, `subject_chunks`) into pieces of its own: a chunk's
-/// search carries no state from the chunk before (`subject_done_len`
-/// clears the exact diagonals; array offsets only grow; hash setups are
-/// never cut), and the cut subject is finished once all its chunks are in
-/// ([`commit`]). Boundaries depend on the target and the thread count only.
+/// Cuts the setup's subjects into units of [`Piece`]s.
+///
+/// With more than one thread, units are smaller (about four per thread)
+/// and a subject longer than a unit is split at BLAST's subject chunk
+/// boundaries. That is safe because a chunk's search carries no state from
+/// the previous chunk: `subject_done_len` clears the exact diagonals, array
+/// offsets only grow, and hash setups are never split. A split subject is
+/// finished in [`commit`] once all its chunks are in.
+/// BLAST_RS_UNIT_BASES overrides the unit size; output does not depend on it.
 pub(crate) fn units(tgt: &Target, oids: &[usize], threads: usize) -> Vec<Vec<Piece>> {
     let total: usize = oids.iter().map(|&o| tgt.plan_len(o)).sum();
     let auto = if threads > 1 { (total / (4 * threads)).clamp(MIN_UNIT_BASES, UNIT_BASES) } else { UNIT_BASES };
@@ -139,8 +136,8 @@ pub(crate) fn units(tgt: &Target, oids: &[usize], threads: usize) -> Vec<Vec<Pie
     out
 }
 
-/// A unit's share of one subject: its chunks `ck` of `nck` (`nck` =
-/// `usize::MAX`: the whole subject).
+/// A unit's share of one subject: chunks `ck` out of `nck`. `nck ==
+/// usize::MAX` means the whole subject.
 #[derive(Clone, Debug)]
 pub(crate) struct Piece {
     pub(crate) oid: usize,
@@ -154,18 +151,18 @@ impl Piece {
     }
 }
 
-/// A unit's result per piece: a finished subject, or the chunks of a cut
-/// subject (DPs run), finished at the commit.
+/// A unit's result per piece: a finished subject, or the chunks of a split
+/// subject, finished at commit.
 pub(crate) enum UOut {
     Done(SubjOut),
     Part { oid: usize, first: usize, nck: usize, works: Vec<(ChunkWork, ChunkOut)> },
 }
 
-/// The pieces of cut subjects waiting for the rest of their chunks.
+/// Pieces of split subjects waiting for the rest of their chunks.
 pub(crate) type Pending = std::collections::HashMap<usize, Vec<(usize, Vec<(ChunkWork, ChunkOut)>)>>;
 
-/// The subjects of `group` finished (whole pieces) or handed on (the
-/// chunks of a cut subject), in order.
+/// Finishes the whole subjects of `group` and passes on the chunks of split
+/// subjects, in order.
 fn finalize(ctx: &Ctx, group: Vec<(usize, Vec<(ChunkWork, ChunkOut)>)>, pieces: Vec<Piece>) -> Vec<UOut> {
     let t = timing::on().then(std::time::Instant::now);
     let r = finalize_in(ctx, group, pieces);
@@ -190,38 +187,33 @@ fn finalize_in(ctx: &Ctx, group: Vec<(usize, Vec<(ChunkWork, ChunkOut)>)>, piece
     out
 }
 
-/// The initial-HSP bytes a unit holds before it runs the gapped DPs of the
-/// chunks scanned so far and finishes the subjects scanned to their end: a
-/// memory bound per thread, never an output change (the gapped stage reads
-/// the database's packed bases, so nothing decoded is held).
-/// `BLAST_RS_WAVE_BYTES` overrides it (tests: 1 = every chunk).
+/// Initial-HSP bytes a unit may hold before running the pending gapped DPs.
+/// Bounds memory per thread without affecting output.
+/// BLAST_RS_WAVE_BYTES overrides it; 1 runs the DPs after every chunk.
 fn wave_bytes() -> usize {
     static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *B.get_or_init(|| std::env::var("BLAST_RS_WAVE_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(4 << 20))
 }
 
-/// `unpack_padded` off the per-hit path.
+/// `unpack_padded`, kept out of line from the per-hit path.
 #[cold]
 #[inline(never)]
 fn unpack_padded_cold(s: &[u8], clen: usize) -> Vec<u8> {
     unpack_padded(s, clen)
 }
 
-/// One unit: the scan and the ungapped stage per subject chunk (diagonal
-/// state in `wf`, carried in order), the gapped DPs in SIMD waves over the
-/// chunks scanned (every `wave_bytes` of initial HSPs, and at the end),
-/// then per subject the chunk merge, prelim e-values and reap. Pure: every
-/// order-dependent effect (observer, digest numbering, the writer) is
-/// returned as data for [`commit`].
+/// Runs one unit: scan and ungapped extension per chunk, gapped DPs in SIMD
+/// waves, then per subject the chunk merge, prelim e-values and reap.
+/// Order-dependent effects (observer, digest numbering, the writer) are
+/// returned as data for [`commit`], so units can run in any order.
 pub(crate) fn run_unit(ctx: &Ctx, wfs: &mut [WordFinder], scratch: &mut Scratch, pieces: &[Piece])
                        -> Result<Vec<UOut>, String> {
     let (tgt, setup) = (ctx.tgt, ctx.setup);
     let q = &setup.query;
     let cq = ctx.cq;
     let want = ctx.events;
-    // phase A: scan and ungapped, subject chunk after subject chunk; the
-    // gapped DPs of the chunks scanned so far (run_dps) whenever their
-    // initial HSPs pass the budget, and at the end
+    // Scan chunk by chunk. Whenever the held initial HSPs pass the budget,
+    // run the pending gapped DPs.
     let budget = wave_bytes();
     let tm = timing::on();
     let scan_only = scan_only();
@@ -238,8 +230,8 @@ pub(crate) fn run_unit(ctx: &Ctx, wfs: &mut [WordFinder], scratch: &mut Scratch,
         metas.push(pc.clone());
         for (c, overlap) in cks.into_iter().skip(skip).take(take) {
             if held >= budget {
-                // the DPs so far, then every subject scanned to its end
-                // (all but the current one) finished and released
+                // Run the DPs so far and finish every subject except the
+                // current one.
                 run_dps(ctx, scratch, &mut group);
                 let done: Vec<_> = group.drain(..group.len() - 1).collect();
                 let dm: Vec<_> = metas.drain(..metas.len() - 1).collect();
@@ -250,24 +242,20 @@ pub(crate) fn run_unit(ctx: &Ctx, wfs: &mut [WordFinder], scratch: &mut Scratch,
             let mut nhit = 0u64;
             let s = &packed[c.offset as usize / 4..];
             let ranges = masked.then_some(&c.ranges[..]);
-            // a hard-masked stretch can be empty (or, with overlapping
-            // masks, of negative length)
+            // A hard-masked chunk can be empty, or of negative length with
+            // overlapping masks.
             let clen = c.length.max(0) as usize;
             let (mut nseeds, mut sh, mut ne, mut eh, mut saved) = (0u64, 0u64, 0u64, 0u64, 0u64);
             let mut inits: Vec<InitHsp> = Vec::new();
-            // the chunk unpacked and padded (PAD readable bytes each side)
-            // for the ungapped stage's exact extensions, dropped at the
-            // chunk's end
+            // Unpacked, padded copy of the chunk for exact extensions,
+            // dropped at the end of the chunk.
             let mut unpacked: Option<Vec<u8>> = None;
-            // exact extensions read the packed bases (the SIMD kernel) until
-            // they have walked as many bases as the chunk holds, measured
-            // as the kernel's minimum walk per extension (a 16-base block
-            // each way); then the chunk is decoded once and read as bytes.
-            // Long, sparsely hit chunks (genomes) stay packed; short, densely
-            // hit ones (repeat libraries) are decoded. Without a SIMD
-            // kernel the chunk is decoded on its first seed.
-            // (seed classes: each class's table scans the chunk in turn,
-            // the walk counted over all of them)
+            // Exact extensions read packed bases with the SIMD kernel until
+            // they have walked as many bases as the chunk holds, counting
+            // 32 bases per extension. After that the chunk is decoded once.
+            // Long, sparsely hit chunks stay packed and short, densely hit
+            // ones get decoded. Without a SIMD kernel the chunk is decoded
+            // on its first seed. The walk is counted over all seed classes.
             let bytes = wfs[0].needs_bytes();
             let walk = (clen as u64).div_ceil(32);
             let c0: u64 = wfs.iter().map(|w| w.exact_calls()).sum();
@@ -288,9 +276,8 @@ pub(crate) fn run_unit(ctx: &Ctx, wfs: &mut [WordFinder], scratch: &mut Scratch,
                         nseeds += 1;
                         sh = mix(mix(mix(sh, oid as u32), qo), so);
                     }
-                    // decoded before the first seed (no SIMD kernel) or
-                    // before the seed after the walk passed the chunk's
-                    // length (the same views as deciding after each hit)
+                    // Decide before each seed; same result as deciding
+                    // after each hit.
                     if unpacked.is_none() && (bytes || others + wf.exact_calls() - c0 >= walk) {
                         unpacked = Some(unpack_padded_cold(s, clen));
                     }
@@ -319,7 +306,7 @@ pub(crate) fn run_unit(ctx: &Ctx, wfs: &mut [WordFinder], scratch: &mut Scratch,
             for wf in wfs.iter_mut() {
                 wf.subject_done_len(c.length);
             }
-            // the gapped stage (DPs and greedy) reads the packed bases
+            // The gapped stage reads the packed bases.
             drop(unpacked);
             if let Some(t) = t_chunk {
                 timing::stage(0, t);
@@ -336,18 +323,17 @@ pub(crate) fn run_unit(ctx: &Ctx, wfs: &mut [WordFinder], scratch: &mut Scratch,
     Ok(out)
 }
 
-/// `BLAST_RS_SCAN_ONLY` (diagnostic, wrong output): the seed scan runs and
-/// every hit is dropped, timing the scan alone (agenda M2).
+/// BLAST_RS_SCAN_ONLY drops every seed hit so the scan can be timed alone.
+/// Diagnostic only; the output is wrong.
 fn scan_only() -> bool {
     static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *S.get_or_init(|| std::env::var_os("BLAST_RS_SCAN_ONLY").is_some())
 }
 
-/// The gapped DPs of every chunk in `group` that holds initial HSPs and has
-/// not run them: in SIMD waves over those chunks in subject/chunk order (or
-/// per chunk without lanes). Which chunks share a wave changes only the kernel path and
-/// lane fill, never a result (docs/parallel_proposals/unit_sizing.md §1.2),
-/// so a unit may run them at any chunk boundary.
+/// Runs the gapped DPs of every chunk in `group` that has initial HSPs and
+/// has not run yet, in SIMD waves when lanes are on. Which chunks share a
+/// wave never changes a result, so a unit may run them at any chunk
+/// boundary.
 fn run_dps(ctx: &Ctx, scratch: &mut Scratch, group: &mut [(usize, Vec<(ChunkWork, ChunkOut)>)]) {
     let t = timing::on().then(std::time::Instant::now);
     run_dps_in(ctx, scratch, group);
@@ -378,7 +364,7 @@ fn run_dps_in(ctx: &Ctx, scratch: &mut Scratch, group: &mut [(usize, Vec<(ChunkW
             return;
         }
         let res = gapped::run_subjects_waves(&mut scratch.lanes, &mut scratch.ws, &gs.gp, q, &mut subjects);
-        // the sorted initial HSPs and the results go back to their chunks
+        // Return the sorted initial HSPs and the results to their chunks.
         let inits: Vec<Vec<InitHsp>> = subjects.into_iter().map(|(_, v)| v).collect();
         for (((gi, wi), inits), r) in taken.into_iter().zip(inits).zip(res) {
             let w = &mut group[gi].1[wi].0;
@@ -397,14 +383,14 @@ fn run_dps_in(ctx: &Ctx, scratch: &mut Scratch, group: &mut [(usize, Vec<(ChunkW
     }
 }
 
-/// A chunk's bases for the gapped stage: the database's packed bytes
-/// (chunks start on a 4-base boundary).
+/// A chunk's packed bases for the gapped stage. Chunks start on a 4-base
+/// boundary.
 fn chunk_bases<'a>(tgt: &'a Target, oid: usize, w: &'a ChunkWork) -> gapped::Sb<'a> {
     gapped::Sb::Packed(&tgt.packed(oid)[w.offset as usize / 4..], w.clen)
 }
 
-/// Per subject of a unit (every chunk's DPs done): the chunk merge, prelim
-/// e-values and reap.
+/// Per subject, after all chunk DPs have run: merges chunks, computes
+/// prelim e-values and reaps.
 fn finish_group(ctx: &Ctx, group: Vec<(usize, Vec<(ChunkWork, ChunkOut)>)>) -> Vec<SubjOut> {
     let (r, tgt, setup, bp) = (ctx.r, ctx.tgt, ctx.setup, ctx.bp);
     let o = &r.core;
@@ -413,13 +399,12 @@ fn finish_group(ctx: &Ctx, group: Vec<(usize, Vec<(ChunkWork, ChunkOut)>)>) -> V
     let want = ctx.events;
     let mut out = Vec::with_capacity(group.len());
     for (oid, works) in group {
-        // the merged prelim list over the subject's chunks
         let mut combined: Option<Vec<Hsp>> = None;
         let mut chunks = Vec::with_capacity(works.len());
         for (mut w, mut co) in works {
-            // s_BlastSearchEngineOneContext, per chunk: the chunk's HSP list
-            // (gapped: purged and sorted; ungapped: BLAST_GetUngappedHSPList),
-            // shifted to subject coordinates and merged
+            // As in s_BlastSearchEngineOneContext: each chunk's HSP list is
+            // purged and sorted (or built by BLAST_GetUngappedHSPList when
+            // ungapped), shifted to subject coordinates and merged.
             let mut chunk_hsps: Vec<Hsp> = Vec::new();
             if o.gapped_calculation && !w.inits.is_empty() {
                 let (tries, mut hsps) = w.dp.take().expect("run_dps ran every chunk's DPs");
@@ -443,10 +428,9 @@ fn finish_group(ctx: &Ctx, group: Vec<(usize, Vec<(ChunkWork, ChunkOut)>)>) -> V
                     h.s_gapped_start += w.offset;
                 }
                 gapped::merge_subject_chunk(&mut combined, chunk_hsps, w.offset, w.overlap, o.gapped_calculation);
-                // per-chunk Blast_HSPListSubjectBestHit on preliminary scores
-                // and extents: BLAST's, only under -warts-and-all
-                // (decisions.md); by default best-hit runs once, on final
-                // scores (s_FilterBlastResults)
+                // BLAST runs Blast_HSPListSubjectBestHit per chunk on prelim
+                // scores. We do that only under -warts-and-all; by default
+                // best-hit runs once on final scores in s_FilterBlastResults.
                 let early = o.subject_besthit.filter(|_| r.warts_and_all);
                 if let (Some(rd), Some(v)) = (early, combined.as_mut()) {
                     subject_besthit(v, rd as i32, |h| (h.context, h.q_off, h.q_end), |c| q.contexts[c as usize].len as i32);
@@ -455,9 +439,8 @@ fn finish_group(ctx: &Ctx, group: Vec<(usize, Vec<(ChunkWork, ChunkOut)>)>) -> V
         }
         let mut so = SubjOut { oid, chunks, prelim: None, list: None };
         if let Some(subject_hsps) = combined.filter(|v| !opts.prelim_only && !v.is_empty()) {
-            // s_BlastSearchEngineCore: prelim e-values (round-down only when
-            // gapped) and the e-value reap, on the preliminary scores,
-            // ungapped searches included
+            // As in s_BlastSearchEngineCore: prelim e-values and the e-value
+            // reap on prelim scores. Round-down applies only when gapped.
             let prelim_e = |h: &Hsp| {
                 let c = h.context as usize;
                 params::evalue(bp.stats.karlin[c].as_ref(), h.score, bp.stats.eff_searchsp[c],
@@ -469,11 +452,11 @@ fn finish_group(ctx: &Ctx, group: Vec<(usize, Vec<(ChunkWork, ChunkOut)>)>) -> V
                 .filter(|p| !(p.evalue > o.expect_value))
                 .collect();
             if !o.gapped_calculation && !list.is_empty() {
-                // s_BlastSearchEngine, ungapped: re-evaluation with
-                // ambiguities on the whole subject, e-values again
+                // Ungapped, as in s_BlastSearchEngine: re-evaluate with
+                // ambiguities on the subject and recompute e-values.
                 let hsps: Vec<Hsp> = list.iter().map(|p| p.h).collect();
-                // decoded only over the HSPs' extents (all the re-evaluation
-                // reads: decode_ranges.md §2.1), into compact windows
+                // The re-evaluation reads only within the HSPs' extents, so
+                // decode just those windows.
                 let check = std::env::var_os("BLAST_RS_WINDOW_CHECK").is_some();
                 thread_local! {
                     static AR: std::cell::RefCell<crate::seq::packed::SubjArena> = Default::default();
@@ -509,7 +492,7 @@ fn finish_group(ctx: &Ctx, group: Vec<(usize, Vec<(ChunkWork, ChunkOut)>)>) -> V
             }
             list.retain(|p| !(p.evalue > o.expect_value));
             if !o.gapped_calculation && o.query_cov_hsp_perc > 0.0 {
-                // Blast_HSPListReapByQueryCoverage (ungapped: here too)
+                // Blast_HSPListReapByQueryCoverage, also for ungapped.
                 list.retain(|p| {
                     let ql = q.contexts[p.h.context as usize].len as i32;
                     !(query_coverage(p.h.q_off, p.h.q_end, ql) < o.query_cov_hsp_perc)
@@ -527,9 +510,8 @@ fn finish_group(ctx: &Ctx, group: Vec<(usize, Vec<(ChunkWork, ChunkOut)>)>) -> V
     out
 }
 
-/// A unit's results applied in BLAST's order: per chunk the digest batch
-/// numbering, the saved total, the chunk and gapped events; per subject the
-/// prelim event and the HSP writer.
+/// Applies a unit's results in BLAST's order: digest numbering, saved
+/// totals, observer events and the HSP writer.
 pub(crate) fn commit(ctx: &Ctx, obs: &mut impl Observer, writer: &mut Writer, dg: &mut (i64, i64),
                      saved_total: &mut i64, outs: Vec<UOut>, pend: &mut Pending) {
     let q = &ctx.setup.query;
@@ -537,9 +519,8 @@ pub(crate) fn commit(ctx: &Ctx, obs: &mut impl Observer, writer: &mut Writer, dg
         let so = match uo {
             UOut::Done(so) => so,
             UOut::Part { oid, first, nck, works } => {
-                // a cut subject: finished when all its chunks are in, as
-                // one subject (its chunks in order), where its last piece
-                // commits (in order: BLAST's position)
+                // A split subject is finished as one subject when its last
+                // piece commits.
                 let v = pend.entry(oid).or_default();
                 v.push((first, works));
                 if v.iter().map(|x| x.1.len()).sum::<usize>() < nck {
@@ -576,33 +557,26 @@ pub(crate) fn commit(ctx: &Ctx, obs: &mut impl Observer, writer: &mut Writer, dg
     }
 }
 
-/// The schedule (`BLAST_RS_SCHED`): `chaos` (optionally `chaos:<seed>`)
-/// runs a pseudo-random subset of an array/exact setup's units as helpers
-/// would, in a pseudo-random order, before the caller walks them in order
-/// taking them and running the rest (merged at random): a one-core check of
-/// every path of `seq::sched::caller_first`.
+/// `BLAST_RS_SCHED=chaos[:seed]` runs a random subset of units as helpers
+/// would, in random order, before the caller runs the rest. This exercises
+/// every path of `seq::sched::caller_first` on one core.
 pub(crate) fn chaos_seed() -> Option<u64> {
     let v = std::env::var("BLAST_RS_SCHED").ok()?;
     let rest = v.strip_prefix("chaos")?;
     Some(rest.strip_prefix(':').and_then(|x| x.parse().ok()).unwrap_or(0x5eed))
 }
 
-/// The setup's seed classes: (forced table choice, lookup segments) per
+/// The setup's seed classes, as (forced table choice, lookup segments) per
 /// table to build.
 ///
-/// By default (and with `-warts-and-all`, and for discontiguous tables)
-/// one table: `seed` (the default mode's run-wide choice, BLAST's for the
-/// whole input as one batch) or the setup's own (BLAST's).
+/// Normally there is one table, using either the run-wide choice `seed` or
+/// the setup's own.
 ///
-/// `BLAST_RS_SEED_RULE=query` (user decision 2, 2026-11-14, measured and
-/// set aside: docs/plans/parts_parallel.md "Progress"): each query gets the
-/// table type and `lut` BLAST gives it searched alone ([`seed_choice`] on
-/// its own segments), and queries with equal choices share one table: its
-/// probes report each query's offsets in its own table's order, and every
-/// query's diagonal state is its own, so a query finds what its own table
-/// would (test `seed_class_probes_match_own_tables`). On a genome, short
-/// megablast queries then land in a lut-8 small table whose probes hit
-/// nearly every subject word (EDTA vs zebra finch: many times slower).
+/// With BLAST_RS_SEED_RULE=query, each query gets the table BLAST would
+/// give it searched alone, and queries with the same choice share a table.
+/// Each query still finds what its own table would. This is not the default
+/// because short megablast queries on a genome land in a small lut-8 table
+/// whose probes hit nearly every subject word, which is much slower.
 fn seed_classes(r: &Resolved, q: &crate::query::Query, segs: &[(i64, i64)], seed: Option<(LutType, usize)>)
                 -> Vec<(Option<(LutType, usize)>, Vec<(i64, i64)>)> {
     let run_rule = !std::env::var("BLAST_RS_SEED_RULE").is_ok_and(|v| v == "query");
@@ -613,7 +587,7 @@ fn seed_classes(r: &Resolved, q: &crate::query::Query, segs: &[(i64, i64)], seed
     let mut classes: Vec<(Option<(LutType, usize)>, Vec<(i64, i64)>)> = Vec::new();
     let mut at = 0;
     while at < segs.len() {
-        // the query's segments (contexts 2k and 2k + 1)
+        // the query's segments, contexts 2k and 2k + 1
         let k = q.context_at(segs[at].0.max(0) as usize) / 2;
         let mut end = at + 1;
         while end < segs.len() && q.context_at(segs[end].0.max(0) as usize) / 2 == k {
@@ -630,14 +604,12 @@ fn seed_classes(r: &Resolved, q: &crate::query::Query, segs: &[(i64, i64)], seed
     classes
 }
 
-/// One setup's preliminary search over every subject, unit by unit: each
-/// unit run ([`run_unit`]), then committed in order ([`commit`]). `dg`:
-/// the digest gates' (batch, last oid) count; `saved_total`: saved ungapped
-/// extensions (the batch-size chain). `None` under `prelim_only`.
+/// One setup's preliminary search over every subject. `dg` is the digest
+/// (batch, last oid) counter and `saved_total` counts saved ungapped
+/// extensions. Returns None under `prelim_only`.
 ///
-/// The search is [`tables`], [`State`], [`scan`] over the OIDs and
-/// [`State::finish`]; a stretch-major pass (docs/plans/big_db.md) calls [`scan`]
-/// once per stretch on the same state.
+/// A stretch-major pass instead calls [`scan`] once per stretch on the
+/// same [`State`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], setup: &QueryBatch, bp: &BatchParams,
                         seed: Option<(LutType, usize)>, opts: RunOptions, obs: &mut impl Observer,
@@ -651,8 +623,8 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
     Ok(lists)
 }
 
-/// A setup's tables and query-side kernels, built once (the word finders
-/// of every unit and stretch borrow them).
+/// A setup's tables and query kernels, built once and borrowed by every
+/// unit's word finders.
 pub(crate) struct Tables<'q> {
     lookups: Vec<Lookup>,
     wps: Vec<NaWordParams>,
@@ -662,20 +634,18 @@ pub(crate) struct Tables<'q> {
     cq: CompressedQuery<'q>,
 }
 
-/// The setup's seed classes' tables, word parameters, cutoffs, kernels and
-/// gapped parameters.
+/// Builds a setup's tables, word parameters, cutoffs, kernels and gapped
+/// parameters.
 pub(crate) fn tables<'q>(r: &Resolved, run: &Run, setup: &'q QueryBatch, bp: &BatchParams,
                          seed: Option<(LutType, usize)>, obs: &mut impl Observer) -> Result<Tables<'q>, String> {
     let o = &r.core;
     let q = &setup.query;
     let (matrix, user_matrix) = (run.matrix, &run.user_matrix);
     let t = std::time::Instant::now();
-    // the seed classes (one table each); inside the run's pool a table
-    // is built in parallel (identical). Not inside a part that runs
-    // alongside others: there the build is serial anyway (`join_ok`), and
-    // from a thread outside the pool `install` would queue it on the
-    // pool's injector and block until a busy worker took it (w10 at 16
-    // threads: the caller's part 0, 22 CPU-s, took 1,295 s)
+    // One table per seed class, built in parallel inside the run's pool.
+    // Not inside a scheduled item: there the build is serial anyway, and
+    // `install` from outside the pool would block until a busy worker
+    // picked the job up.
     let classes = seed_classes(r, q, &setup.segments, seed);
     let mut lookups = Vec::with_capacity(classes.len());
     for (forced, segs) in &classes {
@@ -730,14 +700,13 @@ pub(crate) fn tables<'q>(r: &Resolved, run: &Run, setup: &'q QueryBatch, bp: &Ba
         },
         cut: (*cuts.iter().min().unwrap(), *cuts.iter().max().unwrap(), cuts.iter().fold(0u64, |h, &c| mix(h, c as u32))),
     };
-    // the default mode: the small-table extenders read each query alone
+    // In the default mode the small-table extenders read each query alone.
     let cq = if per_query(r) { CompressedQuery::per_query(q) } else { CompressedQuery::new(q) };
     Ok(Tables { lookups, wps, cut, kern, gs, cq })
 }
 
 impl Tables<'_> {
-    /// One word finder per class (a query's diagonal state lives in its
-    /// class's).
+    /// One word finder per seed class.
     fn word_finders<'t>(&'t self, r: &Resolved, run: &Run, q: &'t crate::query::Query) -> Vec<WordFinder<'t>> {
         let o = &r.core;
         self.lookups
@@ -745,8 +714,9 @@ impl Tables<'_> {
             .zip(&self.wps)
             .map(|(l, &wp)| {
                 let mut w = WordFinder::new(q, l, &self.kern, wp, run.matrix, o.reward, o.penalty, self.cut.clone());
-                // the default mode: exact per-query state (each query as if
-                // searched alone); -warts-and-all: BLAST's array or hash
+                // Default mode keeps exact per-query diagonal state, as if
+                // each query were searched alone. -warts-and-all uses
+                // BLAST's array or hash.
                 if per_query(r) {
                     w.exact_diagonals();
                 }
@@ -756,8 +726,7 @@ impl Tables<'_> {
     }
 }
 
-/// A setup's search state across the subjects: its word finders (diagonal
-/// state), HSP writer and the cut subjects waiting for chunks.
+/// A setup's search state across subjects.
 pub(crate) struct State<'t> {
     wf: Vec<WordFinder<'t>>,
     writer: Writer,
@@ -772,8 +741,8 @@ impl<'t> State<'t> {
     }
 }
 
-/// The setup's search over subjects `oids` (in order) from state `st`:
-/// units cut over them, run, and committed in order.
+/// Searches subjects `oids` from state `st`, cutting them into units,
+/// running them and committing in order.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn scan(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], setup: &QueryBatch, bp: &BatchParams,
                    t: &Tables, st: &mut State, opts: RunOptions, obs: &mut impl Observer, dg: &mut (i64, i64),
@@ -781,23 +750,22 @@ pub(crate) fn scan(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], setup:
     let o = &r.core;
     let ctx = Ctx {
         r, tgt, setup, bp, lookups: &t.lookups, cq: &t.cq, gs: &t.gs, matrix: run.matrix, opts, events: digests(obs),
-        // the gapped DPs in SIMD waves (one pending extension per chunk per
-        // round, so no DP runs that BLAST's containment test would skip)
+        // SIMD waves take one pending extension per chunk per round, so no
+        // DP runs that BLAST's containment test would skip.
         lanes: o.gapped_calculation && t.gs.gp.greedy.is_none() && !opts.prelim_only,
     };
     let q = &setup.query;
     let State { wf, writer, pend } = st;
     let mut scratch = run.scratch();
     let t_units = std::time::Instant::now();
-    // the diagonal hash carries state from subject to subject, so a hash
-    // setup's units run in order on this thread (no speculation: real
-    // workloads are parallel across queries and calls); array and exact
-    // tables carry nothing across units (docs/plan.md M9 T0)
+    // The diagonal hash carries state from subject to subject, so a hash
+    // setup's units run in order on this thread. Array and exact tables
+    // carry nothing across units and can run in parallel.
     let hash = wf.iter().any(|w| w.hash_mode());
     let units = units(tgt, oids, if hash { 1 } else { run.threads });
     let chaos = chaos_seed().filter(|_| !hash);
     let unordered = matches!(writer, Writer::Collector(_)) && !digests(obs);
-    // a setup of one unit runs on the calling thread (nothing to split)
+    // A single unit runs on the calling thread.
     let pool = run.th.pool().filter(|_| units.len() > 1 && !hash);
     let stats = if chaos.is_none() && pool.is_none() {
         for u in &units {
@@ -806,8 +774,8 @@ pub(crate) fn scan(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], setup:
         }
         crate::seq::sched::CfStats { real: units.len() as u64, ..Default::default() }
     } else {
-        // units from a reset word finder, the caller's included; helper
-        // state (a word finder and the DP buffers) reused from a stack
+        // Every unit starts from a reset word finder. Helper state is
+        // reused from a stack.
         let states: std::sync::Mutex<Vec<(Vec<WordFinder>, ScratchGuard)>> = std::sync::Mutex::new(Vec::new());
         let spec = |k: usize| {
             let (mut w, mut sc) = states.lock().unwrap().pop().unwrap_or_else(|| (t.word_finders(r, run, q), run.scratch()));
@@ -829,14 +797,10 @@ pub(crate) fn scan(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], setup:
         };
         match chaos {
             Some(seed) => crate::seq::sched::chaos(seed, units.len(), spec, step)?,
-            // a collector's heaps keep each query's best lists under a
-            // total order (`cmp_lists`: e-value, score, OID; each subject in
-            // one unit), so what they hold, and every list's HSP order, is
-            // the same in any commit order: units commit as they finish,
-            // and a part no longer holds the unculled lists of the units
-            // run ahead of a slow one (a query-heavy setup, each query
-            // hitting most subjects, held the whole database's). Culling,
-            // best-hit and the digest events stay in order.
+            // A collector's heaps order lists totally by e-value, score and
+            // OID, so their contents do not depend on commit order. Units
+            // can then commit as they finish, instead of holding unculled
+            // lists behind a slow unit.
             None if unordered => crate::seq::sched::caller_first_unordered(pool, run.th.helpers(), units.len(), spec, step)?,
             None => crate::seq::sched::caller_first(pool, run.th.helpers(), units.len(), 4 * run.threads, spec, step)?,
         }
@@ -847,36 +811,36 @@ pub(crate) fn scan(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], setup:
     Ok(())
 }
 
-/// A setup's commits in a stretch-major pass: its writer and cut subjects,
-/// and the unit results that finished ahead of their turn.
+/// A setup's commit state in a stretch-major pass, including unit results
+/// that finished ahead of their turn.
 struct PassCommit {
     writer: Writer,
     pend: Pending,
     saved: i64,
     dg: (i64, i64),
-    /// the next (stretch, unit) to commit
+    /// Next (stretch, unit) to commit.
     next: (usize, usize),
     held: std::collections::BTreeMap<(usize, usize), Vec<UOut>>,
 }
 
-/// A hash setup's stretches run one after another on one word finder (the
-/// diagonal hash carries state from subject to subject): the stretch it is
-/// at, whether a worker is on it, and stretches claimed while it was busy.
+/// A hash setup's stretches must run in order on one word finder, since the
+/// diagonal hash carries state across subjects. Tracks the current stretch,
+/// whether a worker is on it, and stretches claimed meanwhile.
 struct PassChain {
     busy: bool,
     next_k: usize,
     deferred: std::collections::BTreeSet<usize>,
 }
 
-/// A stretch opened by the pass: its units (`fine`: an array or exact
-/// setup's, `one`: a hash setup's), and its items not yet committed.
+/// An open stretch's units: `fine` for array and exact setups, `one` for
+/// hash setups.
 struct PassStretch {
     fine: Vec<Vec<Piece>>,
     one: Vec<Vec<Piece>>,
 }
 
-/// The pass's claim cursor (stretch, setup, unit), the lowest stretch not
-/// yet finished, the stretches finished, and the first error.
+/// Claim cursor (stretch `k`, setup `i`, unit `u`), the lowest unfinished
+/// stretch, finished stretches, and the first error.
 struct PassSched {
     k: usize,
     i: usize,
@@ -886,24 +850,21 @@ struct PassSched {
     err: Option<String>,
 }
 
-/// A stretch-major pass of many setups with no barrier between stretches
-/// (docs/plans/big_db.md): the items (stretch, setup, unit) are claimed in
-/// that order by every thread, each runs [`run_unit`] on a word finder of
-/// its setup, and each setup's results are committed in (stretch, unit)
-/// order -- the order [`scan`] would commit them, so its hit lists are the
-/// same. A setup of an array or exact table splits each stretch into units
-/// for `ceil(threads / setups)` threads (it carries nothing across units),
-/// so fewer setups than threads still fill every thread; a hash setup's
-/// stretches run whole and one after another ([`PassChain`]). At most
-/// `resident` stretches are claimed past the lowest unfinished one:
-/// `open(k)` runs when stretch k's first item is claimed (bring in the
-/// next), `close(k)` when its last item is committed (release it).
+/// Stretch-major pass over many setups with no barrier between stretches.
 ///
-/// Memory, beyond the setups' states: word finders, at most
-/// `ceil(threads / setups) + 1` kept per setup (each about `s_wf` bytes per
-/// query base of its setup: the diagonal arrays); the units of at most
-/// `resident` stretches; unit results held for their turn (bounded by the
-/// items in flight, about one per thread).
+/// Threads claim (stretch, setup, unit) items in that order and run
+/// [`run_unit`]. Each setup's results are committed in (stretch, unit)
+/// order, the same order [`scan`] would use, so the hit lists match.
+/// Array and exact setups split each stretch into units for
+/// `ceil(threads / setups)` threads; hash setups run each stretch whole and
+/// in order ([`PassChain`]). At most `resident` stretches are claimed past
+/// the lowest unfinished one. `open(k)` is called when stretch k's first
+/// item is claimed and `close(k)` when its last item is committed.
+///
+/// Besides the setups' states, memory holds up to
+/// `ceil(threads / setups) + 1` word finders per setup, the units of
+/// `resident` stretches, and unit results waiting for their turn (about one
+/// per thread).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn scan_stretched<'t>(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize],
                                  cuts: &[std::ops::Range<usize>], setups: &[(&'t QueryBatch, &'t BatchParams)],
@@ -948,13 +909,12 @@ pub(crate) fn scan_stretched<'t>(r: &Resolved, run: &Run, tgt: &Target, oids: &[
     let chains: Vec<Mutex<PassChain>> =
         (0..ns).map(|_| Mutex::new(PassChain { busy: false, next_k: 0, deferred: Default::default() })).collect();
     let opened: Vec<Mutex<Option<Arc<PassStretch>>>> = (0..cuts.len()).map(|_| Mutex::new(None)).collect();
-    // per stretch: its array or exact setups' unit count, items left
+    // Per stretch: unit count for array/exact setups, and items left.
     let nfine: Vec<AtomicUsize> = (0..cuts.len()).map(|_| AtomicUsize::new(0)).collect();
     let left: Vec<AtomicUsize> = (0..cuts.len()).map(|_| AtomicUsize::new(0)).collect();
     let sched = Mutex::new(PassSched { k: 0, i: 0, u: 0, low: 0, done: vec![false; cuts.len()], err: None });
     let cv = Condvar::new();
-    // BLAST_RS_TIMING: nanoseconds waiting at the window, in open and
-    // close, and items run / left to a hash setup's busy thread
+    // BLAST_RS_TIMING counters.
     let tm = super::timing::on();
     let ns_wait = AtomicUsize::new(0);
     let ns_open = AtomicUsize::new(0);
@@ -972,7 +932,7 @@ pub(crate) fn scan_stretched<'t>(r: &Resolved, run: &Run, tgt: &Target, oids: &[
         s.err.get_or_insert(e);
         cv.notify_all();
     };
-    // the next item, (stretch, setup, unit, opened here)
+    // Claims the next item as (stretch, setup, unit, opened here).
     let claim = || -> Option<(usize, usize, usize, bool)> {
         let mut s = lock(&sched);
         loop {
@@ -1020,7 +980,7 @@ pub(crate) fn scan_stretched<'t>(r: &Resolved, run: &Run, tgt: &Target, oids: &[
             return Some((k, i, u, first));
         }
     };
-    // stretch k's last item committed: released, the window moves on
+    // Called when stretch k's last item is committed.
     let finished = |k: usize| {
         let t = tm.then(std::time::Instant::now);
         close(k);
@@ -1033,7 +993,7 @@ pub(crate) fn scan_stretched<'t>(r: &Resolved, run: &Run, tgt: &Target, oids: &[
         }
         cv.notify_all();
     };
-    // a unit's results in; every result now in turn committed
+    // Stores a unit's results and commits everything that is now in turn.
     let deliver = |i: usize, key: (usize, usize), outs: Vec<UOut>| {
         let mut ended = Vec::new();
         {
@@ -1155,7 +1115,7 @@ pub(crate) fn scan_stretched<'t>(r: &Resolved, run: &Run, tgt: &Target, oids: &[
 }
 
 impl State<'_> {
-    /// The setup's hit lists (`None` under `prelim_only`).
+    /// The setup's hit lists, or None under `prelim_only`.
     pub(crate) fn finish(self, nq: usize, opts: RunOptions) -> Option<Vec<Vec<List<PHsp>>>> {
         let State { wf, writer, .. } = self;
         drop(wf);
@@ -1164,7 +1124,7 @@ impl State<'_> {
 }
 
 impl Tables<'_> {
-    /// The tables' and kernels' big buffers to this thread's next setup.
+    /// Hands the large buffers to this thread's next setup.
     pub(crate) fn recycle(self, run: &Run) {
         let mut keep = run.keep.get();
         for l in self.lookups {
@@ -1186,10 +1146,8 @@ mod tests {
         *x
     }
 
-    /// (ungapped extensions, gapped HSPs) of `seqs` searched together as one
-    /// setup (`batch`) or each alone, per query in query-local coordinates:
-    /// the default mode's exact per-query diagonal keys and per-query
-    /// containment trees.
+    /// Ungapped extensions and gapped HSPs per query, in query-local
+    /// coordinates, for `seqs` searched together as one setup.
     #[allow(clippy::type_complexity)]
     fn search(seqs: &[Vec<u8>], plus_only: bool, subj: &[u8], ws: usize, lut: usize, window: i32, lanes: bool,
               reuse: bool)
@@ -1257,12 +1215,11 @@ mod tests {
         out
     }
 
-    /// Queries searched together in one setup find, per query and in the
-    /// same order, exactly the ungapped extensions and gapped HSPs they
-    /// find searched alone: exact per-query diagonal keys (no two-hit
-    /// pairing across a context boundary, docs/plans/parts_parallel.md C5)
-    /// and per-query containment trees (C7). Fragments of one parent with a
-    /// one-base gap share the parent's diagonals across their boundaries,
+    /// Queries searched together in one setup find exactly the ungapped
+    /// extensions and gapped HSPs they find alone, in the same order. This
+    /// needs per-query diagonal keys, so two-hit pairs never cross a context
+    /// boundary, and per-query containment trees. Fragments of one parent
+    /// with a one-base gap share diagonals across their boundaries, which is
     /// the case BLAST's batch-wide diagonals couple.
     #[test]
     fn setup_queries_as_if_alone() {
@@ -1278,7 +1235,7 @@ mod tests {
                 seqs.push(parent[st..st + flen].to_vec());
                 st += flen + 1;
             }
-            // subject: the parent mutated, in random flanks, both strands
+            // subject: the mutated parent in random flanks, on both strands
             let mut subj: Vec<u8> = (0..2000).map(|_| (rng(&mut x) % 4) as u8).collect();
             for &b in &parent {
                 subj.push(if rng(&mut x) % 16 == 0 { (rng(&mut x) % 4) as u8 } else { b });

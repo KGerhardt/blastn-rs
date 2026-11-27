@@ -1,18 +1,14 @@
-//! BLAST's own seeding, ported: a query lookup table and an ordered scan of
-//! each subject (chunk), every lookup hit passed through BLAST's extender
-//! (`BlastNaWordFinder` in `na_ungapped.c`, the scanners of
-//! `blast_nascan.c`, the tables of `blast_nalookup.c`). The hits come out
-//! in the order BLAST hands them to its diagonal routine, which is what
-//! the `last_hit` bookkeeping downstream depends on (docs/spec/seed_order.md).
+//! Query lookup table and subject scan, ported from BLAST's
+//! `BlastNaWordFinder` (na_ungapped.c), the scanners in blast_nascan.c and
+//! the tables in blast_nalookup.c.
 //!
-//! Track A of the seeding experiments (docs/research/seed_scan_findings.md). The
-//! table choice and the extenders are `seed.rs`'s, proven on rmblastn; this
-//! module replaces its sorted-index merge with the scan itself, so the
-//! order needs no correction.
+//! Hits must come out in the order BLAST passes them to its diagonal
+//! routine, because the `last_hit` bookkeeping downstream depends on it
+//! (docs/spec/seed_order.md).
 //!
-//! Contiguous tables (SmallNa, Na, MB): one table width `lut`, words probed
-//! at `p = r0, r0+step, …, r_end` of each scan range. Discontiguous MB
-//! (dc-megablast and `-template_*`): one or two templates, every position.
+//! Contiguous tables (SmallNa, Na, MB) probe every `step` positions with one
+//! word width. Discontiguous MB (dc-megablast, -template_*) uses one or two
+//! templates and probes every position.
 
 use crate::query::{AMBIGUOUS, Query};
 pub use crate::query::layer::lookup_segments;
@@ -20,18 +16,17 @@ use crate::seed::{self, CompressedQuery, Extender, LutType, SeedParams};
 use crate::seed::sparse::Chains;
 use crate::seq::keep::Keep;
 
-/// A discontiguous template (`EDiscTemplateType`): window length and the
-/// used positions, left to right.
+/// A discontiguous template (`EDiscTemplateType`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Template {
     pub name: &'static str,
     pub length: usize,
-    /// the window positions whose bases form the key, left to right
+    /// Window positions that form the key, left to right.
     pub used: Vec<usize>,
 }
 
-/// Templates as `s_FillDiscMBTable` / `ComputeDiscontiguousIndex` read them
-/// (docs/spec/seed_order.md §2): `1` = used base.
+/// Templates as in `s_FillDiscMBTable` and `ComputeDiscontiguousIndex`;
+/// "1" marks a used base.
 const TEMPLATES: &[(&str, usize, u8, &str)] = &[
     // (name, word size, type: 0 coding / 1 optimal, pattern)
     ("11_16_coding", 11, 0, "1101101101101101"),
@@ -49,8 +44,7 @@ const TEMPLATES: &[(&str, usize, u8, &str)] = &[
 ];
 
 impl Template {
-    /// The template of `word_size` (11/12), `length` (16/18/21), `kind`
-    /// 0 coding or 1 optimal.
+    /// `kind` is 0 for coding, 1 for optimal.
     pub fn get(word_size: usize, length: usize, kind: u8) -> Option<Template> {
         TEMPLATES.iter().find(|t| t.1 == word_size && t.2 == kind && t.3.len() == length).map(|t| Template {
             name: t.0,
@@ -60,7 +54,7 @@ impl Template {
     }
 }
 
-/// How the table was chosen and how it scans, for reports.
+/// Table and scanner choice, for reports.
 #[derive(Clone, Debug)]
 pub struct Plan {
     pub table: LutType,
@@ -68,69 +62,60 @@ pub struct Plan {
     pub lut: usize,
     pub step: usize,
     pub extender: Extender,
-    /// the extender as BLAST names it
     pub extender_name: &'static str,
-    /// the scanner BLAST picks (`BlastChooseNucleotideScanSubject`)
+    /// Scanner BLAST would pick (`BlastChooseNucleotideScanSubject`).
     pub scanner: String,
-    /// discontiguous templates (empty: contiguous)
+    /// Empty for contiguous tables.
     pub templates: Vec<Template>,
     pub approx: usize,
     pub max_q_off: usize,
 }
 
-/// A query batch's lookup table: every word's query offsets in chain
-/// order, one `Chains` per template (one for contiguous tables).
+/// Lookup table for a query batch, with one `Chains` per template (one for
+/// contiguous tables).
 pub struct Lookup {
     pub plan: Plan,
     params: SeedParams,
     tables: Vec<Chains>,
-    /// scan contiguous tables in prefetched blocks ([`Lookup::scan_blocked`]):
-    /// set when the table and the query outgrow this core's L2 cache, so a
-    /// probe's reads would otherwise miss one after another
+    /// Use `scan_blocked`. Set when the table and query do not fit in L2.
     blocked: bool,
-    /// the query packed for the word-wise exact extender (tables that can
-    /// use `Extender::Exact`: not SmallNa, `lut < word_size`)
+    /// Packed query for the word-wise exact extender, when it applies.
     pq: Option<seed::PackedQuery>,
-    /// discontiguous kernel: (template index into TEMPLATES, two
-    /// templates); unused for contiguous tables
+    /// (index into TEMPLATES, two templates), discontiguous tables only.
     disc_kernel: (usize, bool),
-    /// which discontiguous kernel variant scans (measured in the run)
     disc_choice: DiscChoice,
 }
 
-/// In-run choice among the discontiguous kernel variants (bit 0: pext
-/// keys, only with BMI2; bit 1: block pipeline). Every variant gives the
-/// same hits in the same order, so the choice (and the timing noise in
-/// it) never changes a result. Scans run in slices of at most
-/// [`Self::SLICE`] positions:
-/// - first every candidate is timed, slice by slice on the least measured
-///   one, until each has [`Self::MIN`] positions; candidates more than
-///   [`Self::MARGIN`] slower per position than the best are dropped;
-/// - then the fastest survivor (the leader) scans, and one slice in
-///   [`Self::EVERY`] goes to another survivor and the next one to the
-///   leader, both timed, so the choice follows the input as the scan
-///   moves on (sums halve past [`Self::WINDOW`] positions).
-/// `BLAST_RS_DISC_KERNEL=0..3` forces a variant;
-/// `BLAST_RS_DISC_KERNEL_REPORT=1` prints the choices.
+/// Picks a discontiguous kernel variant by timing them during the run.
+/// Bit 0 selects pext keys (BMI2 only), bit 1 the block pipeline. All
+/// variants give identical hits, so timing noise cannot change results.
+///
+/// Each candidate is first timed until it has scanned `MIN` positions, and
+/// those more than `MARGIN` slower than the best are dropped. After that the
+/// leader scans, but one slice in `EVERY` goes to a challenger and the next
+/// to the leader, so the choice can follow the input. Totals are halved
+/// past `WINDOW` positions.
+///
+/// BLAST_RS_DISC_KERNEL=0..3 forces a variant and
+/// BLAST_RS_DISC_KERNEL_REPORT=1 prints the choices.
 struct DiscChoice {
-    /// the leader, read without the lock
+    /// Read without the lock.
     leader: std::sync::atomic::AtomicU8,
-    /// set once the first round is done
+    /// Set once the first timing round is done.
     settled: std::sync::atomic::AtomicBool,
-    /// more than one survivor (the leader is challenged)
+    /// More than one candidate survives.
     contested: std::sync::atomic::AtomicBool,
     state: std::sync::Mutex<ChoiceState>,
 }
 
 #[derive(Default)]
 struct ChoiceState {
-    /// (ns, positions) per variant
+    /// (ns, positions) per variant.
     acc: [(u64, u64); 4],
     alive: Vec<u8>,
     turn: usize,
 }
 
-/// How a slice runs: on which variant, and whether it is timed.
 enum Slice {
     Timed(u8),
     Plain(u8),
@@ -179,7 +164,6 @@ impl DiscChoice {
         }
     }
 
-    /// The variant and timing of the next slice.
     fn next(&self) -> Slice {
         use std::sync::atomic::Ordering::Relaxed;
         if !self.contested.load(Relaxed) {
@@ -210,7 +194,7 @@ impl DiscChoice {
         }
     }
 
-    /// Add a timed slice; settle the first round, prune, pick the leader.
+    /// Records a timed slice and updates the candidates and leader.
     fn record(&self, k: u8, ns: u64, positions: u64) {
         use std::sync::atomic::Ordering::Relaxed;
         let mut st = self.state.lock().unwrap();
@@ -247,14 +231,12 @@ impl DiscChoice {
     }
 }
 
-/// Probes per block of the pipelined contiguous scan: enough independent
-/// misses in flight per stage to cover memory latency, small enough that a
-/// block's prefetched lines are still in L1 when read.
+/// Probes per block in the pipelined scan. Large enough to hide memory
+/// latency, small enough that prefetched lines are still in L1 when read.
 const BLOCK: usize = 64;
 
-/// Whether a table of `footprint` bytes scanned against a query buffer of
-/// `qlen` bytes is worth the block pipeline: it is when the two don't fit
-/// in L2 together (or L2's size is unknown; the result is the same).
+/// Use the block pipeline when table and query do not fit in L2 together,
+/// or when the L2 size is unknown. Results are the same either way.
 fn wants_blocks(footprint: usize, qlen: usize) -> bool {
     crate::seed::sparse::l2_bytes().is_none_or(|l2| footprint + qlen > l2)
 }
@@ -301,21 +283,19 @@ fn extender_name(table: LutType, e: Extender, lut: usize, step: usize) -> &'stat
     }
 }
 
-/// `EstimateNumTableEntries`: (Σ right - left, max right).
+/// `EstimateNumTableEntries`: (sum of right - left, max right).
 pub fn estimate(segs: &[(i64, i64)]) -> (usize, usize) {
     let approx: i64 = segs.iter().map(|&(l, r)| r - l).sum();
     let max_q_off = segs.iter().map(|&(_, r)| r).max().unwrap_or(0);
     (approx.max(0) as usize, max_q_off.max(0) as usize)
 }
 
-/// The `width`-long windows with no ambiguous base that start in
-/// `from..=to`, scanning q_offs `l..=r` (`l` at most `width - 1` before
-/// `from`, so the run of clean bases is exact): `f(start, bases)`, the
-/// window's bases two bits each, its last base lowest.
+/// Calls `f(start, bases)` for each `width`-long window with no ambiguous
+/// base that starts in `from..=to`, scanning offsets `l..=r`. `bases` holds
+/// two bits per base, last base lowest.
 fn windows(q: &Query, (l, r): (usize, usize), (from, to): (usize, usize), width: usize, mut f: impl FnMut(usize, u64)) {
     let wmask = if width >= 32 { u64::MAX } else { (1u64 << (2 * width)) - 1 };
     let (mut acc, mut clean) = (0u64, 0usize);
-    // q_off k is buf[k + 1]
     for (k, &c) in (l..).zip(&q.buf[l + 1..=r + 1]) {
         if c & AMBIGUOUS != 0 {
             clean = 0;
@@ -332,10 +312,9 @@ fn windows(q: &Query, (l, r): (usize, usize), (from, to): (usize, usize), width:
     }
 }
 
-/// Sort table words (`key << 32 | start`, keys of `bits` bits, the starts
-/// ascending) by key, then start: a stable LSD radix sort on the key in
-/// passes of at most 12 bits (the counts stay in L1), O(n) where a
-/// comparison sort is O(n log n).
+/// Sorts `key << 32 | start` words. When the starts are already ascending, a
+/// stable LSD radix sort on the key alone is enough; passes are at most 12
+/// bits so the counts stay in L1.
 fn sort_words(words: &mut Vec<u64>, bits: usize, keep: &mut Keep) {
     if words.len() < 4096 || !words.is_sorted_by_key(|&w| w as u32) {
         words.sort_unstable();
@@ -343,8 +322,7 @@ fn sort_words(words: &mut Vec<u64>, bits: usize, keep: &mut Keep) {
     }
     let passes = bits.div_ceil(12).max(1);
     let digit = bits.div_ceil(passes);
-    // one more than needed: the chains' storage reuses this buffer
-    // (`Chains::new_in`, offsets and heads as u32 pairs)
+    // one extra slot because `Chains::new_in` reuses this buffer
     let mut tmp = keep.take(words.len() + 1, crate::seed::sparse::huge_vec::<u64>);
     tmp.resize(words.len(), 0);
     let mut count = vec![0usize; 1 << digit];
@@ -369,13 +347,9 @@ fn sort_words(words: &mut Vec<u64>, bits: usize, keep: &mut Keep) {
     keep.give(tmp);
 }
 
-/// The table's words, `key(window) << 32 | start` for every window
-/// [`windows`] yields in a segment at least `min_seg` long, sorted (keys
-/// of `bits` bits). Inside a rayon pool (a run's `-threads` pool) the
-/// segments are cut into pieces collected in parallel and the words
-/// sorted in parallel; the keys are unique, so the table is the same
-/// either way. A piece emits the windows starting in its range, scanning
-/// from `width - 1` positions before it.
+/// Sorted `key << 32 | start` words for every clean window in segments at
+/// least `min_seg` long. Inside the run's rayon pool the work is split and
+/// sorted in parallel; words are unique, so the result is the same.
 fn collect_words(q: &Query, segs: &[(i64, i64)], width: usize, min_seg: usize, bits: usize,
                  key: impl Fn(u64) -> u64 + Sync, keep: &mut Keep) -> Vec<u64> {
     let mut kept_segs: Vec<(usize, usize)> = Vec::with_capacity(segs.len());
@@ -418,10 +392,9 @@ fn collect_words(q: &Query, segs: &[(i64, i64)], width: usize, min_seg: usize, b
     words
 }
 
-/// The contiguous table (type, `lut`) BLAST builds for the lookup
-/// segments `segs` of one query laid out alone from q_off `base`
-/// (`choose_lookup` on the segments' estimate in the query's own
-/// coordinates, then the SmallNa overflow fallback on its words).
+/// Table type and `lut` BLAST would choose for one query searched alone,
+/// whose context starts at offset `base`. Includes the SmallNa overflow
+/// fallback.
 pub fn seed_choice(q: &Query, word_size: usize, segs: &[(i64, i64)], base: i64) -> (LutType, usize) {
     let (approx, max_q_off) = estimate(segs);
     let max_q_off = (max_q_off as i64 - base).max(0) as usize;
@@ -433,8 +406,8 @@ pub fn seed_choice(q: &Query, word_size: usize, segs: &[(i64, i64)], base: i64) 
     (table, lut)
 }
 
-/// `s_BlastSmallNaLookupFinalize`'s overflow: 2 + Σ (n+1) over cells with
-/// n > 1 reaches 32768 (`words` sorted by key).
+/// Overflow test from `s_BlastSmallNaLookupFinalize`. `words` must be
+/// sorted by key.
 fn small_overflows(words: &[u64]) -> bool {
     let mut cells = 2;
     let mut i = 0;
@@ -449,23 +422,19 @@ fn small_overflows(words: &[u64]) -> bool {
 }
 
 impl Lookup {
-    /// `LookupTableWrapInit` for a contiguous blastn table over the lookup
-    /// segments: table choice from the segments' estimate, words of each
-    /// segment at least `word_size` long, the SmallNa overflow fallback,
-    /// then the extender (`BlastChooseNaExtend`).
+    /// `LookupTableWrapInit` for a contiguous blastn table, including the
+    /// extender choice (`BlastChooseNaExtend`).
     pub fn contiguous(q: &Query, word_size: usize, segs: &[(i64, i64)]) -> Self {
         Self::contiguous_with(q, word_size, segs, None)
     }
 
-    /// [`Self::contiguous`], or with `forced` the table type and `lut`
-    /// given (chosen by the caller for more than this setup), with no
-    /// SmallNa overflow fallback.
+    /// Like `contiguous`, but `forced` fixes the table type and `lut` and
+    /// skips the SmallNa overflow fallback.
     pub fn contiguous_with(q: &Query, word_size: usize, segs: &[(i64, i64)], forced: Option<(LutType, usize)>) -> Self {
         Self::contiguous_in(q, word_size, segs, forced, &mut Keep::default())
     }
 
-    /// [`Self::contiguous_with`] in buffers from `keep` (the words, their
-    /// sort buffer, the chains); [`Self::recycle`] hands them back.
+    /// Like `contiguous_with`, reusing buffers from `keep`.
     pub fn contiguous_in(q: &Query, word_size: usize, segs: &[(i64, i64)], forced: Option<(LutType, usize)>,
                          keep: &mut Keep) -> Self {
         let (approx, max_q_off) = estimate(segs);
@@ -501,14 +470,12 @@ impl Lookup {
             max_q_off,
         };
         let pq = (table != LutType::SmallNa && lut < word_size).then(|| seed::PackedQuery::new_in(q, keep));
-        // the packed copy: a quarter byte per base plus a never-match bit
+        // packed copy is a quarter byte per base plus a never-match bit
         let qbytes = if pq.is_some() { q.buf.len() * 3 / 8 } else { q.buf.len() };
         let blocked = wants_blocks(chains.footprint(), qbytes);
         Lookup { plan, params, tables: vec![chains], blocked, pq, disc_kernel: (0, false), disc_choice: DiscChoice::new() }
     }
 
-    /// Hand the table's big buffers (chains, packed query) to `keep` for
-    /// the next table built on this thread.
     pub fn recycle(self, keep: &mut Keep) {
         for c in self.tables {
             c.recycle(keep);
@@ -518,16 +485,14 @@ impl Lookup {
         }
     }
 
-    /// The discontiguous megablast table (`s_FillDiscMBTable`): one or two
-    /// templates, keyed by the used bases of each window with no ambiguous
-    /// base anywhere in it (don't-care positions included), no segment
-    /// length test, chains newest first.
+    /// Discontiguous megablast table (`s_FillDiscMBTable`). Windows with an
+    /// ambiguous base anywhere, including don't-care positions, are skipped.
+    /// There is no minimum segment length.
     pub fn discontiguous(q: &Query, word_size: usize, templates: Vec<Template>, segs: &[(i64, i64)]) -> Self {
         Self::discontiguous_in(q, word_size, templates, segs, &mut Keep::default())
     }
 
-    /// [`Self::discontiguous`] in buffers from `keep` (as
-    /// [`Self::contiguous_in`]).
+    /// Like `discontiguous`, reusing buffers from `keep`.
     pub fn discontiguous_in(q: &Query, word_size: usize, templates: Vec<Template>, segs: &[(i64, i64)],
                             keep: &mut Keep) -> Self {
         let (approx, max_q_off) = estimate(segs);
@@ -556,23 +521,21 @@ impl Lookup {
         let ti = TEMPLATES.iter().position(|t| t.0 == plan.templates[0].name).expect("a known template");
         let two = plan.templates.len() == 2;
         if two {
-            // the two-template kernels pair coding `k` with optimal `k + 6`
+            // two-template kernels pair coding k with optimal k + 6
             assert!(ti < 6 && TEMPLATES[ti + 6].0 == plan.templates[1].name);
         }
         Lookup { plan, params, tables, disc_kernel: (ti, two), disc_choice: DiscChoice::new(), blocked: false, pq: None }
     }
 
-    /// The table's lookup callback (`s_SmallNaLookup`, `s_NaLookup`,
-    /// `s_MBLookup`) as `s_IsSeedMasked` uses it: is query offset `q_pos`
-    /// listed under the `lut`-long word `code`? (Contiguous tables.)
+    /// Whether `q_pos` is listed under word `code`, as `s_IsSeedMasked` asks
+    /// through `s_NaLookup` and friends. Contiguous tables only.
     pub fn listed(&self, code: u64, q_pos: usize) -> bool {
         let code = (code & ((1u64 << (2 * self.params.lut)) - 1)) as usize;
         self.tables[0].get(code).iter().any(|&x| x as usize == q_pos)
     }
 
-    /// The lookup table's word length and full word length
-    /// (`lut_word_length`, `word_length` as the word finder passes them;
-    /// both the template length for discontiguous tables).
+    /// (`lut_word_length`, `word_length`) as the word finder sees them. Both
+    /// are the template length for discontiguous tables.
     pub fn word_lengths(&self) -> (usize, usize) {
         match self.plan.templates.first() {
             Some(t) => (t.length, t.length),
@@ -580,23 +543,17 @@ impl Lookup {
         }
     }
 
-    /// The window length a hit covers in the scan (`lut`, or the template
-    /// length).
     fn window(&self) -> usize {
         self.plan.templates.first().map_or(self.params.lut, |t| t.length)
     }
 
-    /// Scan one subject chunk (`packed` from the chunk's first byte, `len`
-    /// bases) as `BlastNaWordFinder` does; `emit(q_off, s_off)` gets every
-    /// hit that survives the extender, in BLAST's order.
+    /// Scans one subject chunk as `BlastNaWordFinder` does and calls
+    /// `emit(q_off, s_off, s_range)` for each extended hit in BLAST's order.
+    /// `s_range` is the open end of the scan range.
     ///
-    /// `emit(q_off, s_off, s_range)`: `s_range` is the scan range's open end
-    /// (the chunk length when unmasked), as the word finder receives it.
-    ///
-    /// `ranges`: the chunk's scan ranges when the subject is masked
-    /// (`subject->mask_type` set), `None` otherwise. A masked subject is
-    /// scanned per range from `left + word_length - lut` to `right - lut`,
-    /// with the generic extenders and `s_range = right`.
+    /// `ranges` is set for a masked subject. Each range is then scanned from
+    /// `left + word_length - lut` to `right - lut` with the generic
+    /// extenders, as BLAST does.
     pub fn scan(&self, q: &Query, cq: &CompressedQuery, packed: &[u8], len: usize, ranges: Option<&[(i32, i32)]>,
                 mut emit: impl FnMut(u32, u32, u32)) {
         let w = self.window();
@@ -628,17 +585,14 @@ impl Lookup {
         }
     }
 
-    /// The contiguous scan with the extender chosen once, outside the
-    /// probe loop. `pf_q(q_off)` prefetches the query bytes the extender
-    /// will read for a hit at `q_off`.
+    /// Picks the extender once, outside the probe loop.
     #[allow(clippy::too_many_arguments)]
     fn scan_contiguous(&self, q: &Query, cq: &CompressedQuery, packed: &[u8], r0: usize, r_end: usize, s_range: usize,
                        extender: Extender, emit: &mut impl FnMut(u32, u32, u32)) {
         let p = &self.params;
         let ext_to = p.word_size - p.lut;
         let qb = q.buf.as_ptr();
-        // the left extension reads back from q_off, the right one from
-        // q_off + lut (blastna buffer: q_off k is buf[k + 1])
+        // prefetch what the left and right extensions will read
         let pf_q = |qo: usize| {
             crate::seed::sparse::prefetch(qb.wrapping_add(qo).wrapping_sub(ext_to));
             crate::seed::sparse::prefetch(qb.wrapping_add(qo + p.lut + ext_to + 1));
@@ -658,9 +612,7 @@ impl Lookup {
         }
     }
 
-    /// Probe `r0, r0 + step, …, r_end`; every chain entry of a present
-    /// word goes through `ext(q_off, s_off)`, and the words it returns to
-    /// `emit` in scan order.
+    /// Probes `r0, r0 + step, ..., r_end` and extends every chain entry.
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     fn scan_with(&self, packed: &[u8], r0: usize, r_end: usize, s_range: usize, pf_q: impl Fn(usize),
@@ -683,19 +635,14 @@ impl Lookup {
         }
     }
 
-    /// `scan_with` for tables that don't fit in cache: the probes go in
-    /// blocks of [`BLOCK`], each table level read by a stage of its own
-    /// after the previous stage prefetched it, so a block's misses overlap
-    /// instead of each probe waiting out its PV -> rank -> head -> chain ->
-    /// query chain. The next block's codes and PV words are fetched while
-    /// this block's chains are in flight. The extensions and `emit` run
-    /// last, in scan order, so the hits (and everything the diagonal state
-    /// downstream does with them) are exactly the plain loop's.
+    /// `scan_with` for tables that do not fit in cache. Probes are processed
+    /// in blocks, one stage per table level, prefetching the next level so
+    /// cache misses overlap. Extensions and `emit` run last in scan order, so
+    /// the hits are the same as the plain loop's.
     #[allow(clippy::too_many_arguments)]
     fn scan_blocked(&self, packed: &[u8], r0: usize, r_end: usize, s_range: usize, pf_q: impl Fn(usize),
                     ext: impl Fn(usize, usize) -> Option<(usize, usize)>, emit: &mut impl FnMut(u32, u32, u32)) {
         let (t, lut, step) = (&self.tables[0], self.params.lut, self.params.step);
-        // a block's codes, PV words prefetched; returns how many
         let fill = |from: usize, codes: &mut [u32; BLOCK]| -> usize {
             let n = ((r_end - from) / step + 1).min(BLOCK);
             codes_at(packed, from, step, lut, &mut codes[..n]);
@@ -706,16 +653,15 @@ impl Lookup {
         };
         let mut codes = [0u32; BLOCK];
         let mut codes_next = [0u32; BLOCK];
-        // present probes: (block index, code), then (pos, head index),
-        // then (pos, chain start, chain end)
+        // found: (block index, code), later (pos, head index)
+        // chains: (pos, chain start, chain end)
         let mut found = [(0u32, 0u32); BLOCK];
         let mut chains = [(0u32, 0u32, 0u32); BLOCK];
         let mut pos = r0;
         let mut n = fill(pos, &mut codes);
         while n > 0 {
-            // PV tests; rank words prefetched
-            // (branch-free: about a third of a genome's probes are
-            // present, an unpredictable branch)
+            // Branch-free PV test: about a third of probes hit on a genome,
+            // so the branch would be unpredictable.
             let mut m = 0;
             for (k, &c) in codes[..n].iter().enumerate() {
                 found[m] = (k as u32, c);
@@ -724,28 +670,24 @@ impl Lookup {
             for f in &found[..m] {
                 t.pf_rank(f.1 as usize);
             }
-            // head indexes; heads prefetched
             for f in &mut found[..m] {
                 let i = t.head_index(f.1 as usize);
                 t.pf_head(i);
                 *f = ((pos + f.0 as usize * step) as u32, i as u32);
             }
-            // the next block's codes and PV words, overlapping the heads
+            // fetch the next block's codes while the heads load
             let next = pos + n * step;
             let n_next = if next <= r_end { fill(next, &mut codes_next) } else { 0 };
-            // chain ranges; chain starts prefetched
             for (c, &(ps, i)) in chains.iter_mut().zip(&found[..m]) {
                 let (a, b) = t.range(i as usize);
                 t.pf_offs(a);
                 *c = (ps, a as u32, b as u32);
             }
-            // the query bytes of every chain entry
             for &(_, a, b) in &chains[..m] {
                 for &qo in &t.offs()[a as usize..b as usize] {
                     pf_q(qo as usize);
                 }
             }
-            // extensions and hits, in scan order
             for &(ps, a, b) in &chains[..m] {
                 for &qo in &t.offs()[a as usize..b as usize] {
                     if let Some((qw, sw)) = ext(qo as usize, ps as usize) {
@@ -759,14 +701,11 @@ impl Lookup {
         }
     }
 
-    /// The discontiguous scan (`s_MB_DiscWordScanSubject_*`): every
-    /// position, template 0's key then template 1's, on a kernel
-    /// specialised per template (compile-time masks), one packed byte per
-    /// four positions. Four variants give the same hits in the same order:
-    /// keys from (mask, shift) runs or BMI2 `pext` (microcoded on some
-    /// CPUs), probes branching per position or pipelined per 64-position
-    /// block (better when many positions hit and the chains miss the
-    /// cache). The table picks one by in-run measurement ([`DiscChoice`]).
+    /// Discontiguous scan (`s_MB_DiscWordScanSubject_*`). Kernels are
+    /// specialised per template. There are four variants with identical
+    /// output: keys from mask/shift runs or BMI2 pext (microcoded and slow on
+    /// some CPUs), and a plain or block-pipelined probe loop. `DiscChoice`
+    /// picks one by timing.
     fn scan_discontiguous(&self, packed: &[u8], r0: usize, r_end: usize, s_range: usize,
                           emit: &mut impl FnMut(u32, u32, u32)) {
         let mut p = r0;
@@ -784,21 +723,18 @@ impl Lookup {
         }
     }
 
-    /// Scan with kernel variant `kern` (bit 0: pext keys, bit 1: block
-    /// pipeline).
     fn disc_run(&self, kern: u8, packed: &[u8], r0: usize, r_end: usize, s_range: usize,
                 emit: &mut impl FnMut(u32, u32, u32)) {
         let (a, two) = self.disc_kernel;
         macro_rules! go { ($($k:literal)* ; $($c:literal)*) => { match (a, two) {
             $(($k, false) => disc::scan::<$k, $k, false>(self, kern, packed, r0, r_end, s_range, emit),)*
-            // two templates: coding `k` with optimal `k + 6`
             $(($c, true) => disc::scan::<$c, { $c + 6 }, true>(self, kern, packed, r0, r_end, s_range, emit),)*
             _ => unreachable!("no discontiguous kernel {a}"),
         } } }
         go!(0 1 2 3 4 5 6 7 8 9 10 11; 0 1 2 3 4 5);
     }
 
-    /// Template-agnostic reference scan (the kernels' unit tests).
+    /// Simple reference scan for testing the kernels.
     #[cfg(test)]
     fn scan_discontiguous_ref(&self, packed: &[u8], r0: usize, r_end: usize, s_range: usize,
                               emit: &mut impl FnMut(u32, u32, u32)) {
@@ -825,8 +761,7 @@ impl Lookup {
     }
 }
 
-/// The discontiguous scan kernels, monomorphised per template (`A`, and
-/// `B` when `TWO`) and key builder.
+/// Discontiguous scan kernels, monomorphised per template and key builder.
 mod disc {
     use super::{Lookup, TEMPLATES};
     use crate::seq::packed::base_at;
@@ -842,7 +777,6 @@ mod disc {
         }
     }
 
-    /// The pext mask of a template over a window whose last base is lowest.
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     const fn pext_mask(pat: &str) -> u64 {
         let b = pat.as_bytes();
@@ -858,7 +792,7 @@ mod disc {
         m
     }
 
-    /// `Template::runs` at compile time, padded to 8 (count second).
+    /// `Template::runs` at compile time, padded to 8, with the count.
     const fn runs_of(pat: &str) -> ([(u64, u32); 8], usize) {
         let b = pat.as_bytes();
         let l = b.len();
@@ -890,9 +824,8 @@ mod disc {
         (out, k)
     }
 
-    /// The key of window `win` (last base lowest; bits above the window
-    /// ignored) under template `T`; `P`: with `pext` (only inside a
-    /// `bmi2` function).
+    /// Key of window `win` under template `T`. `P` uses pext and is only set
+    /// inside bmi2 functions.
     #[inline(always)]
     pub(super) fn key<const T: usize, const P: bool>(win: u64) -> usize {
         #[cfg(target_arch = "x86_64")]
@@ -908,8 +841,8 @@ mod disc {
         c as usize
     }
 
-    /// A table's presence bits as a slice covering every key of `bits`
-    /// bits, so the probe needs no bounds check.
+    /// Checks once that the presence bits cover every key, so probes can
+    /// skip bounds checks.
     #[inline(always)]
     fn pv(t: &crate::seed::sparse::Chains, bits: usize) -> &[u64] {
         let pv = &t.pv[..];
@@ -931,9 +864,8 @@ mod disc {
 
     use crate::seed::sparse::prefetch;
 
-    /// Pipeline stages over the present keys `m` of a block: key (in
-    /// `k[i]`) → head index (prefetch the head), then head → chain bounds
-    /// `k[i]..e[i]` (prefetch the chain).
+    /// For each present key in mask `m`, turns `k[i]` into the head index and
+    /// then into chain bounds `k[i]..e[i]`, prefetching each next level.
     #[inline(always)]
     fn stage(t: &crate::seed::sparse::Chains, k: &mut [u32; 64], e: &mut [u32; 64], m: u64) {
         let (pv, rank, heads, offs) = t.parts();
@@ -959,7 +891,6 @@ mod disc {
         }
     }
 
-    /// The scan proper: positions `r0..=r_end` in order.
     #[inline(always)]
     fn body<const A: usize, const B: usize, const TWO: bool, const P: bool, const PF: bool>(
         l: &Lookup, packed: &[u8], r0: usize, r_end: usize, s_range: usize, emit: &mut impl FnMut(u32, u32, u32)) {
@@ -970,7 +901,7 @@ mod disc {
         let t1 = &l.tables[TWO as usize];
         let (pv0, pv1) = (pv(t0, bits), pv(t1, bits));
         let s_range = s_range as u32;
-        // a macro, not a closure: the probe must inline into the loop
+        // a macro so the probe is inlined into the loop
         macro_rules! probe { ($win:expr, $pos:expr) => {{
             let (win, pos) = ($win, $pos);
             let k = key::<A, P>(win);
@@ -988,22 +919,20 @@ mod disc {
                 }
             }
         }} }
-        // the window's newest base lowest; bits above it are don't-cares
+        // newest base lowest; bits above the window are ignored
         let mut acc = 0u64;
         for i in r0..r0 + w - 1 {
             acc = acc << 2 | base_at(packed, i) as u64;
         }
         let mut pos = r0;
-        // to the first position whose newest base starts a byte
+        // advance until the newest base starts a byte
         while pos <= r_end && (pos + w - 1) % 4 != 0 {
             acc = acc << 2 | base_at(packed, pos + w - 1) as u64;
             probe!(acc, pos);
             pos += 1;
         }
-        // blocks of 64 positions (16 packed bytes), pipelined: all keys and
-        // presence bits first, then for the present ones the head index
-        // (prefetching the head), the chain bounds (prefetching the
-        // chain), and the hits in order
+        // pipelined blocks of 64 positions (16 packed bytes): all keys and
+        // presence bits first, then heads and chains for the hits
         if PF {
             while pos + 63 <= r_end {
                 let b0 = (pos + w - 1) / 4;
@@ -1054,7 +983,7 @@ mod disc {
                 pos += 64;
             }
         }
-        // four positions per packed byte: their newest bases are its bases
+        // four positions per packed byte
         if pos <= r_end {
             let n4 = (r_end + 1 - pos) / 4;
             let b0 = (pos + w - 1) / 4;
@@ -1081,8 +1010,8 @@ mod disc {
         body::<A, B, TWO, true, PF>(l, packed, r0, r_end, s_range, emit)
     }
 
-    /// Scan with variant `kern` (bit 0: pext, only after BMI2 detection;
-    /// bit 1: block pipeline).
+    /// Bit 0 of `kern` selects pext (only after BMI2 detection), bit 1 the
+    /// block pipeline.
     #[inline(always)]
     pub(super) fn scan<const A: usize, const B: usize, const TWO: bool>(
         l: &Lookup, kern: u8, packed: &[u8], r0: usize, r_end: usize, s_range: usize,
@@ -1107,9 +1036,8 @@ mod disc {
 }
 
 impl Template {
-    /// `ComputeDiscontiguousIndex` as (mask, shift) pairs over an
-    /// accumulator whose low `2 * length` bits are the window, its last
-    /// base lowest: one pair per run of used positions.
+    /// `ComputeDiscontiguousIndex` as one (mask, shift) pair per run of used
+    /// positions, over a window with its last base lowest.
     pub fn runs(&self) -> Vec<(u64, u32)> {
         let (l, n) = (self.length, self.used.len());
         let mut out = Vec::new();
@@ -1131,9 +1059,8 @@ impl Template {
     }
 }
 
-/// `word_at` for `out.len()` positions `from, from + step, …`: when the
-/// last one's 8-byte read stays inside `packed`, without per-word bounds
-/// checks.
+/// `word_at` for positions `from, from + step, ...`, skipping bounds checks
+/// when the last read stays inside `packed`.
 #[inline(always)]
 fn codes_at(packed: &[u8], from: usize, step: usize, lut: usize, out: &mut [u32]) {
     let Some(last) = out.len().checked_sub(1).map(|k| from + k * step) else { return };
@@ -1152,8 +1079,8 @@ fn codes_at(packed: &[u8], from: usize, step: usize, lut: usize, out: &mut [u32]
     }
 }
 
-/// The `lut`-base word starting at subject position `pos` (first base in
-/// the high bits); bytes past the buffer read as 0.
+/// The `lut`-base word at `pos`, first base highest. Bytes past the end read
+/// as 0.
 #[inline(always)]
 fn word_at(packed: &[u8], pos: usize, lut: usize) -> u32 {
     let i = pos / 4;
@@ -1170,8 +1097,7 @@ fn word_at(packed: &[u8], pos: usize, lut: usize) -> u32 {
 mod tests {
     use super::*;
 
-    /// The (mask, shift) runs give the used bases concatenated left to
-    /// right, for every template.
+    /// Runs give the used bases concatenated left to right.
     #[test]
     fn template_runs() {
         let mut x = 0x9e3779b97f4a7c15u64;
@@ -1199,7 +1125,6 @@ mod tests {
         *x
     }
 
-    /// The hits of a scan, plain loop or block pipeline.
     fn hits(lk: &mut Lookup, blocked: bool, q: &Query, packed: &[u8], len: usize, ranges: Option<&[(i32, i32)]>)
             -> Vec<(u32, u32, u32)> {
         lk.blocked = blocked;
@@ -1209,9 +1134,7 @@ mod tests {
         out
     }
 
-    /// The block pipeline yields the plain loop's hits in the same order,
-    /// for every contiguous table and extender, with ambiguous query bases,
-    /// subjects sharing (mutated) query stretches, and masked ranges.
+    /// The block pipeline gives the plain loop's hits in the same order.
     #[test]
     fn blocked_scan_matches_plain() {
         let mut x = 0x2545f4914f6cdd1du64;
@@ -1254,11 +1177,8 @@ mod tests {
         }
     }
 
-    /// A seed class's shared table (queries whose own choice is equal,
-    /// laid out together) reports per query exactly the hits, in the same
-    /// order, that the query's own table reports searched alone, for every
-    /// contiguous choice (SmallNa, Na, Mb; all extenders), with masks
-    /// (lookup segments) and masked subject ranges.
+    /// A table shared by queries with the same table choice gives each query
+    /// the same hits, in the same order, as its own table searched alone.
     #[test]
     fn seed_class_probes_match_own_tables() {
         let mut x = 0x6a09e667f3bcc909u64;
@@ -1292,7 +1212,6 @@ mod tests {
             let packed: Vec<u8> = subj.chunks(4).map(|c| (0..4).fold(0u8, |a, i| a << 2 | c.get(i).copied().unwrap_or(0))).collect();
             let ranges = [(0i32, 7000i32), (7100, 7130), (8000, slen as i32)];
             let r = if round % 4 == 3 { Some(&ranges[..]) } else { None };
-            // every query's own choice; the class of the first query's
             let segs_of = |k: usize| -> Vec<(i64, i64)> {
                 segs.iter().copied().filter(|&(l, _)| q.context_at(l as usize) / 2 == k).collect()
             };
@@ -1318,8 +1237,7 @@ mod tests {
         }
     }
 
-    /// `collect_words` (rolling keys, radix sort) gives the words of the
-    /// direct definition: every clean window's key from its bases, sorted.
+    /// `collect_words` matches a direct implementation.
     #[test]
     fn collect_words_matches_definition() {
         let mut x = 0x51afd7ed558ccd1du64;
@@ -1361,7 +1279,6 @@ mod tests {
         }
     }
 
-    /// `word_at` reads `lut` bases from any offset, past-the-end bytes as 0.
     #[test]
     fn words() {
         // codes_at agrees with word_at, near the end of the buffer too
@@ -1386,9 +1303,7 @@ mod tests {
         assert_eq!(word_at(&packed, 9, 4), 0b01_01_01_00);
     }
 
-    /// The specialised discontiguous kernels (runs and pext keys, one and
-    /// two templates) give the reference scan's hits in its order, over
-    /// random subjects seeded with query pieces and odd range ends.
+    /// Every discontiguous kernel variant matches the reference scan.
     #[test]
     fn disc_kernels_match_reference() {
         let mut x = 0x2545f4914f6cdd1du64;
@@ -1439,7 +1354,7 @@ mod tests {
                     assert!(want.len() > 0 || right - r0 < 100, "{name}: no hits to compare");
                     assert_eq!(got, want, "{name} kernel {kern} range {r0}..{right}");
                 }
-                // the measuring path: slices on alternating variants
+                // also through the timing path that switches variants
                 if DiscChoice::forced().is_none() {
                     let fresh = Lookup::discontiguous(&q, ws, l.plan.templates.clone(), &segs);
                     let mut got = Vec::new();

@@ -46,8 +46,8 @@ impl ColB {
         }
     }
 
-    /// An integer into an integer column (u32 / i32 / i64), a float into a
-    /// float column; `None` = null. Panics on a type mismatch (a bug).
+    /// Appends to an integer column. `None` appends a null. Panics if the
+    /// column is not an integer column.
     #[inline]
     pub fn int(&mut self, v: Option<i64>) {
         match (self, v) {
@@ -77,12 +77,12 @@ impl ColB {
 
     #[inline]
     pub fn bytes(&mut self, v: &[u8]) {
-        // letters, digits and IUPAC codes: ASCII
+        // Always ASCII here (letters, digits, IUPAC codes).
         self.str(Some(std::str::from_utf8(v).expect("ASCII")))
     }
 }
 
-/// Builders for every column of `schema`, in its order.
+/// One builder per column of `schema`, in schema order.
 pub struct Builders {
     pub schema: SchemaRef,
     pub cols: Vec<ColB>,
@@ -99,7 +99,7 @@ impl Builders {
         self.schema.index_of(name).ok()
     }
 
-    /// The rows so far as a batch; the builders start over.
+    /// Returns the rows so far as a batch and resets the builders.
     pub fn take(&mut self) -> Result<RecordBatch, String> {
         let arrays: Vec<ArrayRef> = self.cols.iter_mut().map(|c| c.finish()).collect();
         self.rows = 0;

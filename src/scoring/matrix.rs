@@ -1,22 +1,19 @@
-//! RMBlast's nucleotide scoring matrix, as `BlastScoreBlkNucleotideMatrixRead`
-//! (`blast_stat.c`, RMBlast 2.17) builds it from a RepeatMasker `.matrix`
-//! file:
-//! 1. every entry of the 16x16 blastna matrix starts at `BLAST_SCORE_MIN`
-//!    (-32768);
-//! 2. the header line lists the column letters; data line i is the row of
-//!    the header's i-th letter (the line's own leading letter is skipped);
-//!    letters map through `IUPACNA_TO_BLASTNA`, where anything that isn't
-//!    IUPAC (such as `X`, `-`) maps to 15;
-//! 3. row and column 15 (the gap code, also the query's sentinel between
-//!    contexts) are then set to `INT4_MIN / 2`;
-//! 4. a `# FREQS` comment gives four base frequencies (required).
+//! Reads a RepeatMasker `.matrix` file the way RMBlast's
+//! `BlastScoreBlkNucleotideMatrixRead` (blast_stat.c) does.
+//!
+//! Unlisted entries of the 16x16 blastna matrix stay at `BLAST_SCORE_MIN`.
+//! Data line i is the row of the header's i-th letter, whatever letter the
+//! line itself starts with. Non-IUPAC letters such as `X` and `-` map to 15,
+//! and row and column 15 (the gap code, also the sentinel between query
+//! contexts) are then overwritten with `INT4_MIN / 2`. A `# FREQS` comment
+//! with four base frequencies is required.
 
 use std::{fs, io, path::Path};
 
 pub const SCORE_MIN: i32 = i16::MIN as i32;
 pub const SENTINEL_SCORE: i32 = i32::MIN / 2;
 
-/// `IUPACNA_TO_BLASTNA` (`blast_encoding.c`)
+/// `IUPACNA_TO_BLASTNA` from blast_encoding.c.
 pub fn iupac_to_blastna(c: u8) -> usize {
     match c.to_ascii_uppercase() {
         b'A' => 0, b'C' => 1, b'G' => 2, b'T' => 3, b'R' => 4, b'Y' => 5, b'M' => 6, b'K' => 7,
@@ -26,9 +23,9 @@ pub fn iupac_to_blastna(c: u8) -> usize {
 }
 
 pub struct NuclMatrix {
-    /// `m[query code][subject code]`
+    /// Indexed `m[query code][subject code]`.
     pub m: [[i32; 16]; 16],
-    /// base frequencies from `# FREQS`, by blastna code
+    /// Base frequencies from `# FREQS`, indexed by blastna code.
     pub freqs: [f64; 16],
 }
 

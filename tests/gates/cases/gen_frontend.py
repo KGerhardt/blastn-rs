@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Write the blastn front-end matrix (frontend.tsv) to stdout.
+"""Write the blastn option-handling cases (frontend.tsv) to stdout.
 
     python3 -I tests/gates/cases/gen_frontend.py > tests/gates/cases/frontend.tsv
 
-One case per line: id, then the complete argument list, space separated
-(a value containing spaces is written with \\x20 in place of each space;
-{C} stands for the corpus directory). Unlike matrix.tsv, nothing is added
-by the runner, so missing and repeated options can be tested. Queries are
-tiny: BLAST runs its search on every case it accepts.
+One case per line: id, then the full argument list, space separated, with
+\\x20 for spaces inside a value and {C} for the corpus directory. Unlike
+matrix.tsv the runner adds nothing, so missing and repeated options can be
+tested. Queries are tiny because BLAST runs the search for every case it
+accepts.
 """
 
 cases = []
@@ -27,7 +27,7 @@ def base(*args):
     add(*(BASE + list(args)))
 
 
-# --- value parsing --------------------------------------------------------
+# Value parsing
 for v in ['=10', '=1e-3']:
     add(*(Q + DB + O6), '-evalue' + v)
 for v in ['+5', '.5', '1E2', '1e400', 'inf', 'nan', '5x', ' 5', '5.', '-0', '1e-400', '0x10', '0x1p3', '0x.8',
@@ -45,7 +45,7 @@ base('-ungapped', 'true')                       # flag with a value
 base('-ungapped=1')
 base('-evalue')                                 # missing value
 base('-task=blastn')
-# --- constraints -------------------------------------------------------------
+# Constraints
 for a in [['-word_size', '3'], ['-perc_identity', '-1'], ['-perc_identity', '100'], ['-perc_identity', '100.5'],
           ['-qcov_hsp_perc', '101'], ['-max_hsps', '0'], ['-culling_limit', '-1'], ['-culling_limit', '0'],
           ['-best_hit_overhang', '0'], ['-best_hit_overhang', '0.5'], ['-best_hit_overhang', '0.49'],
@@ -57,7 +57,7 @@ for a in [['-word_size', '3'], ['-perc_identity', '-1'], ['-perc_identity', '100
           ['-num_descriptions', '-1'], ['-num_alignments', '-1']]:
     base(*a)
 add(*(Q + DB + O6), '-out', '/tmp/' + 'x' * 300)
-# --- dependencies ---------------------------------------------------------------
+# Dependencies
 add(*(Q + DB + O6), '-subject', '{C}/q/sars1.fa')
 add(*(Q + O6), '-subject_loc', '1-100')
 base('-template_type', 'coding')
@@ -70,7 +70,7 @@ base('-max_target_seqs', '5', '-num_alignments', '3')
 base('-max_target_seqs', '5', '-num_descriptions', '3')
 base('-num_descriptions', '3', '-num_alignments', '4')
 base('-entrez_query', 'x')
-# --- argument-group errors (before options are validated) ------------------------
+# Argument-group errors (before options are validated)
 add(*(Q + O6))                                  # neither -db nor -subject
 for d in ['yes', 'no', 'YES', 'No', '20 64', '20  64 1', ' 20 64 1', 'a b c', '0x10 64 1', '-5 64 1', '+1 02 3',
           '10 32 2', '20 64 1 ', '1e2 64 1', '2147483648 64 1']:
@@ -84,7 +84,7 @@ for f in ['x', '-1', '22', '21', '19', '20', '6 delim=, qseqid', '6 delim qseqid
           '6 qseqid bogus', '0', '5', '10', '17', '7 std', '6 delim=: qseqid sseqid', '6 delim=', '18', '+6',
           '06', '6.0', '10 qseqid', '20 qseqid']:
     add(*(Q + DB), '-outfmt', f)
-# hit list size and formatting interplay
+# Hit list size and formatting interplay
 for a in [['-num_alignments', '0'], ['-num_alignments', '7'], ['-num_descriptions', '9'], ['-max_target_seqs', '3'],
           ['-max_target_seqs', '600'], ['-line_length', '80'], ['-sorthits', '1'], ['-sorthsps', '2']]:
     base(*a)
@@ -92,7 +92,7 @@ for a in [['-num_alignments', '0'], ['-num_alignments', '7'], ['-num_description
 add(*(Q + DB), '-outfmt', '0', '-num_descriptions', '9', '-num_alignments', '3')
 add(*(Q + DB), '-outfmt', '0', '-num_descriptions', '0', '-num_alignments', '0')
 add(*(Q + DB), '-outfmt', '0', '-num_descriptions', '700')
-# --- validation (after the options dump) ---------------------------------------
+# Validation (after the options dump)
 for t in ['megablast', 'blastn', 'dc-megablast', 'blastn-short']:
     base('-task', t)
     base('-task', t, '-penalty', '0', '-reward', '1')
@@ -121,7 +121,7 @@ for t in ['megablast', 'blastn', 'dc-megablast', 'blastn-short']:
     base('-task', t, '-searchsp', '1000', '-dbsize', '5')
     base('-task', t, '-perc_identity', '50.5', '-qcov_hsp_perc', '12.25', '-max_hsps', '2')
     base('-task', t, '-strand', 'minus', '-query_loc', '2-20', '-parse_deflines')
-# --- scoring statistics (engine verdict at search start) --------------------------
+# Scoring statistics (engine verdict at search start)
 for r, p in [(1, -2), (2, -3), (3, -4), (4, -6), (6, -9), (2, -4), (3, -6), (4, -5), (5, -4), (1, -6), (2, -1)]:
     for g in [None, (0, 0), (5, 2), (2, 2), (10, 10), (4, 4), (12, 8), (3, 3)]:
         a = ['-task', 'blastn', '-reward', str(r), '-penalty', str(p)]
@@ -131,17 +131,17 @@ for r, p in [(1, -2), (2, -3), (3, -4), (4, -6), (6, -9), (2, -4), (3, -6), (4, 
 for r, p in [(1, -5), (3, -4), (3, -2), (5, -4)]:
     base('-task', 'megablast', '-reward', str(r), '-penalty', str(p))
 base('-task', 'blastn', '-reward', '2', '-penalty', '-1', '-ungapped')
-# --- blast-rs departures: no valid statistics --------------------------------
+# Deliberate departures: no valid statistics
 for r, p in [(3, -1), (6, -2), (5, -1), (0, -1), (0, -3)]:
     base('-task', 'blastn', '-reward', str(r), '-penalty', str(p))
     base('-task', 'blastn', '-reward', str(r), '-penalty', str(p), '-ungapped')
-# --- outside blast-rs's scope ------------------------------------------------------
+# Outside blast-rs's scope
 for a in [['-remote'], ['-gilist', 'x'], ['-use_index', 'true'], ['-use_index', 'false'], ['-html'], ['-show_gis'],
           ['-task', 'rmblastn'], ['-window_masker_taxid', '9606'], ['-index_name', 'x'],
           ['-export_search_strategy', '/dev/null']]:
     base(*a)
 add(*(Q + DB), '-outfmt', '5')
-# --- threads and miscellany ----------------------------------------------------------
+# Threads and miscellany
 add(*(Q + O6), '-subject', '{C}/q/sars1.fa', '-num_threads', '2')
 add(*(Q + O6), '-subject', '{C}/q/sars1.fa', '-num_threads', '2', '-mt_mode', '1')
 base('-num_threads', '4096')

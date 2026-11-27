@@ -1,6 +1,6 @@
-//! Per-alignment strings: CIGAR (`M` or `=`/`X`), BLAST's BTOP and
-//! qseq/sseq, minimap2's `cs`, SAM's `MD`. Each is parsed into and written
-//! from the record's edit script (docs/spec/alignment_formats.md).
+//! Per-alignment strings: CIGAR, BLAST's BTOP and qseq/sseq, minimap2's
+//! `cs` and SAM's `MD`. Each is parsed into and written from the record's
+//! edit script.
 
 use super::{complement, edits_from_columns, err, Alignment, Column, Edit, Op, Result};
 
@@ -46,8 +46,8 @@ fn rle(ops: impl Iterator<Item = (u8, u64)>) -> String {
     out
 }
 
-/// The CIGAR, subject-forward order, no clipping. `eqx`: `=`/`X` (fails
-/// when only `M` is known), else `M`.
+/// The CIGAR in subject-forward order, without clipping. With `eqx` it
+/// writes `=`/`X` and fails if only `M` is known.
 pub fn cigar(r: &Alignment, eqx: bool) -> Result<String> {
     if eqx {
         need_eqx(r, "cigar_eqx")?;
@@ -61,7 +61,7 @@ pub fn cigar(r: &Alignment, eqx: bool) -> Result<String> {
     })))
 }
 
-/// Parses a CIGAR of `M`, `=`, `X`, `I`, `D` (no clipping or skips).
+/// Parses a CIGAR of `M`, `=`, `X`, `I` and `D`, without clips or skips.
 pub fn parse_cigar(s: &str) -> Result<Vec<Edit>> {
     let mut out = Vec::new();
     let mut n: u64 = 0;
@@ -92,8 +92,8 @@ fn bad_cigar(s: &str) -> super::Error {
     super::Error(format!("'{s}' is not a valid CIGAR"))
 }
 
-/// The record's columns in BLAST order (query plus strand: reversed and
-/// complemented on a minus strand alignment).
+/// The record's columns in BLAST order, i.e. on the query plus strand.
+/// A minus-strand alignment is reversed and complemented.
 fn blast_order(r: &Alignment) -> Vec<Column> {
     let mut c = r.columns();
     if r.minus() {
@@ -118,8 +118,8 @@ fn from_blast_order(mut c: Vec<Column>, minus: bool) -> Vec<Edit> {
     edits_from_columns(&c)
 }
 
-/// BLAST's BTOP: on the query plus strand, identical runs as numbers, else
-/// the query letter then the subject letter (`-` for a gap).
+/// BLAST's BTOP on the query plus strand. Identical runs are numbers, other
+/// columns the query letter then the subject letter.
 pub fn btop(r: &Alignment) -> Result<String> {
     need_eqx(r, "btop")?;
     let mut out = String::new();
@@ -158,7 +158,7 @@ pub fn btop(r: &Alignment) -> Result<String> {
     Ok(out)
 }
 
-/// Parses a BTOP (`minus`: the alignment is on the minus strand).
+/// Parses a BTOP. `minus` says the alignment is on the minus strand.
 pub fn parse_btop(s: &str, minus: bool) -> Result<Vec<Edit>> {
     let b = s.as_bytes();
     let mut cols = Vec::new();
@@ -186,7 +186,7 @@ pub fn parse_btop(s: &str, minus: bool) -> Result<Vec<Edit>> {
     Ok(from_blast_order(cols, minus))
 }
 
-/// BLAST's qseq/sseq: the aligned strings in BLAST order.
+/// BLAST's qseq and sseq, the aligned strings in BLAST order.
 pub fn aligned_strings(r: &Alignment) -> Result<(String, String)> {
     need_edits(r, "qseq/sseq")?;
     if !r.letters_complete() {
@@ -204,7 +204,7 @@ pub fn aligned_strings(r: &Alignment) -> Result<(String, String)> {
     Ok((q, s))
 }
 
-/// One of BLAST's qseq (`query`) or sseq: needs only that side's letters.
+/// BLAST's qseq if `query`, else sseq. Needs only that side's letters.
 pub fn aligned_one(r: &Alignment, query: bool) -> Result<String> {
     need_edits(r, if query { "qseq" } else { "sseq" })?;
     let mut out = String::new();
@@ -249,10 +249,9 @@ pub fn parse_aligned(qa: &str, sa: &str, minus: bool) -> Result<Vec<Edit>> {
     Ok(from_blast_order(cols, minus))
 }
 
-/// minimap2's `cs` (subject-forward): `:n` or `=ACGT` for identical
-/// runs (the long form when the letters are known), `*rq` per mismatch
-/// (subject then query letter), `+seq` insertion, `-seq` deletion;
-/// difference letters lower case as minimap2 writes them. `None` when the
+/// minimap2's `cs` tag in subject-forward order. Identical runs use the
+/// long form `=ACGT` when the letters are known, else `:n`. Difference
+/// letters are lower case as minimap2 writes them. `None` when the
 /// alignment or the residues at its differences are not all known.
 pub fn cs(r: &Alignment) -> Option<String> {
     if !r.has_eqx() {
@@ -292,8 +291,8 @@ pub fn cs(r: &Alignment) -> Option<String> {
     Some(out)
 }
 
-/// Parses a `cs` tag (short or long form). Difference letters are read
-/// upper case (minimap2 writes them lower case).
+/// Parses a `cs` tag in short or long form. Difference letters are stored
+/// upper case.
 pub fn parse_cs(s: &str) -> Result<Vec<Edit>> {
     let b = s.as_bytes();
     let bad = |m: &str| super::Error(format!("cs '{s}': {m}"));
@@ -347,8 +346,8 @@ pub fn parse_cs(s: &str) -> Result<Vec<Edit>> {
     Ok(edits_from_columns(&cols))
 }
 
-/// SAM's `MD` (subject letters at mismatches and deletions). `None` when
-/// the =/X split or those letters are not known.
+/// SAM's `MD` tag. `None` when the =/X split or the subject letters at
+/// mismatches and deletions are not known.
 pub fn md(r: &Alignment) -> Option<String> {
     if !r.has_eqx() {
         return None;
@@ -379,7 +378,7 @@ pub fn md(r: &Alignment) -> Option<String> {
     Some(out)
 }
 
-/// Applies an `MD` tag: splits `M` into `=`/`X`, adds subject letters at
+/// Applies an `MD` tag. Splits `M` into `=`/`X`, adds subject letters at
 /// mismatches and deletions, and checks it against `edits`.
 pub fn apply_md(edits: &[Edit], md: &str) -> Result<Vec<Edit>> {
     let bad = |m: &str| super::Error(format!("MD '{md}' does not fit the CIGAR: {m}"));

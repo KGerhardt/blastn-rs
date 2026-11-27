@@ -1,16 +1,17 @@
-//! searchmem MODE GENOME.fa DB MATRIX_DIR THREADS [OUT_DIR]: mode 3's memory
-//! (docs/plans/library_api.md S4 gate). The genome is read into memory,
-//! cut into RepeatMasker-style fragments (60 kb, 2 kb overlap) and searched
-//! with RepeatMasker's rmblastn settings (20p43g) against DB:
-//! - `search`: borrowed fragments (`QueryRef`s into the genome buffer)
-//!   through `rmblastn::search`, hits counted and dropped as they arrive;
-//! - `blob`: the fragments written out as one FASTA text and passed to
-//!   `call_hits` (what a caller does without `search`), hits kept until the
-//!   call returns.
+//! Usage: searchmem MODE GENOME.fa DB MATRIX_DIR THREADS [OUT_DIR]
 //!
-//! Prints the genome's size, the hits and the process's peak RSS (VmHWM)
-//! and the RSS before the search (the genome loaded), so the search's own
-//! peak is their difference. Run each mode in its own process.
+//! Measures the memory of the library search API. The genome is read into
+//! memory, cut into RepeatMasker-style fragments (60 kb, 2 kb overlap) and
+//! searched against DB with RepeatMasker's rmblastn settings.
+//!
+//! In `search` mode the fragments are borrowed from the genome buffer and
+//! passed to `rmblastn::search`, and hits are dropped as they arrive. In
+//! `blob` mode they are written out as one FASTA text for `call_hits`, which
+//! holds all hits until it returns. `concurrentK` runs K `search` calls on
+//! one shared pool, each over a share of the fragments.
+//!
+//! Prints the RSS before the search and the peak RSS, so the search's own
+//! peak is the difference. Run each mode in its own process.
 
 use blast_rs::rmblastn;
 use std::path::Path;
@@ -33,7 +34,7 @@ fn main() {
     blast_rs::seq::pool::pin_global();
     let (mode, genome, db, mdir, threads) = (&a[1], &a[2], &a[3], Path::new(&a[4]), &a[5]);
     let out_dir = a.get(6).map_or_else(std::env::temp_dir, std::path::PathBuf::from);
-    // the genome: (name, residues), one contiguous buffer per sequence
+    // (name, residues), one contiguous buffer per sequence.
     let text = std::fs::read(genome).expect("genome");
     let mut seqs: Vec<(String, Vec<u8>)> = Vec::new();
     for line in text.split(|&b| b == b'\n') {
@@ -50,7 +51,7 @@ fn main() {
         }
     }
     drop(text);
-    // RepeatMasker's fragments: 60 kb, 2 kb overlap (titles name:start-end)
+    // Fragment titles are name:start-end.
     let (frag, overlap) = (60_000usize, 2_000usize);
     let mut frags: Vec<(String, &[u8])> = Vec::new();
     for (name, s) in &seqs {
@@ -93,8 +94,8 @@ fn main() {
         }
         m if m.starts_with("concurrent") => {
             // K calls at once on one shared pool, each over a contiguous
-            // share of the fragments (mode 3 pipelined: one call per stage
-            // and matrix running side by side)
+            // share of the fragments, like several pipeline stages running
+            // side by side.
             let k: usize = m.trim_start_matches("concurrent").parse().unwrap_or(2).max(1);
             let pool = blast_rs::rayon::ThreadPoolBuilder::new().num_threads(threads.parse().unwrap()).build().unwrap();
             let per = frags.len().div_ceil(k);

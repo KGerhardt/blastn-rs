@@ -1,6 +1,6 @@
-//! Hits between the stages: HSP lists and the hit-list heap, the result
-//! filters, the HSP writers and pipes (`hspfilter`: culling and best-hit),
-//! and the merge of a split query's chunks.
+//! Hits between the stages: HSP lists, the hit-list heap, result filters,
+//! HSP writers, culling and best-hit filtering, and merging the chunks of a
+//! split query.
 
 pub mod filters;
 pub mod hspfilter;

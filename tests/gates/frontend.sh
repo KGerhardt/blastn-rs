@@ -1,30 +1,27 @@
 #!/usr/bin/env bash
-# frontend.sh: the blastn front-end gate (M0.6). Runs every case of
-# frontend.tsv (complete command lines, see gen_frontend.py) through a
-# program, writing <id>.rc / .err / .dg, and compares two runs.
+# frontend.sh: compares blastn option handling. Runs every command line in
+# frontend.tsv (see gen_frontend.py) through a program, writing
+# <id>.rc / .err / .dg, and compares two runs.
 #
 #   frontend.sh run <label> <blastn>   results in $OUT/<label>
 #   frontend.sh cmp <blast label> <ours label>
-#   frontend.sh                        run "fb" (blastn.digest) and "fo"
-#                                      (blast-rs), then compare
+#   frontend.sh                        run instrumented BLAST and blast-rs,
+#                                      then compare
 #
-# Environment: CASES (default frontend.tsv; rmblastn_cases.tsv for the
-# rmblastn program), CORPUS (default ~/rmfast-work/blastn-corpus), OUT (default
-# ~/rmfast-work/blastn-conformance), JOBS (default 8), FILTER (regex on the
-# case line). The instrumented BLAST writes its O lines through RMB_DIGEST,
-# blast-rs through BLAST_RS_DIGEST; both are set per case.
+# Environment: CASES (rmblastn_cases.tsv for rmblastn), CORPUS, OUT, JOBS,
+# FILTER (regex on the case line). Instrumented BLAST writes digests through
+# RMB_DIGEST and blast-rs through BLAST_RS_DIGEST.
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 export CORPUS=${CORPUS:-$HOME/rmfast-work/blastn-corpus}
 OUT=${OUT:-$HOME/rmfast-work/blastn-conformance}
 JOBS=${JOBS:-8}
 CASES=${CASES:-$HERE/cases/frontend.tsv}
-# blastn -task rmblastn follows RMBlast's rmblastn program (BLAST's blastn
-# has no -matrix and dies on its 0/0 scores): a deliberate departure
-# a missing -gilist/-seqidlist file: stock dies with an uncaught exception
-# (exit 255); blast-rs reports a database error naming the file (exit 2)
-# -window_masker_taxid with no counts file: stock accepts the options and dies
-# at search time (engine error); blast-rs refuses up front (docs/decisions.md)
+# Known departures from stock blastn:
+# -task rmblastn follows RMBlast; stock blastn has no -matrix and dies on 0/0
+# scores. A missing -gilist/-seqidlist file makes stock die with an uncaught
+# exception; blast-rs reports a database error. -window_masker_taxid without
+# a counts file fails at search time in stock and up front in blast-rs.
 if [[ $(basename "$CASES") == frontend.tsv ]]; then export DEPARTURES=${DEPARTURES:--task rmblastn|-window_masker_taxid 9606|-gilist x$}; fi
 DIGEST_BLAST=$HOME/rmfast-work/tools/rmblast-src/blastn.digest
 OURS=${OURS:-$HOME/rmfast-work/build/blast_rs-target/release/blastn}

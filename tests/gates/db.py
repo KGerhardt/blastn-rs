@@ -1,21 +1,19 @@
 #!/usr/bin/env python3
-"""M1 database-layer gate: blast-rs's SeqDb against BLAST, case by case.
+"""Compares blast-rs's database layer with BLAST, case by case.
 
     python3 -I tests/gates/db.py [--ids] [--seqs] [--filter REGEX]
 
-For each case (a -db string, a working directory and an optional $BLASTDB),
-BLAST's view comes from stock blastdbcmd (-info: title, sequence count,
-total length, longest sequence, version, volumes; -entry all with --seqs:
-OID, length and sequence of every searched OID) and from the instrumented
-blastn (blastn.digest: the D line of totals the search reads, see
-instrument_dbtotals.py) and the K lines of subject chunks
-(instrument_chunks.py). With --ids, also one line per definition line of
-every searched OID: taxid, the preferred Seq-id (FASTA form and bare),
-the gi and the stored title (blastdbcmd -outfmt '%o %T %i %a %g %t'). blast-rs's view comes from `dbcheck`. A case
-passes when every field agrees, or when both refuse the database.
+Each case is a -db string, a working directory and an optional $BLASTDB.
+BLAST's side comes from stock blastdbcmd (-info, and with --seqs the OID,
+length and sequence of every searched OID) and from instrumented blastn
+(the D totals line and K chunk lines, see instrument_dbtotals.py and
+instrument_chunks.py). With --ids, each definition line of every searched
+OID is compared too (blastdbcmd -outfmt '%o %T %i %a %g %t'). blast-rs's
+side comes from `dbcheck`. A case passes when every field agrees or both
+reject the database.
 
-Fixtures (alias files, symlinked volumes) are written to
-<corpus>/db_alias, and cover docs/spec/seqdb_semantics.md's edge cases.
+Fixtures such as alias files and symlinked volumes are written to
+<corpus>/db_alias.
 """
 import os
 import re
@@ -73,25 +71,24 @@ def fixtures():
     write(f'{A}/loop_a.nal', 'DBLIST loop_b\n')
     write(f'{A}/loop_b.nal', 'DBLIST loop_a\n')
     write(f'{A}/gilist.nal', f'DBLIST {DB}/viral\nGILIST x.gil\n')            # not supported
-    # symlinked volumes are version 4 (no LMDB: a version-5 .nin names its
-    # .ndb, so it can't be renamed)
+    # Symlinked volumes are version 4, because a version-5 .nin names its
+    # .ndb and so cannot be renamed.
     v4v, v4b = f'{M1}/viral_v4', f'{M1}/bact3_v4'
-    # an alias that names itself: the volume beside it
+    # An alias that names itself resolves to the volume beside it.
     link_volume(v4v, f'{A}/self/zeta')
     write(f'{A}/self/zeta.nal', 'TITLE zeta alias\nDBLIST zeta\n')
-    # alias and volume of the same name in one directory: the alias wins
+    # With an alias and a volume of the same name, the alias wins.
     link_volume(v4b, f'{A}/both/both')
     write(f'{A}/both/both.nal', f'DBLIST {v4v}\n')
-    # a working directory holding a volume named like one in an alias
+    # A working directory holding a volume named like one in an alias.
     link_volume(v4v, f'{A}/cwd_hijack/bact3')
     write(f'{A}/cwd_hijack/sub/uses_bact3.nal', 'DBLIST bact3\n')
     link_volume(v4b, f'{A}/cwd_hijack/sub/bact3')
-    # a directory with a space; volumes in $BLASTDB
+    # A directory with a space, and volumes in $BLASTDB.
     link_volume(v4v, f'{A}/with space/vsp')
     link_volume(v4v, f'{A}/blastdb_dir/inpath')
     write(f'{A}/blastdb_dir/inpath_alias.nal', 'DBLIST inpath\nTITLE via BLASTDB\n')
-    # version 5 under its own name: without its LMDB, and with only the
-    # files SeqDB needs
+    # Version 5 without its LMDB, and with only the files SeqDB needs.
     link_volume(f'{DB}/viral', f'{A}/no_ndb/viral', exts=('nin', 'nsq', 'nhr'))
     link_volume(f'{DB}/viral', f'{A}/min_files/viral', exts=('nin', 'nsq', 'nhr', 'ndb'))
 

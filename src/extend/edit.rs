@@ -1,27 +1,24 @@
-//! Edit scripts: BLAST's operation codes, ALIGN_EX's per-cell script
-//! bytes, preliminary edit blocks and the finished gapped alignment
-//! (shared by the traceback, the SIMD lanes and the greedy aligner).
+//! Edit scripts and gapped alignments, shared by the traceback, the SIMD
+//! lanes and the greedy aligner.
 
-/// Edit operations, with BLAST's `EGapAlignOpType` values.
+/// Edit operations, using BLAST's `EGapAlignOpType` values.
 pub const OP_DEL: u8 = 0;
 pub const OP_SUB: u8 = 3;
 pub const OP_INS: u8 = 6;
 pub(crate) const OP_INVALID: u8 = 8;
 
-/// ALIGN_EX's per-cell script: an operation plus "extend the gap" flags.
+/// Per-cell traceback bytes as in ALIGN_EX: an operation plus gap-extension flags.
 pub(crate) const SCRIPT_GAP_IN_A: u8 = OP_DEL;
 pub(crate) const SCRIPT_GAP_IN_B: u8 = OP_INS;
 pub(crate) const SCRIPT_OP_MASK: u8 = 0x07;
 pub(crate) const SCRIPT_EXTEND_GAP_A: u8 = 0x10;
 pub(crate) const SCRIPT_EXTEND_GAP_B: u8 = 0x40;
 
-/// An edit script: (operation, count) runs in alignment order
-/// (`GapEditScript`).
+/// (operation, count) runs in alignment order, like `GapEditScript`.
 pub type EditScript = Vec<(u8, i32)>;
 
-/// A preliminary edit block: runs appended one step at a time, merging a
-/// step into the last run when the operation repeats
-/// (`GapPrelimEditBlockAdd`).
+/// Edit block built one step at a time; a repeated operation extends the
+/// last run (`GapPrelimEditBlockAdd`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Prelim {
     pub ops: Vec<(u8, i32)>,
@@ -39,7 +36,7 @@ impl Prelim {
     }
 }
 
-/// A gapped alignment with traceback, context/subject coordinates
+/// Gapped alignment with traceback, in context and subject coordinates
 /// (`BlastGapAlignStruct` after `BLAST_GappedAlignmentWithTraceback`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Aligned {

@@ -1,13 +1,11 @@
-//! Where result tables go: Parquet (zstd, row-group statistics, declared
-//! sort order), Arrow IPC (the Feather v2 file format, zstd buffers) or
-//! SQLite (one transaction per batch, indexes made at the end). All three
-//! take the same Arrow record batches, so a file converts losslessly.
+//! Output sinks for result tables: Parquet, Arrow IPC (Feather v2), SQLite
+//! or memory. All take the same Arrow record batches, so files convert
+//! between formats without loss.
 //!
-//! Every sink writes `<path>.partial` (and its companion) and renames on
-//! [`Sink::finish`]: a failed or killed run never leaves a file that looks
-//! complete. The `queries` table is optional (`-query-table`): Parquet and
-//! Arrow files keep it in a companion file of the same format,
-//! [`companion`]; SQLite keeps it as a second table in the same file.
+//! Files are written as `<path>.partial` and renamed on [`Sink::finish`],
+//! so a failed or killed run never leaves a file that looks complete. The
+//! optional `queries` table goes into a [`companion`] file for Parquet and
+//! Arrow, and into a second table for SQLite.
 
 use arrow_array::{Array, RecordBatch};
 use arrow_schema::{DataType, SchemaRef};
@@ -17,17 +15,17 @@ use std::sync::Arc;
 use super::pq::{self, Encoded, Encoder};
 use super::schema;
 
-/// A database result format.
+/// A result file format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
     Parquet,
-    /// Arrow IPC file format (Feather v2)
+    /// Arrow IPC file format (Feather v2).
     Arrow,
     Sqlite,
 }
 
 impl Format {
-    /// `parquet`, `arrow` / `feather` / `ipc`, `sqlite` / `sqlite3`.
+    /// Format from a name such as `parquet`, `feather` or `sqlite`.
     pub fn from_name(s: &str) -> Option<Format> {
         Some(match s.to_ascii_lowercase().as_str() {
             "parquet" | "pq" => Format::Parquet,
@@ -37,8 +35,7 @@ impl Format {
         })
     }
 
-    /// By extension: `.parquet` / `.pq`, `.arrow` / `.feather` / `.ipc`,
-    /// `.sqlite` / `.sqlite3` / `.db`.
+    /// Format from the file extension.
     pub fn from_path(p: &Path) -> Option<Format> {
         let e = p.extension()?.to_str()?.to_ascii_lowercase();
         if e == "db" {
@@ -47,7 +44,7 @@ impl Format {
         Format::from_name(&e)
     }
 
-    /// By the file's first bytes.
+    /// Format from the file's magic bytes.
     pub fn detect(p: &Path) -> Result<Format, String> {
         use std::io::Read;
         let mut head = [0u8; 16];
@@ -74,9 +71,9 @@ impl Format {
     }
 }
 
-/// The companion file holding the `queries` table of a Parquet or Arrow
-/// result file: `<path>.queries`, in the same format. (Not `x.queries.parquet`:
-/// a `*.parquet` glob would then read two different tables as one.)
+/// Path of the file holding the `queries` table of a Parquet or Arrow
+/// result, `<path>.queries`. Not `x.queries.parquet`, because a
+/// `*.parquet` glob would then read two different tables as one.
 pub fn companion(path: &Path) -> PathBuf {
     let mut s = path.as_os_str().to_owned();
     s.push(".queries");
@@ -91,35 +88,32 @@ fn partial(path: &Path) -> PathBuf {
 
 /// A result file being written.
 pub trait Sink: Send {
-    /// Rows of the `hits` table (its schema as given at creation).
+    /// Writes rows of the `hits` table.
     fn hits(&mut self, b: &RecordBatch) -> Result<(), String>;
-    /// Rows of the `queries` table (an error when the sink has none).
+    /// Writes rows of the `queries` table. Errors if the sink has none.
     fn queries(&mut self, b: &RecordBatch) -> Result<(), String>;
     /// Writes the file-level metadata `kv`, closes and renames into place.
     fn finish(self: Box<Self>, kv: &[(String, String)]) -> Result<(), String>;
-    /// Ends a segment of the order index ([`schema::KEY_ORDER`]) in the
-    /// `hits` (or `queries`) table: Parquet closes the row group in
-    /// progress, so the next rows start a new one. Arrow writes every
-    /// batch as its own record batch already; SQLite has no layout to keep.
+    /// Ends a segment of the order index ([`schema::KEY_ORDER`]). Parquet
+    /// closes the current row group. Arrow already writes each batch
+    /// separately, and SQLite has no layout to keep.
     fn end_segment(&mut self, _queries: bool) -> Result<(), String> {
         Ok(())
     }
-    /// The hits and queries tables' encoders, when this sink takes row
-    /// groups encoded elsewhere ([`Self::encoded`]; Parquet).
+    /// Encoders for the hits and queries tables, if this sink accepts row
+    /// groups encoded on other threads (Parquet only).
     fn encoders(&self) -> Option<(Arc<Encoder>, Option<Arc<Encoder>>)> {
         None
     }
-    /// Row groups of the `hits` (or `queries`) table its
-    /// [`Self::encoders`] made, appended after the rows so far.
+    /// Appends row groups made by [`Self::encoders`].
     fn encoded(&mut self, _queries: bool, _e: Encoded) -> Result<(), String> {
         Err("this format takes no encoded row groups".into())
     }
 }
 
-/// A sink for `path` in `fmt`. `hits` / `queries`: the tables' schemas
-/// (`queries` `None`: no queries table); their metadata is written at the
-/// start where the format needs it then (Arrow IPC's schema);
-/// [`Sink::finish`]'s `kv` is the complete set.
+/// Creates a sink for `path`. `queries` is `None` when there is no queries
+/// table. Schema metadata is written up front where the format needs it
+/// (Arrow IPC), but the complete set is the `kv` given to [`Sink::finish`].
 pub fn create(fmt: Format, path: &Path, hits: SchemaRef, queries: Option<SchemaRef>) -> Result<Box<dyn Sink>, String> {
     Ok(match fmt {
         Format::Parquet => Box::new(ParquetSink::new(path, hits, queries, "hits")?),
@@ -149,9 +143,8 @@ struct ParquetSink {
     queries: Option<PqTable>,
 }
 
-/// One Parquet file being written: its writer, its table's encoder (shared
-/// with the threads encoding row groups, [`Sink::encoders`]), and the row
-/// group record batches are going into.
+/// One Parquet file being written. The encoder is shared with threads that
+/// encode row groups ([`Sink::encoders`]).
 struct PqTable {
     fw: parquet::file::writer::SerializedFileWriter<std::io::BufWriter<std::fs::File>>,
     enc: Arc<Encoder>,
@@ -164,8 +157,8 @@ impl PqTable {
         Ok(PqTable { fw, enc: Arc::new(enc), open: None })
     }
 
-    /// `b`'s rows into the open row group, closed at the row group limit
-    /// (as `ArrowWriter::write`).
+    /// Writes into the open row group and closes it at the row group limit,
+    /// as `ArrowWriter::write` does.
     fn write(&mut self, b: &RecordBatch) -> Result<(), String> {
         let max = self.enc.max_rows();
         let mut at = 0;
@@ -222,8 +215,8 @@ impl ParquetSink {
     }
 }
 
-/// A Parquet file holding one table of `schema` named `table` (written
-/// through [`Sink::hits`]): a library session's `calls` companion.
+/// A Parquet file with a single table, written through [`Sink::hits`].
+/// Used for a session's `calls` table.
 pub fn parquet_table(path: &Path, schema: SchemaRef, table: &str) -> Result<Box<dyn Sink>, String> {
     Ok(Box::new(ParquetSink::new(path, schema, None, table)?))
 }
@@ -302,9 +295,9 @@ impl Sink for IpcSink {
         self.queries.as_mut().ok_or_else(no_queries)?.write(b).map_err(|e| e.to_string())
     }
 
-    /// The schema metadata was written at the start; `kv` (complete, e.g.
-    /// with the finish time) goes into the file footer's custom metadata,
-    /// which readers here prefer.
+    /// Schema metadata was written at the start. The complete `kv`, which
+    /// includes the finish time, goes into the footer's custom metadata,
+    /// and our readers prefer it.
     fn finish(self: Box<Self>, kv: &[(String, String)]) -> Result<(), String> {
         let IpcSink { path, hits, queries } = *self;
         let has_q = queries.is_some();
@@ -326,10 +319,8 @@ impl Sink for IpcSink {
 // ---------------------------------------------------------------------------
 // memory
 
-/// A result "file" kept in memory (a library caller asking for no file):
-/// each table's record batches as the writer hands them over (completion
-/// order; see [`MemoryTables::into_query_order`]) and, once finished, the
-/// file-level metadata.
+/// Result tables kept in memory, for library callers that want no file.
+/// Batches are in completion order; see [`MemoryTables::into_query_order`].
 #[derive(Default)]
 pub struct MemoryTables {
     pub hits: Vec<RecordBatch>,
@@ -339,11 +330,9 @@ pub struct MemoryTables {
 }
 
 impl MemoryTables {
-    /// The tables in BLAST's order. A search's batches each cover a
-    /// contiguous range of query records (and every row of a record is in
-    /// one batch, in BLAST's order), so ordering the batches by their
-    /// first row's `query_index` orders the rows: no row is moved within
-    /// a batch, nothing is copied.
+    /// Puts the tables in BLAST's order. Each batch covers a contiguous
+    /// range of query records with all their rows, so sorting batches by
+    /// their first `query_index` is enough and nothing is copied.
     pub fn into_query_order(mut self) -> Result<Self, String> {
         for t in [&mut self.hits, &mut self.queries] {
             t.retain(|b| b.num_rows() > 0);
@@ -370,10 +359,8 @@ struct MemorySink {
     has_queries: bool,
 }
 
-/// A sink keeping the tables in memory (`queries`: whether there is a
-/// queries table); the tables are in the returned handle once the writer
-/// finishes. Memory: the result rows as Arrow record batches (what a file
-/// would hold, uncompressed), held until the caller takes them.
+/// A sink that keeps the tables in memory, uncompressed, until the caller
+/// takes them from the returned handle after the writer finishes.
 pub fn memory(queries: bool) -> (Box<dyn Sink>, Arc<std::sync::Mutex<MemoryTables>>) {
     let out: Arc<std::sync::Mutex<MemoryTables>> = Default::default();
     (Box::new(MemorySink { out: out.clone(), has_queries: queries }), out)
@@ -408,11 +395,11 @@ struct SqliteSink {
     path: PathBuf,
     db: rusqlite::Connection,
     hits_cols: Vec<String>,
-    /// `None`: no queries table
+    /// `None` if there is no queries table.
     query_cols: Option<Vec<String>>,
 }
 
-/// A column name as an SQL identifier.
+/// Quotes a column name as an SQL identifier.
 pub(crate) fn ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
@@ -433,7 +420,8 @@ impl SqliteSink {
         let p = partial(path);
         let _ = std::fs::remove_file(&p);
         let db = rusqlite::Connection::open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-        // the file is renamed into place only when complete: no journal
+        // No journal needed, since the file is only renamed into place
+        // when complete.
         db.execute_batch("PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF; PRAGMA page_size = 65536;")
             .map_err(|e| e.to_string())?;
         let mut ddl = format!("CREATE TABLE hits ({}); CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);", sql_cols(hits)?);
@@ -520,7 +508,7 @@ impl Sink for SqliteSink {
                 st.execute([k, v]).map_err(e)?;
             }
         }
-        // the runs as a table too (the `meta` row is the lossless copy)
+        // Runs as a table for convenience; the `meta` row is the lossless copy.
         db.execute_batch(
             "CREATE TABLE runs (run INTEGER PRIMARY KEY, program TEXT, task TEXT, version TEXT, source TEXT, \
              database TEXT, started TEXT, finished TEXT, metadata TEXT);",

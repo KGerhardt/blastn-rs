@@ -1,16 +1,15 @@
-//! The preliminary gapped stage per subject (`BLAST_GetGappedScore`'s loop):
-//! the resumable tree replay, one subject at a time (`run_subject`) or many
-//! in SIMD waves (`run_subjects_waves`).
+//! Per-subject loop of `BLAST_GetGappedScore`, as a resumable tree replay.
+//! Subjects run one at a time (`run_subject`) or many at once in SIMD waves
+//! (`run_subjects_waves`).
 
 #![allow(unused_imports)]
 use super::*;
 use crate::query::Query;
 use std::cmp::Ordering;
 
-/// Where an initial HSP's gapped extension starts: its context, the
-/// context's start and length, its ungapped alignment as a context HSP (for
-/// the tree), and the start point (q_off moved into the context, both moved
-/// 3 bases right when the ungapped alignment reaches 8 past s_off).
+/// Start point of an initial HSP's gapped extension. `tmp` is the ungapped
+/// alignment as a context HSP, for the tree. As in BLAST, the start moves 3
+/// bases right when the ungapped alignment reaches 8 past s_off.
 pub(crate) struct Start {
     context: usize,
     cs: i32,
@@ -29,7 +28,7 @@ pub(crate) fn start_of(q: &Query, ih: &InitHsp, greedy: bool) -> Start {
     let tmp = Hsp { context: context as i32, score: ih.score, q_off: q_start, q_end: q_start + ih.length,
                     s_off: ih.s_start, s_end: ih.s_start + ih.length, q_gapped_start: 0, s_gapped_start: 0 };
     if greedy {
-        // greedy starts at the middle of the ungapped alignment
+        // Greedy starts in the middle of the ungapped alignment.
         q_off = q_start + ih.length / 2;
         s_off = ih.s_start + ih.length / 2;
     } else if tmp.s_end >= s_off + 8 {
@@ -39,9 +38,8 @@ pub(crate) fn start_of(q: &Query, ih: &InitHsp, greedy: bool) -> Start {
     Start { context, cs, clen, tmp, q_off, s_off }
 }
 
-/// `BLAST_GetUngappedHSPList`: each initial HSP (sorted by
-/// `compare_init`) as an HSP in its context (`BSearchContextInfo` on the
-/// seed offset), the seed as its gapped start; stably sorted by score.
+/// `BLAST_GetUngappedHSPList`. Turns initial HSPs into context HSPs with the
+/// seed as gapped start, stably sorted by score.
 pub fn ungapped_hsps(q: &Query, inits: &[InitHsp]) -> Vec<Hsp> {
     let mut out: Vec<Hsp> = inits
         .iter()
@@ -59,36 +57,32 @@ pub fn ungapped_hsps(q: &Query, inits: &[InitHsp]) -> Vec<Hsp> {
 }
 
 /// The tree logic of `BLAST_GetGappedScore` over one subject's sorted
-/// initial HSPs, resumable: `next` skips the initial HSPs an earlier HSP
-/// contains and returns the next one to extend; `record` takes that
-/// extension's result. Drivers may interleave many subjects' replays (the
-/// wave scheduler), since each depends only on its own subject's HSPs.
+/// initial HSPs, split so it can be resumed. `next` skips initial HSPs that
+/// an earlier HSP contains, and `record` takes the extension's result.
+/// Replays of different subjects are independent and can be interleaved.
 pub(crate) struct Replay {
     tree: Tree,
-    /// the first q_off of the tree's frame (0: the whole setup)
+    /// First q_off of the tree's frame, 0 when it covers all queries.
     base: i32,
-    /// the initial HSPs this replay walks, as indexes in sorted order
-    /// (`None`: all of them)
+    /// Indexes of the initial HSPs this replay walks, or `None` for all.
     order: Option<Vec<u32>>,
     hsps: Vec<Hsp>,
     tries: Vec<Try>,
     at: usize,
     greedy: bool,
-    /// the last call was `record` (`kstats`, M6)
+    /// The last call was `record`. Only read by kstats.
     after_ext: bool,
 }
 
 impl Replay {
-    /// A replay over the initial HSPs `order` (all: `None`) with its tree in
-    /// the frame `(base, qlen)` ([`Query::query_frame`]).
+    /// Tree covers the frame `(base, qlen)` from [`Query::query_frame`].
     fn with(gp: &GappedParams, (base, qlen): (i32, i32), s_len: usize, order: Option<Vec<u32>>) -> Self {
         Replay { tree: Tree::new(qlen + 1, s_len as i32 + 1), base, order, hsps: Vec::new(), tries: Vec::new(),
                  at: 0, greedy: gp.greedy.is_some(), after_ext: false }
     }
 
-    /// One subject's replays over its sorted initial HSPs: one over the
-    /// setup (BLAST's), or with `per_query` one per query in the query's
-    /// own frame (as the query searched alone), in order of first use.
+    /// One replay over all queries as BLAST does, or with `per_query` one
+    /// per query in its own frame, in order of first use.
     fn all(gp: &GappedParams, q: &Query, s_len: usize, inits: &[InitHsp]) -> Vec<Replay> {
         if !gp.per_query || q.contexts.len() <= 2 {
             let frame = if gp.per_query { q.query_frame(0) } else { (0, q.blast_len() as i32) };
@@ -112,7 +106,6 @@ impl Replay {
               .collect()
     }
 
-    /// The next initial HSP to extend (index, start), or None when done.
     fn next(&mut self, gp: &GappedParams, q: &Query, inits: &[InitHsp]) -> Option<(usize, Start)> {
         let n = self.order.as_ref().map_or(inits.len(), |o| o.len());
         while self.at < n {
@@ -131,9 +124,8 @@ impl Replay {
         None
     }
 
-    /// The extension of `next`'s initial HSP: (score, q_start, q_stop,
-    /// s_start, s_stop) and the start the try records and the HSP keeps as
-    /// `gapped_start` (DP: the start; greedy: the aligner's seed estimate).
+    /// `ext` is (score, q_start, q_stop, s_start, s_stop). `start` becomes
+    /// the HSP's gapped start; for greedy it is the aligner's seed estimate.
     fn record(&mut self, gp: &GappedParams, index: usize, st: &Start, ext: (i32, i32, i32, i32, i32),
               start: (i32, i32)) {
         self.after_ext = true;
@@ -155,7 +147,6 @@ impl Replay {
         (self.tries, self.hsps)
     }
 
-    /// A subject's replays' results, concatenated.
     fn finish_all(reps: impl IntoIterator<Item = Replay>) -> (Vec<Try>, Vec<Hsp>) {
         let mut out: Option<(Vec<Try>, Vec<Hsp>)> = None;
         for r in reps {
@@ -172,8 +163,7 @@ impl Replay {
     }
 }
 
-/// The tree logic over sorted initial HSPs in one go, each gapped
-/// extension's result from `dp(index, start)` (see `Replay::record`).
+/// Runs the replays to completion, extending with `dp`.
 pub(crate) fn replay(gp: &GappedParams, q: &Query, s_len: usize, inits: &[InitHsp],
           mut dp: impl FnMut(usize, &Start) -> ((i32, i32, i32, i32, i32), (i32, i32))) -> (Vec<Try>, Vec<Hsp>) {
     let mut reps = Replay::all(gp, q, s_len, inits);
@@ -186,29 +176,25 @@ pub(crate) fn replay(gp: &GappedParams, q: &Query, s_len: usize, inits: &[InitHs
     Replay::finish_all(reps)
 }
 
-/// The gapped stage for one subject: `inits` are its saved ungapped
-/// extensions in save order (sorted here). Returns the extensions performed
-/// and the HSP list.
+/// Gapped stage for one subject. `inits` is sorted in place. Returns the
+/// extensions tried and the HSP list.
 pub fn run_subject<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, q: &Query, sb: &[u8],
                                       inits: &mut [InitHsp]) -> (Vec<Try>, Vec<Hsp>) {
     run_subject_s::<STATS>(ws, gp, q, Sb::Bytes(sb), inits)
 }
 
-/// [`run_subject`] on either subject form.
+/// [`run_subject`] for packed or byte subjects.
 pub fn run_subject_s<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, q: &Query, sbs: Sb,
                                         inits: &mut [InitHsp]) -> (Vec<Try>, Vec<Hsp>) {
     inits.sort_by(compare_init);
     if let Some(sc) = gp.greedy {
-        // greedy reads the packed bases until their extra cost reaches the
-        // cost of decoding the chunk, then decodes it once and reads bytes
-        // (ski rental, with the next extension's cost predicted). Measured
-        // in the run: each diagonal cell an extension visits reads at most
-        // one 8-base word, which packed costs two byte-table lookups more
-        // than as bytes, i.e. the decode of 8 bases. So the chunk is
-        // decoded before an extension once 8 x (cells spent on it + the
-        // mean cells per extension so far) >= its bases: dense hits on
-        // short subjects (16S) decode before their first extension, sparse
-        // genome chunks stay packed. Either form gives the same alignment.
+        // Greedy reads packed bases until their extra cost would exceed the
+        // cost of decoding the chunk once (ski rental). Each cell reads at
+        // most one 8-base word, and packed costs about the decode of 8 bases
+        // more than bytes. So we decode once 8 * (cells so far + mean cells
+        // per extension) >= subject length. Short, dense subjects decode
+        // early and sparse genome chunks stay packed. Output is the same
+        // either way.
         let n = sbs.len();
         let (mut cells, mut dec) = (0u64, false);
         let (spent, exts) = &mut ws.greedy_cells;
@@ -240,12 +226,11 @@ pub fn run_subject_s<const STATS: bool>(ws: &mut Workspace, gp: &GappedParams, q
     })
 }
 
-/// Wave scheduler counters: (rounds, rounds on lanes, extensions on
-/// lanes, extensions on the scalar DP, initial HSPs skipped by the tree).
+/// Wave counters: rounds, rounds on lanes, extensions on lanes, scalar
+/// extensions, and initial HSPs skipped by the tree.
 pub static WAVE_COUNTS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
-/// With `BLAST_RS_COUNTS` set, the wave scheduler's counters on stderr
-/// (the path each round took).
+/// Prints the wave counters to stderr when `BLAST_RS_COUNTS` is set.
 pub fn report_wave_counts() {
     crate::engine::timing::report();
     if std::env::var_os("BLAST_RS_COUNTS").is_none() {
@@ -258,22 +243,17 @@ pub fn report_wave_counts() {
     eprintln!("traceback waves: {} rounds ({} on lanes), alignments {} on lanes + {} scalar", t[0], t[1], t[2], t[3]);
 }
 
-/// The gapped stage for many subjects at once (DP tasks only), in waves:
-/// each round takes every subject's next initial HSP not contained in an
-/// HSP it already has (`Replay::next`), runs those extensions together,
-/// and records them. No DP is run that BLAST would skip. A round whose
-/// tasks fill at least one SIMD register runs in lanes (`gapped_simd`),
-/// a smaller one on the scalar DP; both are identical, so the choice (by
-/// the CPU's lane count only) never changes the output. `subjects` pairs
-/// each subject's bases with its initial HSPs (sorted here); results are
-/// in the same order.
+/// Gapped stage for many subjects at once, DP only. Each round takes every
+/// subject's next uncontained initial HSP and runs those extensions
+/// together, so no DP runs that BLAST would skip. Rounds that fill a SIMD
+/// register use the lanes, smaller ones the scalar DP. Both give the same
+/// scores. Results are in `subjects` order; each init list is sorted here.
 pub fn run_subjects_waves(eng: &mut crate::extend::gapped::lanes::Engine, ws: &mut Workspace, gp: &GappedParams, q: &Query,
                           subjects: &mut [(Sb, Vec<InitHsp>)]) -> Vec<(Vec<Try>, Vec<Hsp>)> {
     use std::sync::atomic::Ordering::Relaxed;
     debug_assert!(gp.greedy.is_none());
     let lanes = crate::extend::gapped::lanes::lane_count(gp);
-    // every subject's replays (one per query with `per_query`), each with
-    // its subject
+    // Every replay, tagged with its subject index.
     let mut reps: Vec<(usize, Replay)> = Vec::new();
     let mut per: Vec<usize> = Vec::with_capacity(subjects.len());
     for (k, (sb, inits)) in subjects.iter_mut().enumerate() {
@@ -300,7 +280,6 @@ pub fn run_subjects_waves(eng: &mut crate::extend::gapped::lanes::Engine, ws: &m
         slots.clear();
         exts.clear();
         for (ri, _, st) in &pending {
-            // the lanes read the packed subject (the only form the waves get)
             let Sb::Packed(p, n) = subjects[reps[*ri].0].0 else { panic!("the wave scheduler takes packed subjects") };
             let (l, r, ql, sl) = DpTask::pair_packed(gp, q, st.cs as usize, st.clen, p, n, st.q_off, st.s_off,
                                                      st.tmp.score);

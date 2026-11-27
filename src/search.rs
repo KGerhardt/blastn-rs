@@ -1,22 +1,11 @@
-//! One library entry for every search (docs/plans/library_api.md; the
-//! Python package's `blast_rs.search` / `blast_rs.rmblastn`): blastn under
-//! any `-task` (megablast, dc-megablast, blastn, blastn-short, rmblastn)
-//! and the rmblastn program, given their command-line arguments as the
-//! programs take them. The options resolve through the programs' own
-//! front end, and the search is the programs' drained database search
-//! ([`crate::output::store::drain`]), so a result is the one the program
-//! writes for the same arguments.
+//! Library entry point for blastn (any -task) and rmblastn, also used by the
+//! Python package. Arguments are the programs' command-line arguments and go
+//! through the same front end and database search as the binaries, so the
+//! result is what the program would write.
 //!
-//! - the query: the arguments' `-query` file, or FASTA/FASTQ text from a
-//!   reader ([`Input::Reader`]: in memory, read with the program's reader
-//!   as the file would be, in windows as the search goes);
-//! - the result: the database the arguments name (`-out` with a
-//!   `.parquet`/`.arrow`/`.sqlite` extension, or `-outfmt "parquet|arrow|sqlite
-//!   [columns]" -out FILE`; `-query-table` adds the queries table), or
-//!   the same tables in memory ([`Output::Memory`]).
-//!
-//! Text output is a view of the database ([`crate::results::view`]), as
-//! the programs render it.
+//! The query is the -query file or FASTA/FASTQ text from a reader. The result
+//! is written to the Parquet, Arrow or SQLite file named by -out, or kept in
+//! memory. Text output is rendered from the result by [`crate::results::view`].
 
 use std::path::Path;
 
@@ -28,28 +17,26 @@ pub use crate::repeatmasker::rmblastn::Libraries;
 
 /// Where the query comes from.
 pub enum Input {
-    /// the arguments' `-query` (a file; `-` is refused: standard input is
-    /// the caller's)
+    /// The -query file from the arguments. Standard input (`-`) is refused.
     Args,
-    /// FASTA/FASTQ text, read as a query file would be; `size`: its length
-    /// in bytes when known (a hint for the part count, as a file's size).
-    /// The arguments must not name a `-query`.
+    /// FASTA/FASTQ text, read like a query file. `size` is its length in
+    /// bytes if known, used to pick the number of parts. The arguments must
+    /// not contain -query.
     Reader { src: Box<dyn std::io::Read + Send>, size: Option<u64> },
 }
 
 /// Where the result goes.
 pub enum Output {
-    /// the result database the arguments name
+    /// The result file named by -out.
     Args,
-    /// in memory: the tables a database would hold, in BLAST's order
-    /// (returned as [`Results`]); the arguments must not name `-out`
+    /// Returned as [`Results`], in BLAST's order. The arguments must not
+    /// contain -out.
     Memory,
 }
 
-/// A search: `program` with `args` (its command line, without the program
-/// name). `matrix_dir`: where RMBlast's `-matrix` files are (the rmblastn
-/// program and `-task rmblastn`; else `$BLASTMAT`, as the programs).
-/// `libs`: databases kept open across calls (else opened for this call).
+/// A search. `args` is the command line without the program name.
+/// `matrix_dir` holds RMBlast's -matrix files and defaults to $BLASTMAT.
+/// `libs` keeps databases open across calls; without it they are opened per call.
 pub struct Search<'a> {
     pub program: Program,
     pub args: &'a [String],
@@ -57,7 +44,7 @@ pub struct Search<'a> {
     pub libs: Option<&'a Libraries>,
 }
 
-/// The options the programs refuse here, with why.
+/// Options the binaries accept but the library does not, with the reason.
 fn refused(args: &[String]) -> Option<String> {
     let given = |n: &str| args.iter().any(|a| a == n || a.starts_with(&format!("{n}=")));
     for (flag, why) in [
@@ -72,8 +59,8 @@ fn refused(args: &[String]) -> Option<String> {
     None
 }
 
-/// Runs the search. Returns the tables for [`Output::Memory`], else `None`
-/// (the database is written where the arguments say).
+/// Runs the search. Returns the tables for [`Output::Memory`], otherwise
+/// `None` after writing the result file.
 pub fn search(s: &Search, input: Input, output: Output) -> Result<Option<Results>, String> {
     if let Some(e) = refused(s.args) {
         return Err(e);
@@ -156,8 +143,7 @@ pub fn search(s: &Search, input: Input, output: Output) -> Result<Option<Results
     Ok(Some(Results::from_batches(hs, t.hits, queries, meta)))
 }
 
-/// The hits table's schema for `spec`'s columns (the batches' own, also
-/// when there are no rows).
+/// Schema of the hits table, also needed when there are no rows.
 fn in_memory_schema(r: &Resolved, spec: &StoreSpec) -> Result<arrow_schema::SchemaRef, String> {
     let names = store::writer::stored_names(r, &spec.columns);
     let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();

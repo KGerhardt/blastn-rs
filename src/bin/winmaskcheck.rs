@@ -1,6 +1,5 @@
-//! winmaskcheck: the WindowMasker masks blastn computes for each query, one
-//! row per interval (tests/gates/winmask.py compares them with
-//! `blastn -window_masker_db … -outfmt 11` and `windowmasker -ustat`):
+//! Prints the WindowMasker masks blastn computes for each query, one row per
+//! interval, for comparison with `blastn -outfmt 11` and `windowmasker`.
 //!
 //!   Query_<n>  from  to        (0-based, inclusive, full-query coordinates)
 //!
@@ -8,10 +7,9 @@
 //!                     [-query_loc FROM-TO] [-strand plus|minus|both] [-warts-and-all]
 //!                     [-any-format]
 //!
-//! As blastn, it refuses ascii/oascii counts unless `-any-format` is given
-//! (the `windowmasker` application reads every format). The masks are those of
-//! the plus strand of the range; with `-warts-and-all -strand minus`, blastn's
-//! mirrored minus-strand masks instead (`WindowMasker::mask_query_blast`).
+//! Like blastn, it refuses ascii/oascii counts unless `-any-format` is given.
+//! Masks are for the plus strand of the range, except that
+//! `-warts-and-all -strand minus` gives blastn's mirrored minus-strand masks.
 
 use blast_rs::query::mask::winmask::{self, WindowMasker};
 use blast_rs::{seq::fasta, db::subjects};
@@ -38,7 +36,7 @@ fn main() {
                 let v = val();
                 let (f, t) = v.split_once('-').unwrap_or_else(|| fail("bad -query_loc".into()));
                 let p = |x: &str| x.parse::<usize>().unwrap_or_else(|_| fail("bad -query_loc".into()));
-                // 1-based inclusive, as blastn's -query_loc
+                // 1-based inclusive, like blastn's -query_loc
                 loc = Some((p(f).saturating_sub(1), p(t).saturating_sub(1)));
             }
             "-strand" => minus = val() == "minus",

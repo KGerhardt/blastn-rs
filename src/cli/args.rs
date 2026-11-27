@@ -1,23 +1,22 @@
-//! blastn's command line as NCBI's `CArgDescriptions` / `CArgs` parse it
-//! (BLAST 2.17.0): the option table of `blastn -help`, value types and
-//! their conversions, constraints, and the excludes / requires
-//! dependencies. Checked against stock blastn by `tests/gates/frontend.sh`.
+//! blastn's command line parsed the way NCBI's CArgDescriptions and CArgs
+//! do in BLAST 2.17.0: the option table from `blastn -help`, value types,
+//! constraints, and excludes/requires dependencies.
 //!
-//! Parsing rules, as observed on the 2.17.0 binary:
-//! - `-name value` or `-name=value`; a value may start with `-`
-//!   (`-penalty -3`); a flag takes no value;
-//! - an unknown option, a positional argument, a repeated option or a
-//!   missing value is an argument error;
-//! - integers: optional sign, then decimal digits or `0x` + hex digits
-//!   (`011` is 11, not octal); `Integer` must fit 32 bits, `Int8` 64;
-//! - reals: optional sign, digits with an optional point, optional
-//!   exponent; no spaces, no `inf` / `nan` words; overflow gives inf;
-//! - booleans: true/t/yes/y/1/on and false/f/no/n/0/off, any case;
-//! - constraints apply to given values; dependencies only between options
-//!   given on the command line.
+//! Parsing rules observed on the 2.17.0 binary:
+//! - `-name value` or `-name=value`. A value may start with `-`, as in
+//!   `-penalty -3`. Flags take no value.
+//! - Unknown, positional or repeated options and missing values are
+//!   argument errors.
+//! - Integers take an optional sign, then decimal or `0x` hex digits.
+//!   `011` is 11, not octal. Integer must fit 32 bits, Int8 64.
+//! - Reals take an optional sign, digits, an optional point and exponent.
+//!   No spaces, no `inf` or `nan`. Overflow gives inf.
+//! - Booleans accept true/t/yes/y/1/on and false/f/no/n/0/off in any case.
+//! - Constraints apply to given values, and dependencies only between
+//!   options given on the command line.
 //!
-//! Options blast-rs adds use hyphens (`-clean-input`); BLAST's own keep
-//! their underscore names.
+//! Options added by blast-rs use hyphens (`-clean-input`). BLAST's own
+//! keep their underscores.
 
 use std::collections::BTreeMap;
 
@@ -39,9 +38,9 @@ pub enum Constraint {
     IntLe(i64),
     IntRange(i64, i64),
     IntSet(&'static [i64]),
-    /// closed interval
+    /// Closed interval.
     RealRange(f64, f64),
-    /// open interval
+    /// Open interval.
     RealOpen(f64, f64),
     StrSet(&'static [&'static str]),
 }
@@ -49,7 +48,7 @@ pub enum Constraint {
 #[derive(Clone, Copy)]
 pub struct Desc {
     pub name: &'static str,
-    /// `None` for a flag
+    /// None for a flag.
     pub ty: Option<Type>,
     pub default: Option<&'static str>,
     pub constraint: Constraint,
@@ -90,9 +89,9 @@ const DBFILTERS: &[&str] = &[
     "negative_taxidlist",
 ];
 
-/// Every option of stock `blastn` 2.17.0, in `-help` order, plus
-/// RMBlast's matrix options (blast-rs offers custom matrices and
-/// `-task rmblastn` in blastn mode) and blast-rs's own `-clean-input`.
+/// Every option of blastn 2.17.0 in -help order, plus RMBlast's matrix
+/// options (blast-rs allows custom matrices and -task rmblastn in blastn
+/// mode) and blast-rs's own options.
 pub const OPTIONS: &[Desc] = &[
     flag("h"),
     flag("help"),
@@ -201,7 +200,7 @@ pub const OPTIONS: &[Desc] = &[
         "gilist", "seqidlist", "taxids", "taxidlist", "negative_gilist", "negative_seqidlist", "negative_taxids",
         "negative_taxidlist", "subject_loc", "window_masker_db", "num_threads",
     ]),
-    // RMBlast's (CRMBlastNArg); in blastn mode without defaults
+    // RMBlast's options (CRMBlastNArg), without defaults in blastn mode.
     key("matrix", T::Str),
     flag("complexity_adjust"),
     key("mask_level", T::Int).c(C::IntLe(101)),
@@ -210,26 +209,25 @@ pub const OPTIONS: &[Desc] = &[
     key("matrix_k", T::Real),
     key("matrix_alpha", T::Real),
     key("matrix_beta", T::Real),
-    // blast-rs's own
+    // blast-rs's own options.
     flag("clean-input"),
     flag("warts-and-all"),
-    // performance mode: each query searched alone and whole (no BLAST
-    // query splitting), exact per-diagonal state (docs/history/performance_mode.md)
+    // Search each query alone and whole, without BLAST's query splitting,
+    // keeping exact per-diagonal state.
     flag("perf-mode"),
-    // -warts-and-all's query parts P (docs/decisions.md, "Warts mode in
-    // query parts"); default: the thread count as given
+    // Number of query parts under -warts-and-all. Defaults to the thread
+    // count.
     key("query-parts", T::Int).c(C::IntGe(1)),
-    // the default mode's part-count rule (engine::part_count): `axis`
-    // (default) or `load` (on trial; output never depends on it)
+    // Part-count rule for the default mode (engine::part_count). Output
+    // does not depend on it.
     key("part-rule", T::Str).c(C::StrSet(&["measure", "axis", "load"])),
-    // query maskers (src/mask): a union of the listed algorithms; `dust`
-    // takes its parameters from BLAST's -dust
+    // Query maskers to apply. `dust` takes its parameters from -dust.
     key("mask-algo", T::Str),
-    // how the listed maskers combine: union (default), all, min:N
+    // How maskers combine: union (default), all, or min:N.
     key("mask-combine", T::Str),
-    // culling algorithm: exact (default) or blast (BLAST's tree)
+    // Culling algorithm: exact (default) or blast (BLAST's tree).
     key("culling-algo", T::Str),
-    // the traceback's shared decoded-subject budget, GB (0: none)
+    // Traceback budget for decoded subjects, in GB. 0 means no limit.
     key("subject-memory", T::Real).c(C::RealRange(0.0, 1e6)),
     key("longdust", T::Str),
     key("tantan-period", T::Int).c(C::IntGe(1)),
@@ -240,18 +238,17 @@ pub const OPTIONS: &[Desc] = &[
     key("ultra-min-score", T::Real),
     key("ultra-window", T::Int8).c(C::IntGe(1)),
     key("mask-out", T::FileOut),
-    // blast-rs's worker count (BLAST's -num_threads is accepted too)
+    // Worker threads. BLAST's -num_threads is accepted too.
     key("threads", T::Int).c(C::IntGe(1)),
-    // worker processes sharing the thread count (engine::procs): a count,
-    // or `auto` (one per 8 threads)
+    // Worker processes sharing the thread count: a number, or `auto` for
+    // one per 8 threads.
     key("procs", T::Str),
 ];
 
-/// RMBlast 2.17.1's `rmblastn` options: blastn's, with task `rmblastn` by
-/// default (and `vecscreen` allowed), RMBlast's matrix options with their
-/// defaults (`CRMBlastNArg`: `-matrix ""`, `-mask_level -1`,
-/// `-mask_level_algo cross_subject`), `-sum_stats`, and no
-/// `-off_diagonal_range`.
+/// Options of RMBlast 2.17.1's rmblastn. These are blastn's with task
+/// rmblastn as the default (vecscreen also allowed), RMBlast's matrix
+/// options with CRMBlastNArg's defaults, -sum_stats, and no
+/// -off_diagonal_range.
 pub fn rmblastn_options() -> &'static [Desc] {
     static T: std::sync::OnceLock<Vec<Desc>> = std::sync::OnceLock::new();
     T.get_or_init(|| {
@@ -275,7 +272,7 @@ pub fn rmblastn_options() -> &'static [Desc] {
     })
 }
 
-/// blast-rs's own options (accepted as `-name` or `--name`).
+/// blast-rs's own options, accepted as `-name` or `--name`.
 pub const OWN: &[&str] = &[
     "clean-input", "warts-and-all", "perf-mode", "query-parts", "part-rule", "mask-algo", "mask-combine", "culling-algo", "subject-memory", "longdust", "tantan-period", "tantan-r", "tantan-min-prob",
     "ultra-period", "ultra-indel", "ultra-min-score", "ultra-window", "mask-out", "threads", "procs",
@@ -287,8 +284,8 @@ pub const DB_FILTER_OPTIONS: &[&str] = DBFILTERS;
 #[derive(Debug)]
 pub struct ArgError(pub String);
 
-/// The parsed command line: each given option's raw value (`""` for a
-/// flag), plus defaults for the options that have one.
+/// A parsed command line: raw values of given options (`""` for flags)
+/// plus defaults.
 pub struct Args {
     given: BTreeMap<&'static str, String>,
     table: &'static [Desc],
@@ -299,11 +296,11 @@ impl Args {
     pub fn given(&self, name: &str) -> bool {
         self.given.contains_key(name)
     }
-    /// Whether this program has option `name` (`args.Exist`).
+    /// Whether this program has option `name` (CArgs::Exist).
     pub fn exists(&self, name: &str) -> bool {
         desc_in(self.table, name).is_some()
     }
-    /// The value of `name`: given, else its default.
+    /// The given value of `name`, else its default.
     pub fn get(&self, name: &str) -> Option<&str> {
         if let Some(v) = self.given.get(name) {
             return Some(v);
@@ -390,19 +387,19 @@ fn check_value(d: &Desc, v: &str) -> Result<(), ArgError> {
     Ok(())
 }
 
-/// Parse a blastn command line (without the program name).
+/// Parses a blastn command line, without the program name.
 pub fn parse<S: AsRef<str>>(argv: &[S]) -> Result<Args, ArgError> {
     parse_with(OPTIONS, argv)
 }
 
-/// Parse a command line against an option table ([`OPTIONS`] for blastn,
-/// [`rmblastn_options`] for rmblastn).
+/// Parses a command line against an option table, [`OPTIONS`] or
+/// [`rmblastn_options`].
 pub fn parse_with<S: AsRef<str>>(table: &'static [Desc], argv: &[S]) -> Result<Args, ArgError> {
     let mut given: BTreeMap<&'static str, String> = BTreeMap::new();
     let mut i = 0;
     while i < argv.len() {
         let a = argv[i].as_ref();
-        // blast-rs's own options also take GNU-style `--name`
+        // blast-rs's own options also accept GNU-style `--name`.
         let a = if a.starts_with("--") && desc_in(table, &a[2..]).is_some_and(|d| OWN.contains(&d.name)) { &a[1..] } else { a };
         let Some(body) = a.strip_prefix('-').filter(|b| !b.is_empty()) else {
             return Err(ArgError(format!("Too many positional arguments (1), the offending value: {a}")));

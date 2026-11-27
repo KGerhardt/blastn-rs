@@ -1,8 +1,8 @@
-//! Gapped Karlin-Altschul parameters RMBlast 2.17.1 builds in for
-//! RepeatMasker's matrices (`blast_stat.c`, `rmblast_*_values`), generated
-//! from the source by a script: (matrix name, gap open, gap extend, lambda,
-//! K, H). `Blast_KarlinBlkGappedLoadFromTables` uses an entry only when the
-//! call's gap costs match it exactly (names compare case-insensitively).
+//! Gapped Karlin-Altschul parameters built into RMBlast 2.17.1 for
+//! RepeatMasker's matrices (the `rmblast_*_values` tables in blast_stat.c).
+//! Each entry is (matrix name, gap open, gap extend, lambda, K, H). As in
+//! `Blast_KarlinBlkGappedLoadFromTables`, an entry applies only when the gap
+//! costs match exactly; names compare case-insensitively.
 
 pub const RMBLAST_KA: &[(&str, i32, i32, f64, f64, f64)] = &[
     ("14p35g.matrix", 29, 6, 0.1241860392, 0.2565118357, 0.3349210581),

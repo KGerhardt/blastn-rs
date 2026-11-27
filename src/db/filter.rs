@@ -1,13 +1,7 @@
-//! Database sequence filters (docs/history/db_filters_plan.md): which definition
-//! lines (and so which sequences) a search sees. Kept apart from the
-//! search core: these are labelling features.
-//!
-//! - [`IdFilter`]: `-gilist`, `-seqidlist`, their negatives, and the alias
-//!   files' `GILIST` / `SEQIDLIST`;
-//! - [`TaxFilter`]: `-taxids`, `-taxidlist`, their negatives, with taxid
-//!   expansion through `taxonomy4blast.sqlite3`.
-//!
-//! [`crate::db::seqdb::SeqDb::apply_filters`] applies any of them.
+//! Database filters that decide which definition lines, and so which
+//! sequences, a search sees. [`IdFilter`] covers -gilist, -seqidlist, their
+//! negatives and the alias files' GILIST/SEQIDLIST. [`TaxFilter`] covers the
+//! taxid options. [`crate::db::seqdb::SeqDb::apply_filters`] applies them.
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -16,35 +10,33 @@ use crate::db::defline::Defline;
 /// Decides, per definition line, whether a filtered database keeps it.
 pub trait DeflineFilter {
     fn keeps(&self, d: &Defline) -> bool;
-    /// No ids: BLAST then filters nothing.
+    /// BLAST filters nothing when the list has no ids.
     fn is_empty(&self) -> bool;
 }
 
-/// The kind of id list (`-gilist`, `-seqidlist`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IdListKind {
     Gi,
     Seqid,
 }
 
-/// A `-gilist` / `-seqidlist` / `-negative_*` list as SeqDB applies it:
-/// a positive list keeps the definition lines carrying a listed id, a
-/// negative one drops them; a sequence is searched while it has a
-/// definition line left (docs/history/db_filters_plan.md).
+/// An id list applied as SeqDB does. A positive list keeps the definition
+/// lines carrying a listed id and a negative list drops them. A sequence is
+/// searched while it has a definition line left.
 #[derive(Clone, Debug, Default)]
 pub struct IdFilter {
     pub negative: bool,
     gis: HashSet<i64>,
-    /// accessions with their version (`NR_043861.1`), upper case
+    /// Upper case, e.g. `NR_043861.1`.
     versioned: HashSet<String>,
-    /// accessions without one (`NR_043861`), matching any version
+    /// Accessions given without a version match any version.
     bare: HashSet<String>,
 }
 
 impl IdFilter {
-    /// Reads a list file. `warts`: BLAST's v5 handling of a seqidlist,
-    /// which drops `gi|` entries silently (and filters nothing when only
-    /// gis were listed); by default they match gis.
+    /// Reads a list file. By default `gi|` entries in a seqidlist match gis.
+    /// With `warts` they are dropped silently as BLAST does for v5
+    /// databases, so a list of only gis filters nothing.
     pub fn read(path: &str, kind: IdListKind, negative: bool, warts: bool) -> Result<IdFilter, String> {
         let b = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
         if b.is_empty() {
@@ -57,7 +49,7 @@ impl IdFilter {
         match kind {
             IdListKind::Gi => {
                 if b.len() >= 8 && b[..4] == [0xff; 4] {
-                    // binary: ff ff ff ff, count, sorted gis (big-endian u32)
+                    // binary: ff ff ff ff, count, then sorted big-endian u32 gis
                     let n = u32::from_be_bytes(b[4..8].try_into().unwrap()) as usize;
                     for k in 0..n {
                         let o = 8 + 4 * k;
@@ -81,8 +73,7 @@ impl IdFilter {
         Ok(f)
     }
 
-    /// No ids at all. BLAST then filters nothing ("Empty seqid list"):
-    /// with `warts`, a seqidlist of only `gi|` entries ends up so.
+    /// BLAST filters nothing for an empty list ("Empty seqid list").
     pub fn is_empty_list(&self) -> bool {
         self.gis.is_empty() && self.versioned.is_empty() && self.bare.is_empty()
     }
@@ -95,7 +86,7 @@ impl IdFilter {
             }
             return Ok(());
         }
-        // a typed FASTA id: its accession(s); else the string itself
+        // A typed FASTA id contributes its accessions, anything else the string itself.
         let keys: Vec<String> = if up.contains('|') {
             match crate::db::defline::parse_fasta_ids(id) {
                 Ok(v) => v.iter().map(id_key).collect(),
@@ -137,8 +128,7 @@ impl DeflineFilter for IdFilter {
     }
 }
 
-/// The lookup key of a Seq-id: the accession with its version, upper case
-/// (`GetSeqIdString(true)`); pir and prf by their FASTA form.
+/// Upper-case `GetSeqIdString(true)`, or the FASTA form for pir and prf.
 fn id_key(id: &crate::db::defline::SeqId) -> String {
     use crate::db::defline::SeqId;
     match id {
@@ -147,8 +137,7 @@ fn id_key(id: &crate::db::defline::SeqId) -> String {
     }
 }
 
-/// `SeqDB_ReadMemorySiList`: tokens separated by white space, leading `>`
-/// skipped, `#` comments to the end of the line.
+/// Tokenizes a text list like `SeqDB_ReadMemorySiList`.
 fn list_tokens(b: &[u8]) -> Vec<String> {
     let mut out = Vec::new();
     let mut p = 0;
@@ -173,9 +162,8 @@ fn list_tokens(b: &[u8]) -> Vec<String> {
     out
 }
 
-/// A v5 binary seqidlist (`blastdb_aliastool -seqid_file_out`;
-/// seqidlist_reader.cpp): 0, file size, count, title, date, database info,
-/// then length-prefixed ids (little-endian).
+/// Reads a v5 binary seqidlist as written by `blastdb_aliastool
+/// -seqid_file_out` (see seqidlist_reader.cpp).
 fn binary_seqids(b: &[u8]) -> Result<Vec<String>, String> {
     let bad = || "Invalid seqidlist file".to_string();
     let mut p = 1usize;
@@ -217,9 +205,8 @@ fn binary_seqids(b: &[u8]) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// A taxonomy filter (`-taxids`, `-taxidlist`, `-negative_taxids`,
-/// `-negative_taxidlist`; blast_args.cpp `s_GetTaxIDList`): a definition
-/// line is kept when its taxid is in the set (negative: when it is not).
+/// Taxonomy filter for -taxids, -taxidlist and their negatives
+/// (blast_args.cpp `s_GetTaxIDList`).
 #[derive(Clone, Debug, Default)]
 pub struct TaxFilter {
     pub negative: bool,
@@ -228,7 +215,7 @@ pub struct TaxFilter {
 
 impl DeflineFilter for TaxFilter {
     fn keeps(&self, d: &Defline) -> bool {
-        // CBlast_def_line::GetTaxIds: the taxid and the links
+        // As CBlast_def_line::GetTaxIds, the links count as taxids too.
         let hit = d.taxid.into_iter().chain(d.links.iter().copied()).any(|t| self.taxids.contains(&t));
         hit != self.negative
     }
@@ -238,15 +225,13 @@ impl DeflineFilter for TaxFilter {
 }
 
 impl TaxFilter {
-    /// `ids`: the `-taxids` value (comma separated) or the `-taxidlist`
-    /// file's lines. Unless `exact` (`-no_taxid_expansion`), each taxid
-    /// brings its descendants, from `taxonomy4blast.sqlite3` on the
-    /// database search path (`CTaxonomy4BlastSQLite::GetLeafNodeTaxids`).
+    /// `ids` is the -taxids value or the -taxidlist lines. Unless `exact`
+    /// (-no_taxid_expansion), each taxid is expanded to its descendants from
+    /// taxonomy4blast.sqlite3 (`CTaxonomy4BlastSQLite::GetLeafNodeTaxids`).
     ///
-    /// Without the taxonomy database BLAST warns and then drops every
-    /// taxid, so the filter keeps everything (a whole-database search for a
-    /// one-taxon request); `warts` reproduces that, by default it is an
-    /// error naming the missing file.
+    /// Without the taxonomy database BLAST warns, drops every taxid and so
+    /// searches the whole database. That is reproduced only with `warts`;
+    /// otherwise it is an error.
     pub fn new(ids: &[String], negative: bool, exact: bool, warts: bool) -> Result<TaxFilter, String> {
         let mut set = BTreeSet::new();
         let tax = if exact {
@@ -277,7 +262,7 @@ impl TaxFilter {
         Ok(TaxFilter { negative, taxids: set })
     }
 
-    /// The ids of a `-taxidlist` file (found like a database file).
+    /// Reads a -taxidlist file, looked up like a database file.
     pub fn read_list(path: &str) -> Result<Vec<String>, String> {
         let p = crate::db::seqdb::search_path().into_iter().map(|d| d.join(path)).find(|p| p.is_file())
             .or_else(|| Some(std::path::PathBuf::from(path)).filter(|p| p.is_file()))
@@ -287,7 +272,7 @@ impl TaxFilter {
     }
 }
 
-/// `taxonomy4blast.sqlite3` (`TaxidInfo(taxid, parent)`).
+/// taxonomy4blast.sqlite3, table `TaxidInfo(taxid, parent)`.
 struct Taxonomy {
     conn: rusqlite::Connection,
 }
@@ -309,7 +294,7 @@ impl Taxonomy {
         Ok(Taxonomy { conn })
     }
 
-    /// Every descendant of `taxid` (BLAST's recursive query).
+    /// All descendants of `taxid`, using BLAST's recursive query.
     fn descendants(&self, taxid: i64) -> Result<Vec<i64>, String> {
         if taxid <= 0 {
             return Ok(Vec::new());

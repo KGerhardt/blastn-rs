@@ -1,20 +1,16 @@
-//! What a search runs against: a BLAST database or a `-subject` set, and
-//! what the engine reads from either (OIDs, lengths, packed and blastna
-//! bases, soft-mask ranges, chunks, totals). Opening one from the command
-//! line is `blastn::engine` (`Target::open`).
+//! The search target, either a BLAST database or a -subject set, and the
+//! sequence data the engine reads from it.
 
 use crate::db::seqdb::{Chunk, SeqDb, Totals, chunks};
 use crate::db::subjects::{self, Subject};
 
-/// What the engine searches: a database or a `-subject` set.
 pub enum Target {
     Db(SeqDb),
     Subjects(Vec<Subject>),
 }
 
 impl Target {
-    /// The OIDs searched, in order (a database's list is built once and
-    /// shared by every search of it).
+    /// The OIDs searched, in order.
     pub fn oids(&self) -> std::borrow::Cow<'_, [usize]> {
         match self {
             Target::Db(db) => std::borrow::Cow::Borrowed(db.searched_oids()),
@@ -29,11 +25,10 @@ impl Target {
         }
     }
 
-    /// The length for planning (unit and part sizes, timing lines): a
-    /// database subject's from its `.nin` offsets alone (at most 4 bases
-    /// over; reading the exact length touches the subject's last `.nsq`
-    /// byte, for nt a random read of the whole file), a `-subject`'s exact.
-    /// Never used where output depends on the length.
+    /// Approximate length for work planning, never for anything that affects
+    /// output. For a database it comes from the .nin offsets alone and may be
+    /// up to 4 bases over, which avoids touching the last .nsq byte of every
+    /// subject.
     pub fn plan_len(&self, oid: usize) -> usize {
         match self {
             Target::Db(db) => db.span_len(oid),
@@ -55,7 +50,7 @@ impl Target {
         }
     }
 
-    /// The subject's scan ranges when it is soft-masked (empty: unmasked).
+    /// Scan ranges of a soft-masked subject. Empty when unmasked.
     pub fn soft(&self, oid: usize) -> &[(i32, i32)] {
         match self {
             Target::Db(_) => &[],
@@ -63,9 +58,8 @@ impl Target {
         }
     }
 
-    /// The subject's chunks with each one's merge overlap, and whether the
-    /// scan takes the masked path (`subject->mask_type`; every subject of a
-    /// database search with `-db_soft_mask` / `-db_hard_mask`).
+    /// The subject's chunks with their merge overlaps, and whether the scan
+    /// takes the masked path (`subject->mask_type`).
     pub fn subject_chunks(&self, oid: usize) -> (Vec<(Chunk, i32)>, bool) {
         if let Target::Db(SeqDb { masks: Some(m), .. }) = self {
             return (m.chunks(oid, self.len(oid) as i32), true);
@@ -74,9 +68,8 @@ impl Target {
         (crate::db::mask::with_overlaps(chunks(self.len(oid) as i32, soft)), !soft.is_empty())
     }
 
-    /// The subject as the search fetches it for the ungapped re-evaluation
-    /// and the traceback: [`Target::blastna`], hard-masked bases replaced
-    /// (`-db_hard_mask`).
+    /// [`Target::blastna`] with hard-masked bases replaced, as fetched for
+    /// ungapped re-evaluation and traceback.
     pub fn blastna_search(&self, oid: usize) -> Vec<u8> {
         let mut s = self.blastna(oid);
         if let Target::Db(SeqDb { masks: Some(m), .. }) = self {
@@ -85,25 +78,22 @@ impl Target {
         s
     }
 
-    /// The runs that override a database subject's packed bases in
-    /// [`Target::blastna_search`], into `runs` (sorted, disjoint): its
-    /// ambiguity runs as blastna codes, applied in list order and clipped to
-    /// the sequence as [`SeqDb::blastna`] writes them, then the hard-mask
-    /// intervals as 10 (`-db_hard_mask`, as `DbMasks::apply_hard` writes
-    /// them). Empty for `-subject` sets (their bytes are read).
+    /// Sorted, disjoint runs that override a database subject's packed bases
+    /// in [`Target::blastna_search`]. These are the ambiguity runs as
+    /// [`SeqDb::blastna`] writes them, then hard-mask intervals as 10. Empty
+    /// for -subject sets.
     pub fn subject_runs(&self, oid: usize, runs: &mut Vec<(u32, u32, u8)>) {
         runs.clear();
         runs.extend_from_slice(&self.runs_shared(oid, true));
     }
 
-    /// The subject's override runs, built once per run and shared by every
-    /// thread (`SeqDb::run_cache`): [`Target::subject_runs`] with `hard`,
-    /// else [`Target::amb_runs`]. A traceback group or an output list used to
-    /// rebuild them per call, i.e. a genome's whole ambiguity tables per
-    /// group when probes hit every chromosome.
+    /// [`Target::subject_runs`] with `hard`, else [`Target::amb_runs`],
+    /// cached in `SeqDb::run_cache` and shared by all threads. Rebuilding
+    /// them per call cost a genome's whole ambiguity tables per traceback
+    /// group.
     pub fn runs_shared(&self, oid: usize, hard: bool) -> std::sync::Arc<[(u32, u32, u8)]> {
         let Target::Db(db) = self else { return std::sync::Arc::from(&[][..]) };
-        // without hard masks both lists are the ambiguity runs: one entry
+        // without hard masks both lists are the same, so cache one entry
         let hard = hard && db.masks.as_ref().is_some_and(|m| m.hard);
         let key = (oid as u32, hard);
         if let Some(r) = db.run_cache.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
@@ -134,9 +124,8 @@ impl Target {
         }
     }
 
-    /// A database subject's ambiguity runs as blastna codes, applied in list
-    /// order and clipped to the sequence as [`SeqDb::blastna`] writes them,
-    /// into `runs` (sorted, disjoint). Empty for `-subject` sets.
+    /// A database subject's ambiguity runs as blastna codes, sorted and
+    /// disjoint, as [`SeqDb::blastna`] writes them. Empty for -subject sets.
     pub fn amb_runs(&self, oid: usize, runs: &mut Vec<(u32, u32, u8)>) {
         runs.clear();
         runs.extend_from_slice(&self.runs_shared(oid, false));
@@ -153,9 +142,8 @@ impl Target {
         }
     }
 
-    /// [`Target::blastna_window`] into `buf`, with the subject's
-    /// [`Target::amb_runs`] given (found by binary search, not decoded per
-    /// window).
+    /// [`Target::blastna_window`] into `buf`, using precomputed
+    /// [`Target::amb_runs`].
     pub fn window_into(&self, oid: usize, from: usize, to: usize, runs: &[(u32, u32, u8)], buf: &mut Vec<u8>) {
         buf.clear();
         // clamped as blastna_window clamps
@@ -180,11 +168,11 @@ impl Target {
         buf.push(15);
     }
 
-    /// Default mode under `-db_hard_mask`: a [`Target::window_into`]
-    /// window (same `oid` and `from`) with its hard-masked bases set to
+    /// Sets hard-masked bases in a [`Target::window_into`] window to
     /// [`crate::output::render::MASKED`], so the printed alignment and its
-    /// identity counts follow the masks the search aligned against
-    /// (blast_bugs.md 1.8). No-op without hard masks.
+    /// identity counts match what the search aligned against. BLAST prints
+    /// the real bases instead; this is the default here. No-op without hard
+    /// masks.
     pub fn hard_mask_window(&self, oid: usize, from: usize, buf: &mut [u8]) {
         let Target::Db(db) = self else { return };
         let Some(m) = db.masks.as_ref().filter(|m| m.hard) else { return };
@@ -198,20 +186,17 @@ impl Target {
         }
     }
 
-    /// Whether the traceback reads hard-masked subjects (`-db_hard_mask`):
-    /// its identity count then differs from the printed letters'.
+    /// True under -db_hard_mask, where the traceback's identity count can
+    /// differ from the printed letters.
     pub fn hard_masked(&self) -> bool {
         matches!(self, Target::Db(SeqDb { masks: Some(m), .. }) if m.hard)
     }
 
-    /// The subject as the traceback reads it ([`Target::blastna_search`]),
-    /// decoded only inside the sb windows `ar.ranges` (sorted, disjoint,
-    /// within `0..len + 2`; see [`crate::seq::packed::sb_windows`]) and
-    /// appended to `ar` as its next subject: the packed bytes unpacked
-    /// through a table, the override runs ([`Target::subject_runs`], built
-    /// once here) laid over them. Every read the traceback makes must fall
-    /// inside a window (docs/parallel_proposals/decode_ranges.md §2.2); one
-    /// outside panics (slice bounds) or fails the lanes' range assertion.
+    /// Appends [`Target::blastna_search`] to `ar`, decoded only inside the
+    /// windows `ar.ranges` (sorted, disjoint, within `0..len + 2`; see
+    /// [`crate::seq::packed::sb_windows`]). Every traceback read must fall
+    /// inside a window. A read outside panics or fails the lanes' range
+    /// assertion.
     pub fn decode_windows(&self, oid: usize, ar: &mut crate::seq::packed::SubjArena) {
         let n = self.len(oid);
         let wins = std::mem::take(&mut ar.ranges);
@@ -247,8 +232,8 @@ impl Target {
         ar.ranges = wins;
     }
 
-    /// [`Target::blastna`] for positions `from..to` only (clamped),
-    /// between sentinels: position k is `window[k - from + 1]`.
+    /// [`Target::blastna`] for positions `from..to` (clamped), between
+    /// sentinels. Position k is `window[k - from + 1]`.
     pub fn blastna_window(&self, oid: usize, from: usize, to: usize) -> Vec<u8> {
         match self {
             Target::Db(db) => db.blastna_window(oid, from, to),
@@ -285,7 +270,7 @@ impl Target {
         }
     }
 
-    /// The searched range's offset in the full subject (`-subject_loc`).
+    /// Offset of the searched range in the full subject (-subject_loc).
     pub fn offset(&self, oid: usize) -> i32 {
         match self {
             Target::Db(_) => 0,
@@ -299,10 +284,9 @@ mod window_tests {
     use super::*;
     use crate::seq::packed::{SubjArena, sb_windows};
 
-    /// Random window sets over every subject of the corpus databases at
-    /// hand (ambiguous, hard-masked, 16S, zf when present): each decoded
-    /// window equals the whole-subject decode, and so does every byte read
-    /// through `Subj::view`. Databases that are missing are skipped.
+    /// Random window sets over the local test databases must decode the same
+    /// bytes as the whole subject, also through `Subj::view`. Missing
+    /// databases are skipped.
     #[test]
     fn decode_windows_matches_whole_subject() {
         let home = std::env::var("HOME").unwrap_or_default();
@@ -331,7 +315,7 @@ mod window_tests {
             }
             let tgt = Target::Db(db);
             let oids = tgt.oids().into_owned();
-            // zf: a few chromosomes only (whole decodes are 50+ MB each)
+            // only a few zf chromosomes, since whole decodes are 50+ MB each
             let pick: Vec<usize> = if oids.len() > 1000 || path.ends_with("zf") {
                 (0..if path.ends_with("zf") { 3 } else { 300 }).map(|_| oids[rnd(oids.len() as u64) as usize]).collect()
             } else {
