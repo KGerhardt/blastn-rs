@@ -40,7 +40,8 @@
 # huge.<m>: the cross.415 stretch cell (all of nt, hits) by read method m
 #   (HUGE_METHODS, default "fault pread populate"; fault = the default).
 #
-# util.<N>.<q>: the stretch pass of the build in BT_BRS_BIN (any build; the
+# util[.TAG].<N>.<q> (UTIL_TAG names the build, e.g. nb = barrier-free): the
+#   stretch pass of the build in BT_BRS_BIN (any build; the
 #   barrier-free one is prelim::scan_stretched) on
 #   nt's first N volumes (UTIL_N, default "100 415": nt_100 first, all of nt
 #   if time allows), stretch-major, default read method, by query count
@@ -101,8 +102,14 @@ if [[ ${1:-} == report ]]; then
     [[ -s $a && -s $b ]] && { cmp -s "$a" "$b" && echo "cross.$N: query == stretch" || echo "cross.$N: query != stretch (DIFF)"; }
   done
   for N in 100 415; do
-    a=util.$N.q500/out.tsv; b=cross.$N.stretch/out.tsv
-    [[ -s $a && -s $b ]] && { cmp -s "$a" "$b" && echo "util.$N.q500 == cross.$N.stretch" || echo "util.$N.q500 != cross.$N.stretch (DIFF)"; }
+    b=cross.$N.stretch/out.tsv
+    for d in util.$N.q500 util.*.$N.q500; do
+      a=$d/out.tsv
+      [[ -s $a && -s $b ]] && { cmp -s "$a" "$b" && echo "$d == cross.$N.stretch" || echo "$d != cross.$N.stretch (DIFF)"; }
+    done
+    [[ -s util.$N.q1k/out.tsv ]] && for d in util.*.$N.q1k; do
+      [[ -s $d/out.tsv ]] && { cmp -s "$d/out.tsv" util.$N.q1k/out.tsv && echo "$d == util.$N.q1k" || echo "$d != util.$N.q1k (DIFF)"; }
+    done
   done
   # utilisation (user + sys) / (T x wall) of every stretch-major cell
   echo
@@ -192,7 +199,7 @@ if [[ $CELLS == *util* ]]; then
         1k) qf=$BT_DATA/q/ncbi16s_recs.1k.fa ;;
         *) echo "UTIL_Q: 500 or 1k" >&2; continue ;;
       esac
-      run util.$N.q$qn "$NEW" "$W/aliases/nt_$N" "$qf" megablast "${UTIL_LIMIT:-4h}" BLAST_RS_DB_ORDER=stretch
+      run util${UTIL_TAG:+.$UTIL_TAG}.$N.q$qn "$NEW" "$W/aliases/nt_$N" "$qf" megablast "${UTIL_LIMIT:-4h}" BLAST_RS_DB_ORDER=stretch
     done
   done
 fi

@@ -11,7 +11,8 @@ D=/anvil/scratch/x-gerhardt/blastrs
 mkdir -p "$D/work/big_db"
 S=$D/big_db.sbatch
 # `bash big_db_submit.sh util`: only the barrier-free stretch pass cells
-# (util.<N>.q500 / .q1k on nt_100, then all of nt), after rebuilding from
+# (util.nb.<N>.q500 / .q1k on nt_100, then all of nt; nb = no barrier, next
+# to the barrier build's util.<N>.<q>), after rebuilding from
 # the new pack; worst case about 6 h
 # `bash big_db_submit.sh q1k`: the CURRENT build (per-stretch barrier) by
 # query count, read by faults: util.100.q500 + util.100.q1k (300 GB), and
@@ -24,7 +25,7 @@ if [[ ${1:-} == q1k ]]; then
   exit 0
 fi
 if [[ ${1:-} == util ]]; then
-  sbatch --job-name=bigdb_util --time=14:00:00 --export=ALL,CELLS=util "$S"
+  sbatch --job-name=bigdb_util --time=14:00:00 --export=ALL,CELLS=util,UTIL_TAG=nb "$S"
   exit 0
 fi
 sbatch --job-name=bigdb_cold --time=6:00:00 --export=ALL,CELLS=cold "$S"
