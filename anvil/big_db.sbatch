@@ -52,6 +52,14 @@
 #   (user + sys) / (T x wall), and the timing stretch parts / setups / waits
 #   / pass ("use") lines. Only when CELLS names util.
 #
+# stock.<N>.q<q>: stock BLAST 2.17 ($BT_STOCK_BIN/blastn) on the cross cells'
+#   input: megablast, 16 threads, nt's first N volumes (STOCK_N, default
+#   "1 10 50 100 415"), 500 16S records (STOCK_Q, default 500; 1k = all 1000).
+#   A kill or a timeout is a result (STOCK_LIMIT, default 6 h). report: rows
+#   and agreement with blast-rs's cell (identical only under -warts-and-all:
+#   blast-rs's default mode corrects BLAST's defects, so a difference is not
+#   an error).
+#
 # Submit with big_db_submit.sh (one job per cell group, so no job outlives
 # the 24 h wall limit).
 
@@ -113,7 +121,7 @@ if [[ ${1:-} == report ]]; then
   done
   # utilisation (user + sys) / (T x wall) of every stretch-major cell
   echo
-  awk -F'\t' -v T="$T" 'NR > 1 && $1 ~ /^(util|cross\.[0-9]+\.stretch|huge)/ {
+  awk -F'\t' -v T="$T" 'NR > 1 && $1 ~ /^(util|cross\.[0-9]+\.stretch|huge|stock)/ {
       n = split($2, p, ":"); w = 0; for (i = 1; i <= n; i++) w = w * 60 + p[i]
       u = ($3 + $4) / (T * w)
       pass = ""; if (match($9, /stretch pass [0-9.]+ s( cpu [0-9.]+ s use [0-9.]+)?/)) pass = substr($9, RSTART, RLENGTH)
@@ -122,6 +130,19 @@ if [[ ${1:-} == report ]]; then
   for m in fault pread populate; do
     a=huge.$m/out.tsv; b=cross.415.stretch/out.tsv
     [[ -s $a && -s $b ]] && { cmp -s "$a" "$b" && echo "huge.$m == cross.415.stretch" || echo "huge.$m != cross.415.stretch (DIFF)"; }
+  done
+  # stock vs blast-rs (default mode: may differ by design)
+  for d in stock.*.q*; do
+    [[ -d $d ]] || continue
+    N=${d#stock.}; N=${N%%.*}; q=${d##*.}
+    b=cross.$N.stretch/out.tsv; [[ $q == q1k ]] && b=util.nb.$N.q1k/out.tsv
+    [[ $q == q500 && $N == 415 && -s util.nb.415.q500/out.tsv ]] && b=util.nb.415.q500/out.tsv
+    if [[ -s $d/out.tsv && -s $b ]]; then
+      if cmp -s "$d/out.tsv" "$b"; then r=identical; else r="differs (blast-rs default mode)"; fi
+      echo "$d: stock rows $(wc -l < "$d/out.tsv"), blast-rs rows $(wc -l < "$b") ($(dirname "$b")): $r"
+    else
+      echo "$d: no output (see results.tsv exit/wall: a kill or timeout is a result)"
+    fi
   done
   exit 0
 fi
@@ -200,6 +221,18 @@ if [[ $CELLS == *util* ]]; then
         *) echo "UTIL_Q: 500 or 1k" >&2; continue ;;
       esac
       run util${UTIL_TAG:+.$UTIL_TAG}.$N.q$qn "$NEW" "$W/aliases/nt_$N" "$qf" megablast "${UTIL_LIMIT:-4h}" BLAST_RS_DB_ORDER=stretch
+    done
+  done
+fi
+if [[ $CELLS == *stock* ]]; then
+  for N in ${STOCK_N:-1 10 50 100 415}; do
+    for qn in ${STOCK_Q:-500}; do
+      case $qn in
+        500) qf=$W/q/16s500.fa ;;
+        1k) qf=$BT_DATA/q/ncbi16s_recs.1k.fa ;;
+        *) echo "STOCK_Q: 500 or 1k" >&2; continue ;;
+      esac
+      run stock.$N.q$qn "$BT_STOCK_BIN/blastn" "$W/aliases/nt_$N" "$qf" megablast "${STOCK_LIMIT:-6h}"
     done
   done
 fi

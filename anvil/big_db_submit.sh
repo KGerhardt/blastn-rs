@@ -30,6 +30,15 @@ fi
 # run's `timing peak rss` says whether the ~28 GB peak comes in the pass
 # (held lists: scale with the query count) or in the traceback after it
 # (decoded windows sized to the budget's headroom).
+# `bash big_db_submit.sh stock`: stock BLAST on the cross cells' input
+# (500 16S records, megablast, 16 threads): nt_1/10/50 in one job, nt_100
+# and all of nt in jobs of their own. A kill or a timeout is a result.
+if [[ ${1:-} == stock ]]; then
+  sbatch --job-name=bigdb_stock_s --time=12:00:00 --export=ALL,CELLS=stock,STOCK_N="1 10 50",STOCK_LIMIT=4h "$S"
+  sbatch --job-name=bigdb_stock_100 --time=12:00:00 --export=ALL,CELLS=stock,STOCK_N=100,STOCK_LIMIT=11h "$S"
+  sbatch --job-name=bigdb_stock_415 --time=24:00:00 --export=ALL,CELLS=stock,STOCK_N=415,STOCK_LIMIT=23h "$S"
+  exit 0
+fi
 if [[ ${1:-} == diag ]]; then
   sbatch --job-name=bigdb_diag --time=4:00:00 --export=ALL,CELLS=util,UTIL_TAG=diag,UTIL_N=415,UTIL_Q=1k "$S"
   exit 0
