@@ -31,6 +31,11 @@ pub(crate) fn budget(threads: usize) -> u64 {
     mem_per_thread().saturating_mul(threads.max(1) as u64)
 }
 
+/// Stretches a stretch-major pass scans at once at the default stretch size
+/// (claims run ahead of the lowest unfinished stretch by at most this
+/// many); one more is read ahead. See [`DbFit::in_flight`].
+pub(crate) const IN_FLIGHT: usize = 2;
+
 /// The loop order of a window's parts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Order {
@@ -59,8 +64,9 @@ pub(crate) struct DbFit {
 /// docs/plans/big_db.md):
 /// - resident (query-major) while the `.nsq` is at most half the budget:
 ///   the mapped database keeps at most half, working space the rest;
-/// - otherwise stretch-major, a stretch an eighth of the budget with two in
-///   flight: mapped pages at most a quarter, working space the rest.
+/// - otherwise stretch-major, a stretch a twelfth of the budget with
+///   [`IN_FLIGHT`] scanned at once plus one read ahead: mapped pages at most
+///   a quarter, working space the rest.
 /// Working space in either order: the window's setups (about `s_q` bytes
 /// per unmasked query base; two cache-sized parts per thread, a few MB per
 /// thread), the held prelim lists (bounded per query by the hit-list
@@ -84,12 +90,26 @@ pub(crate) fn fit(tgt: &Target, threads: usize) -> DbFit {
     let stretch_bytes = std::env::var("BLAST_RS_STRETCH_BYTES")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(budget / 8)
+        .unwrap_or(budget / (4 * (IN_FLIGHT as u64 + 1)))
         .max(1);
     DbFit { nsq_bytes, budget, resident, order, stretch_bytes }
 }
 
 impl DbFit {
+    /// Stretches scanned at once with `threads` threads: as many as the
+    /// database's share of the budget (a quarter) holds with one more read
+    /// ahead, `share / stretch_bytes - 1` (at least 1), and no more than
+    /// `max(IN_FLIGHT, threads)` -- [`IN_FLIGHT`] at the default stretch;
+    /// smaller stretches (few units each) get up to one per thread, so the
+    /// threads always have items, without claims racing far ahead of the
+    /// releases (page-cache churn: 80 kB stretches with no cap ran 5x
+    /// slower).
+    pub(crate) fn in_flight(&self, threads: usize) -> usize {
+        let share = self.budget / 4;
+        let bytes = ((share / self.stretch_bytes.max(1)).saturating_sub(1) as usize).max(1);
+        bytes.min(IN_FLIGHT.max(threads))
+    }
+
     /// The `timing db` line (BLAST_RS_TIMING).
     pub(crate) fn report(&self) -> String {
         format!("timing db nsq_bytes {} budget {} per_thread {} resident {} order {} stretch_bytes {} db_read {}",

@@ -14,10 +14,10 @@ thread_local! {
 }
 
 /// Marks this thread as running an item of a stream that has helpers.
-struct ItemGuard;
+pub(crate) struct ItemGuard;
 
 impl ItemGuard {
-    fn enter() -> Self {
+    pub(crate) fn enter() -> Self {
         IN_ITEM.with(|c| c.set(c.get() + 1));
         ItemGuard
     }

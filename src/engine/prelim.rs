@@ -645,7 +645,7 @@ pub(crate) fn run_setup(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], s
                         -> Result<Option<Vec<Vec<List<PHsp>>>>, String> {
     let t = tables(r, run, setup, bp, seed, obs)?;
     let mut st = State::new(r, run, &t, setup);
-    scan(r, run, tgt, oids, setup, bp, &t, &mut st, opts, obs, dg, saved_total, false)?;
+    scan(r, run, tgt, oids, setup, bp, &t, &mut st, opts, obs, dg, saved_total)?;
     let lists = st.finish(setup.records.len(), opts);
     t.recycle(run);
     Ok(lists)
@@ -773,13 +773,11 @@ impl<'t> State<'t> {
 }
 
 /// The setup's search over subjects `oids` (in order) from state `st`:
-/// units cut over them, run, and committed in order. `serial`: the units
-/// run on this thread alone (a stretch-major pass running many setups at
-/// once).
+/// units cut over them, run, and committed in order.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn scan(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], setup: &QueryBatch, bp: &BatchParams,
                    t: &Tables, st: &mut State, opts: RunOptions, obs: &mut impl Observer, dg: &mut (i64, i64),
-                   saved_total: &mut i64, serial: bool) -> Result<(), String> {
+                   saved_total: &mut i64) -> Result<(), String> {
     let o = &r.core;
     let ctx = Ctx {
         r, tgt, setup, bp, lookups: &t.lookups, cq: &t.cq, gs: &t.gs, matrix: run.matrix, opts, events: digests(obs),
@@ -796,11 +794,11 @@ pub(crate) fn scan(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], setup:
     // workloads are parallel across queries and calls); array and exact
     // tables carry nothing across units (docs/plan.md M9 T0)
     let hash = wf.iter().any(|w| w.hash_mode());
-    let units = units(tgt, oids, if hash || serial { 1 } else { run.threads });
+    let units = units(tgt, oids, if hash { 1 } else { run.threads });
     let chaos = chaos_seed().filter(|_| !hash);
     let unordered = matches!(writer, Writer::Collector(_)) && !digests(obs);
     // a setup of one unit runs on the calling thread (nothing to split)
-    let pool = run.th.pool().filter(|_| units.len() > 1 && !hash && !serial);
+    let pool = run.th.pool().filter(|_| units.len() > 1 && !hash);
     let stats = if chaos.is_none() && pool.is_none() {
         for u in &units {
             let outs = run_unit(&ctx, wf, &mut scratch, u)?;
@@ -847,6 +845,313 @@ pub(crate) fn scan(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], setup:
     debug_assert!(pend.is_empty(), "a cut subject missing chunks");
     timing::add(4, t_units);
     Ok(())
+}
+
+/// A setup's commits in a stretch-major pass: its writer and cut subjects,
+/// and the unit results that finished ahead of their turn.
+struct PassCommit {
+    writer: Writer,
+    pend: Pending,
+    saved: i64,
+    dg: (i64, i64),
+    /// the next (stretch, unit) to commit
+    next: (usize, usize),
+    held: std::collections::BTreeMap<(usize, usize), Vec<UOut>>,
+}
+
+/// A hash setup's stretches run one after another on one word finder (the
+/// diagonal hash carries state from subject to subject): the stretch it is
+/// at, whether a worker is on it, and stretches claimed while it was busy.
+struct PassChain {
+    busy: bool,
+    next_k: usize,
+    deferred: std::collections::BTreeSet<usize>,
+}
+
+/// A stretch opened by the pass: its units (`fine`: an array or exact
+/// setup's, `one`: a hash setup's), and its items not yet committed.
+struct PassStretch {
+    fine: Vec<Vec<Piece>>,
+    one: Vec<Vec<Piece>>,
+}
+
+/// The pass's claim cursor (stretch, setup, unit), the lowest stretch not
+/// yet finished, the stretches finished, and the first error.
+struct PassSched {
+    k: usize,
+    i: usize,
+    u: usize,
+    low: usize,
+    done: Vec<bool>,
+    err: Option<String>,
+}
+
+/// A stretch-major pass of many setups with no barrier between stretches
+/// (docs/plans/big_db.md): the items (stretch, setup, unit) are claimed in
+/// that order by every thread, each runs [`run_unit`] on a word finder of
+/// its setup, and each setup's results are committed in (stretch, unit)
+/// order -- the order [`scan`] would commit them, so its hit lists are the
+/// same. A setup of an array or exact table splits each stretch into units
+/// for `ceil(threads / setups)` threads (it carries nothing across units),
+/// so fewer setups than threads still fill every thread; a hash setup's
+/// stretches run whole and one after another ([`PassChain`]). At most
+/// `resident` stretches are claimed past the lowest unfinished one:
+/// `open(k)` runs when stretch k's first item is claimed (bring in the
+/// next), `close(k)` when its last item is committed (release it).
+///
+/// Memory, beyond the setups' states: word finders, at most
+/// `ceil(threads / setups) + 1` kept per setup (each about `s_wf` bytes per
+/// query base of its setup: the diagonal arrays); the units of at most
+/// `resident` stretches; unit results held for their turn (bounded by the
+/// items in flight, about one per thread).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scan_stretched<'t>(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize],
+                                 cuts: &[std::ops::Range<usize>], setups: &[(&'t QueryBatch, &'t BatchParams)],
+                                 tables: &'t [Tables<'t>], states: Vec<State<'t>>, opts: RunOptions,
+                                 resident: usize, open: &(dyn Fn(usize) + Sync), close: &(dyn Fn(usize) + Sync))
+                                 -> Result<Vec<(State<'t>, i64)>, String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    let o = &r.core;
+    let ns = setups.len();
+    fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        m.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    if ns == 0 || cuts.is_empty() {
+        return Ok(states.into_iter().map(|st| (st, 0)).collect());
+    }
+    let threads = run.th.count().max(1);
+    let split = threads.div_ceil(ns).max(1);
+    let keep = split + 1;
+    let ctxs: Vec<Ctx> = setups
+        .iter()
+        .zip(tables)
+        .map(|(&(setup, bp), t)| Ctx {
+            r, tgt, setup, bp, lookups: &t.lookups, cq: &t.cq, gs: &t.gs, matrix: run.matrix, opts, events: false,
+            lanes: o.gapped_calculation && t.gs.gp.greedy.is_none() && !opts.prelim_only,
+        })
+        .collect();
+    let hash: Vec<bool> = states.iter().map(|st| st.wf.iter().any(|w| w.hash_mode())).collect();
+    let any_hash = hash.iter().any(|&h| h);
+    if super::timing::on() {
+        eprintln!("timing stretch setups {} hash {} split {} in_flight {}", ns, hash.iter().filter(|&&h| h).count(), split,
+                  resident.max(1));
+    }
+    let mut wfs = Vec::with_capacity(ns);
+    let mut commits = Vec::with_capacity(ns);
+    for st in states {
+        let State { wf, writer, pend } = st;
+        wfs.push(Mutex::new(vec![wf]));
+        commits.push(Mutex::new(PassCommit { writer, pend, saved: 0, dg: (-1, -1), next: (0, 0),
+                                             held: Default::default() }));
+    }
+    let chains: Vec<Mutex<PassChain>> =
+        (0..ns).map(|_| Mutex::new(PassChain { busy: false, next_k: 0, deferred: Default::default() })).collect();
+    let opened: Vec<Mutex<Option<Arc<PassStretch>>>> = (0..cuts.len()).map(|_| Mutex::new(None)).collect();
+    // per stretch: its array or exact setups' unit count, items left
+    let nfine: Vec<AtomicUsize> = (0..cuts.len()).map(|_| AtomicUsize::new(0)).collect();
+    let left: Vec<AtomicUsize> = (0..cuts.len()).map(|_| AtomicUsize::new(0)).collect();
+    let sched = Mutex::new(PassSched { k: 0, i: 0, u: 0, low: 0, done: vec![false; cuts.len()], err: None });
+    let cv = Condvar::new();
+    // BLAST_RS_TIMING: nanoseconds waiting at the window, in open and
+    // close, and items run / left to a hash setup's busy thread
+    let tm = super::timing::on();
+    let ns_wait = AtomicUsize::new(0);
+    let ns_open = AtomicUsize::new(0);
+    let ns_close = AtomicUsize::new(0);
+    let n_items = AtomicUsize::new(0);
+    let n_deferred = AtomicUsize::new(0);
+    let since = |t: Option<std::time::Instant>, c: &AtomicUsize| {
+        if let Some(t) = t {
+            c.fetch_add(t.elapsed().as_nanos() as usize, Ordering::Relaxed);
+        }
+    };
+    let stretch = |k: usize| lock(&opened[k]).clone().expect("an open stretch");
+    let fail = |e: String| {
+        let mut s = lock(&sched);
+        s.err.get_or_insert(e);
+        cv.notify_all();
+    };
+    // the next item, (stretch, setup, unit, opened here)
+    let claim = || -> Option<(usize, usize, usize, bool)> {
+        let mut s = lock(&sched);
+        loop {
+            if s.err.is_some() || s.k >= cuts.len() {
+                return None;
+            }
+            if s.k >= s.low + resident.max(1) {
+                let t = tm.then(std::time::Instant::now);
+                s = cv.wait(s).unwrap_or_else(|e| e.into_inner());
+                since(t, &ns_wait);
+                continue;
+            }
+            let k = s.k;
+            let mut first = false;
+            let n_fine = {
+                let mut g = lock(&opened[k]);
+                if g.is_none() {
+                    let sub = &oids[cuts[k].clone()];
+                    let fine = units(tgt, sub, split);
+                    let one = if any_hash { units(tgt, sub, 1) } else { Vec::new() };
+                    let items: usize = hash.iter().map(|&h| if h { 1 } else { fine.len() }).sum();
+                    nfine[k].store(fine.len(), Ordering::Release);
+                    left[k].store(items, Ordering::Release);
+                    *g = Some(Arc::new(PassStretch { fine, one }));
+                    first = true;
+                }
+                nfine[k].load(Ordering::Acquire)
+            };
+            let (i, u) = (s.i, s.u);
+            let n_i = if hash[i] { 1 } else { n_fine };
+            if u + 1 < n_i {
+                s.u += 1;
+            } else {
+                s.u = 0;
+                if i + 1 < ns {
+                    s.i += 1;
+                } else {
+                    s.i = 0;
+                    s.k += 1;
+                }
+            }
+            if n_i == 0 {
+                continue;
+            }
+            return Some((k, i, u, first));
+        }
+    };
+    // stretch k's last item committed: released, the window moves on
+    let finished = |k: usize| {
+        let t = tm.then(std::time::Instant::now);
+        close(k);
+        since(t, &ns_close);
+        lock(&opened[k]).take();
+        let mut s = lock(&sched);
+        s.done[k] = true;
+        while s.low < cuts.len() && s.done[s.low] {
+            s.low += 1;
+        }
+        cv.notify_all();
+    };
+    // a unit's results in; every result now in turn committed
+    let deliver = |i: usize, key: (usize, usize), outs: Vec<UOut>| {
+        let mut ended = Vec::new();
+        {
+            let mut c = lock(&commits[i]);
+            c.held.insert(key, outs);
+            loop {
+                let nk = c.next;
+                let Some(outs) = c.held.remove(&nk) else { break };
+                let PassCommit { writer, pend, saved, dg, .. } = &mut *c;
+                commit(&ctxs[i], &mut (), writer, dg, saved, outs, pend);
+                let n = if hash[i] { 1 } else { nfine[nk.0].load(Ordering::Acquire) };
+                c.next = if nk.1 + 1 < n { (nk.0, nk.1 + 1) } else { (nk.0 + 1, 0) };
+                if left[nk.0].fetch_sub(1, Ordering::AcqRel) == 1 {
+                    ended.push(nk.0);
+                }
+            }
+        }
+        for k in ended {
+            finished(k);
+        }
+    };
+    let run_item = |k: usize, i: usize, u: usize, sc: &mut Scratch| -> Result<(), String> {
+        if !hash[i] {
+            let st = stretch(k);
+            let mut wf = lock(&wfs[i]).pop().unwrap_or_else(|| tables[i].word_finders(r, run, &setups[i].0.query));
+            wf.iter_mut().for_each(|x| x.reset_unit());
+            let outs = run_unit(&ctxs[i], &mut wf, sc, &st.fine[u]);
+            {
+                let mut v = lock(&wfs[i]);
+                if v.len() < keep {
+                    v.push(wf);
+                }
+            }
+            deliver(i, (k, u), outs?);
+            return Ok(());
+        }
+        {
+            let mut c = lock(&chains[i]);
+            if c.busy || c.next_k != k {
+                c.deferred.insert(k);
+                n_deferred.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+            c.busy = true;
+        }
+        let mut k = k;
+        loop {
+            let st = stretch(k);
+            let mut wf = lock(&wfs[i]).pop().expect("a hash setup's word finder");
+            let mut outs = Vec::new();
+            let mut res = Ok(());
+            for un in &st.one {
+                match run_unit(&ctxs[i], &mut wf, sc, un) {
+                    Ok(x) => outs.extend(x),
+                    Err(e) => {
+                        res = Err(e);
+                        break;
+                    }
+                }
+            }
+            lock(&wfs[i]).push(wf);
+            res?;
+            deliver(i, (k, 0), outs);
+            let mut c = lock(&chains[i]);
+            c.next_k = k + 1;
+            if c.deferred.remove(&(k + 1)) {
+                k += 1;
+            } else {
+                c.busy = false;
+                return Ok(());
+            }
+        }
+    };
+    let worker = || {
+        let mut sc = run.scratch();
+        while let Some((k, i, u, first)) = claim() {
+            if first {
+                let t = tm.then(std::time::Instant::now);
+                open(k);
+                since(t, &ns_open);
+            }
+            n_items.fetch_add(1, Ordering::Relaxed);
+            let _g = crate::seq::sched::ItemGuard::enter();
+            if let Err(e) = run_item(k, i, u, &mut sc) {
+                fail(e);
+                return;
+            }
+        }
+    };
+    let helpers = run.th.helpers();
+    match run.th.pool().filter(|p| helpers > 0 && (p.current_thread_index().is_some() || !crate::seq::sched::in_item())) {
+        Some(pool) => pool.in_place_scope(|s| {
+            for _ in 0..helpers {
+                s.spawn(|_| worker());
+            }
+            worker();
+        }),
+        None => worker(),
+    }
+    if let Some(e) = lock(&sched).err.take() {
+        return Err(e);
+    }
+    if tm {
+        let secs = |c: &AtomicUsize| c.load(Ordering::Relaxed) as f64 * 1e-9;
+        eprintln!("timing stretch waits window {:.3} thread-s open {:.3} s close {:.3} s items {} deferred {}",
+                  secs(&ns_wait), secs(&ns_open), secs(&ns_close), n_items.load(Ordering::Relaxed),
+                  n_deferred.load(Ordering::Relaxed));
+    }
+    Ok(commits
+        .into_iter()
+        .zip(wfs)
+        .map(|(c, w)| {
+            let c = c.into_inner().unwrap_or_else(|e| e.into_inner());
+            debug_assert!(c.held.is_empty() && c.pend.is_empty(), "a stretch-major setup with results left over");
+            let wf = w.into_inner().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default();
+            (State { wf, writer: c.writer, pend: c.pend }, c.saved)
+        })
+        .collect())
 }
 
 impl State<'_> {

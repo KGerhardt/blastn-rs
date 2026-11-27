@@ -1703,17 +1703,21 @@ fn stretched(b: &BatchEnv, plan: &Plan, obs: &impl Observer) -> bool {
 /// The plan's parts stretch-major (docs/plans/big_db.md): every part's
 /// setups built at once, then the database stretch by stretch (searched
 /// OIDs cut at subject boundaries, [`bigdb::stretches`]), each setup's
-/// search state ([`prelim::State`]) fed every stretch in OID order, the next
-/// stretch brought in while one is scanned and a finished one released
-/// ([`bigdb::Pages`]); then each part merged and traced back
-/// ([`finish_batch`]) and emitted in query order. Each setup sees the
-/// subjects, units and commits of a query-major run in the same order, so
-/// its hit lists are the same.
+/// search state ([`prelim::State`]) fed every stretch in OID order with no
+/// barrier between stretches ([`prelim::scan_stretched`]: items claimed in
+/// (stretch, setup, unit) order by every thread, each setup committed in
+/// order), the next stretch brought in when one is first claimed and a
+/// finished one released ([`bigdb::Pages`]); then each part merged and
+/// traced back ([`finish_batch`]) and emitted in query order. Each setup
+/// commits the subjects of a query-major run in the same order, so its hit
+/// lists are the same.
 ///
-/// Memory: every setup of the plan at once (tables, kernels, word finders,
-/// writers: about `s_q` bytes per unmasked query base, plus the held prelim
-/// lists), about two stretches' pages, and every part's hits until the
-/// last part's traceback.
+/// Memory: every setup of the plan at once (tables, kernels, writers:
+/// about `s_q` bytes per unmasked query base, plus the held prelim lists),
+/// word finders (at most `ceil(threads / setups) + 1` per setup, `s_wf`
+/// bytes per query base of the setup), at most [`bigdb::DbFit::in_flight`]
+/// + 1 stretches' pages (the database's quarter of the budget), and every part's hits until the last part's
+/// traceback.
 fn run_plan_stretched(b: &BatchEnv, plan: &Plan,
                       emit: &mut dyn FnMut(&QueryWindow, std::ops::Range<usize>, Vec<QueryHits>) -> Result<(), String>)
                       -> Result<(), String> {
@@ -1743,52 +1747,37 @@ fn run_plan_stretched(b: &BatchEnv, plan: &Plan,
         })
         .into_iter()
         .collect::<Result<_, _>>()?;
-    let states: Vec<std::sync::Mutex<(prelim::State, i64)>> = jobs
-        .iter()
-        .zip(&tables)
-        .map(|(j, t)| std::sync::Mutex::new((prelim::State::new(r, run, t, &job(j).1), 0i64)))
-        .collect();
+    let states: Vec<prelim::State> = jobs.iter().zip(&tables).map(|(j, t)| prelim::State::new(r, run, t, &job(j).1)).collect();
     let cuts = bigdb::stretches(tgt, oids, b.fit.stretch_bytes);
     if timing::on() {
         eprintln!("timing stretch parts {} setups {} stretches {} stretch_bytes {}", parts.len(), jobs.len(), cuts.len(),
                   b.fit.stretch_bytes);
     }
-    // many setups: each scans a stretch on one thread, setups side by
-    // side; few: one after another, each over the threads
-    let side_by_side = jobs.len() >= run.threads;
+    let setups: Vec<(&QueryBatch, &BatchParams)> = jobs.iter().map(|j| (&job(j).1, &job(j).2)).collect();
     let t_pass = std::time::Instant::now();
-    std::thread::scope(|s| -> Result<(), String> {
-        let mut pages = bigdb::Pages::new(tgt, oids, s);
-        pages.start(cuts.first().cloned());
-        for (k, c) in cuts.iter().enumerate() {
-            pages.start(cuts.get(k + 1).cloned());
-            let sub = &oids[c.clone()];
-            let one = |i: usize, serial: bool| -> Result<(), String> {
-                let (_, setup, bp) = job(&jobs[i]);
-                let mut g = states[i].lock().unwrap_or_else(|e| e.into_inner());
-                let (st, saved) = &mut *g;
-                prelim::scan(r, run, tgt, sub, setup, bp, &tables[i], st, opts, &mut (), &mut (-1, -1), saved, serial)
-            };
-            if side_by_side {
-                let ix: Vec<usize> = (0..jobs.len()).collect();
-                run.map(&ix, |&i| one(i, true)).into_iter().collect::<Result<(), String>>()?;
-            } else {
-                for i in 0..jobs.len() {
-                    one(i, false)?;
-                }
-            }
-            pages.release(c.clone());
-        }
-        pages.wait();
-        Ok(())
+    let cpu_pass = timing::on().then(sizing::cpu_secs).flatten();
+    // the pass: no barrier between stretches (prelim::scan_stretched); a
+    // stretch's first claim brings in the next, its last commit releases it
+    let done = std::thread::scope(|s| -> Result<Vec<(prelim::State, i64)>, String> {
+        let pages = std::sync::Mutex::new(bigdb::Pages::new(tgt, oids, s));
+        let lk = || pages.lock().unwrap_or_else(|e| e.into_inner());
+        lk().start(cuts.first().cloned());
+        let open = |k: usize| lk().start(cuts.get(k + 1).cloned());
+        let close = |k: usize| lk().release(cuts[k].clone());
+        let out = prelim::scan_stretched(r, run, tgt, oids, &cuts, &setups, &tables, states, opts, b.fit.in_flight(run.threads),
+                                         &open, &close);
+        lk().wait();
+        out
     })?;
     if timing::on() {
-        eprintln!("timing stretch pass {:.3} s", t_pass.elapsed().as_secs_f64());
+        let wall = t_pass.elapsed().as_secs_f64();
+        // the pass's core use: process CPU over threads x wall
+        let cpu = cpu_pass.zip(sizing::cpu_secs()).map_or(0.0, |(a, b)| b - a);
+        eprintln!("timing stretch pass {:.3} s cpu {:.3} s use {:.3}", wall, cpu, cpu / (run.threads.max(1) as f64 * wall.max(1e-9)));
     }
     // the setups' lists (states first: they borrow the tables)
     let mut lists: Vec<Vec<(Option<Vec<Vec<List<PHsp>>>>, i64)>> = (0..parts.len()).map(|_| Vec::new()).collect();
-    for (m, j) in states.into_iter().zip(&jobs) {
-        let (st, saved) = m.into_inner().unwrap_or_else(|e| e.into_inner());
+    for ((st, saved), j) in done.into_iter().zip(&jobs) {
         lists[j.0].push((st.finish(job(j).1.records.len(), opts), saved));
     }
     for t in tables {

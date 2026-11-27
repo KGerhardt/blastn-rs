@@ -46,6 +46,41 @@ Tiling: outer = query window (as today), middle = stretch (sized to stay
 resident), inner = every setup's lookup over the stretch. Query-major is the
 special case "one stretch = the whole database".
 
+**The pass without barriers** (`prelim::scan_stretched`, 2026-11-26). The
+first version ran each stretch as a step: every setup finished stretch k
+before any started k + 1, and with fewer setups than threads the setups took
+the stretch one after another, each over the threads. Core use fell with the
+stretch count (Anvil, 16 threads, 14 setups: 92% at 7 stretches, 67% at
+289, all of nt). Now the pass is one stream of items (stretch, setup, unit),
+claimed in that order by every thread:
+- an array or exact setup cuts each stretch into units for
+  `ceil(threads / setups)` threads (it carries nothing across units, as in
+  query-major), so fewer setups than threads still fill every thread; a
+  hash setup's stretch is one item, and its stretches run one after another
+  on its one word finder (a stretch claimed while the previous one runs is
+  left to that thread: no thread waits on it);
+- each setup commits its units in (stretch, unit) order through a small
+  reorder buffer: the order a query-major scan commits them, so its lists
+  are the same (cut subjects never cross a stretch);
+- claims run at most `in_flight` stretches past the lowest unfinished one,
+  `in_flight = min((budget / 4) / stretch_bytes - 1, max(IN_FLIGHT,
+  threads))` (at least 1): the mapped pages, `in_flight + 1` stretches with
+  the one read ahead, stay within the database's quarter of the budget. The
+  default stretch is a twelfth of the budget, so `in_flight` = `IN_FLIGHT` =
+  2; smaller stretches (few units each) get up to one per thread (uncapped,
+  claims raced ahead of the releases and the page cache churned: 80 kB
+  stretches, 5x slower). A stretch's first claim brings
+  in the next, its last commit releases it.
+Memory beyond the setups: word finders, at most `ceil(threads / setups) + 1`
+kept per setup (`s_wf` bytes per query base of the setup: the diagonal
+arrays, 8-16 B); the units of at most `IN_FLIGHT` stretches; results held
+for their turn (about one item per thread).
+
+Not changed: the query window (two cache-sized parts per thread). A larger
+window would read the database fewer times (I/O only: every setup scans every
+subject once either way) but holds more parts' prelim lists until the last
+traceback, bounded per query, not by the budget. Open.
+
 ## Exactness
 
 A setup's search over the subjects is a fold over the searched OIDs in order:
