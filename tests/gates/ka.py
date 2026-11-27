@@ -109,7 +109,11 @@ def check_exact_mode(paths):
     """Default mode: same as BLAST where BLAST does not overflow, the exact
     product where it does."""
     bad = 0
-    path = paths['r30000_uniform_0.0']
+    path = paths.get('r30000_uniform_0.0')
+    if path is None:   # --quick has no 30 kb sequence in its grid
+        path = os.path.join(SCRATCH, 'exact_30000.fa')
+        with open(path, 'w') as f:
+            f.write('>exact_30000\n' + ''.join(random.Random(30000).choices('ACGT', k=30000)) + '\n')
     for env in [{}, {'DBSIZE': '5000000000'}, {'DBSIZE': '1000000000000000'}]:
         args = ['1', '-2', '0', '0', '1', path, '2162893666', '84']
         blast = [l for l in run([KA] + args, env) if l.startswith('efflen')]
