@@ -7,6 +7,8 @@
 //! workers (a busy pool), and `call_many`. Each call gets
 //! `-num_threads <threads>` (default 8) and the pool has `pool` workers
 //! (default `threads`). Prints identical/differ counts and times per mode.
+//! Captured calls are read from `$BLASTN_RS_TESTDATA/runs/<run>`; the calls
+//! run from `ORACLE` (default `$BLASTN_RS_TESTDATA/oracle/blastprof`).
 //!
 //! `CALLCHECK=session` measures what the session store's Parquet copy adds
 //! to typed hits.
@@ -30,9 +32,16 @@ struct Call {
     want: Vec<u8>,
 }
 
+/// Root of the external reference data, from BLASTN_RS_TESTDATA.
+fn testdata() -> String {
+    std::env::var("BLASTN_RS_TESTDATA").unwrap_or_else(|_| {
+        eprintln!("set BLASTN_RS_TESTDATA to the test data root (see tests/oracle/README.md)");
+        std::process::exit(2)
+    })
+}
+
 fn load(run: &str, threads: usize) -> Vec<Call> {
-    let home = std::env::var("HOME").unwrap();
-    let e = PathBuf::from(format!("{home}/rmfast-work/runs/{run}/oracle/engine"));
+    let e = PathBuf::from(format!("{}/runs/{run}/oracle/engine", testdata()));
     let mut names: Vec<_> = std::fs::read_dir(e.join("rmblastn"))
         .unwrap()
         .filter_map(|d| d.ok()?.file_name().into_string().ok()?.strip_suffix(".meta").map(String::from))
@@ -117,8 +126,7 @@ fn main() {
     let threads: usize = a.get(1).map_or(8, |t| t.parse().unwrap());
     let workers: usize = a.get(2).map_or(threads, |t| t.parse().unwrap());
     let calls = load(run, threads);
-    let home = std::env::var("HOME").unwrap();
-    std::env::set_current_dir(std::env::var("ORACLE").unwrap_or(format!("{home}/rmfast-work/oracle/blastprof"))).unwrap();
+    std::env::set_current_dir(std::env::var("ORACLE").unwrap_or_else(|_| format!("{}/oracle/blastprof", testdata()))).unwrap();
     let libs = rmblastn::Libraries::default();
     #[cfg(feature = "store")]
     if std::env::var("CALLCHECK").as_deref() == Ok("session") {

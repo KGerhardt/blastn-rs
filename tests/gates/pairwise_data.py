@@ -14,14 +14,18 @@ queries), qdc.fa (diverged queries for dc-megablast) and qlong.fa (long
 queries the search splits). Needs the athal database (BLASTDB_ATHAL) and
 stock blastdbcmd (BLAST_BIN).
 """
+import importlib.util
 import os
 import random
 import subprocess
 import sys
 
-HOME = os.path.expanduser('~')
-BIN = os.environ.get('BLAST_BIN', f'{HOME}/rmfast-work/tools/ncbi-blast-2.17.0/ncbi-blast-2.17.0+/bin')
-ATHAL = os.environ.get('BLASTDB_ATHAL', f'{HOME}/rmfast-work/datasets/small/db/athal/athal')
+_s = importlib.util.spec_from_file_location(
+    "gatelib", os.path.join(os.path.dirname(os.path.abspath(__file__)), "gatelib.py"))
+gl = importlib.util.module_from_spec(_s); _s.loader.exec_module(gl)
+T = gl.testdata()
+BIN = os.environ.get('BLAST_BIN', f'{T}/tools/ncbi-blast-2.17.0/ncbi-blast-2.17.0+/bin')
+ATHAL = os.environ.get('BLASTDB_ATHAL', f'{T}/datasets/small/db/athal/athal')
 
 COMP = str.maketrans('ACGTRYKMSWBDHVN', 'TGCAYRMKSWVHDBN')
 

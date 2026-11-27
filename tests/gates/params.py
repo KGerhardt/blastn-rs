@@ -17,16 +17,20 @@ normalised to `paramcheck`'s form. A case passes when every line BLAST
 prints matches blast-rs's; lines BLAST does not print, such as G/EP for an
 ungapped search, are skipped. Options in OURS_ONLY go to blast-rs alone.
 """
+import importlib.util
 import os
 import random
 import re
 import subprocess
 import sys
 
-HOME = os.path.expanduser('~')
-DIGEST = f'{HOME}/rmfast-work/tools/rmblast-src/blastn.digest'
-PARAMCHECK = os.environ.get('PARAMCHECK', f'{HOME}/rmfast-work/build/blast_rs-target/release/paramcheck')
-SCRATCH = os.environ.get('SCRATCH', os.path.expanduser('~/rmfast-work/scratch/params_gate'))
+_s = importlib.util.spec_from_file_location(
+    "gatelib", os.path.join(os.path.dirname(os.path.abspath(__file__)), "gatelib.py"))
+gl = importlib.util.module_from_spec(_s); _s.loader.exec_module(gl)
+T = gl.testdata()
+DIGEST = f'{T}/tools/rmblast-src/blastn.digest'
+PARAMCHECK = os.environ.get('PARAMCHECK', f'{T}/build/blast_rs-target/release/paramcheck')
+SCRATCH = os.environ.get('SCRATCH', f'{T}/scratch/params_gate')
 OURS_ONLY = {'-warts-and-all'}
 filt = re.compile(sys.argv[sys.argv.index('--filter') + 1]) if '--filter' in sys.argv else None
 rng = random.Random(5)

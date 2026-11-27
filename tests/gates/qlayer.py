@@ -10,13 +10,16 @@ first (later sizes depend on the previous batch's search). Inputs are kept
 below the query-splitting threshold. blastn.digest (RMBlast tree) aborts on
 empty query records, so none are used here.
 """
-import os, random, re, subprocess, sys
+import importlib.util, os, random, re, subprocess, sys
 
-HOME = os.path.expanduser("~")
-C = os.environ.get("CORPUS", f"{HOME}/rmfast-work/blastn-corpus")
-DIGEST = f"{HOME}/rmfast-work/tools/rmblast-src/blastn.digest"
-OURS = os.environ.get("QLAYERCHECK", f"{HOME}/rmfast-work/build/blast_rs-target/release/qlayercheck")
-SCRATCH = os.environ.get("SCRATCH", f"{HOME}/rmfast-work/qlayer_gate")
+_s = importlib.util.spec_from_file_location(
+    "gatelib", os.path.join(os.path.dirname(os.path.abspath(__file__)), "gatelib.py"))
+gl = importlib.util.module_from_spec(_s); _s.loader.exec_module(gl)
+T = gl.testdata()
+C = os.environ.get("CORPUS", f"{T}/blastn-corpus")
+DIGEST = f"{T}/tools/rmblast-src/blastn.digest"
+OURS = os.environ.get("QLAYERCHECK", f"{T}/build/blast_rs-target/release/qlayercheck")
+SCRATCH = os.environ.get("SCRATCH", f"{T}/qlayer_gate")
 filt = re.compile(sys.argv[sys.argv.index("--filter") + 1]) if "--filter" in sys.argv else None
 
 

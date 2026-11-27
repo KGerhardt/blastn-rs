@@ -7,9 +7,10 @@
 # ORACLE is the directory the captured -db paths are relative to. RMBLASTN
 # or BLAST_RS_BIN selects the binary.
 run=$1; out=$(realpath -m "$2")
-B=${RMBLASTN:-${BLAST_RS_BIN:-$HOME/rmfast-work/build/blast_rs-target/release}/rmblastn}
-E=$HOME/rmfast-work/runs/$run/oracle/engine
-cd "${ORACLE:-$HOME/rmfast-work/oracle/blastprof}" || exit 2
+TD=${BLASTN_RS_TESTDATA:?set BLASTN_RS_TESTDATA (see tests/oracle/README.md)}
+B=${RMBLASTN:-${BLAST_RS_BIN:-$TD/build/blast_rs-target/release}/rmblastn}
+E=$TD/runs/$run/oracle/engine
+cd "${ORACLE:-$TD/oracle/blastprof}" || exit 2
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 : > "$out"

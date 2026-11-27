@@ -17,7 +17,7 @@
 # skipped when unset), REPLAYS (number of rmblastn calls, default 12).
 set -u
 B=$(realpath "$1"); QUICK=${2:-}
-W=~/rmfast-work; C=$W/blastn-corpus; A=$C/db_amb
+W=${BLASTN_RS_TESTDATA:?set BLASTN_RS_TESTDATA (see tests/oracle/README.md)}; C=$W/blastn-corpus; A=$C/db_amb
 STOCK=${STOCK:-$W/tools/rmblast-2.17.1/bin}
 SCRATCH=${SCRATCH:-}
 T=$(mktemp -d); trap 'rm -rf $T' EXIT

@@ -551,8 +551,12 @@ mod tests {
     /// Expected value is what rmblastn reports for 20p53g.matrix.
     #[test]
     fn complexity_lambda_matches_blast() {
-        let path = concat!(env!("HOME"), "/rmfast-work/src/RepeatMasker/Matrices/ncbi/nt/20p53g.matrix");
-        let Ok(m) = crate::scoring::matrix::NuclMatrix::read(path) else {
+        let Ok(td) = std::env::var("BLASTN_RS_TESTDATA") else {
+            eprintln!("BLASTN_RS_TESTDATA not set; skipping");
+            return;
+        };
+        let path = format!("{td}/src/RepeatMasker/Matrices/ncbi/nt/20p53g.matrix");
+        let Ok(m) = crate::scoring::matrix::NuclMatrix::read(&path) else {
             eprintln!("{path} not found; skipping");
             return;
         };

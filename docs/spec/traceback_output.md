@@ -1,14 +1,14 @@
 # Traceback, hit saving and tabular output (M6, M7)
 
 Written 2026-11-09 from the BLAST 2.17 source (stock tree
-`~/rmfast-work/ref/blastsrc_full/ncbi-blast-2.17.0+-src/c++`, RMBlast tree
-`~/rmfast-work/build/rmblast-instr/c++`; they differ in these stages only by
+`$BLASTN_RS_TESTDATA/ref/blastsrc_full/ncbi-blast-2.17.0+-src/c++`, RMBlast tree
+`$BLASTN_RS_TESTDATA/build/rmblast-instr/c++`; they differ in these stages only by
 RMBlast's `-RMH-` code: KA sentinels, mask level, complexity adjustment and its
 extra tabular columns) and checked against the stock 2.17.0 `blastn`.
 
 - **[verified]**: checked on the stock binary (experiments in
-  `/tmp/claude-1000/spec_m6/`, or by recomputing a column on all 466,326
-  full-column rows of the M0 conformance run, `~/rmfast-work/blastn-conformance/a`).
+  throwaway scratch directories, or by recomputing a column on all 466,326
+  full-column rows of the M0 conformance run, `$BLASTN_RS_TESTDATA/blastn-conformance/a`).
 - No mark: read from the source, not yet checked.
 
 Paths: `core/` = `src/algo/blast/core`, `api/` = `src/algo/blast/api`,

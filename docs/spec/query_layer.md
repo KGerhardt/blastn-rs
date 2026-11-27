@@ -2,7 +2,7 @@
 
 Everything between the `-query` FASTA and the concatenated, masked query a
 lookup table is built from. Read from the RMBlast 2.17.1 tree
-(`~/rmfast-work/build/rmblast-instr/c++/src`, paths below are relative to
+(`$BLASTN_RS_TESTDATA/build/rmblast-instr/c++/src`, paths below are relative to
 it) and checked against the stock 2.17.0 `blastn` on 2026-11-09.
 **[verified]** = observed on the stock binary (or on `blastn.digest` where
 noted); everything else is from the source.

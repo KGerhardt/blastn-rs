@@ -1,7 +1,7 @@
 # SeqDB semantics (BLAST 2.17): how a `-db` string becomes a database
 
 Read from `objtools/blast/seqdb_reader/` (RMBlast 2.17.1 tree,
-`~/rmfast-work/build/rmblast-instr/c++/src`) on 2026-11-09, with points marked
+`$BLASTN_RS_TESTDATA/build/rmblast-instr/c++/src`) on 2026-11-09, with points marked
 **[verified]** checked on toy databases with the built binaries. Basis for
 M1 (database layer) of `plan.md`.
 

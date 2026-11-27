@@ -27,11 +27,14 @@ reference binaries in TOOLS.
 import argparse, importlib.util, os, re, subprocess, sys, tempfile, uuid
 from concurrent.futures import ThreadPoolExecutor
 
-HOME = os.path.expanduser("~")
+_s = importlib.util.spec_from_file_location(
+    "gatelib", os.path.join(os.path.dirname(os.path.abspath(__file__)), "gatelib.py"))
+gl = importlib.util.module_from_spec(_s); _s.loader.exec_module(gl)
+T = gl.testdata()
 HERE = os.path.dirname(os.path.abspath(__file__))
-OURS = os.environ.get("BLASTN_FX", f"{HOME}/rmfast-work/build/blast_rs-target-fx/release/blastn")
-TOOLS = os.environ.get("TOOLS", f"{HOME}/rmfast-work/tools/maskers")
-REAL = [f"{HOME}/rmfast-work/corpus/A_chr21_2M.fa"]
+OURS = os.environ.get("BLASTN_FX", f"{T}/build/blast_rs-target-fx/release/blastn")
+TOOLS = os.environ.get("TOOLS", f"{T}/tools/maskers")
+REAL = [f"{T}/corpus/A_chr21_2M.fa"]
 
 spec = importlib.util.spec_from_file_location("dust_gate", os.path.join(HERE, "dust.py"))
 dg = importlib.util.module_from_spec(spec)

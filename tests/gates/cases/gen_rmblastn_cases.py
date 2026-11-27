@@ -4,25 +4,28 @@
     python3 -I tests/gates/cases/gen_rmblastn_cases.py > tests/gates/cases/rmblastn_cases.tsv
 
 Same format as frontend.tsv: id and full argument list, spaces in a value
-as \\x20, {C} for the corpus directory. The cases are every distinct
-argument set RepeatMasker passed to rmblastn in locally captured runs, with
-the query replaced by a small FASTA and calls whose -db is gone skipped,
-plus hand-written cases for rmblastn's own options and defaults.
+as \\x20, {C} for the corpus directory, {T} for $BLASTN_RS_TESTDATA. The
+cases are every distinct argument set RepeatMasker passed to rmblastn in
+locally captured runs, with the query replaced by a small FASTA and calls
+whose -db is gone skipped, plus hand-written cases for rmblastn's own
+options and defaults.
 Run with BLASTMAT set to RepeatMasker's matrix directory.
 """
 import glob
 import os
 import sys
 
-HOME = os.path.expanduser('~')
+T = os.environ.get('BLASTN_RS_TESTDATA') or sys.exit('set BLASTN_RS_TESTDATA (see tests/oracle/README.md)')
 seen, cases, skipped = set(), [], 0
 
 
 def enc(a):
+    if a.startswith(T + '/'):
+        a = '{T}' + a[len(T):]
     return a.replace(' ', '\\x20')
 
 
-for meta in sorted(glob.glob(f'{HOME}/rmfast-work/runs/*/oracle/engine/rmblastn/*.meta')):
+for meta in sorted(glob.glob(f'{T}/runs/*/oracle/engine/rmblastn/*.meta')):
     args = [l.rstrip('\n').split('\t', 1)[1] for l in open(meta) if l.startswith('arg\t')]
     out, i = [], 0
     while i < len(args):
@@ -43,7 +46,7 @@ for meta in sorted(glob.glob(f'{HOME}/rmfast-work/runs/*/oracle/engine/rmblastn/
 print(f'{len(cases)} distinct RepeatMasker argument sets, {skipped} calls skipped (database gone)', file=sys.stderr)
 
 # Hand-written cases for rmblastn's own options and defaults.
-LIB = f'{HOME}/rmfast-work/src/RepeatMasker/Libraries/CONS-Dfam_4.0/general/is.lib'
+LIB = f'{T}/src/RepeatMasker/Libraries/CONS-Dfam_4.0/general/is.lib'
 COLS = ('6 score perc_sub perc_query_gap perc_db_gap qseqid qstart qend qlen sstrand sseqid sstart send slen '
         'kdiv cpg_kdiv transi transv cpg_sites qseq sseq')
 RM = ['-db', LIB, '-query', '{C}/q/short.fa', '-outfmt', COLS, '-matrix', '25p41g.matrix', '-gapopen', '25',

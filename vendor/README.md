@@ -2,8 +2,8 @@
 
 Third-party code compiled into blast-rs by `build.rs` (masker module,
 `src/mask/`). Each directory keeps its upstream licence.
-Gate: `tests/blastn/mask_gate.py` (reference binaries in
-`~/rmfast-work/tools/maskers`).
+Gate: `tests/gates/mask.py` (reference binaries in
+`$BLASTN_RS_TESTDATA/tools/maskers`, see `tests/oracle/README.md`).
 
 | Directory | Upstream | Version | Licence | Built |
 |---|---|---|---|---|

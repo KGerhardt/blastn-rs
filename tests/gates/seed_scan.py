@@ -17,6 +17,7 @@ against EXPECTED.
 
 Environment: CORPUS (blastn corpus), SEEDSCAN (binary), SCRATCH (work dir).
 """
+import importlib.util
 import os
 import random
 import re
@@ -24,13 +25,16 @@ import subprocess
 import sys
 import time
 
-HOME = os.path.expanduser('~')
-C = os.environ.get('CORPUS', f'{HOME}/rmfast-work/blastn-corpus')
-DIGEST = f'{HOME}/rmfast-work/tools/rmblast-src/blastn.digest'
-RMB_DIGEST_BIN = f'{HOME}/rmfast-work/tools/rmblast-src/rmblastn.digest'
-MATDIR = f'{HOME}/rmfast-work/src/RepeatMasker/Matrices/ncbi/nt'
-SEEDSCAN = os.environ.get('SEEDSCAN', f'{HOME}/rmfast-work/build/blast_rs-target/release/seedscan')
-SCRATCH = os.environ.get('SCRATCH', f'{HOME}/rmfast-work/seed_scan_gate')
+_s = importlib.util.spec_from_file_location(
+    "gatelib", os.path.join(os.path.dirname(os.path.abspath(__file__)), "gatelib.py"))
+gl = importlib.util.module_from_spec(_s); _s.loader.exec_module(gl)
+T = gl.testdata()
+C = os.environ.get('CORPUS', f'{T}/blastn-corpus')
+DIGEST = f'{T}/tools/rmblast-src/blastn.digest'
+RMB_DIGEST_BIN = f'{T}/tools/rmblast-src/rmblastn.digest'
+MATDIR = f'{T}/src/RepeatMasker/Matrices/ncbi/nt'
+SEEDSCAN = os.environ.get('SEEDSCAN', f'{T}/build/blast_rs-target/release/seedscan')
+SCRATCH = os.environ.get('SCRATCH', f'{T}/seed_scan_gate')
 filt = re.compile(sys.argv[sys.argv.index('--filter') + 1]) if '--filter' in sys.argv else None
 
 

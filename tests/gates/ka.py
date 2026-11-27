@@ -11,15 +11,19 @@ beta with %.17g. blast-rs's `kacheck` prints the same. Every line must
 match, except alphabeta lines for pairs BLAST cannot look up, where the
 harness prints uninitialised memory and kacheck prints "unsupported".
 """
+import importlib.util
 import os
 import random
 import subprocess
 import sys
 
-HOME = os.path.expanduser('~')
-KA = os.environ.get('KA', f'{HOME}/rmfast-work/build/ka_harness/ka')
-KACHECK = os.environ.get('KACHECK', f'{HOME}/rmfast-work/build/blast_rs-target/release/kacheck')
-SCRATCH = os.environ.get('SCRATCH', os.path.expanduser('~/rmfast-work/scratch/ka_gate'))
+_s = importlib.util.spec_from_file_location(
+    "gatelib", os.path.join(os.path.dirname(os.path.abspath(__file__)), "gatelib.py"))
+gl = importlib.util.module_from_spec(_s); _s.loader.exec_module(gl)
+T = gl.testdata()
+KA = os.environ.get('KA', f'{T}/build/ka_harness/ka')
+KACHECK = os.environ.get('KACHECK', f'{T}/build/blast_rs-target/release/kacheck')
+SCRATCH = os.environ.get('SCRATCH', f'{T}/scratch/ka_gate')
 quick = '--quick' in sys.argv
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tools'))
 

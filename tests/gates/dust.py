@@ -11,12 +11,15 @@ may add masked bases but never remove any.
 Seeded fixtures go to $SCRATCH (default a temp dir). BLASTN and DUSTCHECK
 override the programs used.
 """
-import argparse, os, random, re, subprocess, sys, tempfile
+import argparse, importlib.util, os, random, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
-HOME = os.path.expanduser("~")
-BLASTN = os.environ.get("BLASTN", f"{HOME}/rmfast-work/tools/ncbi-blast-2.17.0/ncbi-blast-2.17.0+/bin/blastn")
-DUSTCHECK = os.environ.get("DUSTCHECK", f"{HOME}/rmfast-work/build/blast_rs-target/release/dustcheck")
+_s = importlib.util.spec_from_file_location(
+    "gatelib", os.path.join(os.path.dirname(os.path.abspath(__file__)), "gatelib.py"))
+gl = importlib.util.module_from_spec(_s); _s.loader.exec_module(gl)
+T = gl.testdata()
+BLASTN = os.environ.get("BLASTN", f"{T}/tools/ncbi-blast-2.17.0/ncbi-blast-2.17.0+/bin/blastn")
+DUSTCHECK = os.environ.get("DUSTCHECK", f"{T}/build/blast_rs-target/release/dustcheck")
 
 IUPAC_AMB = "RYMKSWBDHV"
 

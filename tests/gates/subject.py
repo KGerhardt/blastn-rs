@@ -12,17 +12,21 @@ Empty records are not covered because the instrumented build is RMBlast,
 which stops on them. Stock BLAST skips them with a warning, and blast-rs
 follows stock.
 """
+import importlib.util
 import os
 import random
 import re
 import subprocess
 import sys
 
-HOME = os.path.expanduser('~')
-C = os.environ.get('CORPUS', f'{HOME}/rmfast-work/blastn-corpus')
-DIGEST = f'{HOME}/rmfast-work/tools/rmblast-src/blastn.digest'
-DBCHECK = os.environ.get('DBCHECK', f'{HOME}/rmfast-work/build/blast_rs-target/release/dbcheck')
-SCRATCH = os.environ.get('SCRATCH', os.path.expanduser('~/rmfast-work/scratch/subject_gate'))
+_s = importlib.util.spec_from_file_location(
+    "gatelib", os.path.join(os.path.dirname(os.path.abspath(__file__)), "gatelib.py"))
+gl = importlib.util.module_from_spec(_s); _s.loader.exec_module(gl)
+T = gl.testdata()
+C = os.environ.get('CORPUS', f'{T}/blastn-corpus')
+DIGEST = f'{T}/tools/rmblast-src/blastn.digest'
+DBCHECK = os.environ.get('DBCHECK', f'{T}/build/blast_rs-target/release/dbcheck')
+SCRATCH = os.environ.get('SCRATCH', f'{T}/scratch/subject_gate')
 filt = re.compile(sys.argv[sys.argv.index('--filter') + 1]) if '--filter' in sys.argv else None
 rng = random.Random(3)
 

@@ -286,11 +286,14 @@ mod window_tests {
 
     /// Random window sets over the local test databases must decode the same
     /// bytes as the whole subject, also through `Subj::view`. Missing
-    /// databases are skipped.
+    /// databases (or BLASTN_RS_TESTDATA unset) are skipped.
     #[test]
     fn decode_windows_matches_whole_subject() {
-        let home = std::env::var("HOME").unwrap_or_default();
-        let c = format!("{home}/rmfast-work/blastn-corpus");
+        let Ok(td) = std::env::var("BLASTN_RS_TESTDATA") else {
+            eprintln!("BLASTN_RS_TESTDATA not set; skipping");
+            return;
+        };
+        let c = format!("{td}/blastn-corpus");
         let dbs: [(String, Option<&str>); 4] = [
             (format!("{c}/db_amb/amb"), None),
             (format!("{c}/db_amb/amb_dust"), Some("11")),

@@ -11,13 +11,16 @@ any set. Each script's exit status is its result.
 Builds with `--features devtools` into BLAST_RS_TARGET, and with
 `--features devtools,tantan,ultra` into BLAST_RS_TARGET_FX for mask.py.
 """
-import os, subprocess, sys, time
+import importlib.util, os, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-HOME = os.path.expanduser("~")
-TGT = os.environ.get("BLAST_RS_TARGET", f"{HOME}/rmfast-work/build/blast_rs-target")
-TGT_FX = os.environ.get("BLAST_RS_TARGET_FX", f"{HOME}/rmfast-work/build/blast_rs-target-fx")
+_s = importlib.util.spec_from_file_location(
+    "gatelib", os.path.join(os.path.dirname(os.path.abspath(__file__)), "gatelib.py"))
+gl = importlib.util.module_from_spec(_s); _s.loader.exec_module(gl)
+T = gl.testdata()
+TGT = os.environ.get("BLAST_RS_TARGET", f"{T}/build/blast_rs-target")
+TGT_FX = os.environ.get("BLAST_RS_TARGET_FX", f"{T}/build/blast_rs-target-fx")
 ORACLE = f"{ROOT}/tests/oracle"
 NICE = ["nice", "-n", "10"]
 PY = NICE + ["python3", "-I"]
@@ -25,9 +28,9 @@ CARGO = NICE + ["cargo"]
 
 
 def cli(run):
-    return ("check_cli " + run, ["bash", "-c", f"{ORACLE}/check_cli.sh {run} {HOME}/rmfast-work/scratch/cli_{run}.tsv"
-                                 f" && ! grep -q DIFFER {HOME}/rmfast-work/scratch/cli_{run}.tsv"
-                                 f" && echo \"$(grep -c identical {HOME}/rmfast-work/scratch/cli_{run}.tsv) identical\""])
+    return ("check_cli " + run, ["bash", "-c", f"{ORACLE}/check_cli.sh {run} {T}/scratch/cli_{run}.tsv"
+                                 f" && ! grep -q DIFFER {T}/scratch/cli_{run}.tsv"
+                                 f" && echo \"$(grep -c identical {T}/scratch/cli_{run}.tsv) identical\""])
 
 
 BUILD = [
@@ -38,7 +41,7 @@ LIB = ("lib tests", CARGO + ["test", "--release", "-j", "4", "--features", "devt
 TESTS = ("cargo tests", CARGO + ["test", "--release", "-j", "4", "--features", "devtools", "--target-dir", TGT])
 G = lambda name, *a: (name, PY + [f"{HERE}/{name}.py", *a])
 CONF = ("conformance", ["bash", "-c", f"JOBS=4 {' '.join(NICE)} bash {HERE}/conformance.sh run gates "
-                        f"{HOME}/rmfast-work/build/blastrs-warts.sh >/dev/null && bash {HERE}/conformance.sh cmp a gates"])
+                        f"{T}/build/blastrs-warts.sh >/dev/null && bash {HERE}/conformance.sh cmp a gates"])
 SETS = {
     "quick": [LIB, ("frontend", NICE + ["bash", f"{HERE}/frontend.sh"]), G("ka"), cli("alu_chr21_1M")],
     # Checks windowed subject decoding against whole-subject decoding on the
@@ -57,7 +60,7 @@ def main():
     if "--only" in sys.argv:
         keep = sys.argv[sys.argv.index("--only") + 1].split(",")
         steps = [s for s in steps if s[0] in keep or s[0].split()[0] in keep]
-    os.makedirs(f"{HOME}/rmfast-work/scratch", exist_ok=True)
+    os.makedirs(f"{T}/scratch", exist_ok=True)
     env = dict(os.environ, BLAST_RS_BIN=f"{TGT}/release")
     rows, ok = [], True
     for name, cmd in steps:

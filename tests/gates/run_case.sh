@@ -5,7 +5,7 @@
 # also writes per-stage digests to <id>.dg, which needs instrumented builds.
 set -uo pipefail
 PROG=$1 RES=$2 LINE=$3
-C=${CORPUS:-$HOME/rmfast-work/blastn-corpus}
+C=${CORPUS:-${BLASTN_RS_TESTDATA:?set BLASTN_RS_TESTDATA (see tests/oracle/README.md)}/blastn-corpus}
 COLS="qseqid qgi qacc qaccver qlen sseqid sallseqid sgi sallgi sacc saccver sallacc slen qstart qend sstart send qseq sseq evalue bitscore score length pident nident mismatch positive gapopen gaps ppos frames qframe sframe btop stitle salltitles sstrand qcovs qcovhsp qcovus"
 # read would merge empty tab-separated fields, so switch to another separator.
 IFS=$'\x1f' read -r id task query target outfmt args tag <<< "${LINE//$'\t'/$'\x1f'}"

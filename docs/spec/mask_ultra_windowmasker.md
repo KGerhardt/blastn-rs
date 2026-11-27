@@ -11,19 +11,19 @@ docs/decisions.md "Query masking modes beyond BLAST's DUST").
   it is **ported to Rust**, not linked. §2 is the port plan.
 
 `[verified]` marks things run for this document (2026-11-09, niced, ≤ 4
-jobs). The original scratch files in `/tmp/claude-1000/mask_scope/` are
-gone (/tmp was cleared). WindowMasker's are rebuilt persistently (2026-11-10):
-sources in `~/rmfast-work/ref/winmask_src/`, counts files in
-`~/rmfast-work/winmask-oracle/` (README there).
+jobs). The original scratch files are gone. WindowMasker's are rebuilt
+persistently (2026-11-10): sources in `$BLASTN_RS_TESTDATA/ref/winmask_src/`,
+counts files in
+`$BLASTN_RS_TESTDATA/winmask-oracle/` (README there).
 
 Source paths:
-- `ULTRA/` = `~/rmfast-work/ref/maskers/ULTRA` (HEAD 99418b9, version
+- `ULTRA/` = `$BLASTN_RS_TESTDATA/ref/maskers/ULTRA` (HEAD 99418b9, version
   string 1.2.2).
 - `NCBI/` = `ncbi-blast-2.17.0+-src/c++/`. The winmask files are extracted
-  from `~/rmfast-work/ref/ncbi-blast-2.17.0+-src.tar.gz` into
-  `~/rmfast-work/ref/winmask_src/` because they are missing from
+  from `$BLASTN_RS_TESTDATA/ref/ncbi-blast-2.17.0+-src.tar.gz` into
+  `$BLASTN_RS_TESTDATA/ref/winmask_src/` because they are missing from
   `blastsrc_full`.
-- Stock binaries: `~/rmfast-work/tools/ncbi-blast-2.17.0/ncbi-blast-2.17.0+/bin`.
+- Stock binaries: `$BLASTN_RS_TESTDATA/tools/ncbi-blast-2.17.0/ncbi-blast-2.17.0+/bin`.
 
 ---
 
@@ -75,8 +75,8 @@ start, end, period and score for every repeat on
 - reads_long, viral_q and gator_200k at `-p 10` and `-p 100`;
 - E. coli at `-p 10` (318 repeats).
 
-It works one record per call, including on multi-record files. Driver:
-`/tmp/claude-1000/mask_scope/ultra/{ultra_shim.cpp,drv.cpp}`.
+It works one record per call, including on multi-record files. Driver: a
+throwaway C++ shim and driver (`ultra_shim.cpp`, `drv.cpp`), not kept.
 
 The C ABI, as built and tested:
 
@@ -514,7 +514,7 @@ thread-independent by construction.
      (lines `s - e`, inclusive);
    - **(b)** `blastn -query Q.fa -subject tiny.fa -window_masker_db
      G.obinary -outfmt 11`, with masks extracted from the archive
-     (`/tmp/claude-1000/mask_scope/wm/asnmask.py`).
+     (with a throwaway script, `asnmask.py`).
 
 **[verified]**
 - (a) == (b) byte for byte on chr21 (7,185 intervals).

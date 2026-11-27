@@ -18,15 +18,16 @@
 # $DEPARTURES with identical stdout counts as a known departure.
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-export CORPUS=${CORPUS:-$HOME/rmfast-work/blastn-corpus}
-OUT=${OUT:-$HOME/rmfast-work/blastn-conformance}
+TD=${BLASTN_RS_TESTDATA:?set BLASTN_RS_TESTDATA (see tests/oracle/README.md)}
+export CORPUS=${CORPUS:-$TD/blastn-corpus}
+OUT=${OUT:-$TD/blastn-conformance}
 MATRIX=${MATRIX:-$HERE/cases/matrix.tsv}
 # Cases whose exit status differs on purpose (stdout must still match),
 # as id <tab> reason.
 DEPARTURES=${DEPARTURES:-$HERE/cases/conformance_departures.tsv}
 JOBS=${JOBS:-8}
-STOCK=$HOME/rmfast-work/tools/ncbi-blast-2.17.0/ncbi-blast-2.17.0+/bin/blastn
-RMB=$HOME/rmfast-work/tools/rmblast-2.17.1/bin/blastn
+STOCK=$TD/tools/ncbi-blast-2.17.0/ncbi-blast-2.17.0+/bin/blastn
+RMB=$TD/tools/rmblast-2.17.1/bin/blastn
 
 cases() { grep -v '^#' "$MATRIX" | grep -E "${FILTER:-.}" || true; }
 

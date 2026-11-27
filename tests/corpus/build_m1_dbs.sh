@@ -4,7 +4,7 @@
 # 2.17.0 into <corpus>/db_m1 from the corpus FASTA files.
 set -euo pipefail
 C=${1:?usage: build_m1_dbs.sh <corpus dir> [makeblastdb]}
-MK=${2:-$HOME/rmfast-work/tools/ncbi-blast-2.17.0/ncbi-blast-2.17.0+/bin/makeblastdb}
+MK=${2:-${BLASTN_RS_TESTDATA:?set BLASTN_RS_TESTDATA (see tests/oracle/README.md)}/tools/ncbi-blast-2.17.0/ncbi-blast-2.17.0+/bin/makeblastdb}
 D=$C/db_m1; mkdir -p "$D"
 mk() { "$MK" -dbtype nucl "$@" > /dev/null; }
 # Format version 4.

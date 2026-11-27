@@ -1,7 +1,7 @@
 # BLAST 2.17.0 internals relevant to rmblastn
 
 Read from `ncbi-blast-2.17.0+-src` (extracted core files in
-`~/rmfast-work/ref/blastsrc/`). Paths below are under
+`$BLASTN_RS_TESTDATA/ref/blastsrc/`). Paths below are under
 `c++/src/algo/blast/core/` or `c++/include/algo/blast/core/`. The code is
 public domain, so excerpts are quoted directly. **The exact loop is the
 specification**: X-drop variants differ in details that change results.

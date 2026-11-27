@@ -3,16 +3,20 @@
 //! order.
 //!
 //! Needs a local test corpus with a `-parse_seqids` database and
-//! RepeatMasker's matrices; skipped when they are missing.
+//! RepeatMasker's matrices under BLASTN_RS_TESTDATA; skipped when they are
+//! missing.
 
 use blast_rs::rmblastn::{call, Libraries};
 use std::path::PathBuf;
 
 #[test]
 fn filters_are_part_of_the_cache_key() {
-    let home = std::env::var("HOME").unwrap_or_default();
-    let corpus = PathBuf::from(&home).join("rmfast-work/blastn-corpus");
-    let mats = PathBuf::from(&home).join("rmfast-work/src/RepeatMasker/Matrices/ncbi/nt");
+    let Ok(td) = std::env::var("BLASTN_RS_TESTDATA") else {
+        eprintln!("skipped: BLASTN_RS_TESTDATA not set");
+        return;
+    };
+    let corpus = PathBuf::from(&td).join("blastn-corpus");
+    let mats = PathBuf::from(&td).join("src/RepeatMasker/Matrices/ncbi/nt");
     let db = corpus.join("db/viral_ps");
     if !db.with_extension("nsq").exists() || !mats.join("14p41g.matrix").exists() {
         eprintln!("skipped: corpus or RepeatMasker matrices not found");

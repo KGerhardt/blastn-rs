@@ -15,17 +15,21 @@ reject the database.
 Fixtures such as alias files and symlinked volumes are written to
 <corpus>/db_alias.
 """
+import importlib.util
 import os
 import re
 import subprocess
 import sys
 
-HOME = os.path.expanduser('~')
-C = os.environ.get('CORPUS', f'{HOME}/rmfast-work/blastn-corpus')
-BIN = f'{HOME}/rmfast-work/tools/ncbi-blast-2.17.0/ncbi-blast-2.17.0+/bin'
-DIGEST = f'{HOME}/rmfast-work/tools/rmblast-src/blastn.digest'
-DBCHECK = os.environ.get('DBCHECK', f'{HOME}/rmfast-work/build/blast_rs-target/release/dbcheck')
-SCRATCH = os.environ.get('SCRATCH', os.path.expanduser('~/rmfast-work/scratch/db_gate'))
+_s = importlib.util.spec_from_file_location(
+    "gatelib", os.path.join(os.path.dirname(os.path.abspath(__file__)), "gatelib.py"))
+gl = importlib.util.module_from_spec(_s); _s.loader.exec_module(gl)
+T = gl.testdata()
+C = os.environ.get('CORPUS', f'{T}/blastn-corpus')
+BIN = f'{T}/tools/ncbi-blast-2.17.0/ncbi-blast-2.17.0+/bin'
+DIGEST = f'{T}/tools/rmblast-src/blastn.digest'
+DBCHECK = os.environ.get('DBCHECK', f'{T}/build/blast_rs-target/release/dbcheck')
+SCRATCH = os.environ.get('SCRATCH', f'{T}/scratch/db_gate')
 A = f'{C}/db_alias'
 DB = f'{C}/db'
 M1 = f'{C}/db_m1'

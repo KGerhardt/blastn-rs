@@ -4,8 +4,9 @@
 //! append order, each call's typed hits must print the same rows, and the
 //! calls table must list every call.
 //!
-//! Needs locally captured rmblastn calls and `zstd`; skipped when they are
-//! missing. `REPLAYS` sets the number of calls (default 12).
+//! Needs locally captured rmblastn calls under BLASTN_RS_TESTDATA and
+//! `zstd`; skipped when they are missing. `REPLAYS` sets the number of calls
+//! (default 12).
 
 #![cfg(feature = "store")]
 
@@ -61,9 +62,12 @@ fn captured(engine: &Path, n: usize) -> Vec<Captured> {
 
 #[test]
 fn session_store_renders_the_captured_calls() {
-    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
-    let engine = home.join("rmfast-work/runs/alu_chr21_1M/oracle/engine");
-    let oracle = std::env::var("ORACLE").map(PathBuf::from).unwrap_or_else(|_| home.join("rmfast-work/oracle/blastprof"));
+    let Ok(td) = std::env::var("BLASTN_RS_TESTDATA").map(PathBuf::from) else {
+        eprintln!("skipped: BLASTN_RS_TESTDATA not set");
+        return;
+    };
+    let engine = td.join("runs/alu_chr21_1M/oracle/engine");
+    let oracle = std::env::var("ORACLE").map(PathBuf::from).unwrap_or_else(|_| td.join("oracle/blastprof"));
     let have_zstd = std::process::Command::new("zstd").arg("-V").output().is_ok();
     if !engine.join("rmblastn").is_dir() || !oracle.is_dir() || !have_zstd {
         eprintln!("skipped: captured RepeatMasker calls, the oracle directory or zstd not found");

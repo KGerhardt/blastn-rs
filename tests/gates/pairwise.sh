@@ -14,7 +14,7 @@
 # as -max_target_seqs.
 set -u
 B=$(realpath "$1")
-W=~/rmfast-work
+W=${BLASTN_RS_TESTDATA:?set BLASTN_RS_TESTDATA (see tests/oracle/README.md)}
 STOCK=${STOCK:-$W/tools/ncbi-blast-2.17.0/ncbi-blast-2.17.0+/bin}
 DATA=${DATA:-$W/pairwise/data}
 HERE=$(cd "$(dirname "$0")" && pwd)

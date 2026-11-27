@@ -15,8 +15,7 @@ nice 10, holding $BENCH_ROOT/.lock.
 import argparse, fcntl, glob, hashlib, json, os, random, shutil, statistics as st, subprocess, sys, time
 from collections import defaultdict
 
-HOME = os.path.expanduser("~")
-W = os.environ.get("RMFAST_WORK", f"{HOME}/rmfast-work")
+W = os.environ.get("BLASTN_RS_TESTDATA") or sys.exit("set BLASTN_RS_TESTDATA (see tests/oracle/README.md)")
 C = f"{W}/blastn-corpus"
 ORACLE = f"{W}/oracle/blastprof"
 ROOT = os.environ.get("BENCH_ROOT", f"{W}/bench")
@@ -298,7 +297,7 @@ def check_paths(wls, bin_dir):
     for p in paths:
         rp = os.path.realpath(p)
         if rp.startswith("/mnt/") or fs_type(rp) in ("9p", "v9fs", "drvfs", "fuse"):
-            sys.exit(f"refusing {p}: not on a Linux filesystem (ext4 only, never /mnt/c)")
+            sys.exit(f"refusing {p}: not on a Linux filesystem (ext4 only, never a Windows mount)")
 
 
 def env_info(args, bin_dir):

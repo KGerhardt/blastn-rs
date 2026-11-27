@@ -6,14 +6,14 @@ per-HSP e-value and bit score. All four tasks, reward/penalty scoring only
 (RMBlast matrix scoring keeps its own path; see §7).
 
 Written 2026-11-09 from the RMBlast 2.17.1 source tree
-(`~/rmfast-work/build/rmblast-instr/c++/src/algo/blast/core`; every `-RMH-`
+(`$BLASTN_RS_TESTDATA/build/rmblast-instr/c++/src/algo/blast/core`; every `-RMH-`
 change in these functions is gated on `read_in_matrix` / `matrix_only_scoring`,
 so reward/penalty runs take the stock 2.17 code). **[verified]** means checked
 on the binaries:
 - stock `ncbi-blast-2.17.0+/bin/blastn`;
 - `blastn.digest` (byte-identical output to stock on every run below);
 - a C harness linking the instrumented build's `libblast-static.a`:
-  `~/rmfast-work/build/ka_harness/ka.c`. It calls `BlastSetup_ScoreBlkInit` and
+  `$BLASTN_RS_TESTDATA/build/ka_harness/ka.c`. It calls `BlastSetup_ScoreBlkInit` and
   `BLAST_CalcEffLengths` on one FASTA query and prints the matrix, the
   ideal/ungapped/gapped KA blocks, alpha/beta, the length adjustment and the
   search space, all with `%.17g`. It reproduced the digest's E lines bit for

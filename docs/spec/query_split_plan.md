@@ -6,7 +6,7 @@ Written 2026-11-11 by a planning agent; nothing was edited or built.
 cases in `e2e_gate.py --filter ^split/`, plus `SLOW=1` natural splits) is
 byte-identical to stock on the first run, so step 7's extra digests weren't
 needed. The default mode splits as BLAST does (user decision); step 8 (D1–D6
-as warts) waits on evidence per decisions.md. BLAST sources are cited relative to `~/rmfast-work/build/rmblast-instr/c++/src/algo/blast/`. Results of stock and instrumented runs (under `nice`, with `RMB_DIGEST=/dev/stderr`) are marked **[run]**.
+as warts) waits on evidence per decisions.md. BLAST sources are cited relative to `$BLASTN_RS_TESTDATA/build/rmblast-instr/c++/src/algo/blast/`. Results of stock and instrumented runs (under `nice`, with `RMB_DIGEST=/dev/stderr`) are marked **[run]**.
 
 ## 1. What BLAST does with a split batch
 
@@ -187,7 +187,7 @@ Consequences:
 
 ## 4. Digests that localize differences
 - **Available now (no rebuild):** `T` lines from `blastn.digest`. Per (oid, global query), the tries pin the order and gapped starts of the prelim HSPs that reached traceback, and the list count pins the merge heap. The chunk `P`/`G` lines.
-- **New hooks** (an `instrument_split.py` beside the other `~/rmfast-work/build/instrument_*.py`):
+- **New hooks** (an `instrument_split.py` beside the other `$BLASTN_RS_TESTDATA/build/instrument_*.py`):
   - **`C chunk overlap nq (gq ctx_plus ctx_minus off_plus off_minus)…`** at `BlastHSPStreamMerge` entry. Pins step 1.
   - **`H chunk gq nlists hash`** after the final score-sort loop; the hash runs per list in array order over (oid, hspcnt, per HSP: context, score, q.off, q.end, s.off, s.end, q.gs, s.gs, e-value bits). Pins steps 2 and 4.
   - **`U` with e-value bits.** `instrument_traceback.py` documents a `U` line, but the built binary printed none: there is no `U` emitter in the current tree.

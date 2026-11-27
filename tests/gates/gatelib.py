@@ -9,8 +9,10 @@ directory off sys.path:
         "gatelib", os.path.join(os.path.dirname(os.path.abspath(__file__)), "gatelib.py"))
     gl = importlib.util.module_from_spec(_s); _s.loader.exec_module(gl)
 
-Paths, each overridable by an environment variable of the same name:
-- WORK: base of the local test setup; CORPUS: the blastn test corpus
+External reference data is found under BLASTN_RS_TESTDATA (see
+tests/oracle/README.md); testdata() returns it. Paths below it, each
+overridable by an environment variable of the same name:
+- CORPUS: the blastn test corpus
 - BLAST_RS_BIN: directory with the blast-rs release binaries
 - STOCK, RMB: bin directories of NCBI BLAST 2.17.0 and RMBlast 2.17.1
 - DIGEST_BIN: instrumented BLAST builds (blastn.digest, rmblastn.digest)
@@ -24,8 +26,16 @@ import os
 import re
 import sys
 
-HOME = os.path.expanduser("~")
-WORK = os.environ.get("WORK", f"{HOME}/rmfast-work")
+
+def testdata():
+    """Root of the external reference data, from BLASTN_RS_TESTDATA."""
+    d = os.environ.get("BLASTN_RS_TESTDATA")
+    if not d:
+        sys.exit("set BLASTN_RS_TESTDATA to the test data root (see tests/oracle/README.md)")
+    return d
+
+
+WORK = testdata()
 CORPUS = os.environ.get("CORPUS", f"{WORK}/blastn-corpus")
 BLAST_RS_BIN = os.environ.get("BLAST_RS_BIN", f"{WORK}/build/blast_rs-target/release")
 STOCK = os.environ.get("STOCK", f"{WORK}/tools/ncbi-blast-2.17.0/ncbi-blast-2.17.0+/bin")

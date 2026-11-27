@@ -4,19 +4,28 @@
 //! `rmblastn::call_many` on a pool of T workers (default 1), each call also
 //! given `-num_threads T`. Outputs are written to stdout in call order.
 //! Runs from the directory in `ORACLE`, since the calls' -db paths are
-//! relative to it.
+//! relative to it. Captured calls are read from
+//! `$BLASTN_RS_TESTDATA/runs/<run>`; `ORACLE` defaults to
+//! `$BLASTN_RS_TESTDATA/oracle/blastprof`.
 
 use blast_rs::rmblastn;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+
+/// Root of the external reference data, from BLASTN_RS_TESTDATA.
+fn testdata() -> String {
+    std::env::var("BLASTN_RS_TESTDATA").unwrap_or_else(|_| {
+        eprintln!("set BLASTN_RS_TESTDATA to the test data root (see tests/oracle/README.md)");
+        std::process::exit(2)
+    })
+}
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let run = a.first().expect("usage: callmany <run> [-threads T]");
     let threads: usize = a.iter().position(|x| x == "-threads").and_then(|i| a.get(i + 1)).map_or(1, |t| t.parse().unwrap());
     let warts = a.iter().any(|x| x == "-warts-and-all");
-    let home = std::env::var("HOME").unwrap();
-    let e = PathBuf::from(format!("{home}/rmfast-work/runs/{run}/oracle/engine"));
+    let e = PathBuf::from(format!("{}/runs/{run}/oracle/engine", testdata()));
     let mut names: Vec<String> = std::fs::read_dir(e.join("rmblastn"))
         .unwrap()
         .filter_map(|d| d.ok()?.file_name().into_string().ok()?.strip_suffix(".meta").map(String::from))
@@ -57,7 +66,7 @@ fn main() {
         }
         calls.push((kept, mat, std::fs::read(e.join("blobs").join(&sha)).unwrap()));
     }
-    std::env::set_current_dir(std::env::var("ORACLE").unwrap_or(format!("{home}/rmfast-work/oracle/blastprof"))).unwrap();
+    std::env::set_current_dir(std::env::var("ORACLE").unwrap_or_else(|_| format!("{}/oracle/blastprof", testdata()))).unwrap();
     let libs = rmblastn::Libraries::default();
     let pool = blast_rs::rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
     let many: Vec<rmblastn::Call> =

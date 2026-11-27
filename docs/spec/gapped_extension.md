@@ -1,7 +1,7 @@
 # M5: the preliminary gapped stage for blastn (all tasks)
 
 Read from the RMBlast 2.17 tree
-(`~/rmfast-work/build/rmblast-instr/c++/src/algo/blast/core`) and checked on
+(`$BLASTN_RS_TESTDATA/build/rmblast-instr/c++/src/algo/blast/core`) and checked on
 2026-11-09 against `blastn.digest` G lines (stock `blastn` gives the same
 `-outfmt 6` output as `blastn.digest` on every task tested). Paths are under
 `algo/blast/core` unless stated.
@@ -557,8 +557,8 @@ greedy is invisible to it, except internals that don't reach the output:
   from `blast_gapalign.c` with a hand-built `BlastScoreBlk`.
 
 That gives a per-extension oracle, which is how the [verified] items above
-were checked (`~/rmfast-work/build/greedy_harness/`: `harness.c`, `wrap.c`, `dp.c`;
-throwaway). Keep one in `~/rmfast-work/build` to fuzz the Rust greedy
+were checked (`$BLASTN_RS_TESTDATA/build/greedy_harness/`: `harness.c`, `wrap.c`, `dp.c`;
+throwaway). Keep one in `$BLASTN_RS_TESTDATA/build` to fuzz the Rust greedy
 against before any G-line runs.
 
 ## 6. Coverage, gaps, order, edge cases

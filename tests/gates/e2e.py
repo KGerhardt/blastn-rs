@@ -15,16 +15,19 @@ reference even where blast-rs corrects a BLAST defect by default. Fixtures
 are the blastn corpus and the queries seed_scan.py generates; run it once
 first.
 """
-import glob, hashlib, json, os, re, subprocess, sys, time
+import glob, hashlib, importlib.util, json, os, re, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 
-HOME = os.path.expanduser("~")
-C = os.environ.get("CORPUS", f"{HOME}/rmfast-work/blastn-corpus")
-SG = os.environ.get("SEEDGATE", f"{HOME}/rmfast-work/seed_scan_gate")
-STOCK = os.environ.get("BLASTN", f"{HOME}/rmfast-work/tools/ncbi-blast-2.17.0/ncbi-blast-2.17.0+/bin/blastn")
-OURS = os.environ.get("OURS", f"{HOME}/rmfast-work/build/blast_rs-target/release/blastn")
+_s = importlib.util.spec_from_file_location(
+    "gatelib", os.path.join(os.path.dirname(os.path.abspath(__file__)), "gatelib.py"))
+gl = importlib.util.module_from_spec(_s); _s.loader.exec_module(gl)
+T = gl.testdata()
+C = os.environ.get("CORPUS", f"{T}/blastn-corpus")
+SG = os.environ.get("SEEDGATE", f"{T}/seed_scan_gate")
+STOCK = os.environ.get("BLASTN", f"{T}/tools/ncbi-blast-2.17.0/ncbi-blast-2.17.0+/bin/blastn")
+OURS = os.environ.get("OURS", f"{T}/build/blast_rs-target/release/blastn")
 filt = re.compile(sys.argv[sys.argv.index("--filter") + 1]) if "--filter" in sys.argv else None
-CACHE = os.environ.get("CACHE", f"{HOME}/rmfast-work/blastn-e2e-cache")
+CACHE = os.environ.get("CACHE", f"{T}/blastn-e2e-cache")
 NO_CACHE = "--no-cache" in sys.argv
 JOBS = int(sys.argv[sys.argv.index("--jobs") + 1]) if "--jobs" in sys.argv else 4
 
@@ -222,7 +225,7 @@ def spot_cases():
         out.append((f"spot/{task}/viral_q/batch", task, "viral_q", "viral", cols, {"BATCH_SIZE": "20000"}))
     out.append(("spot/megablast/chr1p2M/chr21", "megablast", "chr1p2M", "chr21", cols))
     for c in ["small", "small_u3"]:
-        wm = os.path.expanduser(f"~/rmfast-work/winmask-oracle/{c}.obinary")
+        wm = f"{T}/winmask-oracle/{c}.obinary"
         out.append((f"spot/blastn/winmask/{c}", "blastn", "trN", "chr21", cols + ["-window_masker_db", wm]))
         out.append((f"spot/megablast/winmask/{c}", "megablast", "trN", "chr21", cols + ["-window_masker_db", wm]))
     return out

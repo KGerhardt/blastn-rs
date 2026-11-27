@@ -75,7 +75,7 @@ def main():
     dbfa = os.path.join(corpus, "dbfa")
     os.makedirs(q, exist_ok=True)
     os.makedirs(dbfa, exist_ok=True)
-    rm = os.path.expanduser("~/rmfast-work")
+    rm = os.environ.get("BLASTN_RS_TESTDATA") or sys.exit("set BLASTN_RS_TESTDATA (see tests/oracle/README.md)")
 
     bact_ids = ["NC_000913.3", "NC_003197.2", "NC_000964.3", "NC_002516.2"]
     bact = [read_fasta(os.path.join(dl, a + ".fa"))[0] for a in bact_ids]

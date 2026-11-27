@@ -18,17 +18,20 @@ Counts files live in $WMDIR, built with stock `windowmasker -mk_counts` and
 -convert. Derived variants (no header, obinary v1, no bit array) are made
 here. Every case must match exactly.
 """
-import argparse, os, random, re, shutil, struct, subprocess, sys, tempfile
+import argparse, importlib.util, os, random, re, shutil, struct, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
-HOME = os.path.expanduser("~")
-BIN = f"{HOME}/rmfast-work/tools/ncbi-blast-2.17.0/ncbi-blast-2.17.0+/bin"
+_s = importlib.util.spec_from_file_location(
+    "gatelib", os.path.join(os.path.dirname(os.path.abspath(__file__)), "gatelib.py"))
+gl = importlib.util.module_from_spec(_s); _s.loader.exec_module(gl)
+T = gl.testdata()
+BIN = f"{T}/tools/ncbi-blast-2.17.0/ncbi-blast-2.17.0+/bin"
 BLASTN = os.environ.get("BLASTN", f"{BIN}/blastn")
 WINDOWMASKER = os.environ.get("WINDOWMASKER", f"{BIN}/windowmasker")
-CHECK = os.environ.get("WINMASKCHECK", f"{HOME}/rmfast-work/build/blast_rs-target/release/winmaskcheck")
-WMDIR = os.environ.get("WMDIR", f"{HOME}/rmfast-work/winmask-oracle")
-CORPUS = f"{HOME}/rmfast-work/corpus"
-BCORPUS = f"{HOME}/rmfast-work/blastn-corpus"
+CHECK = os.environ.get("WINMASKCHECK", f"{T}/build/blast_rs-target/release/winmaskcheck")
+WMDIR = os.environ.get("WMDIR", f"{T}/winmask-oracle")
+CORPUS = f"{T}/corpus"
+BCORPUS = f"{T}/blastn-corpus"
 
 
 def read_fa(path, limit=None):
