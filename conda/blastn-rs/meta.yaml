@@ -1,4 +1,4 @@
-{% set name = "blast-rs" %}
+{% set name = "blastn-rs" %}
 {% set version = "0.1.0" %}
 
 package:
@@ -10,7 +10,7 @@ source:
   # local test build (conda/README.md): the checkout itself
   path: {{ environ["BLAST_RS_SRC"] }}
 {% else %}
-  url: https://github.com/KGerhardt/blast-rs/archive/refs/tags/v{{ version }}.tar.gz
+  url: https://github.com/KGerhardt/blastn-rs/archive/refs/tags/v{{ version }}.tar.gz
   sha256: 0000000000000000000000000000000000000000000000000000000000000000
 {% endif %}
 
@@ -47,10 +47,10 @@ test:
     - alnconvert --help
 
 about:
-  home: https://github.com/KGerhardt/blast-rs
+  home: https://github.com/KGerhardt/blastn-rs
   summary: NCBI BLAST blastn and RMBlast rmblastn in Rust with identical results, Parquet output and Python bindings
   description: |
-    blast-rs reimplements BLAST+'s blastn tasks (megablast, dc-megablast,
+    blastn-rs reimplements BLAST+'s blastn tasks (megablast, dc-megablast,
     blastn, blastn-short), RMBlast's rmblastn and makeblastdb. The programs
     are installed as blastn-rs, rmblastn-rs and makeblastdb-rs so they can sit
     beside the blast and rmblast packages; blastres and alnconvert view and
@@ -63,7 +63,7 @@ about:
     - THIRDPARTY.yml
     - vendor/longdust/LICENSE.txt
     - vendor/ULTRA/LICENSE
-  dev_url: https://github.com/KGerhardt/blast-rs
+  dev_url: https://github.com/KGerhardt/blastn-rs
 
 extra:
   recipe-maintainers:

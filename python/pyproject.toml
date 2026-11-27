@@ -3,7 +3,7 @@ requires = ["maturin>=1.7,<2"]
 build-backend = "maturin"
 
 [project]
-name = "blast-rs"
+name = "blastn-rs"
 version = "0.1.0"
 description = "Read, filter, summarise and convert blast-rs / BLAST result files as polars DataFrames"
 readme = "README.md"
