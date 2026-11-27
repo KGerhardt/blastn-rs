@@ -40,7 +40,8 @@
 # huge.<m>: the cross.415 stretch cell (all of nt, hits) by read method m
 #   (HUGE_METHODS, default "fault pread populate"; fault = the default).
 #
-# util.<N>.<q>: the barrier-free stretch pass (prelim::scan_stretched) on
+# util.<N>.<q>: the stretch pass of the build in BT_BRS_BIN (any build; the
+#   barrier-free one is prelim::scan_stretched) on
 #   nt's first N volumes (UTIL_N, default "100 415": nt_100 first, all of nt
 #   if time allows), stretch-major, default read method, by query count
 #   (UTIL_Q, default "500 1k": the 500-record 16S set, 14 parts at 16

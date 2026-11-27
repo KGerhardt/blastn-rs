@@ -13,6 +13,16 @@ S=$D/big_db.sbatch
 # `bash big_db_submit.sh util`: only the barrier-free stretch pass cells
 # (util.<N>.q500 / .q1k on nt_100, then all of nt), after rebuilding from
 # the new pack; worst case about 6 h
+# `bash big_db_submit.sh q1k`: the CURRENT build (per-stretch barrier) by
+# query count, read by faults: util.100.q500 + util.100.q1k (300 GB), and
+# util.415.q1k (all of nt; its 500-record twin is huge.fault). Does more
+# queries (parts >= threads) remove the idle cores without the
+# barrier-free pass? No rebuild needed.
+if [[ ${1:-} == q1k ]]; then
+  sbatch --job-name=bigdb_q1k_100 --time=6:00:00 --export=ALL,CELLS=util,UTIL_N=100,UTIL_Q="500 1k",BLAST_RS_DB_READ=fault "$S"
+  sbatch --job-name=bigdb_q1k_415 --time=6:00:00 --export=ALL,CELLS=util,UTIL_N=415,UTIL_Q=1k,BLAST_RS_DB_READ=fault "$S"
+  exit 0
+fi
 if [[ ${1:-} == util ]]; then
   sbatch --job-name=bigdb_util --time=14:00:00 --export=ALL,CELLS=util "$S"
   exit 0
