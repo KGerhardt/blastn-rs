@@ -11,7 +11,7 @@ source:
   path: {{ environ["BLAST_RS_SRC"] }}
 {% else %}
   url: https://github.com/KGerhardt/blastn-rs/archive/refs/tags/v{{ version }}.tar.gz
-  sha256: 0000000000000000000000000000000000000000000000000000000000000000
+  sha256: 60f0e2fed61904d7113aec013f9cdc013533ac44482a1379de94acb8578c6bde
 {% endif %}
 
 build:
