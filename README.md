@@ -68,19 +68,37 @@ This is here as a historical record that helps to contextualize why I did some o
 
 [strategies pic]
 
-The point here is that the old trick of splitting the queries is a usually safe way to get good performance and scaling out of BLAST, because there's times it just doesn't do a great job of that. The worst case split queries case is just barely behind the best case threading approach for WXX, and otherwise it's faster.
+The point here is that the old trick of splitting the queries is a usually safe way to get better scaling performance and scaling out of BLAST, because there's times it just doesn't do a great job of that. The worst case split queries case is just barely behind the best case threading approach for WXX, and otherwise it's faster. I did not include the time needed to split the queries in any of the timings.
 
-So if blastn-rs works, it has to beat the speed you'd see when doing the query partitioning trick for BLAST+.
+So if blastn-rs works, it has to beat the speed you'd see when doing the query partitioning trick for BLAST+
 
 ## Regular workloads
 
-It does. Each row in the figure below shows the same job run with (1) BLAST+ using -threads 16|32|64 on an intact query, (2) BLAST+ with the query partitioned into 16|32|64 partitions with approximately equal bp counts, each run with -threads 1, (3) blastn-rs run using the same query partitioning as (2), and (4) blastn-rs using -threads 16|32|64. 
+And it does. Each row in the figure below shows two columns, where each row depicts the same job run with (1) BLAST+ using -threads 16|32|64 on an intact query, (2) BLAST+ with the query partitioned into 16|32|64 partitions with approximately equal bp counts, each run with -threads 1, (3) blastn-rs run using the same query partitioning as (2), and (4) blastn-rs using -threads 16|32|64.
 
-A line going from top left to bottom right is what I want to see. When the line is lower on the right half of the plot, blastn-rs is faster. When it's lowest in the rightmost column, blastn-rs is fastest in threaded mode beating its own (faster) serial code without splitting the queries.
+On the left are runtimes for (1) (2) (3) and (4) at different core counts. A line going from top left to bottom right is what I want to see. When the line is lower on the right half of the plot, blastn-rs is faster. When it's lowest in the rightmost column, blastn-rs is fastest in threaded mode beating its own (faster) serial code without splitting the queries. Y axis values are in minutes. They're a little noisy, these are not repeat measurements. Bit lazy.
+
+On the right are scaling efficiencies from 16 -> 32 and 32 -> 64 threads. Values are inherently relative here, ranging from 0 to 1. 1 means that when the cores were doubled, the job completed in half the time. That perfect parallelism, and it's not happening. I'd like some of the thread numbers to be closer to 1 than they are. But threaded jobs are still routinely as fast or faster than the best scaling partitioned jobs.
 
 [Workloads figures]
 
-The SIMD code inside of blastn-rs, some alternative strategies about how parallelism is handled, and better database reading approaches culminate in a version of blastn (and RMBlastn) that work better than the original in form and function.
+It isn't perfect. There are places where BLAST+ "outscales" blastn-rs with increased threadcounts, at least in terms of relative efficiency from doubling cores. I believe these cases to be an artifact of the slower working code of BLAST+ letting the program spend relatively more time in the fully parallel working steps and less time in the small serial components that remain. Blastn-rs is still significantly faster in all of these cases, anywhere between 2 and 4x faster than the fastest BLAST+ strategy.
+
+There's also places where the partition approach has better scaling than the threaded mode. Usually that's because threaded started with a faster runtime that exposed more of the serial remnant in blastn-rs and so was harder to scale. Threads is still usually the fastest blastn-rs strategy.
+
+Look, my point is that you should just use -threads in blastn-rs.
+
+## Big boy
+
+Another port of BLAST+ to rust exists. It's more direct and I think it covers proteins, too, which blastn-rs does not. However, the author seems to have shelved the project for now. There was an issue on that repo I was interested in, though: https://github.com/henriksson-lab/blast-rs/issues/4
+
+None of my databases were that big, and I took it as an insult.
+
+[big job figure]
+
+This required implementing a slightly different parallelism strategy that blastn-rs will automatically select for you when it sees that the database is very large. Not pictured is that I reran the test with a larger set of 1000 queries instead of 500 and blastn-rs capped around 28 GB of RAM instead of 10. Blastn-rs is designed to cap the amount of RAM used in a fashion similar to BLAST+. You run out of working memory, and you have to start writing results. You could run more queries, it'd still work. And it's still 2-4x faster. 
+
+Maybe not doing this is why the other blast-rs ran out of memory. I do not know.
 
 # License
 
