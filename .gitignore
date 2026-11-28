@@ -5,3 +5,6 @@ __pycache__/
 # maturin develop puts the extension next to the package
 /python/blast_rs/*.so
 /python/blast_rs/*.pyd
+
+# HPC staging folder (scripts live in the private blastn-rs-leftovers repo)
+/anvil/

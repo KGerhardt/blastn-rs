@@ -76,7 +76,7 @@ pub fn take_batch(lens: &[usize], batch_size: i32) -> usize {
 /// Splits records into at most `p` contiguous parts of roughly equal bases,
 /// used by -warts-and-all. Each record goes to the part containing its
 /// midpoint on the cumulative length axis, using raw record lengths. Empty
-/// parts are dropped. This must match bench/datasets/derive.py, which
+/// parts are dropped. This must match the benchmark dataset builder (derive.py), which
 /// builds the on-disk partitions we compare against.
 pub fn query_parts(lens: &[usize], p: usize) -> Vec<std::ops::Range<usize>> {
     let p = p.max(1) as u128;

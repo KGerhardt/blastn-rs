@@ -1,2 +1,0 @@
-# read id	reason (excluded from q/gator_hifi.10k.nosat.fa, workload w11)
-SRR30180804.231877	centromeric tandem satellite (~20 bp unit, 81 unplaced satellite contigs in the genome): ~300 s of prelim alone vs 1-4 s for a typical read; longdust masks 99.9%; docs/plans/heavy_query_split.md
