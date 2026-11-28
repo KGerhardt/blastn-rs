@@ -26,6 +26,38 @@ Blastn-rs is a rust port of the various blastn behaviors of NCBI's BLAST+ and Re
 
 # Installation
 
+# Benchmarks
+
+## BLAST tasks
+
+The blastn tasks share one pipeline: word hits, ungapped extension, gapped extension, traceback. They differ in defaults, in the word-lookup table, and in the gapped extender (megablast's linear gap costs use the greedy aligner; the others use affine-gap dynamic programming).
+
+| Task | Word | Match/mismatch | Gaps (open/extend) | Meant for |
+|---|---|---|---|---|
+| megablast | 28 | 1 / −2 | linear (0/0) | near-identical sequences, the default |
+| dc-megablast | 11 of an 18-base template | 2 / −3 | 5 / 2 | cross-species, coding regions |
+| blastn | 11 | 2 / −3 | 5 / 2 | more distant similarity |
+| blastn-short | 7 | 1 / −3 | 5 / 2 | queries under ~30 bases |
+
+rmblastn is blastn with a full scoring matrix in place of match/mismatch, plus RepeatMasker's complexity adjustment.
+
+## Workloads
+
+The test grid on Anvil. Read sets were run with `-max_target_seqs 5 -max_hsps 5`.
+
+| | Task | Query | Records | Query bases | Mean length (range) | Database | Sequences | Database bases |
+|---|---|---|---:|---:|---:|---|---:|---:|
+| w01 | blastn | EDTA TE library, alligator | 8,301 | 16.9 Mb | 2,030 (32–18,870) | alligator genome | 195 | 2.35 Gb |
+| w02 | dc-megablast | EDTA TE library, alligator | 8,301 | 16.9 Mb | 2,030 (32–18,870) | zebra finch genome | 199 | 1.06 Gb |
+| w03 | blastn-short | probes | 10,000 | 0.33 Mb | 33 (25–40) | alligator genome | 195 | 2.35 Gb |
+| w04 | blastn | NCBI 16S records | 20,000 | 29.0 Mb | 1,449 (304–3,600) | NCBI 16S rRNA | 27,618 | 40.0 Mb |
+| w05 | megablast | alligator RNA-seq reads | 4,000,000 | 302 Mb | 75 (35–76) | alligator genome | 195 | 2.35 Gb |
+| w06 | megablast | alligator RNA-seq reads | 10,000,000 | 754 Mb | 75 (35–76) | alligator genome | 195 | 2.35 Gb |
+| w07 | megablast | *A. thaliana* WGS reads | 4,000,000 | 600 Mb | 150 | *A. thaliana* genome | 7 | 120 Mb |
+| w08 | megablast | *E. coli* NovaSeq reads | 100,000,000 | 15.0 Gb | 150 (50–151) | *E. coli* genome | 1 | 4.6 Mb |
+| w09 | rmblastn | alligator genome in 60 kb slices | 600 | 36.0 Mb | 60,000 | EDTA TE library | 8,301 | 16.9 Mb |
+| w10 | megablast | alligator HiFi reads | 9,999 | 218 Mb | 21,830 (1,263–50,442) | alligator genome | 195 | 2.35 Gb |
+
 # Figures
 
 # License
