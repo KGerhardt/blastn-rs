@@ -68,7 +68,7 @@ This is here as a historical record that helps to contextualize why I did some o
 
 ![Stock BLAST+: disk partitions vs threads](docs/figures/stock_relative.png)
 
-The point here is that the old trick of splitting the queries is a usually safe way to get better scaling performance and scaling out of BLAST, because there's times it just doesn't do a great job of that. The worst case split queries case is just barely behind the best case threading approach for W02, and otherwise it's faster. I did not include the time needed to split the queries in any of the timings.
+The point here is that the old trick of splitting the queries is a usually safe way to get better scaling performance and scaling out of BLAST, because there's times it just doesn't do a great job of that like where partitions is 16x faster on the 64 core run and -threads 64 is only making use of 4 threads on average. The worst partitioned queries case is just barely behind its threading approach in workload W02, and it's like 5% behind. That's within the inter-run variability in my testing. I did not include the time needed to split the queries in any of the timings.
 
 So if blastn-rs works, it has to beat the speed you'd see when doing the query partitioning trick for BLAST+
 
@@ -78,13 +78,15 @@ And it does. Each row in the figure below shows two columns, where each row depi
 
 On the left are runtimes for (1) (2) (3) and (4) at different core counts. A line going from top left to bottom right is what I want to see. When the line is lower on the right half of the plot, blastn-rs is faster. When it's lowest in the rightmost column, blastn-rs is fastest in threaded mode beating its own (faster) serial code without splitting the queries. Y axis values are in minutes. They're a little noisy, these are not repeat measurements. Bit lazy.
 
-On the right are scaling efficiencies from 16 -> 32 and 32 -> 64 threads. Values are inherently relative here, ranging from 0 to 1. 1 means that when the cores were doubled, the job completed in half the time. That perfect parallelism, and it's not happening. I'd like some of the thread numbers to be closer to 1 than they are. But threaded jobs are still routinely as fast or faster than the best scaling partitioned jobs.
+On the right are scaling efficiencies from 16 -> 32 and 32 -> 64 threads. Values are inherently relative here, ranging from 0 to 1. 0 means that when the cores were doubled, the job did not get any faster. 1 means that when the cores were doubled, the job completed in half the time. 1 is perfect parallelism, and it's usually unrealistic. 
 
 ![Wall time and scaling efficiency by strategy](docs/figures/strategy_stack.png)
 
-It isn't perfect. There are places where BLAST+ "outscales" blastn-rs with increased threadcounts, at least in terms of relative efficiency from doubling cores. I believe these cases to be an artifact of the slower working code of BLAST+ letting the program spend relatively more time in the fully parallel working steps and less time in the small serial components that remain. Blastn-rs is still significantly faster in all of these cases, anywhere between 2 and 4x faster than the fastest BLAST+ strategy.
+It isn't perfect. I'd like some of the thread numbers to be closer to 1 than they are. But threaded jobs are still routinely as fast or faster than the best scaling partitioned jobs. 
 
-There's also places where the partition approach has better scaling than the threaded mode. Usually that's because threaded started with a faster runtime that exposed more of the serial remnant in blastn-rs and so was harder to scale. Threads is still usually the fastest blastn-rs strategy.
+There are places where BLAST+ "outscales" blastn-rs with increased threadcounts, at least in terms of relative efficiency from doubling cores. I believe these cases to be an artifact of the slower working code of BLAST+ letting the program spend relatively more time in the fully parallel working steps and less time in the small serial components that remain. Blastn-rs is still significantly faster in all of these cases, anywhere between 2 and 4x faster than the fastest BLAST+ strategy.
+
+There's also places where the partition approach has better scaling than the threaded mode. Usually that's because threaded started with a faster runtime that exposed more of the serial remnant in blastn-rs and so was harder to scale. Threads is still usually the fastest blastn-rs strategy in terms of total runtime, or they're very close and the difference isn't worth worrying about.
 
 Look, my point is that you should just use -threads in blastn-rs.
 
@@ -94,7 +96,7 @@ And it uses less RAM. Okay, it uses more when BLAST+ uses ~4 GB, but when it's a
 
 ## Big boy
 
-Another port of BLAST+ to rust exists. It's more direct and I think it covers proteins, too, which blastn-rs does not. However, the author seems to have shelved the project for now. There was an issue on that repo I was interested in, though: https://github.com/henriksson-lab/blast-rs/issues/4
+Another port of BLAST+ to rust exists. It's more directly 1:1 with BLAST+ and I think it covers proteins, too, which blastn-rs does not. However, the author seems to have shelved the project for now. There was an issue on that repo I was interested in, though: https://github.com/henriksson-lab/blast-rs/issues/4
 
 None of my databases were that big, and I took it as an insult.
 
