@@ -8,12 +8,12 @@ Blastn-rs is a rust port of the various blastn behaviors of NCBI's BLAST+ and Re
 
 * It's faster. SIMD instructions targeting most major architectures are implemented in compute-heavy components of the code.
 * It scales better. BLAST+'s blastn parallelized over either queries or targets. Sometimes that's great, sometimes that leaves hard edges. Blastn-rs parallelizes over both. It also parallelizes components that BLAST+ did not, leaving significantly less serial code to bog down high-thread jobs.
-* Its scaling doesn't require partitioning queries. An old BLAST+ trick has been to divide queries into N partitions to get around the scaling issues of the program. Blastn-rs scales better on threads than on partitions.
-* It uses less RAM. A lot of tricks and effort cap the amount of RAM in use to a reasonable degree. The target is consistently coming in at or under 2GB / thread supplied. Check the figures.
+* Its scaling doesn't require partitioning queries. An old BLAST+ trick designed to ensure good thread scaling is to split the query sequences into as many pieces as you have processors (or some nice fraction of these like 1/2 or 1/4) and run each batch of queries with 1, 2, 4 threads per blast invocation. Blastn-rs scales better on threads than on partitions, so the trick isn't necessary.
+* It uses less RAM. A lot of tricks and effort reducing lobe memory work to cap the amount of RAM in use to a reasonable degree when a job would risk running out of memory. My target was driven by ANVIL's limitations, which means consistently coming in at or under 2GB / thread supplied. Check the figures.
 
 ## Structural
 
-* Blastn-rs uses a parquet database as its primary store. Parsing text files is silly at modern scales.
+* Blastn-rs uses a parquet database as its primary store. Parsing plain text files is silly in 2026.
 * You can get text files, anyway. Blastn-rs has a suite of viewing tools that enable it to translate its parquet stores into alignment blast, tabular blast, SAM, and PAF formats and back again.
 * It includes SAM CIGAR strings to make that translation possible and correct in the process.
 * The BLAST (on by default) DUST algorithm has been reimplemented with Heng Li's SDUST. Blast's peculiarities were maintained so that masking is faithful to the original BLAST.
@@ -31,7 +31,7 @@ Blastn-rs is a rust port of the various blastn behaviors of NCBI's BLAST+ and Re
 ## BLAST tasks
 
 NCBI's BLAST+ blastn is not actually just "blastn" but a few different parameterizations of the same seed and extend workflow. When you call 
-```
+```bash
 blastn
 ```
 You're actually calling megablast's defaults unless you specify -task blastn|blastn-short|dc-megablast. These make different assumptions about how similar your query and target sequences are and tune both seedfinding and sequence similarity scores to fit. The shorter the word size, the smaller the exact kmer match to start a seed has to be, but the more spurious matches you'll find as seeds. It's a sensitivity vs runtime tradeoff. dc-megablast doesn't require an exact seed and so is a little unique, but otherwise is quite similar.
