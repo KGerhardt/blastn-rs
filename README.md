@@ -66,7 +66,7 @@ Tests were run on Purdue's ANVIL HPC on shared nodes. They're a bit noisy becaus
 
 This is here as a historical record that helps to contextualize why I did some of the tests I chose to do. BLAST is an old tool but is an essential sequence alignment workhorse in many workflows even today. So, I wanted to represent how BLAST is actually used instead of choosing a test that would be more favorable to my results. The following shows how BLAST+ (v2.17) performs in each of the above workloads, in terms of runtime, parallel scaling efficiency between 16, 32, and 64 threads, and RAM usage.
 
-[strategies pic]
+![Stock BLAST+: disk partitions vs threads](docs/figures/stock_relative.png)
 
 The point here is that the old trick of splitting the queries is a usually safe way to get better scaling performance and scaling out of BLAST, because there's times it just doesn't do a great job of that. The worst case split queries case is just barely behind the best case threading approach for WXX, and otherwise it's faster. I did not include the time needed to split the queries in any of the timings.
 
@@ -80,7 +80,9 @@ On the left are runtimes for (1) (2) (3) and (4) at different core counts. A lin
 
 On the right are scaling efficiencies from 16 -> 32 and 32 -> 64 threads. Values are inherently relative here, ranging from 0 to 1. 1 means that when the cores were doubled, the job completed in half the time. That perfect parallelism, and it's not happening. I'd like some of the thread numbers to be closer to 1 than they are. But threaded jobs are still routinely as fast or faster than the best scaling partitioned jobs.
 
-[Workloads figures]
+![Wall time and scaling efficiency by strategy](docs/figures/strategy_stack.png)
+
+![Peak RAM, blastn-rs vs BLAST+](docs/figures/ram_panels.png)
 
 It isn't perfect. There are places where BLAST+ "outscales" blastn-rs with increased threadcounts, at least in terms of relative efficiency from doubling cores. I believe these cases to be an artifact of the slower working code of BLAST+ letting the program spend relatively more time in the fully parallel working steps and less time in the small serial components that remain. Blastn-rs is still significantly faster in all of these cases, anywhere between 2 and 4x faster than the fastest BLAST+ strategy.
 
@@ -94,7 +96,7 @@ Another port of BLAST+ to rust exists. It's more direct and I think it covers pr
 
 None of my databases were that big, and I took it as an insult.
 
-[big job figure]
+![BLAST+ vs blastn-rs on large search databases](docs/figures/huge_db.png)
 
 This required implementing a slightly different parallelism strategy that blastn-rs will automatically select for you when it sees that the database is very large. Not pictured is that I reran the test with a larger set of 1000 queries instead of 500 and blastn-rs capped around 28 GB of RAM instead of 10. Blastn-rs is designed to cap the amount of RAM used in a fashion similar to BLAST+. You run out of working memory, and you have to start writing results. You could run more queries, it'd still work. And it's still 2-4x faster. 
 
