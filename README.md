@@ -26,8 +26,6 @@ Blastn-rs is a rust port of the various blastn behaviors of NCBI's BLAST+ and Re
 
 # Installation
 
-# Benchmarks
-
 ## BLAST tasks
 
 NCBI's BLAST+ blastn is not actually just "blastn" but a few different parameterizations of the same seed and extend workflow. When you call 
@@ -63,6 +61,26 @@ Tests were run on Purdue's ANVIL HPC on shared nodes. They're a bit noisy becaus
 | w10 | megablast | alligator HiFi reads | 9,999 | 218 Mb | 21,830 (1,263–50,442) | alligator genome | 195 | 2.35 Gb |
 
 # Figures
+
+## Stock blast strategies
+
+This is here as a historical record that helps to contextualize why I did some of the tests I chose to do. BLAST is an old tool but is an essential sequence alignment workhorse in many workflows even today. So, I wanted to represent how BLAST is actually used instead of choosing a test that would be more favorable to my results. The following shows how BLAST+ (v2.17) performs in each of the above workloads, in terms of runtime, parallel scaling efficiency between 16, 32, and 64 threads, and RAM usage.
+
+[strategies pic]
+
+The point here is that the old trick of splitting the queries is a usually safe way to get good performance and scaling out of BLAST, because there's times it just doesn't do a great job of that. The worst case split queries case is just barely behind the best case threading approach for WXX, and otherwise it's faster.
+
+So if blastn-rs works, it has to beat the speed you'd see when doing the query partitioning trick for BLAST+.
+
+## Regular workloads
+
+It does. Each row in the figure below shows the same job run with (1) BLAST+ using -threads 16|32|64 on an intact query, (2) BLAST+ with the query partitioned into 16|32|64 partitions with approximately equal bp counts, each run with -threads 1, (3) blastn-rs run using the same query partitioning as (2), and (4) blastn-rs using -threads 16|32|64. 
+
+A line going from top left to bottom right is what I want to see. When the line is lower on the right half of the plot, blastn-rs is faster. When it's lowest in the rightmost column, blastn-rs is fastest in threaded mode beating its own (faster) serial code without splitting the queries.
+
+[Workloads figures]
+
+The SIMD code inside of blastn-rs, some alternative strategies about how parallelism is handled, and better database reading approaches culminate in a version of blastn (and RMBlastn) that work better than the original in form and function.
 
 # License
 
