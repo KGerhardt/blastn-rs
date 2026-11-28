@@ -30,11 +30,15 @@ Blastn-rs is a rust port of the various blastn behaviors of NCBI's BLAST+ and Re
 
 ## BLAST tasks
 
-The blastn tasks share one pipeline: word hits, ungapped extension, gapped extension, traceback. They differ in defaults, in the word-lookup table, and in the gapped extender (megablast's linear gap costs use the greedy aligner; the others use affine-gap dynamic programming).
+NCBI's BLAST+ blastn is not actually just "blastn" but a few different parameterizations of the same seed and extend workflow. When you call 
+```
+blastn
+```
+You're actually calling megablast's defaults unless you specify -task blastn|blastn-short|dc-megablast. These make different assumptions about how similar your query and target sequences are and tune both seedfinding and sequence similarity scores to fit. The shorter the word size, the smaller the exact kmer match to start a seed has to be, but the more spurious matches you'll find as seeds. It's a sensitivity vs runtime tradeoff. dc-megablast doesn't require an exact seed and so is a little unique, but otherwise is quite similar.
 
 | Task | Word | Match/mismatch | Gaps (open/extend) | Meant for |
 |---|---|---|---|---|
-| megablast | 28 | 1 / −2 | linear (0/0) | near-identical sequences, the default |
+| megablast | 28 | 1 / −2 | linear (0/0) | near-identical sequences |
 | dc-megablast | 11 of an 18-base template | 2 / −3 | 5 / 2 | cross-species, coding regions |
 | blastn | 11 | 2 / −3 | 5 / 2 | more distant similarity |
 | blastn-short | 7 | 1 / −3 | 5 / 2 | queries under ~30 bases |
@@ -43,7 +47,7 @@ rmblastn is blastn with a full scoring matrix in place of match/mismatch, plus R
 
 ## Workloads
 
-The test grid on Anvil. Read sets were run with `-max_target_seqs 5 -max_hsps 5`.
+Tests were run on Purdue's ANVIL HPC on shared nodes. They're a bit noisy because the shared nodes were concurrently occupied by other people also doing work, the nodes themselves are a little bit variable in performance, and I did not repeat most of these measurements more than once with the final code. All jobs were run with `-max_target_seqs 5 -max_hsps 5`.
 
 | | Task | Query | Records | Query bases | Mean length (range) | Database | Sequences | Database bases |
 |---|---|---|---:|---:|---:|---|---:|---:|
