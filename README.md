@@ -108,3 +108,12 @@ Maybe not doing this is why the other blast-rs ran out of memory. I do not know.
 
 # License
 
+blastn-rs is released under the MIT license (see [LICENSE](LICENSE)).
+
+It includes third-party code under its own licenses, listed in [vendor/README.md](vendor/README.md):
+
+* [longdust](https://github.com/lh3/longdust) (MIT), compiled in by default.
+* [ULTRA](https://github.com/TravisWheelerLab/ULTRA) (BSD-3-Clause), built with `--features ultra`.
+* [tantan](https://gitlab.com/mcfrith/tantan) (GPL-3.0-or-later), built only with `--features tantan`. A binary built with it falls under the GPL. The default build and the conda package leave it out.
+
+The DUST masker is a Rust port of [sdust](https://github.com/lh3/sdust) (MIT). Much of the code reimplements the behavior of NCBI BLAST+, which is a US government work in the public domain, and RepeatMasker's RMBlast.
