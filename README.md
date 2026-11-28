@@ -24,7 +24,7 @@ Blastn-rs is a rust port of the various blastn behaviors of NCBI's BLAST+ and Re
 * Blastn-rs features Py03 bindings to the rust code that enable calling most of its behaviors directly through Python. No subprocessing needed, no multiprocessing needed.
 * Parquet databases are the native preference of the polars dataframe library. It's way better than pandas in general and you should switch for everything else you're doing. Blastn-rs gives built-in tools for viewing its parquet outputs easily with polars.
 
-## The change
+## Deviations from BLAST+
 
 There's actually a few changes in blastn-rs that could potentially affect results. I think they're all improvements. You'll have to use some unusual parameters to even find some of the ones that aren't bugfixes. Some are objectively bugfixes. This codebase does support faithful BLAST+ replication with the new -warts-and-all flag, but you shouldn't use it and I don't care if performance or RAM usage aren't as good in that mode.
 
@@ -33,6 +33,10 @@ There's one output-altering change that I think is worth discussing because it c
 But it would begin extending those seeds and could report alignments resulting from those extensions when a pair of seeds on two different queries were close enough together. So an alignment event could be triggered by unrelated adjacent sequences, and that even wouldn't happen if you switched the order of sequences or happened to use a parallel setting that batched the queries differently.
 
 Blastn-rs doesn't do that (unless you ask it to). Each query is handled independently. Query order doesn't matter. There are no alignments that happen because the end of one sequence and the start of another were spliced together.
+
+Do you really want it to behave like BLAST+ in this regard?
+
+There is a longer document going into the other changes. They're less likely to affect any results you see, but they're all like this one: they're decisions that I can't see a biological backing for and decided to do what made biological sense instead of being dogmatic about the correctness of every detail of BLAST+.
 
 # Installation
 
