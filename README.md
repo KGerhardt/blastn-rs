@@ -68,7 +68,7 @@ This is here as a historical record that helps to contextualize why I did some o
 
 ![Stock BLAST+: disk partitions vs threads](docs/figures/stock_relative.png)
 
-The point here is that the old trick of splitting the queries is a usually safe way to get better scaling performance and scaling out of BLAST, because there's times it just doesn't do a great job of that. The worst case split queries case is just barely behind the best case threading approach for WXX, and otherwise it's faster. I did not include the time needed to split the queries in any of the timings.
+The point here is that the old trick of splitting the queries is a usually safe way to get better scaling performance and scaling out of BLAST, because there's times it just doesn't do a great job of that. The worst case split queries case is just barely behind the best case threading approach for W02, and otherwise it's faster. I did not include the time needed to split the queries in any of the timings.
 
 So if blastn-rs works, it has to beat the speed you'd see when doing the query partitioning trick for BLAST+
 
@@ -82,13 +82,15 @@ On the right are scaling efficiencies from 16 -> 32 and 32 -> 64 threads. Values
 
 ![Wall time and scaling efficiency by strategy](docs/figures/strategy_stack.png)
 
-![Peak RAM, blastn-rs vs BLAST+](docs/figures/ram_panels.png)
-
 It isn't perfect. There are places where BLAST+ "outscales" blastn-rs with increased threadcounts, at least in terms of relative efficiency from doubling cores. I believe these cases to be an artifact of the slower working code of BLAST+ letting the program spend relatively more time in the fully parallel working steps and less time in the small serial components that remain. Blastn-rs is still significantly faster in all of these cases, anywhere between 2 and 4x faster than the fastest BLAST+ strategy.
 
 There's also places where the partition approach has better scaling than the threaded mode. Usually that's because threaded started with a faster runtime that exposed more of the serial remnant in blastn-rs and so was harder to scale. Threads is still usually the fastest blastn-rs strategy.
 
 Look, my point is that you should just use -threads in blastn-rs.
+
+And it uses less RAM. Okay, it uses more when BLAST+ uses ~4 GB, but when it's a job you phone doesn't have enough RAM for, blastn-rs uses way less memory for the same work.
+
+![Peak RAM, blastn-rs vs BLAST+](docs/figures/ram_panels.png)
 
 ## Big boy
 
