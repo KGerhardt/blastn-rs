@@ -2,6 +2,10 @@
 
 Blastn-rs is a rust port of the various blastn behaviors of NCBI's BLAST+ and RepeatMasker's RMBlast that enables custom scoring matrices alongside a few other enhancements. For the most part, blastn-rs is constrained to a faithful replication of the final outputs of BLAST+'s blastn, with one significant exception (which I think objectively improves the quality of results). However, it takes opportunities to do what I consider to be seamless improvements to the function of blastn.
 
+As a warning, almost all of the code generated in this project is LLM-mediated via Claude. However, this is the kind of work I've previously done manually, and I have done my best to be careful in what kinds of changes I was making and where.
+
+The quick and dirty summary is that this code is faster mostly because it (1) adds SIMD instructions to BLAST's extension and traceback stages, which are most of BLAST's compute, and (2) adopts a 2-axis parallelization scheme over queries and subject sequences where BLAST uses only one of those axes at a time. There are structural changes, but there are not large algorithmic overhauls in what BLAST is doing or how it's doing it. I believe that most of the changes are conservative, and that's by design.
+
 # Improvments
 
 ## Basic
