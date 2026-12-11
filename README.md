@@ -30,17 +30,15 @@ The quick and dirty summary is that this code is faster mostly because it (1) ad
 
 ## Deviations from BLAST+
 
-There's actually a few changes in blastn-rs that could potentially affect results. I think they're all improvements. You'll have to use some unusual parameters to even find some of the ones that aren't bugfixes. Some are objectively bugfixes. This codebase does support faithful BLAST+ replication with the new -warts-and-all flag, but you shouldn't use it and I don't care if performance or RAM usage aren't as good in that mode.
+There's actually a few changes in blastn-rs that could potentially affect results. I think they're all improvements. Most of the changes are to the culling tree code, which isn't used by default and so won't affect invocation that doesn't use the ```-culling_limit``` parameter. Some are objectively bugfixes. This codebase does support faithful BLAST+ replication with the new -warts-and-all flag, but I would not recommend using it and I don't care if performance or RAM usage aren't as good in that mode.
 
-There's one output-altering change that I think is worth discussing because it can and does affect output a little. The original BLAST+'s seedfinding mechanism would start extensions when two seed were nearby. However, it shared the alignment diagonal between pairs of queries with a sentinel value indicating where one query had ended and another began. Alignments couldn't cross this sentinel.
-
-But it would begin extending those seeds and could report alignments resulting from those extensions when a pair of seeds on two different queries were close enough together. So an alignment event could be triggered by unrelated adjacent sequences, and that even wouldn't happen if you switched the order of sequences or happened to use a parallel setting that batched the queries differently.
+There's one output-altering change that I think is worth discussing because it can and does affect output a little in the default mode. The original BLAST+'s seedfinding mechanism starts extensions when two seeds are nearby. However, the working space for the seedfinding approach is shared between queries, and it permits an extension to start when a seed at the end of one query is "close enough" to a seed at the start of the next query in the input FASTA/Q file. If you changed the order of sequences in the file, this phantom "hit" would disappear. The alignment generated won't bridge the queries, but a tail alignment on the first and a head alignment on the second can be reported as matches.
 
 Blastn-rs doesn't do that (unless you ask it to). Each query is handled independently. Query order doesn't matter. There are no alignments that happen because the end of one sequence and the start of another were spliced together.
 
-Do you really want it to behave like BLAST+ in this regard?
+Do you really want blastn-rs to behave like BLAST+ in this regard? 
 
-There is a longer document going into the other changes. They're less likely to affect any results you see, but they're all like this one: they're decisions that I can't see a biological backing for and decided to do what made biological sense instead of being dogmatic about the correctness of every detail of BLAST+.
+There is a longer document going into the other changes. They're less likely to affect any results you see, but they're all like this one: they're decisions that I can't see a biological backing for and I decided to do what made biological sense.
 
 # Installation
 
@@ -116,7 +114,7 @@ And it uses less RAM. Okay, it uses more when BLAST+ uses ~4 GB, but when it's a
 
 Another port of BLAST+ to rust exists. It's more directly 1:1 with BLAST+ and I think it covers proteins, too, which blastn-rs does not. However, the author seems to have shelved the project for now. There was an issue on that repo I was interested in, though: https://github.com/henriksson-lab/blast-rs/issues/4
 
-None of my databases were that big, and I took it as an insult.
+None of my databases were that big.
 
 ![BLAST+ vs blastn-rs on large search databases](docs/figures/huge_db.png)
 
