@@ -150,12 +150,21 @@ fn plain_local(s: &str, what: &str, tok: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Parses one id token: `gi|N`, `lcl|X` or `gnl|DB|T`.
+/// Parses one id token: `gi|N`, `lcl|X`, `gnl|DB|T`, or a bare id that
+/// cannot be an accession.
 pub(super) fn parse_token(tok: &str) -> Result<WId, String> {
     let unsupported = || {
-        format!("-parse_seqids: the id '{tok}' is not supported by blast-rs yet (supported: gi|N, lcl|ID, gnl|DB|ID; \
-                 one id per defline)")
+        format!("-parse_seqids: the id '{tok}' is not supported by blast-rs yet (supported: gi|N, lcl|ID, gnl|DB|ID, \
+                 and bare ids with a character other than letters, digits, '_' and '.'; one id per defline)")
     };
+    // A bare id with a character no accession format has (rnd-1_family-5)
+    // is a local id: NCBI 2.17 writes the same database as for lcl|ID.
+    // Bare ids of letters, digits, '_' and '.' may be accessions, which
+    // need NCBI's accession guide.
+    if !tok.contains('|') && tok.bytes().any(|c| !(c.is_ascii_alphanumeric() || c == b'_' || c == b'.')) {
+        plain_local(tok, "id", tok)?;
+        return Ok(WId::Local(Obj::of(tok)));
+    }
     if let Some(n) = tok.strip_prefix("gi|") {
         let ok = !n.is_empty() && n.as_bytes()[0] != b'0' && n.bytes().all(|c| c.is_ascii_digit());
         return match n.parse::<u32>() {
@@ -250,6 +259,12 @@ mod tests {
         for bad in ["chr1", "ref|NC_1.1|", "lcl|a|b", "gnl|db", "gnl||t", "lcl|", "gb|AB1|", "lcl|xACGTACGTACGTACGTACGTA"] {
             assert!(parse_token(bad).is_err(), "{bad}");
         }
+        // bare ids that cannot be accessions are local, as lcl|ID
+        assert_eq!(parse_token("rnd-1_family-5"), Ok(WId::Local(Obj::Str("rnd-1_family-5".into()))));
+        assert_eq!(parse_token("12-34"), parse_token("lcl|12-34"));
+        for bad in ["NC_000001.1", "scaffold_12", "a[b-c", "x-ACGTACGTACGTACGTACGTACGT"] {
+            assert!(parse_token(bad).is_err(), "{bad}");
+        }
         assert_eq!(WId::Local(Obj::Str("Ab".into())).label(), "LCL|AB");
         assert_eq!(WId::General { db: "db".into(), tag: Obj::Str("T".into()) }.string_keys(), ["gnl|db|T", "T"]);
     }
@@ -258,6 +273,7 @@ mod tests {
     fn deflines() {
         assert_eq!(parse_defline(b">lcl|x\tdesc", b"lcl|x   desc").unwrap(), (WId::Local(Obj::Str("x".into())), b"  desc".to_vec()));
         assert!(parse_defline(b">x\tdesc", b"x   desc").is_err());
+        assert_eq!(parse_defline(b">rnd-1_family-5 ( Recon )", b"rnd-1_family-5 ( Recon )").unwrap().1, b"( Recon )");
         assert_eq!(parse_defline(b">gi|3", b"gi|3").unwrap(), (WId::Gi(3), Vec::new()));
         assert_eq!(parse_defline(b">lcl|y   ", b"lcl|y   ").unwrap().1, b"  ");
         assert!(parse_defline(b"> lcl|y", b" lcl|y").is_err());
