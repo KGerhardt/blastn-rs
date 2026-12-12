@@ -1,0 +1,80 @@
+--- a/RepeatModeler
++++ b/RepeatModeler
+@@ -260,6 +260,9 @@
+     $config->{'RMBLAST_DIR'}->{'value'} . "/blastdb_aliastool";
+ my $DUSTMASKER_PRGM = $config->{'RMBLAST_DIR'}->{'value'} . "/dustmasker";
+ my $RMBLASTN_PRGM   = $config->{'RMBLAST_DIR'}->{'value'} . "/rmblastn";
++# blast-rs's rmblastn reads its queries straight from a BLAST database
++# (-query-db), so the all-vs-other batches need no blastdbcmd call or file
++my $RMBLASTN_QUERY_DB = ( `$RMBLASTN_PRGM -version 2>/dev/null` =~ /blast_rs/ );
+ my $XDFORMAT_PRGM   = $config->{'ABBLAST_DIR'}->{'value'} . "/xdformat";
+ my $XDGET_PRGM      = $config->{'ABBLAST_DIR'}->{'value'} . "/xdget";
+ my $WUBLASTN_PRGM   = $config->{'ABBLAST_DIR'}->{'value'} . "/blastn";
+@@ -1393,7 +1396,7 @@
+         . "for reading!\n";
+     my $file;
+     while ( defined( $file = readdir( DIR ) ) ) {
+-      if (    $file =~ /batch-(\d+)(.fa|.gilist|.gilist.txt)/
++      if (    $file =~ /batch-(\d+)(.fa|.gilist|.gilist.txt|.entries)/
+            || $file =~ /family-(\d+)(-cons.html|-cons-\d+.fa)/ )
+       {
+ 
+@@ -1808,17 +1811,26 @@
+   my $NCBIDBALIAS_PRGM  = shift;
+   my $sampleDBSize = shift;
+ 
+-  # Generate query batch file
+-  my $sampleID = $startGID;
+-  while ( $sampleID <= $endGID ) {
++  # The batch's query ids, one blastdbcmd -entry_batch line each
++  my $entries = "$roundTmpDir/batch-$batchNum.entries";
++  open my $ENTRIES, ">", $entries
++      or die "Could not open $entries for writing!\n";
++  for ( my $sampleID = $startGID ; $sampleID <= $endGID ; $sampleID++ ) {
++    print $ENTRIES "gi|$sampleID\n";
++  }
++  close $ENTRIES;
++  if ( $RMBLASTN_QUERY_DB ) {
++    # rmblastn reads the queries from the database (see the search below)
++    $searchEngineN->setQuery( $entries );
++  }
++  else {
++    # Generate query batch file: one blastdbcmd call for the whole batch
+     system(   "$NCBIDBCMD_PRGM -db $sampleFastaFile.masked "
+-            . "-entry \"gi|$sampleID\" "
++            . "-entry_batch $entries "
+             . ">> $roundTmpDir/batch-$batchNum.fa "
+             . "2>>$roundTmpDir/blastdbcmd.log" );
+-    $sampleID++;
++    $searchEngineN->setQuery( "$roundTmpDir/batch-$batchNum.fa" );
+   }
+-
+-  $searchEngineN->setQuery( "$roundTmpDir/batch-$batchNum.fa" );
+   $searchEngineN->setSubject( "$sampleFastaFile.masked" );
+ 
+   # Create a gilist
+@@ -1858,7 +1870,23 @@
+         " -gilist $roundTmpDir/batch-$batchNum-gilist " );
+ 
+   # Run search
+-  my ( $status, $resultCollection ) = $searchEngineN->search();
++  my ( $status, $resultCollection );
++  if ( $RMBLASTN_QUERY_DB ) {
++    # The search engine passes its query file as -query; name the
++    # database and the entries file instead
++    no warnings 'redefine';
++    my $getParameters = \&NCBIBlastSearchEngine::getParameters;
++    local *NCBIBlastSearchEngine::getParameters = sub {
++      my $parameters = $getParameters->( @_ );
++      $parameters =~ s/ -query \Q$entries\E/ -query-db $sampleFastaFile.masked -query-batch $entries/
++          or die "runAllvsOtherMatrixRow: no -query $entries in: $parameters\n";
++      return $parameters;
++    };
++    ( $status, $resultCollection ) = $searchEngineN->search();
++  }
++  else {
++    ( $status, $resultCollection ) = $searchEngineN->search();
++  }
+   open OUT, ">$roundTmpDir/batch-$batchNum.msps"
+      or die "Could not open $roundTmpDir/batch-$batchNum.msps for writing!\n";
+ 
