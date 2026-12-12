@@ -43,6 +43,9 @@ name = "blastres"
 name = "blastdbcmd"
 
 [[bin]]
+name = "blastdb_aliastool"
+
+[[bin]]
 name = "callcheck"
 required-features = ["devtools"]
 

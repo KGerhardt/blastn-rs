@@ -13,7 +13,7 @@ reorganisation; keep it that way):
 | Layer | What it holds |
 |---|---|
 | `seq/` | `alphabet` (blastna, NCBI4na, complements, `encode`), `cmath` (C and NCBI number semantics: `c_int`, `gcd`, `nint`, NStr parsing), `fasta` (the one FASTA reader), `packed` (2-bit bases, padding), `crandom` (BLAST's RNG), `pool` (the process's worker pools, one per thread count), `sched` (caller-first scheduling: items committed in order by the calling thread, helpers ahead of it) |
-| `db/` | `seqdb` (BLAST databases: volumes, aliases, OID order, chunks), `seqread` (fast IUPAC windows), `fetch` (selections of sequences by id, range and strand, as blastdbcmd names them; also a query source), `subjects` (`-subject` sets), `defline`, `seqid` (ids and titles as BLAST prints them), `filter` (id and taxonomy lists), `mask` (database masks), `target` (database or subject set, as the engine reads it), `isam` (version 4 id indexes), `extract` (what blastdbcmd prints per sequence), `sidecar` (per-volume Arrow table of it), `makeblastdb`, `blastdbcmd` |
+| `db/` | `seqdb` (BLAST databases: volumes, aliases, OID order, chunks), `seqread` (fast IUPAC windows), `fetch` (selections of sequences by id, range and strand, as blastdbcmd names them; also a query source), `subjects` (`-subject` sets), `defline`, `seqid` (ids and titles as BLAST prints them), `filter` (id and taxonomy lists), `mask` (database masks), `target` (database or subject set, as the engine reads it), `isam` (version 4 id indexes), `extract` (what blastdbcmd prints per sequence), `sidecar` (per-volume Arrow table of it), `makeblastdb`, `blastdbcmd`, `aliastool` (blastdb_aliastool's GI list conversion) |
 | `query/` | `layout` (the blastna query BLAST searches; `Query`, `context_at`), `layer` (records, masks, contexts, splitting long queries, lookup segments), `batch` (the batch-size chain), `mask/` (DUST, sdust, longdust, tantan, ULTRA, WindowMasker), `Strand`, `Range` |
 | `scoring/` | `matrix`, `ka` (Karlin–Altschul), `nucl_ka` / `rmblast_ka` (BLAST's tables), `params` (cutoffs, X-drops, effective lengths, e-values, bit scores), `complexity` (RMBlast's matrix lambda) |
 | `seed/` | `lookup` (table choice, word extension), `scan` (the query table and the ordered subject scan), `sparse` (the table's storage) |
@@ -38,7 +38,7 @@ The only aliases kept at the crate root are the public API's: `rmblastn`, `makeb
 
 | Program | Build |
 |---|---|
-| `blastn`, `rmblastn`, `makeblastdb`, `blastdbcmd`, `alnconvert` | default |
+| `blastn`, `rmblastn`, `makeblastdb`, `blastdbcmd`, `blastdb_aliastool`, `alnconvert` | default |
 | `blastres` (result databases: view, convert, import, merge, info, compare) | default |
 | `dbcheck`, `dustcheck`, `kacheck`, `paramcheck`, `qlayercheck`, `seedscan`, `winmaskcheck` (gate checkers) | `--features devtools` |
 

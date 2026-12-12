@@ -1,6 +1,7 @@
 //! BLAST databases, -subject sequences, deflines and sequence ids, id and
 //! taxonomy filters, database masks, and makeblastdb.
 
+pub mod aliastool;
 pub mod blastdbcmd;
 pub mod defline;
 pub mod extract;
