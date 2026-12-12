@@ -145,9 +145,11 @@ pub struct QuerySelection {
 
 impl QuerySelection {
     /// The selected sequences as the FASTA `blastdbcmd` prints for them,
-    /// which the engines read like a query file. An id with no sequence is
-    /// an error (blastdbcmd would skip it).
-    pub fn fasta(&self) -> Result<Vec<u8>, String> {
+    /// which the engines read like a query file, and what blastdbcmd would
+    /// report for ids it skips ("Entry not found: ID", "Skipped ID"). As
+    /// in blastdbcmd, a `-query-entries` list where no id is found is an
+    /// error.
+    pub fn read(&self) -> Result<(Vec<u8>, Vec<String>), String> {
         use crate::{db::mask::OPTIONS_ERROR, engine::DB_ERROR};
         let db = SeqDb::open(self.db.trim()).map_err(|e| format!("{DB_ERROR}{e}"))?;
         let f = Fetcher::new(&db);
@@ -165,19 +167,35 @@ impl QuerySelection {
             (None, None) => return Err("-query-db needs -query-entries or -query-batch".into()),
         };
         let mut out = Vec::new();
-        for p in picks {
+        let mut skipped = Vec::new();
+        let mut found = 0;
+        for p in &picks {
             match p {
-                Pick::Seq { oid, view } => f.write_fasta(oid, view, 80, &mut out)?,
-                Pick::NotFound(id) | Pick::Skipped(id) => {
-                    return Err(format!("{OPTIONS_ERROR}-query-db {}: no sequence has the id {id}", self.db));
+                Pick::Seq { oid, view } => {
+                    found += 1;
+                    f.write_fasta(*oid, *view, 80, &mut out)?
                 }
+                Pick::NotFound(id) => skipped.push(format!("Entry not found: {id}")),
+                Pick::Skipped(id) => skipped.push(format!("Skipped {id}")),
                 Pick::BadAlgorithm { id, algorithm } => {
-                    return Err(format!("{OPTIONS_ERROR}-query-batch: the line for {id} names masking algorithm \
-                                        {algorithm}, which is not supported"));
+                    skipped.push(format!("Invalid filtering algorithm ID: {algorithm}"));
+                    skipped.push(format!("Skipped {id}"));
                 }
             }
         }
-        Ok(out)
+        if found == 0 && self.entries.is_some() {
+            return Err(format!("{OPTIONS_ERROR}-query-db {}: Entry or entries not found in BLAST database", self.db));
+        }
+        Ok((out, skipped))
+    }
+
+    /// [`Self::read`], reporting each skipped id on standard error.
+    pub fn fasta(&self) -> Result<Vec<u8>, String> {
+        let (text, skipped) = self.read()?;
+        for m in skipped {
+            eprintln!("Warning: [query-db] {m}");
+        }
+        Ok(text)
     }
 }
 

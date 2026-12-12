@@ -1191,7 +1191,8 @@ fn mask_config(a: &args::Args, o: &CoreOptions, has_winmask: bool) -> Result<cra
 /// blastn's otherwise.
 pub fn read_for(r: &Resolved) -> Result<Vec<crate::query::layer::QueryRecord>, String> {
     if let Some(sel) = &r.query_db {
-        let text = sel.fasta()?;
+        // re-read for rendering: the search already reported skipped ids
+        let text = sel.read()?.0;
         return match r.program {
             Program::Rmblastn => Ok(crate::query::layer::read_bytes_rmblast(&text, r.query_loc)),
             Program::Blastn => Ok(crate::query::layer::read_bytes(&text, r.query_loc)?.0),

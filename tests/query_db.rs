@@ -99,6 +99,25 @@ fn database_queries_match_fasta_queries() {
     from_db.extend(strings(&["-query-db", db, "-query-entries", "s2,lcl|s5,s11"]));
     assert_eq!(call(&from_db, mats, b"", &libs).unwrap(), call(&base, mats, &printed, &libs).unwrap());
 
+    // ids with no sequence are skipped and reported, as blastdbcmd does
+    let missing = dir.join("missing.txt");
+    std::fs::write(&missing, "s3\nnosuch\ns6 1-500\n").unwrap();
+    let missing = missing.to_str().unwrap();
+    let (mut printed, mut err) = (Vec::new(), Vec::new());
+    assert_eq!(blastdbcmd::run(&strings(&["-db", db, "-entry_batch", missing]), &mut printed, &mut err), 1);
+    let sel = QuerySelection { db: db.into(), entries: None, batch: Some(missing.into()) };
+    let (text, skipped) = sel.read().unwrap();
+    assert_eq!(text, printed);
+    assert_eq!(skipped, ["Skipped nosuch"]);
+    assert_eq!(String::from_utf8_lossy(&err), "Error: [blastdbcmd] Skipped nosuch\n");
+    let mut skip = base.clone();
+    skip.extend(strings(&["-query-db", db, "-query-batch", missing]));
+    assert_eq!(call(&skip, mats, b"", &libs).unwrap(), call(&base, mats, &printed, &libs).unwrap());
+    let sel = QuerySelection { db: db.into(), entries: Some("s2,nosuch".into()), batch: None };
+    assert_eq!(sel.read().unwrap().1, ["Entry not found: nosuch"]);
+    let sel = QuerySelection { db: db.into(), entries: Some("nosuch,nope".into()), batch: None };
+    assert!(sel.read().unwrap_err().contains("Entry or entries not found"));
+
     // a query given both ways is refused
     let err = call(&from_db, mats, &printed, &libs).unwrap_err();
     assert!(err.contains("given twice"), "{err}");

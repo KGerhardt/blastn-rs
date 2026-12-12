@@ -39,7 +39,8 @@ queries from a database directly.
    - `-query-batch FILE`: lines as `blastdbcmd -entry_batch` (`-` reads stdin).
 
    `-query-db` excludes `-query` and `-query_loc`, and needs one of the
-   other two. An id with no sequence is an error (blastdbcmd skips it).
+   other two. Ids with no sequence are skipped and reported on stderr in
+   blastdbcmd's words; an -entries list with none found is an error.
    The selection is rendered in memory as the FASTA blastdbcmd prints and
    read by the engine's own FASTA reader (blastn's and rmblastn's differ),
    so results equal the file path's by construction; like standard input,
