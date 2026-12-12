@@ -150,6 +150,14 @@ fn plain_local(s: &str, what: &str, tok: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Database tags `CSeq_id` turns a bare `DB:TAG` into `gnl|DB|TAG` for
+/// (`kSupportedRawDbtags`, matched against the upper-cased DB; dbGSS and
+/// dbSTS are listed but can never match).
+const RAW_DBTAGS: &[&str] = &[
+    "ATGC", "BCMHGSC", "BERKELEY", "CELERA", "GSDB", "HOOD", "LANLCHGS", "LRG", "MIPS", "NCBI_EXT_ACC", "NCBI_GENOMES",
+    "NCBI_MITO", "PGEC", "PID", "SGD", "SHGC", "SRA", "TIGR", "UOKNOR", "UWGC", "WASHU", "WIBR", "WUGSC",
+];
+
 /// Parses one id token: `gi|N`, `lcl|X`, `gnl|DB|T`, or a bare id that
 /// cannot be an accession.
 pub(crate) fn parse_token(tok: &str) -> Result<WId, String> {
@@ -157,6 +165,19 @@ pub(crate) fn parse_token(tok: &str) -> Result<WId, String> {
         format!("-parse_seqids: the id '{tok}' is not supported by blast-rs yet (supported: gi|N, lcl|ID, gnl|DB|ID, \
                  and bare ids with a character other than letters, digits, '_' and '.'; one id per defline)")
     };
+    // A bare DB:TAG whose DB, upper-cased, is one of CSeq_id's raw database
+    // tags is a general id (gnl|DB|TAG, DB as written).
+    if !tok.contains('|')
+        && let Some((db, tag)) = tok.split_once(':')
+        && RAW_DBTAGS.contains(&db.to_ascii_uppercase().as_str())
+    {
+        if tag.is_empty() || (tag.starts_with('0') && tag.bytes().all(|c| c.is_ascii_digit())) {
+            return Err(format!("-parse_seqids: the id '{tok}' has a tag blast-rs does not support"));
+        }
+        plain_local(db, "database name", tok)?;
+        plain_local(tag, "tag", tok)?;
+        return Ok(WId::General { db: db.to_string(), tag: Obj::of(tag) });
+    }
     // A bare id with a character no accession format has (rnd-1_family-5)
     // is a local id: NCBI 2.17 writes the same database as for lcl|ID.
     // So is one without a digit. Other bare ids of letters, digits, '_' and
@@ -265,6 +286,12 @@ mod tests {
         // bare ids that cannot be accessions are local, as lcl|ID
         assert_eq!(parse_token("rnd-1_family-5"), Ok(WId::Local(Obj::Str("rnd-1_family-5".into()))));
         assert_eq!(parse_token("12-34"), parse_token("lcl|12-34"));
+        assert_eq!(parse_token("SRA:x1").unwrap(), WId::General { db: "SRA".into(), tag: Obj::Str("x1".into()) });
+        assert_eq!(parse_token("sra:y2").unwrap(), WId::General { db: "sra".into(), tag: Obj::Str("y2".into()) });
+        assert_eq!(parse_token("LRG:5").unwrap(), WId::General { db: "LRG".into(), tag: Obj::Id(5) });
+        assert_eq!(parse_token("WUGSC:a:b").unwrap(), WId::General { db: "WUGSC".into(), tag: Obj::Str("a:b".into()) });
+        assert_eq!(parse_token("dbGSS:x1").unwrap(), WId::Local(Obj::Str("dbGSS:x1".into())));
+        assert!(parse_token("SRA:").is_err());
         for bad in ["NC_000001.1", "scaffold_12", "a[b-c", "x-ACGTACGTACGTACGTACGTACGT"] {
             assert!(parse_token(bad).is_err(), "{bad}");
         }
