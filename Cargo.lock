@@ -192,12 +192,14 @@ name = "blast_rs"
 version = "0.1.0"
 dependencies = [
  "arrow-array",
+ "arrow-buffer",
  "arrow-ipc",
  "arrow-schema",
  "arrow-select",
  "bytes",
  "cc",
  "chrono",
+ "crc32fast",
  "libc",
  "memchr",
  "memmap2",

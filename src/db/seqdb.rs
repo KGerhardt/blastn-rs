@@ -169,6 +169,11 @@ impl Volume {
         (self.word(self.amb_at, i) - self.word(self.seq_at, i)) * 4
     }
 
+    /// The .nin and .nhr contents, as mapped.
+    pub fn index_bytes(&self) -> (&[u8], &[u8]) {
+        (&self.nin, &self.nhr)
+    }
+
     pub fn nsq_len(&self) -> usize {
         self.nsq.len()
     }

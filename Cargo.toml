@@ -92,12 +92,15 @@ needletail = "0.7.4"
 rusqlite = { version = "0.37", features = ["bundled"], optional = true }
 # Parquet and Arrow IPC: result files and BLAST database sidecars
 arrow-array = { version = "60" }
+arrow-buffer = { version = "60" }
 arrow-schema = { version = "60" }
 arrow-select = { version = "60" }
 arrow-ipc = { version = "60", features = ["zstd"] }
 parquet = { version = "60", default-features = false, features = ["arrow", "zstd"] }
 bytes = { version = "1" }
 serde_json = { version = "1" }
+# CRC-32 of database files, to tie a sidecar to its volume
+crc32fast = "1"
 # feature "jemalloc"
 tikv-jemallocator = { version = "0.6", optional = true }
 # feature "mimalloc"

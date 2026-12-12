@@ -128,6 +128,35 @@ fn main() {
             }
         }
     }
+    if a.iter().any(|x| x == "--sidecar") {
+        // Per defline from each volume's sidecar (written first when missing
+        // or stale), like blastdbcmd -outfmt '%o\t%i\t%a\t%g\t%t\t%l',
+        // then a line "fasta\t<oid>\t<header>" per OID it can format.
+        use blast_rs::db::sidecar::{self, Sidecar};
+        let mut base = 0;
+        for v in &db.volumes {
+            let s = Sidecar::open(v).or_else(|| {
+                sidecar::write(v).unwrap_or_else(|e| panic!("{e}"));
+                Sidecar::open(v)
+            });
+            let s = s.expect("a sidecar that matches its volume");
+            for row in 0..s.rows() {
+                let f = s.fields(row, base);
+                write!(o, "sc\t{}\t{}\t{}\t{}\t", base + s.oid(row), f.seqid, f.accession,
+                       f.gi.map_or("N/A".to_string(), |g| g.to_string())).unwrap();
+                o.write_all(f.title.as_deref().unwrap_or(b"N/A")).unwrap();
+                writeln!(o, "\t{}", s.length(row)).unwrap();
+            }
+            for row in 0..s.rows() {
+                if let Some(h) = s.header(row) {
+                    write!(o, "fasta\t{}\t", base + s.oid(row)).unwrap();
+                    o.write_all(&h.line(None)).unwrap();
+                    writeln!(o).unwrap();
+                }
+            }
+            base += v.num_oids as usize;
+        }
+    }
     if a.iter().any(|x| x == "--seqs") {
         for oid in (0..db.num_oids()).filter(|&i| db.included(i)) {
             write!(o, "{oid}\t{}\t", db.seq_len(oid)).unwrap();

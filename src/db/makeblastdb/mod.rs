@@ -3,7 +3,9 @@
 //! makeblastdb's byte for byte, apart from the build time in .nin and .njs.
 //! Version 5 writes .ndb .nhr .nin .njs .not .nsq .ntf .nto, version 4 only
 //! .nhr .nin .njs .nsq. An existing database of the same name is deleted
-//! first, as makeblastdb does.
+//! first, as makeblastdb does. [`build_path`] (and so [`run`]) also writes
+//! the blast-rs sidecar `<out>.blastrs.arrow` (see `crate::db::sidecar`),
+//! which NCBI tools ignore.
 //!
 //! FASTA is read as `CFastaReader` reads it with makeblastdb's flags
 //! (`fForceType | fAssumeNuc | fParseGaps | fNoParseID | fQuickIDCheck |
@@ -64,7 +66,9 @@ impl Default for Opts {
 /// Extensions `CSeqDB::DeleteBlastDb` removes (seqdbcommon.cpp), as
 /// makeblastdb does before writing a database of the same name.
 const DB_EXTENSIONS: &[&str] = &["nal", "nin", "nhr", "nsq", "nni", "nnd", "nsi", "nsd", "npi", "npd", "njs", "naa", "nab",
-                                 "nac", "nog", "nhi", "nhd", "nti", "ntd", "nxm", "ndb", "nos", "not", "ntf", "nto"];
+                                 "nac", "nog", "nhi", "nhd", "nti", "ntd", "nxm", "ndb", "nos", "not", "ntf", "nto",
+                                 // blast-rs's own sidecar
+                                 "blastrs.arrow"];
 
 /// Build time in local time, to the minute, as makeblastdb records it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1305,6 +1309,9 @@ pub fn build_path(fasta: &Path, out: &Path, title: &str, threads: usize, time: B
     for (ext, bytes) in &files {
         w(ext, bytes)?;
     }
+    // the per-sequence sidecar blastdbcmd reads (crate::db::sidecar)
+    let vol = crate::db::seqdb::Volume::open(Path::new(out)).map_err(|e| format!("cannot read back {out}: {e}"))?;
+    crate::db::sidecar::write(&vol)?;
     Ok(body.log)
 }
 
@@ -1343,7 +1350,7 @@ mod build_path_tests {
             let b = db(&format!("t{threads}"));
             let log = build_path(&fa, &b, "t", threads, time(), Opts::default()).unwrap();
             assert_eq!(log.added, 300);
-            for ext in ["ndb", "nhr", "nin", "njs", "not", "nsq", "ntf", "nto"] {
+            for ext in ["ndb", "nhr", "nin", "njs", "not", "nsq", "ntf", "nto", "blastrs.arrow"] {
                 let rd = |p: &std::path::Path| std::fs::read(format!("{}.{ext}", p.display())).unwrap();
                 assert!(rd(&a) == rd(&b), "{ext} at {threads} threads");
             }
