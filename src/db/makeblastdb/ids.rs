@@ -12,7 +12,7 @@ use super::{ber_int, ber_string};
 /// A local or general id's value: an integer when it is all digits, starts
 /// with 1-9 and fits in an Int4 (`CObject_id::SetStrOrId`), else a string.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Obj {
+pub(crate) enum Obj {
     Id(u32),
     Str(String),
 }
@@ -52,7 +52,7 @@ impl Obj {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum WId {
+pub(crate) enum WId {
     Gi(u32),
     Local(Obj),
     General { db: String, tag: Obj },
@@ -60,7 +60,7 @@ pub(super) enum WId {
 
 impl WId {
     /// `CSeq_id::AsFastaString`, as makeblastdb's log prints it.
-    pub(super) fn fasta(&self) -> String {
+    pub(crate) fn fasta(&self) -> String {
         match self {
             WId::Gi(g) => format!("gi|{g}"),
             WId::Local(o) => format!("lcl|{}", o.text()),
@@ -152,16 +152,19 @@ fn plain_local(s: &str, what: &str, tok: &str) -> Result<(), String> {
 
 /// Parses one id token: `gi|N`, `lcl|X`, `gnl|DB|T`, or a bare id that
 /// cannot be an accession.
-pub(super) fn parse_token(tok: &str) -> Result<WId, String> {
+pub(crate) fn parse_token(tok: &str) -> Result<WId, String> {
     let unsupported = || {
         format!("-parse_seqids: the id '{tok}' is not supported by blast-rs yet (supported: gi|N, lcl|ID, gnl|DB|ID, \
                  and bare ids with a character other than letters, digits, '_' and '.'; one id per defline)")
     };
     // A bare id with a character no accession format has (rnd-1_family-5)
     // is a local id: NCBI 2.17 writes the same database as for lcl|ID.
-    // Bare ids of letters, digits, '_' and '.' may be accessions, which
-    // need NCBI's accession guide.
-    if !tok.contains('|') && tok.bytes().any(|c| !(c.is_ascii_alphanumeric() || c == b'_' || c == b'.')) {
+    // So is one without a digit. Other bare ids of letters, digits, '_' and
+    // '.' may be accessions, which need NCBI's accession guide.
+    if !tok.contains('|')
+        && (tok.bytes().any(|c| !(c.is_ascii_alphanumeric() || c == b'_' || c == b'.'))
+            || !tok.bytes().any(|c| c.is_ascii_digit()))
+    {
         plain_local(tok, "id", tok)?;
         return Ok(WId::Local(Obj::of(tok)));
     }
@@ -272,7 +275,9 @@ mod tests {
     #[test]
     fn deflines() {
         assert_eq!(parse_defline(b">lcl|x\tdesc", b"lcl|x   desc").unwrap(), (WId::Local(Obj::Str("x".into())), b"  desc".to_vec()));
-        assert!(parse_defline(b">x\tdesc", b"x   desc").is_err());
+        // a bare id without a digit cannot be an accession: local
+        assert_eq!(parse_defline(b">x\tdesc", b"x   desc").unwrap().0, WId::Local(Obj::Str("x".into())));
+        assert!(parse_defline(b">x1\tdesc", b"x1   desc").is_err());
         assert_eq!(parse_defline(b">rnd-1_family-5 ( Recon )", b"rnd-1_family-5 ( Recon )").unwrap().1, b"( Recon )");
         assert_eq!(parse_defline(b">gi|3", b"gi|3").unwrap(), (WId::Gi(3), Vec::new()));
         assert_eq!(parse_defline(b">lcl|y   ", b"lcl|y   ").unwrap().1, b"  ");

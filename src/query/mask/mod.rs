@@ -9,6 +9,7 @@
 //! - `winmask`: Rust port of BLAST's WindowMasker.
 
 pub mod dust;
+pub mod dustmasker;
 pub mod longdust;
 pub mod tantan;
 pub mod ultra;

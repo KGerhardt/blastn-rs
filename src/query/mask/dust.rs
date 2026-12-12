@@ -194,10 +194,21 @@ impl NcbiDust {
         NcbiDust { core: DustCore::new(level, window), window: window as usize, linker, merge }
     }
 
+    /// The linker after the fall-back to defaults.
+    pub fn linker(&self) -> u32 {
+        self.linker
+    }
+
     /// Masks upper-case IUPAC `seq`. Each call uses a fresh `CRandom`, as BLAST
     /// does per query.
     pub fn mask(&self, seq: &[u8]) -> Vec<Range<u32>> {
-        let raw = self.raw(seq);
+        self.mask_with(seq, &mut CRandom::default_state())
+    }
+
+    /// [`Self::mask`] drawing N's replacements from `rng`, which dustmasker
+    /// shares across the pieces of one sequence.
+    pub fn mask_with(&self, seq: &[u8], rng: &mut CRandom) -> Vec<Range<u32>> {
+        let raw = self.raw(seq, rng);
         let raw = match self.merge {
             DustMerge::BackOnly => raw,
             DustMerge::Union => {
@@ -216,12 +227,11 @@ impl NcbiDust {
         res.into_iter().map(|(a, b)| a..b + 1).collect()
     }
 
-    fn raw(&self, seq: &[u8]) -> Vec<(u32, u32)> {
+    fn raw(&self, seq: &[u8], rng: &mut CRandom) -> Vec<(u32, u32)> {
         let mut raw = Vec::new();
         if seq.is_empty() {
             return raw;
         }
-        let mut rng = CRandom::default_state();
         let mut conv = |c: u8| -> u8 {
             match c {
                 b'C' => 1,

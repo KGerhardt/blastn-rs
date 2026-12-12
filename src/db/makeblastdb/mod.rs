@@ -26,7 +26,7 @@ use std::{io, path::Path};
 use crate::seq::crandom::CRandom;
 
 mod fast;
-mod ids;
+pub(crate) mod ids;
 
 /// A database's files by extension, sorted by extension.
 pub struct DbFiles(pub Vec<(&'static str, Vec<u8>)>);

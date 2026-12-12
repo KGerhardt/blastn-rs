@@ -46,6 +46,9 @@ name = "blastdbcmd"
 name = "blastdb_aliastool"
 
 [[bin]]
+name = "dustmasker"
+
+[[bin]]
 name = "callcheck"
 required-features = ["devtools"]
 
