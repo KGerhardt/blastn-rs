@@ -48,27 +48,15 @@ fn main() {
     // then names the result database. `-outfmt parquet|arrow|sqlite` or a
     // database `-out` extension writes a result database instead of text.
     // -store PATH sets where the result database behind text output goes.
-    #[cfg(feature = "store")]
     let blast_rs::output::store::SearchArgs { argv, stream, stream_out, store, store_arg } =
         blast_rs::output::store::split_search_args(&given).unwrap_or_else(|e| {
             eprintln!("Command line argument error: {e}");
             exit(1)
         });
-    #[cfg(feature = "store")]
     if stream && store.is_some() {
         eprintln!("Command line argument error: -stream writes text (-outfmt 6, 7, 10 or 20) to standard output");
         exit(1);
     }
-    #[cfg(not(feature = "store"))]
-    let (argv, stream, stream_out, store_arg) = {
-        let (given_s, stream) = blast_rs::cli::take_flag(given.clone(), "-stream");
-        let (given_s, stream_out) = if stream { blast_rs::cli::take_opt(given_s, "-out") } else { (given_s, None) };
-        let (argv, store_arg) = take_store_flag(given_s).unwrap_or_else(|e| {
-            eprintln!("Command line argument error: {e}");
-            exit(1)
-        });
-        (argv, stream, stream_out, store_arg)
-    };
     if argv.iter().any(|a| a == "-h" || a == "-help") {
         println!("USAGE\n  blastn [options]: BLAST 2.17 blastn options; see `blastn -help` of NCBI BLAST+ 2.17.");
         println!("  blast-rs adds: -task rmblastn with RMBlast's -matrix, -complexity_adjust, -mask_level,");
@@ -92,7 +80,6 @@ fn main() {
     let res = cli::resolve_or_exit(Program::Blastn, &argv);
     // A -procs worker runs only the search and sends its batches to the
     // parent process.
-    #[cfg(feature = "store")]
     if engine::procs::is_worker() {
         if let Err(e) = blast_rs::output::store::drain::worker(res, None) {
             engine::procs::worker_exit(&e);
@@ -120,19 +107,14 @@ fn main() {
     if env::var_os("BLAST_RS_DIGEST").is_some() {
         exit(1);
     }
-    #[cfg(feature = "store")]
     if let Some(spec) = store {
         finish(search_store(&res, &spec, &given));
         return;
     }
-    #[cfg(feature = "store")]
     let kept = blast_rs::output::store::kept_path(&res, store_arg.as_deref().or(stream_out.as_deref()));
     if stream {
         engine::procs::note(&res, "-stream renders its text in one process");
-        #[cfg(feature = "store")]
         finish(search(&res, Box::new(std::io::stdout()), Some((kept, given.as_slice()))));
-        #[cfg(not(feature = "store"))]
-        finish(search(&res, Box::new(std::io::stdout()), None));
         return;
     }
     // Open -out before the search, as BLAST's argument check does.
@@ -147,33 +129,9 @@ fn main() {
             }
         }
     };
-    #[cfg(feature = "store")]
     finish(search_final(&res, out, &kept, &given));
-    #[cfg(not(feature = "store"))]
-    {
-        let _ = store_arg;
-        engine::procs::note(&res, "this build has no result database (feature store) to carry the workers' rows");
-        finish(search(&res, out, None));
-    }
 }
 
-/// Takes `-store PATH` out of a command line.
-#[cfg(not(feature = "store"))]
-fn take_store_flag(argv: Vec<String>) -> Result<(Vec<String>, Option<String>), String> {
-    let mut out = Vec::with_capacity(argv.len());
-    let mut path = None;
-    let mut it = argv.into_iter();
-    while let Some(a) = it.next() {
-        if a == "-store" {
-            path = Some(it.next().ok_or("-store needs a file path")?);
-        } else if let Some(p) = a.strip_prefix("-store=") {
-            path = Some(p.to_string());
-        } else {
-            out.push(a);
-        }
-    }
-    Ok((out, path))
-}
 
 /// Reports the search's outcome with BLAST's messages and exit codes.
 fn finish(r: Result<(), String>) {
@@ -201,7 +159,6 @@ fn db_arg(res: &Resolved) -> String {
 
 /// Searches into a result database (Parquet, Arrow IPC or SQLite). The
 /// writer runs on its own thread, fed in completion order.
-#[cfg(feature = "store")]
 fn search_store(res: &Resolved, spec: &blast_rs::output::store::StoreSpec, argv: &[String]) -> Result<(), String> {
     use blast_rs::output::store;
     let db_arg = db_arg(res);
@@ -216,7 +173,6 @@ fn search_store(res: &Resolved, spec: &blast_rs::output::store::StoreSpec, argv:
 /// Default text output. The search writes a Parquet result database
 /// (`kept`) in completion order, and the text is rendered from it in BLAST's
 /// order once the search ends.
-#[cfg(feature = "store")]
 fn search_final(res: &Resolved, mut out: Box<dyn Write + Send>, kept: &str, argv: &[String]) -> Result<(), String> {
     use blast_rs::output::store;
     let db_arg = db_arg(res);
@@ -233,12 +189,10 @@ fn search_final(res: &Resolved, mut out: Box<dyn Write + Send>, kept: &str, argv
 
 /// Row builders for a result file, one per search thread. They are made up
 /// front because their writer lives on the writer thread.
-#[cfg(feature = "store")]
 struct StoreBuilders<'a> {
     free: std::sync::Mutex<Vec<blast_rs::output::store::writer::StoreRows<'a>>>,
 }
 
-#[cfg(feature = "store")]
 impl<'a> StoreBuilders<'a> {
     fn new(sw: &blast_rs::output::store::StoreWriter<'a>, res: &Resolved) -> Result<Self, String> {
         // One per search thread, plus the caller.
@@ -258,10 +212,7 @@ impl<'a> StoreBuilders<'a> {
 
 /// A batch's result database rows, passed from a search thread to the
 /// writer thread.
-#[cfg(feature = "store")]
 type Built = Option<blast_rs::output::store::writer::StoreBatch>;
-#[cfg(not(feature = "store"))]
-type Built = Option<()>;
 
 /// Maximum batches queued for the writer thread. A full queue blocks the
 /// search thread handing over.
@@ -346,7 +297,6 @@ fn search(res: &Resolved, w: Box<dyn Write + Send>, store: Option<(String, &[Str
     let (tx, rx) = std::sync::mpsc::channel::<Rendered>();
     // Taken when the search ends, which closes the stream.
     let tx = std::sync::Mutex::new(Some(tx));
-    #[cfg(feature = "store")]
     let mut sw = match &store {
         Some((path, argv)) => {
             use blast_rs::output::store;
@@ -357,13 +307,10 @@ fn search(res: &Resolved, w: Box<dyn Write + Send>, store: Option<(String, &[Str
         }
         None => None,
     };
-    #[cfg(feature = "store")]
     let builders = match &sw {
         Some(sw) => Some(StoreBuilders::new(sw, res)?),
         None => None,
     };
-    #[cfg(not(feature = "store"))]
-    let _ = &store;
     let each = |tgt: &engine::Target, recs: &QueryWindow, range: std::ops::Range<usize>,
                 hits: &[engine::QueryHits]| -> Result<Built, String> {
         let mut tw = match writers.lock().unwrap_or_else(|e| e.into_inner()).pop() {
@@ -420,7 +367,6 @@ fn search(res: &Resolved, w: Box<dyn Write + Send>, store: Option<(String, &[Str
             tx.as_ref().map_or(Err(()), |t| t.send(msg).map_err(|_| ())).map_err(|_| "the output streamer stopped".to_string())?;
         }
         // Build the result database rows here as well.
-        #[cfg(feature = "store")]
         if let Some(b) = &builders {
             return b.build(tgt, recs, range, hits).map(Some);
         }
@@ -437,12 +383,9 @@ fn search(res: &Resolved, w: Box<dyn Write + Send>, store: Option<(String, &[Str
             stream(rx, &mut *w, &head, &foot)
         });
         let searched = engine::run_drained(res, RunOptions::default(), &mut (), &each, &mut |tgt, b| {
-            #[cfg(feature = "store")]
             if let (Some(sw), Some(b)) = (sw.as_mut(), b) {
                 return sw.append(tgt, b);
             }
-            #[cfg(not(feature = "store"))]
-            let _ = (tgt, b);
             Ok(())
         }, drain_cap(res));
         tx.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -454,7 +397,6 @@ fn search(res: &Resolved, w: Box<dyn Write + Send>, store: Option<(String, &[Str
         }
         Ok(())
     })?;
-    #[cfg(feature = "store")]
     if let Some(sw) = sw {
         sw.finish()?;
     }

@@ -252,7 +252,6 @@ impl Sink for Hits {
 /// Runs a call that writes a result database (`-outfmt parquet|arrow|sqlite`,
 /// or an `-out` with a database extension) instead of returning rows.
 /// `args` are recorded in the file.
-#[cfg(feature = "store")]
 pub fn call_store(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries) -> Result<(), String> {
     use crate::{engine, cli::frontend, query::layer as query_layer, output::store, seq::pool::Threads};
     let (argv, spec) = store::from_argv(args)?;
@@ -280,7 +279,6 @@ pub fn call_store(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libra
 /// written there in query order as batches finish; otherwise the caller
 /// renders text from `kept` afterwards ([`crate::results::view`]). `-out`
 /// is not opened here.
-#[cfg(feature = "store")]
 pub fn call_kept(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries, kept: &str,
                  mut stream: Option<&mut dyn std::io::Write>) -> Result<(), String> {
     use crate::{engine, cli::frontend, query::layer as query_layer, output::{store, tabular}, seq::pool::Threads};
@@ -324,7 +322,6 @@ pub fn call_kept(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Librar
 /// [`call_store`] reading `-query` from file in windows as the search goes.
 /// Rows are written in completion order; the file's order index restores
 /// query order.
-#[cfg(feature = "store")]
 pub fn call_store_file(args: &[String], matrix_dir: &Path, libs: &Libraries) -> Result<(), String> {
     use crate::{cli::frontend, output::store};
     let (argv, spec) = store::from_argv(args)?;
@@ -340,7 +337,6 @@ pub fn call_store_file(args: &[String], matrix_dir: &Path, libs: &Libraries) -> 
 }
 
 /// [`call_kept`] without `stream`, reading `-query` from file in windows.
-#[cfg(feature = "store")]
 pub fn call_kept_file(args: &[String], matrix_dir: &Path, libs: &Libraries, kept: &str) -> Result<(), String> {
     use crate::{cli::frontend, output::store};
     let mut r = frontend::resolve_program(frontend::Program::Rmblastn, args).map_err(|e| e.msg)?;
@@ -356,7 +352,6 @@ pub fn call_kept_file(args: &[String], matrix_dir: &Path, libs: &Libraries, kept
 }
 
 /// [`call_kept`] with `stream`, reading `-query` from file in windows.
-#[cfg(feature = "store")]
 pub fn call_kept_file_stream(args: &[String], matrix_dir: &Path, libs: &Libraries, kept: &str,
                              stream: &mut dyn std::io::Write) -> Result<(), String> {
     use crate::{engine, cli::frontend, output::{store, tabular}, seq::pool::Threads};
@@ -401,7 +396,6 @@ pub fn call_kept_file_stream(args: &[String], matrix_dir: &Path, libs: &Librarie
 ///
 /// `args` follow [`call_hits`]: `-query` is ignored, `-out` is rejected and
 /// `-outfmt 6` is required. Returns the number of records.
-#[cfg(feature = "store")]
 pub fn search<'a>(args: &[String], matrix_dir: &Path, libs: &Libraries, pool: Option<&rayon::ThreadPool>,
                   queries: impl Iterator<Item = impl Into<Query<'a>>> + Send + 'a, kept: &str,
                   mut hits: impl FnMut(usize, usize, RmHits) -> Result<(), String> + Send)
@@ -472,7 +466,6 @@ fn db_arg(r: &Resolved) -> String {
 }
 
 /// Body of a `-procs` worker process ([`crate::engine::procs`]).
-#[cfg(feature = "store")]
 pub fn procs_worker(mut r: Resolved, matrix_dir: &Path, libs: &Libraries) -> Result<(), String> {
     r.matrix_dir = Some(matrix_dir.to_string_lossy().into_owned());
     let tgt = libs.target(&r)?;
@@ -484,7 +477,6 @@ pub fn procs_worker(mut r: Resolved, matrix_dir: &Path, libs: &Libraries) -> Res
 /// [`Session::append`](crate::output::store::session::Session::append) in
 /// whatever order it likes. All calls in a session must use the same
 /// `-outfmt` columns as the first.
-#[cfg(feature = "store")]
 pub fn call_hits_rows(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries,
                       session: &crate::output::store::session::Session)
                       -> Result<(RmHits, crate::output::store::session::CallRows), String> {
@@ -493,7 +485,6 @@ pub fn call_hits_rows(args: &[String], matrix_dir: &Path, query: &[u8], libs: &L
 }
 
 /// [`call_hits_rows`] using the caller's `pool`, as in [`call_in`].
-#[cfg(feature = "store")]
 pub fn call_hits_rows_in(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries, pool: &rayon::ThreadPool,
                          session: &crate::output::store::session::Session)
                          -> Result<(RmHits, crate::output::store::session::CallRows), String> {
@@ -506,14 +497,8 @@ fn call_with<S: Sink>(args: &[String], matrix_dir: &Path, query: &[u8], libs: &L
     call_rows(args, matrix_dir, query, libs, pool, sink, None).map(|r| r.0)
 }
 
-#[cfg(feature = "store")]
 type RowsOut = crate::output::store::session::CallRows;
-#[cfg(feature = "store")]
 type SessionArg = crate::output::store::session::Session;
-#[cfg(not(feature = "store"))]
-type RowsOut = ();
-#[cfg(not(feature = "store"))]
-type SessionArg = ();
 
 /// Runs one call, also building store rows when `session` is given.
 fn call_rows<S: Sink>(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries,
@@ -551,7 +536,6 @@ fn call_rows<S: Sink>(args: &[String], matrix_dir: &Path, query: &[u8], libs: &L
         tw.start(&mut out);
     }
     // Session rows, built in query order as batches commit.
-    #[cfg(feature = "store")]
     let (mut store_rows, mut batches, meta) = match session {
         Some(s) => {
             let hs = s.schema_for(&r)?;
@@ -565,10 +549,7 @@ fn call_rows<S: Sink>(args: &[String], matrix_dir: &Path, query: &[u8], libs: &L
         }
         None => (None, Vec::new(), None),
     };
-    #[cfg(not(feature = "store"))]
-    let _ = session;
     engine::run_on_in(&r, recs, &tgt, engine::RunOptions::default(), th, &mut (), &mut |t, recs, range, qh| {
-        #[cfg(feature = "store")]
         if let Some(sr) = store_rows.as_mut() {
             if let Some(h) = sr.build(t, recs, range.clone(), &qh)?.into_hits() {
                 batches.push(h);
@@ -579,7 +560,6 @@ fn call_rows<S: Sink>(args: &[String], matrix_dir: &Path, query: &[u8], libs: &L
     if !hits {
         tw.finish(&mut out);
     }
-    #[cfg(feature = "store")]
     let rows = meta.map(|(argset, options, query_records, query_length)| {
         drop(store_rows.take());
         let rows = batches.iter().map(|b| b.num_rows() as u64).sum();
@@ -587,7 +567,5 @@ fn call_rows<S: Sink>(args: &[String], matrix_dir: &Path, query: &[u8], libs: &L
             hits: std::mem::take(&mut batches), rows, db: db_arg.clone(), query_records, query_length, argset, options,
         }
     });
-    #[cfg(not(feature = "store"))]
-    let rows = None;
     Ok((S::finish(out, b.out), rows))
 }

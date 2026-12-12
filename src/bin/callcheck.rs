@@ -128,15 +128,12 @@ fn main() {
     let calls = load(run, threads);
     std::env::set_current_dir(std::env::var("ORACLE").unwrap_or_else(|_| format!("{}/oracle/blastprof", testdata()))).unwrap();
     let libs = rmblastn::Libraries::default();
-    #[cfg(feature = "store")]
     if std::env::var("CALLCHECK").as_deref() == Ok("session") {
         std::process::exit(if session(&calls, &libs, workers) { 0 } else { 1 });
     }
-    #[cfg(feature = "store")]
     if std::env::var("CALLCHECK").as_deref() == Ok("merged") {
         std::process::exit(if merged(&calls, &libs, workers) { 0 } else { 1 });
     }
-    #[cfg(feature = "store")]
     if std::env::var("CALLCHECK").as_deref() == Ok("search") {
         std::process::exit(if search(&calls, &libs, workers) { 0 } else { 1 });
     }
@@ -197,7 +194,6 @@ fn with_cols(args: &[String], f: impl Fn(&[String]) -> Vec<String>) -> (Vec<Stri
 /// hits plus store rows appended to one session, and reports wall and CPU
 /// time for both. Hits from both runs are checked against the captured
 /// output.
-#[cfg(feature = "store")]
 fn session(calls: &[Call], libs: &rmblastn::Libraries, workers: usize) -> bool {
     use blast_rs::output::store::session::Session;
     let pool = blast_rs::rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
@@ -254,7 +250,6 @@ fn session(calls: &[Call], libs: &rmblastn::Libraries, workers: usize) -> bool {
 }
 
 /// Splits a FASTA query into owned (title, residues) records.
-#[cfg(feature = "store")]
 fn fasta_records(q: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut recs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     for line in q.split(|&b| b == b'\n') {
@@ -275,7 +270,6 @@ fn fasta_records(q: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
 /// group's records through a single `rmblastn::search`. The rows must equal
 /// the group's captured outputs in call order, since by default each query
 /// is searched as if alone and batching cannot change its hits.
-#[cfg(feature = "store")]
 fn merged(calls: &[Call], libs: &rmblastn::Libraries, workers: usize) -> bool {
     let pool = blast_rs::rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
     let dir = std::env::temp_dir().join(format!("callcheck_merged_{}", std::process::id()));
@@ -321,7 +315,6 @@ fn merged(calls: &[Call], libs: &rmblastn::Libraries, workers: usize) -> bool {
 /// cover every record and reproduce the captured rows, and the Parquet copy
 /// must have the same row count. A small `BLAST_RS_QUERY_WINDOW` gives many
 /// windows completing out of order.
-#[cfg(feature = "store")]
 fn search(calls: &[Call], libs: &rmblastn::Libraries, workers: usize) -> bool {
     let pool = blast_rs::rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
     let dir = std::env::temp_dir().join(format!("callcheck_search_{}", std::process::id()));

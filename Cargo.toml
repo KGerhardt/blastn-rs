@@ -11,14 +11,15 @@ repository = "https://github.com/KGerhardt/blastn-rs"
 members = ["python"]
 
 [features]
-# Parquet and Arrow IPC result files, the blastres tool and
-# blast_rs::results. On by default.
-default = ["store", "jemalloc", "sqlite"]
+default = ["jemalloc", "sqlite"]
 # SQLite, compiled in (C): -taxids expansion through taxonomy4blast.sqlite3,
 # and the sqlite result format. Off, those report that the build lacks it;
 # everything else, Parquet and Arrow results included, works the same.
 sqlite = ["dep:rusqlite"]
-store = ["dep:arrow-array", "dep:bytes", "dep:arrow-schema", "dep:arrow-select", "dep:arrow-ipc", "dep:parquet", "dep:serde_json"]
+# Parquet and Arrow (result files, the blastres tool, blast_rs::results,
+# BLAST database sidecars) are always built in. "store" is kept, empty, so
+# feature lists that name it still resolve.
+store = []
 # Kernel counters for profiling. Off in normal builds.
 kstats = []
 # Optional maskers, off by default. tantan is GPL-3.0-or-later, so a binary
@@ -37,7 +38,6 @@ mimalloc = ["dep:mimalloc"]
 
 [[bin]]
 name = "blastres"
-required-features = ["store"]
 
 [[bin]]
 name = "callcheck"
@@ -45,7 +45,7 @@ required-features = ["devtools"]
 
 [[bin]]
 name = "searchmem"
-required-features = ["devtools", "store"]
+required-features = ["devtools"]
 
 [[bin]]
 name = "callmany"
@@ -90,14 +90,14 @@ needletail = "0.7.4"
 # reads taxonomy4blast.sqlite3 for -taxids, and the sqlite result format
 # (feature "sqlite"; SQLite compiled in)
 rusqlite = { version = "0.37", features = ["bundled"], optional = true }
-# database result files (feature "store")
-arrow-array = { version = "60", optional = true }
-arrow-schema = { version = "60", optional = true }
-arrow-select = { version = "60", optional = true }
-arrow-ipc = { version = "60", optional = true, features = ["zstd"] }
-parquet = { version = "60", optional = true, default-features = false, features = ["arrow", "zstd"] }
-bytes = { version = "1", optional = true }
-serde_json = { version = "1", optional = true }
+# Parquet and Arrow IPC: result files and BLAST database sidecars
+arrow-array = { version = "60" }
+arrow-schema = { version = "60" }
+arrow-select = { version = "60" }
+arrow-ipc = { version = "60", features = ["zstd"] }
+parquet = { version = "60", default-features = false, features = ["arrow", "zstd"] }
+bytes = { version = "1" }
+serde_json = { version = "1" }
 # feature "jemalloc"
 tikv-jemallocator = { version = "0.6", optional = true }
 # feature "mimalloc"

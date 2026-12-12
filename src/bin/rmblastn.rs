@@ -38,22 +38,17 @@ fn main() {
     // Run BLAST's front end first so errors, exit codes and the option dump
     // match rmblastn. For result database output (`-outfmt parquet|arrow|sqlite`
     // or a database `-out` extension) the front end sees `-outfmt 6`.
-    #[cfg(feature = "store")]
     let (front, store) = blast_rs::output::store::from_argv(&args).unwrap_or_else(|e| {
         eprintln!("Command line argument error: {e}");
         exit(1)
     });
-    #[cfg(feature = "store")]
     if stream && store.is_some() {
         eprintln!("Command line argument error: -stream writes text (-outfmt 6 or 7) to standard output");
         exit(1);
     }
-    #[cfg(not(feature = "store"))]
-    let front = args.clone();
     let res = blast_rs::cli::resolve_or_exit(blast_rs::cli::frontend::Program::Rmblastn, &front);
     // A -procs worker runs only the search and sends its batches to the
     // parent process over standard input/output.
-    #[cfg(feature = "store")]
     if blast_rs::engine::procs::is_worker() {
         let matrix_dir = env::var("BLASTMAT").unwrap_or_else(|_| ".".into());
         rmblastn::procs_worker(res, Path::new(&matrix_dir), &Libraries::default())
@@ -64,8 +59,7 @@ fn main() {
     // A query file is read in windows as the search goes. Standard input, or
     // a path that is not a plain file, is read whole first.
     let file = rmblastn::query_path(&args).filter(|p| {
-        cfg!(feature = "store")
-            && std::fs::File::open(p).and_then(|f| f.metadata()).map(|m| !m.is_dir()).unwrap_or(false)
+        std::fs::File::open(p).and_then(|f| f.metadata()).map(|m| !m.is_dir()).unwrap_or(false)
     });
     let query = match rmblastn::query_path(&args) {
         _ if file.is_some() => Vec::new(),
@@ -77,7 +71,6 @@ fn main() {
         }
     };
     let matrix_dir = env::var("BLASTMAT").unwrap_or_else(|_| ".".into());
-    #[cfg(feature = "store")]
     if store.is_some() {
         if file.is_none() {
             blast_rs::engine::procs::note(&res, "the query is standard input (or not a plain file)");
@@ -92,7 +85,6 @@ fn main() {
     }
     // Text output: the search writes a result database and the text is
     // rendered from it at the end, or streamed as well with -stream.
-    #[cfg(feature = "store")]
     {
         let kept = blast_rs::output::store::kept_path(&res, store_arg.as_deref().or(stream_out.as_deref()));
         let libs = Libraries::default();
@@ -127,16 +119,5 @@ fn main() {
                                        &blast_rs::results::ViewOptions { threads: res.threads, ..Default::default() })
             .and_then(|_| out.flush().map_err(|e| e.to_string()))
             .unwrap_or_else(|e| fail(format!("cannot write output: {e}")));
-    }
-    #[cfg(not(feature = "store"))]
-    {
-        let _ = (stream, store_arg, stream_out, res);
-        let rows = rmblastn::call(&args, Path::new(&matrix_dir), &query, &Libraries::default()).unwrap_or_else(|e| fail(e));
-        blast_rs::extend::gapped::report_wave_counts();
-        let res = match rmblastn::out_path(&args) {
-            Some(path) => std::fs::write(path, &rows),
-            None => io::stdout().lock().write_all(&rows),
-        };
-        res.unwrap_or_else(|e| fail(format!("cannot write output: {e}")));
     }
 }

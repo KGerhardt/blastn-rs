@@ -1,6 +1,9 @@
-//! Port of `makeblastdb -dbtype nucl` from BLAST 2.17 (database version 5).
-//! The eight files it writes match makeblastdb's byte for byte, apart from
-//! the build time in .nin and .njs.
+//! Port of `makeblastdb -dbtype nucl` from BLAST 2.17, database version 5
+//! (the default) or 4 (`-blastdb_version 4`). The files it writes match
+//! makeblastdb's byte for byte, apart from the build time in .nin and .njs.
+//! Version 5 writes .ndb .nhr .nin .njs .not .nsq .ntf .nto, version 4 only
+//! .nhr .nin .njs .nsq. An existing database of the same name is deleted
+//! first, as makeblastdb does.
 //!
 //! FASTA is read as `CFastaReader` reads it with makeblastdb's flags
 //! (`fForceType | fAssumeNuc | fParseGaps | fNoParseID | fQuickIDCheck |
@@ -8,36 +11,33 @@
 //! where each ambiguous base is replaced by a base drawn from NCBI's `CRandom`
 //! seeded with the sequence length.
 //!
-//! Refused with an error: -parse_seqids, protein, gap lines (`>?`), masking
-//! data, taxids and more than one volume.
+//! `-parse_seqids` (version 4 only) stores each defline's id and writes the
+//! id indexes (.nog, .nni/.nnd for GIs, .nsi/.nsd for the others); see
+//! `ids.rs` for the ids it accepts.
+//!
+//! Refused with an error: -parse_seqids with version 5, ids `ids.rs` does
+//! not accept, protein, gap lines (`>?`), masking data, taxids and more than
+//! one volume.
 
 use std::{io, path::Path};
 
 use crate::seq::crandom::CRandom;
 
 mod fast;
+mod ids;
 
-/// A database's files, by extension.
-pub struct DbFiles {
-    pub ndb: Vec<u8>,
-    pub nhr: Vec<u8>,
-    pub nin: Vec<u8>,
-    pub njs: Vec<u8>,
-    pub not: Vec<u8>,
-    pub nsq: Vec<u8>,
-    pub ntf: Vec<u8>,
-    pub nto: Vec<u8>,
-}
+/// A database's files by extension, sorted by extension.
+pub struct DbFiles(pub Vec<(&'static str, Vec<u8>)>);
 
 impl DbFiles {
-    pub fn files(&self) -> [(&'static str, &[u8]); 8] {
-        [("ndb", &self.ndb), ("nhr", &self.nhr), ("nin", &self.nin), ("njs", &self.njs), ("not", &self.not),
-         ("nsq", &self.nsq), ("ntf", &self.ntf), ("nto", &self.nto)]
+    /// The file with extension `ext` (without the dot).
+    pub fn get(&self, ext: &str) -> Option<&[u8]> {
+        self.0.iter().find(|(e, _)| *e == ext).map(|(_, b)| b.as_slice())
     }
 
     /// Writes `<prefix>.<ext>` for every file.
     pub fn write(&self, prefix: &Path) -> io::Result<()> {
-        for (ext, bytes) in self.files() {
+        for (ext, bytes) in &self.0 {
             let mut p = prefix.as_os_str().to_owned();
             p.push(".");
             p.push(ext);
@@ -46,6 +46,25 @@ impl DbFiles {
         Ok(())
     }
 }
+
+/// What to build: the database version (4 or 5), and whether to parse
+/// sequence ids (`-parse_seqids`, version 4 only).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Opts {
+    pub version: u32,
+    pub parse_seqids: bool,
+}
+
+impl Default for Opts {
+    fn default() -> Self {
+        Opts { version: 5, parse_seqids: false }
+    }
+}
+
+/// Extensions `CSeqDB::DeleteBlastDb` removes (seqdbcommon.cpp), as
+/// makeblastdb does before writing a database of the same name.
+const DB_EXTENSIONS: &[&str] = &["nal", "nin", "nhr", "nsq", "nni", "nnd", "nsi", "nsd", "npi", "npd", "njs", "naa", "nab",
+                                 "nac", "nog", "nhi", "nhd", "nti", "ntd", "nxm", "ndb", "nos", "not", "ntf", "nto"];
 
 /// Build time in local time, to the minute, as makeblastdb records it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,8 +136,9 @@ struct Record {
 
 enum Read {
     Record(Record),
-    /// No sequence data. makeblastdb skips the record.
-    Empty,
+    /// No sequence data, with the record's defline. makeblastdb skips the
+    /// record.
+    Empty(Vec<u8>),
     /// Gaps but no residues. makeblastdb fails on it.
     GapsOnly,
 }
@@ -283,12 +303,12 @@ impl<'a> Reader<'a> {
         let p = seq.len();
         close_gap(&mut gap_len, &mut gaps, p, seqdata_len, raw_len, false);
         if gaps.is_empty() {
-            return Ok(Some(if seq.is_empty() { Read::Empty } else { Read::Record(Record { defline, seq }) }));
+            return Ok(Some(if seq.is_empty() { Read::Empty(defline) } else { Read::Record(Record { defline, seq }) }));
         }
         // An unknown-size gap at the start leaves makeblastdb no sequence
         // data, so the record is skipped. Gaps alone make makeblastdb fail.
         if gaps[0].0 == 0 && gaps[0].2 {
-            return Ok(Some(Read::Empty));
+            return Ok(Some(Read::Empty(defline)));
         }
         if seq.is_empty() {
             return Ok(Some(Read::GapsOnly));
@@ -598,20 +618,31 @@ fn json_str(s: &str) -> String {
 /// What makeblastdb's log lines report.
 pub struct BuildLog {
     pub added: usize,
-    /// 1-based numbers of records skipped for having no sequence data.
-    pub skipped: Vec<usize>,
+    /// A database of the same name existed and was deleted first.
+    pub deleted_existing: bool,
+    /// The ids of records skipped for having no sequence data, as the log
+    /// prints them (`lcl|<record number>` without -parse_seqids).
+    pub skipped: Vec<String>,
 }
 
 /// Builds the database for `fasta` in memory on one thread. `title` is
 /// makeblastdb's -title and `dbname` the base name of -out. [`run`] streams
 /// to files instead.
 pub fn build(fasta: &[u8], title: &str, dbname: &str, time: BuildTime) -> Result<(DbFiles, BuildLog), String> {
+    build_with(fasta, title, dbname, time, Opts::default())
+}
+
+/// [`build`] with options.
+pub fn build_with(fasta: &[u8], title: &str, dbname: &str, time: BuildTime, o: Opts)
+                  -> Result<(DbFiles, BuildLog), String> {
     let (mut nsq, mut nhr) = (Vec::new(), Vec::new());
-    let body = build_into(fasta, 1, &mut nsq, &mut nhr, &|_, _| {})?;
-    let rest = finish(&body, title, dbname, time);
+    let mut body = build_into(fasta, 1, &mut nsq, &mut nhr, &|_, _| {}, o.parse_seqids)?;
+    let mut files = finish(&mut body, title, dbname, time, o);
+    files.push(("nhr", nhr));
+    files.push(("nsq", nsq));
+    files.sort_by_key(|f| f.0);
     let Body { log, .. } = body;
-    Ok((DbFiles { ndb: rest.ndb, nhr, nin: rest.nin, njs: rest.njs, not: rest.not, nsq, ntf: rest.ntf, nto: rest.nto },
-        log))
+    Ok((DbFiles(files), log))
 }
 
 /// What the sequence pass leaves for the index files.
@@ -624,6 +655,21 @@ struct Body {
     nsq_len: u64,
     nhr_len: u64,
     log: BuildLog,
+    /// With -parse_seqids.
+    ids: Option<IdData>,
+}
+
+/// What -parse_seqids collects for the id indexes.
+#[derive(Default)]
+struct IdData {
+    /// Upper-case ids of the records added, for the duplicate check.
+    labels: std::collections::HashSet<String>,
+    /// Per OID its GI.
+    gis: Vec<Option<u32>>,
+    gi_pairs: Vec<(u32, u32)>,
+    keys: Vec<(Vec<u8>, u32)>,
+    /// Bytes of the string index data so far.
+    key_bytes: u64,
 }
 
 /// Input window per step of the streaming build and fast-path piece size.
@@ -649,10 +695,13 @@ enum Plan {
 }
 
 enum Done {
-    Skip,
+    /// No sequence data; the id when -parse_seqids is on.
+    Skip(Option<ids::WId>),
+    /// -parse_seqids refused the record's id.
+    BadId(String),
     GapsOnly,
     TooLong,
-    Seq { title: Vec<u8>, len: usize, packed: Vec<u8>, amb: Vec<u8> },
+    Seq { title: Vec<u8>, id: Option<ids::WId>, len: usize, packed: Vec<u8>, amb: Vec<u8> },
     /// The full reader failed. The message is rebuilt with correct line
     /// numbers when reported.
     Failed,
@@ -755,12 +804,22 @@ fn lines_before(text: &[u8], p: usize) -> usize {
 /// calls `release(a, b)` for input it is done with. Each piece is read twice,
 /// to count and to pack, so released pages are read back from the page cache.
 fn build_into(text: &[u8], threads: usize, nsq: &mut dyn io::Write, nhr: &mut dyn io::Write,
-              release: &(dyn Fn(usize, usize) + Sync)) -> Result<Body, String> {
+              release: &(dyn Fn(usize, usize) + Sync), parse_seqids: bool) -> Result<Body, String> {
     use rayon::prelude::*;
     let pool = rayon::ThreadPoolBuilder::new().num_threads(threads.max(1)).build().map_err(|e| e.to_string())?;
     let werr = |e: io::Error| format!("cannot write the database: {e}");
     let mut b = Body { hdr_off: vec![0], seq_off: vec![1], amb_off: Vec::new(), letters: 0, max_len: 0, nsq_len: 1,
-                       nhr_len: 0, log: BuildLog { added: 0, skipped: Vec::new() } };
+                       nhr_len: 0, log: BuildLog { added: 0, deleted_existing: false, skipped: Vec::new() },
+                       ids: parse_seqids.then(IdData::default) };
+    // the stored title, and with -parse_seqids the id
+    let ided = |defline: &[u8]| -> Result<(Option<ids::WId>, Vec<u8>), String> {
+        let t = title_of(defline);
+        if !parse_seqids {
+            return Ok((None, t));
+        }
+        let (id, t) = ids::parse_defline(defline, &t)?;
+        Ok((Some(id), t))
+    };
     nsq.write_all(&[0]).map_err(werr)?;
     let mut rec = 0;
     let (window, piece) = window_piece();
@@ -852,19 +911,27 @@ fn build_into(text: &[u8], threads: usize, nsq: &mut dyn io::Write, nhr: &mut dy
                 .par_iter()
                 .enumerate()
                 .map(|(k, s)| match &s.plan {
-                    Plan::Fast { defline, .. } => match lens[k] {
-                        0 => Done::Skip,
-                        n if n > 0x7fff_ffff => Done::TooLong,
-                        n => Done::Seq { title: title_of(defline), len: n, packed: Vec::new(), amb: Vec::new() },
+                    Plan::Fast { defline, .. } => match (lens[k], ided(defline)) {
+                        (_, Err(e)) => Done::BadId(e),
+                        (0, Ok((id, _))) => Done::Skip(id),
+                        (n, _) if n > 0x7fff_ffff => Done::TooLong,
+                        (n, Ok((id, title))) => Done::Seq { title, id, len: n, packed: Vec::new(), amb: Vec::new() },
                     },
                     Plan::Slow => match Reader::new(&text[s.start..s.end]).next() {
-                        Ok(None) | Ok(Some(Read::Empty)) => Done::Skip,
+                        Ok(None) => Done::Skip(None),
+                        Ok(Some(Read::Empty(d))) => match ided(&d) {
+                            Ok((id, _)) => Done::Skip(id),
+                            Err(e) => Done::BadId(e),
+                        },
                         Ok(Some(Read::GapsOnly)) => Done::GapsOnly,
                         Ok(Some(Read::Record(r))) if r.seq.len() > 0x7fff_ffff => Done::TooLong,
-                        Ok(Some(Read::Record(r))) => {
-                            let (p, a) = pack(&r.seq);
-                            Done::Seq { title: title_of(&r.defline), len: r.seq.len(), packed: p, amb: a }
-                        }
+                        Ok(Some(Read::Record(r))) => match ided(&r.defline) {
+                            Ok((id, title)) => {
+                                let (p, a) = pack(&r.seq);
+                                Done::Seq { title, id, len: r.seq.len(), packed: p, amb: a }
+                            }
+                            Err(e) => Done::BadId(e),
+                        },
                         Err(_) => Done::Failed,
                     },
                 })
@@ -889,11 +956,12 @@ fn build_into(text: &[u8], threads: usize, nsq: &mut dyn io::Write, nhr: &mut dy
         // written in order
         for (k, d) in done.into_iter().enumerate() {
             rec += 1;
-            let (title, len, packed_seq, amb) = match d {
-                Done::Skip => {
-                    b.log.skipped.push(rec);
+            let (title, id, len, packed_seq, amb) = match d {
+                Done::Skip(id) => {
+                    b.log.skipped.push(id.map_or_else(|| format!("lcl|{rec}"), |i| i.fasta()));
                     continue;
                 }
+                Done::BadId(e) => return Err(e),
                 Done::GapsOnly => return Err(format!("Unable to process sequence for entry [{rec}].")),
                 Done::TooLong => return Err("Sequences longer than 2,147,483,647 bases are not supported".into()),
                 Done::Failed => {
@@ -905,7 +973,7 @@ fn build_into(text: &[u8], threads: usize, nsq: &mut dyn io::Write, nhr: &mut dy
                         Ok(_) => "the FASTA reader failed".into(),
                     });
                 }
-                Done::Seq { title, len, packed, amb } => (title, len, packed, amb),
+                Done::Seq { title, id, len, packed, amb } => (title, id, len, packed, amb),
             };
             let seq_bytes = match ranges[k] {
                 // A piece starting inside a byte shares it with the piece
@@ -958,7 +1026,33 @@ fn build_into(text: &[u8], threads: usize, nsq: &mut dyn io::Write, nhr: &mut dy
                 }
             };
             let oid = b.log.added;
-            let h = header(&title, oid);
+            let h = match (&id, b.ids.as_mut()) {
+                (Some(id), Some(d)) => {
+                    let label = id.label();
+                    if d.labels.contains(&label) {
+                        return Err(format!("Error: Duplicate seq_ids are found: \n{label}"));
+                    }
+                    d.labels.insert(label);
+                    d.gis.push(id.gi());
+                    if let Some(g) = id.gi() {
+                        d.gi_pairs.push((g, oid as u32));
+                    }
+                    for k in id.string_keys() {
+                        // key, 0x02, the OID in decimal, newline
+                        d.key_bytes += (k.len() + 2 + oid.to_string().len()) as u64;
+                        d.keys.push((k.into_bytes(), oid as u32));
+                    }
+                    // makeblastdb starts a new volume before an id index
+                    // outgrows the file size limit (CWriteDB_Isam::CanFit)
+                    if d.key_bytes + (d.keys.len() as u64 + 1) * 1024 >= 3_000_000_000
+                        || 8 * (d.gi_pairs.len() as u64 + 1) >= 3_000_000_000
+                    {
+                        return Err("databases of more than one volume are not supported".into());
+                    }
+                    ids::header(&title, id)
+                }
+                _ => header(&title, oid),
+            };
             nhr.write_all(&h).map_err(werr)?;
             b.nhr_len += h.len() as u64;
             b.nsq_len += seq_bytes;
@@ -983,23 +1077,13 @@ fn build_into(text: &[u8], threads: usize, nsq: &mut dyn io::Write, nhr: &mut dy
     Ok(b)
 }
 
-/// The index, taxonomy, LMDB and metadata files.
-struct Rest {
-    ndb: Vec<u8>,
-    nin: Vec<u8>,
-    njs: Vec<u8>,
-    not: Vec<u8>,
-    ntf: Vec<u8>,
-    nto: Vec<u8>,
-}
-
-fn finish(b: &Body, title: &str, dbname: &str, time: BuildTime) -> Rest {
-    let n = b.log.added;
-    let letters = b.letters;
-    // .nin
+/// The .nin header and offset arrays. Version 5 also names the volume's
+/// LMDB file. The date is padded with NULs to a multiple of 8 bytes.
+fn nin(b: &Body, title: &str, dbname: &str, time: BuildTime, version: u32) -> Vec<u8> {
     let lmdb = format!("{dbname}.ndb");
+    let fixed = if version == 5 { 40 + lmdb.len() } else { 32 };
     let mut date = time.nin_date();
-    while (40 + title.len() + lmdb.len() + date.len()) & 7 != 0 {
+    while (fixed + title.len() + date.len()) & 7 != 0 {
         date.push('\0');
     }
     let mut nin = Vec::new();
@@ -1007,56 +1091,87 @@ fn finish(b: &Body, title: &str, dbname: &str, time: BuildTime) -> Rest {
         v.extend_from_slice(&(x.len() as u32).to_be_bytes());
         v.extend_from_slice(x);
     };
-    nin.extend_from_slice(&5u32.to_be_bytes());
+    nin.extend_from_slice(&version.to_be_bytes());
     nin.extend_from_slice(&0u32.to_be_bytes());
-    nin.extend_from_slice(&0u32.to_be_bytes());
+    if version == 5 {
+        nin.extend_from_slice(&0u32.to_be_bytes());
+    }
     s(&mut nin, title.as_bytes());
-    s(&mut nin, lmdb.as_bytes());
+    if version == 5 {
+        s(&mut nin, lmdb.as_bytes());
+    }
     s(&mut nin, date.as_bytes());
-    nin.extend_from_slice(&(n as u32).to_be_bytes());
-    nin.extend_from_slice(&letters.to_le_bytes());
+    nin.extend_from_slice(&(b.log.added as u32).to_be_bytes());
+    nin.extend_from_slice(&b.letters.to_le_bytes());
     nin.extend_from_slice(&b.max_len.to_be_bytes());
     for v in b.hdr_off.iter().chain(&b.seq_off).chain(&b.amb_off) {
         nin.extend_from_slice(&v.to_be_bytes());
     }
     nin.extend_from_slice(&b.seq_off.last().unwrap().to_be_bytes());
-
-    // taxonomy: every sequence has taxid 0
-    let mut not = Vec::with_capacity(8 + 12 * n);
-    not.extend_from_slice(&(n as u64).to_le_bytes());
-    for k in 1..=n {
-        not.extend_from_slice(&(k as u64).to_le_bytes());
-    }
-    not.resize(not.len() + 4 * n, 0);
-    let mut nto = Vec::with_capacity(4 + 4 * n);
-    nto.extend_from_slice(&(n as u32).to_le_bytes());
-    for k in 0..n {
-        nto.extend_from_slice(&(k as u32).to_le_bytes());
-    }
-    let ntf = sparse(NTF_LEN, NTF);
-
-    // .ndb: the constant pages, then volname and volinfo
-    let mut ndb = sparse(3 * 4096, NDB_HEAD);
-    ndb.extend_from_slice(&lmdb_leaf(3, dbname.as_bytes()));
-    ndb.extend_from_slice(&lmdb_leaf(4, &(n as u32).to_le_bytes()));
-
-    let total = ndb.len() as u64 + b.nhr_len + nin.len() as u64 + not.len() as u64 + b.nsq_len + ntf.len() as u64
-        + nto.len() as u64;
-    let njs = format!(
-        "{{\n  \"version\": \"1.2\",\n  \"dbname\": \"{name}\",\n  \"dbtype\": \"Nucleotide\",\n  \"db-version\": 5,\n  \
-         \"description\": \"{desc}\",\n  \"number-of-letters\": {letters},\n  \"number-of-sequences\": {n},\n  \
-         \"last-updated\": \"{date}\",\n  \"number-of-volumes\": 1,\n  \"bytes-total\": {total},\n  \
-         \"bytes-to-cache\": {cache},\n  \"files\": [\n    \"{d}.ndb\",\n    \"{d}.nhr\",\n    \"{d}.nin\",\n    \
-         \"{d}.not\",\n    \"{d}.nsq\",\n    \"{d}.ntf\",\n    \"{d}.nto\"\n  ]\n}}\n",
-        name = json_str(dbname), desc = json_str(title), date = time.njs_date(), cache = nin.len() as u64 + b.nsq_len,
-        d = json_str(dbname));
-    Rest { ndb, nin, njs: njs.into_bytes(), not, ntf, nto }
+    nin
 }
 
-/// Runs makeblastdb with the options RepeatMasker uses: `-dbtype nucl -in
-/// <fasta> [-out <prefix>] [-title <title>] [-blastdb_version 5]`, plus
-/// `-num_threads N` (default 1). The output does not depend on N. Returns
-/// makeblastdb's log text. On error no database file is left behind.
+/// The files besides .nhr and .nsq: .nin, .njs, and for version 5 the
+/// taxonomy and LMDB files.
+fn finish(b: &mut Body, title: &str, dbname: &str, time: BuildTime, o: Opts) -> Vec<(&'static str, Vec<u8>)> {
+    let n = b.log.added;
+    let letters = b.letters;
+    let nin = nin(b, title, dbname, time, o.version);
+    let cache = nin.len() as u64 + b.nsq_len;
+    let mut files = vec![("nin", nin)];
+    if let Some(d) = b.ids.as_mut() {
+        // the GI file always; each index only when it has entries
+        files.push(("nog", crate::db::isam::write_nog(&d.gis)));
+        if !d.gi_pairs.is_empty() {
+            let (nni, nnd) = crate::db::isam::write_numeric(&mut d.gi_pairs);
+            files.extend([("nni", nni), ("nnd", nnd)]);
+        }
+        if !d.keys.is_empty() {
+            let (nsi, nsd) = crate::db::isam::write_string(&d.keys);
+            files.extend([("nsi", nsi), ("nsd", nsd)]);
+        }
+    }
+    if o.version == 5 {
+        // taxonomy: every sequence has taxid 0
+        let mut not = Vec::with_capacity(8 + 12 * n);
+        not.extend_from_slice(&(n as u64).to_le_bytes());
+        for k in 1..=n {
+            not.extend_from_slice(&(k as u64).to_le_bytes());
+        }
+        not.resize(not.len() + 4 * n, 0);
+        let mut nto = Vec::with_capacity(4 + 4 * n);
+        nto.extend_from_slice(&(n as u32).to_le_bytes());
+        for k in 0..n {
+            nto.extend_from_slice(&(k as u32).to_le_bytes());
+        }
+        // .ndb: the constant pages, then volname and volinfo
+        let mut ndb = sparse(3 * 4096, NDB_HEAD);
+        ndb.extend_from_slice(&lmdb_leaf(3, dbname.as_bytes()));
+        ndb.extend_from_slice(&lmdb_leaf(4, &(n as u32).to_le_bytes()));
+        files.extend([("ndb", ndb), ("not", not), ("ntf", sparse(NTF_LEN, NTF)), ("nto", nto)]);
+    }
+    // .njs lists every other file, sorted, with their total size
+    let mut sizes: Vec<(&str, u64)> = files.iter().map(|(e, v)| (*e, v.len() as u64)).collect();
+    sizes.extend([("nhr", b.nhr_len), ("nsq", b.nsq_len)]);
+    sizes.sort();
+    let total: u64 = sizes.iter().map(|s| s.1).sum();
+    let d = json_str(dbname);
+    let list = sizes.iter().map(|(e, _)| format!("    \"{d}.{e}\"")).collect::<Vec<_>>().join(",\n");
+    let njs = format!(
+        "{{\n  \"version\": \"1.2\",\n  \"dbname\": \"{d}\",\n  \"dbtype\": \"Nucleotide\",\n  \"db-version\": {v},\n  \
+         \"description\": \"{desc}\",\n  \"number-of-letters\": {letters},\n  \"number-of-sequences\": {n},\n  \
+         \"last-updated\": \"{date}\",\n  \"number-of-volumes\": 1,\n  \"bytes-total\": {total},\n  \
+         \"bytes-to-cache\": {cache},\n  \"files\": [\n{list}\n  ]\n}}\n",
+        v = o.version, desc = json_str(title), date = time.njs_date());
+    files.push(("njs", njs.into_bytes()));
+    files
+}
+
+/// Runs makeblastdb with the options RepeatMasker and RepeatModeler use:
+/// `-dbtype nucl -in <fasta> [-out <prefix>] [-title <title>]
+/// [-blastdb_version 4|5]`, plus `-num_threads N` (default 1). The output
+/// does not depend on N. Returns makeblastdb's log text. On error no
+/// database file is left behind.
 pub fn run(args: &[String], time: BuildTime) -> Result<String, String> {
     let mut opt: std::collections::BTreeMap<&str, &str> = Default::default();
     let mut i = 0;
@@ -1068,6 +1183,10 @@ pub fn run(args: &[String], time: BuildTime) -> Result<String, String> {
                 opt.insert(a, v);
                 i += 2;
             }
+            "-parse_seqids" => {
+                opt.insert(a, "");
+                i += 1;
+            }
             _ => return Err(format!("makeblastdb option {a} is not supported")),
         }
     }
@@ -1076,8 +1195,18 @@ pub fn run(args: &[String], time: BuildTime) -> Result<String, String> {
         Some(t) => return Err(format!("-dbtype {t} is not supported (only nucl)")),
         None => return Err("-dbtype nucl is required".into()),
     }
-    if let Some(v) = opt.get("-blastdb_version").filter(|&&v| v != "5") {
-        return Err(format!("-blastdb_version {v} is not supported (only 5)"));
+    let version = match opt.get("-blastdb_version") {
+        None | Some(&"5") => 5,
+        Some(&"4") => 4,
+        Some(v) => return Err(format!("-blastdb_version {v} is not supported (only 4 and 5)")),
+    };
+    let parse_seqids = opt.contains_key("-parse_seqids");
+    if parse_seqids {
+        if version != 4 {
+            return Err("-parse_seqids is supported only with -blastdb_version 4 (version 5 id lookups use LMDB, \
+                        which blast-rs does not write)".into());
+        }
+        ids::check_ncbirc()?;
     }
     let threads = match opt.get("-num_threads") {
         None => 1,
@@ -1086,10 +1215,13 @@ pub fn run(args: &[String], time: BuildTime) -> Result<String, String> {
     let input = *opt.get("-in").ok_or("-in is required")?;
     let out = opt.get("-out").copied().unwrap_or(input);
     let title = opt.get("-title").copied().unwrap_or(input);
-    let log = build_path(Path::new(input), Path::new(out), title, threads, time)?;
+    let log = build_path(Path::new(input), Path::new(out), title, threads, time, Opts { version, parse_seqids })?;
     let mut text = format!("\n\nBuilding a new DB\nNew DB name:   {out}\nNew DB title:  {title}\nSequence type: Nucleotide\n");
-    for k in &log.skipped {
-        text.push_str(&format!("Ignoring sequence 'lcl|{k}' as it has no sequence data\n"));
+    if log.deleted_existing {
+        text.push_str(&format!("Deleted existing Nucleotide BLAST database named {out}\n"));
+    }
+    for id in &log.skipped {
+        text.push_str(&format!("Ignoring sequence '{id}' as it has no sequence data\n"));
     }
     text.push_str(&format!("Adding sequences from FASTA; added {} sequences\n", log.added));
     Ok(text)
@@ -1099,7 +1231,8 @@ pub fn run(args: &[String], time: BuildTime) -> Result<String, String> {
 /// and so on. Same as [`run`] with -in, -out, -title and -num_threads.
 /// The input is memory-mapped and its pages released as the build passes
 /// them. On error no database file is left behind.
-pub fn build_path(fasta: &Path, out: &Path, title: &str, threads: usize, time: BuildTime) -> Result<BuildLog, String> {
+pub fn build_path(fasta: &Path, out: &Path, title: &str, threads: usize, time: BuildTime, o: Opts)
+                  -> Result<BuildLog, String> {
     let input = fasta.to_str().ok_or("the FASTA path is not UTF-8")?;
     let out = out.to_str().ok_or("the database path is not UTF-8")?;
     let threads = threads.max(1);
@@ -1141,13 +1274,13 @@ pub fn build_path(fasta: &Path, out: &Path, title: &str, threads: usize, time: B
                 let _ = unsafe { m.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, a, b - a) };
             }
         };
-        let body = build_into(text, threads, &mut nsq, &mut nhr, &release)?;
+        let body = build_into(text, threads, &mut nsq, &mut nhr, &release, o.parse_seqids)?;
         use io::Write;
         nsq.flush().map_err(|e| format!("cannot write {out}: {e}"))?;
         nhr.flush().map_err(|e| format!("cannot write {out}: {e}"))?;
         Ok::<_, String>(body)
     })();
-    let body = match result {
+    let mut body = match result {
         Ok(b) => b,
         Err(e) => {
             let _ = std::fs::remove_file(&tsq);
@@ -1155,17 +1288,23 @@ pub fn build_path(fasta: &Path, out: &Path, title: &str, threads: usize, time: B
             return Err(e);
         }
     };
-    let rest = finish(&body, title, dbname, time);
+    let files = finish(&mut body, title, dbname, time, o);
+    // an existing database of this name goes first, as CSeqDB::DeleteBlastDb
+    // removes it (a version 5 database left beside a new version 4 one would
+    // otherwise be read instead)
+    if path("nin").exists() || path("nal").exists() {
+        for ext in DB_EXTENSIONS {
+            let _ = std::fs::remove_file(path(ext));
+        }
+        body.log.deleted_existing = true;
+    }
     let w = |ext: &str, bytes: &[u8]| std::fs::write(path(ext), bytes).map_err(|e| format!("cannot write {out}: {e}"));
     let mv = |from: &Path, ext: &str| std::fs::rename(from, path(ext)).map_err(|e| format!("cannot write {out}: {e}"));
-    w("ndb", &rest.ndb)?;
     mv(&thr, "nhr")?;
-    w("nin", &rest.nin)?;
-    w("njs", &rest.njs)?;
-    w("not", &rest.not)?;
     mv(&tsq, "nsq")?;
-    w("ntf", &rest.ntf)?;
-    w("nto", &rest.nto)?;
+    for (ext, bytes) in &files {
+        w(ext, bytes)?;
+    }
     Ok(body.log)
 }
 
@@ -1202,7 +1341,7 @@ mod build_path_tests {
         run(&args, time()).unwrap();
         for threads in [1, 4] {
             let b = db(&format!("t{threads}"));
-            let log = build_path(&fa, &b, "t", threads, time()).unwrap();
+            let log = build_path(&fa, &b, "t", threads, time(), Opts::default()).unwrap();
             assert_eq!(log.added, 300);
             for ext in ["ndb", "nhr", "nin", "njs", "not", "nsq", "ntf", "nto"] {
                 let rd = |p: &std::path::Path| std::fs::read(format!("{}.{ext}", p.display())).unwrap();
@@ -1229,14 +1368,34 @@ mod tests {
     }
 
     #[test]
+    fn version_4_matches_makeblastdb() {
+        // makeblastdb 2.17 -dbtype nucl -blastdb_version 4 -title tt
+        let t = BuildTime { year: 2026, month: 12, day: 12, hour: 10, minute: 24 };
+        let fa = b">one desc here\nACGTNACGTRYKM\n>two\nAAAA\n>empty\n>x\tdesc\nACGT\n";
+        let (f, log) = build_with(fa, "tt", "a", t, Opts { version: 4, parse_seqids: false }).unwrap();
+        assert_eq!(log.skipped, ["lcl|3"]);
+        assert_eq!(f.0.iter().map(|x| x.0).collect::<Vec<_>>(), ["nhr", "nin", "njs", "nsq"]);
+        let nin: &[u8] = &[
+            0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 2, b't', b't', 0, 0, 0, 0x16, b'D', b'e', b'c', b' ', b'1', b'2', b',', b' ',
+            b'2', b'0', b'2', b'6', b' ', b' ', b'1', b'0', b':', b'2', b'4', b' ', b'A', b'M', 0, 0, 0, 3, 0x15, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0x0d, 0, 0, 0, 0, 0, 0, 0, 0x4c, 0, 0, 0, 0x8e, 0, 0, 0, 0xd5, 0, 0, 0, 1, 0, 0, 0, 0x1d,
+            0, 0, 0, 0x1f, 0, 0, 0, 0x21, 0, 0, 0, 5, 0, 0, 0, 0x1f, 0, 0, 0, 0x21, 0, 0, 0, 0x21];
+        assert_eq!(f.get("nin").unwrap(), nin);
+        let njs = String::from_utf8(f.get("njs").unwrap().to_vec()).unwrap();
+        assert!(njs.contains("\"db-version\": 4,"));
+        assert!(njs.contains("\"bytes-total\": 350,\n  \"bytes-to-cache\": 137,"));
+        assert!(njs.ends_with("\"files\": [\n    \"a.nhr\",\n    \"a.nin\",\n    \"a.nsq\"\n  ]\n}\n"));
+    }
+
+    #[test]
     fn one_sequence_matches_makeblastdb() {
         // makeblastdb -dbtype nucl -in ../one.fa -out x on ">one\nACGTNACGT\n"
         let t = BuildTime { year: 2026, month: 10, day: 1, hour: 15, minute: 36 };
         let (f, _) = build(b">one\nACGTNACGT\n", "../one.fa", "x", t).unwrap();
-        assert_eq!(f.nsq, [0x00, 0x1b, 0x86, 0xc1, 0x00, 0x00, 0x00, 0x01, 0xf0, 0x00, 0x00, 0x04]);
-        assert_eq!(f.not, [1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(f.nto, [1, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(f.nhr.len(), 0x42);
-        assert_eq!(f.nin.len(), 0x68);
+        assert_eq!(f.get("nsq").unwrap(), [0x00, 0x1b, 0x86, 0xc1, 0x00, 0x00, 0x00, 0x01, 0xf0, 0x00, 0x00, 0x04]);
+        assert_eq!(f.get("not").unwrap(), [1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(f.get("nto").unwrap(), [1, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(f.get("nhr").unwrap().len(), 0x42);
+        assert_eq!(f.get("nin").unwrap().len(), 0x68);
     }
 }

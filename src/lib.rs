@@ -17,11 +17,9 @@ pub mod kstats;
 pub mod output;
 pub mod query;
 pub mod repeatmasker;
-#[cfg(feature = "store")]
 pub mod results;
 pub mod scoring;
 /// Library entry point for all searches.
-#[cfg(feature = "store")]
 pub mod search;
 pub mod seed;
 pub mod seq;

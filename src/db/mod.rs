@@ -3,6 +3,7 @@
 
 pub mod defline;
 pub mod filter;
+pub mod isam;
 pub mod makeblastdb;
 pub mod mask;
 pub mod seqdb;
