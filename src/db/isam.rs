@@ -12,8 +12,7 @@
 //! * `.nog`: per OID its first GI, or -1, after a 32-byte header.
 //!
 //! The writers are byte-exact. The readers give the answers SeqDB's ISAM
-//! lookups give; they search the data files directly rather than through
-//! the sampled index, since every record is in memory-mapped data anyway.
+//! lookups give.
 
 use std::io;
 use std::path::Path;
@@ -213,11 +212,14 @@ impl NumericIsam {
     }
 }
 
-/// A volume's string id index (`.nsi` + `.nsd`).
+/// A volume's string id index (`.nsi` + `.nsd`). A lookup binary-searches
+/// the `.nsi` samples (each 64th record) and scans one page of `.nsd`, as
+/// SeqDB does, so opening and lookups never read the whole data file.
 pub struct StringIsam {
+    idx: memmap2::Mmap,
     data: Option<memmap2::Mmap>,
-    /// `.nsd` offset of each record, built on open.
-    starts: Vec<u32>,
+    /// Sampled pages.
+    pages: usize,
 }
 
 impl StringIsam {
@@ -230,69 +232,90 @@ impl StringIsam {
         }
         let idx = map(&si)?.ok_or_else(|| bad(format!("{}: empty ISAM index", si.display())))?;
         let data = map(&sd)?;
-        let d: &[u8] = data.as_deref().unwrap_or(&[]);
-        check_header(&idx, &si, &[TYPE_STRING], d.len())?;
-        let mut starts = Vec::with_capacity(be32(&idx, 12) as usize);
-        let mut at = 0;
-        while at < d.len() {
-            starts.push(at as u32);
-            at = memchr::memchr(b'\n', &d[at..]).map_or(d.len(), |p| at + p + 1);
+        let len = data.as_ref().map_or(0, |d| d.len());
+        check_header(&idx, &si, &[TYPE_STRING], len)?;
+        let pages = be32(&idx, 16) as usize;
+        let ok = idx.len() >= HEADER_LEN + 4 * (pages + 1)
+            && (0..=pages).all(|p| (be32(&idx, HEADER_LEN + 4 * p) as usize) <= len)
+            && be32(&idx, HEADER_LEN + 4 * pages) as usize == len
+            && (len == 0) == (pages == 0);
+        if !ok {
+            return Err(bad(format!("{}: bad ISAM sample offsets", si.display())));
         }
-        Ok(Some(StringIsam { data, starts }))
+        Ok(Some(StringIsam { idx, data, pages }))
     }
 
     fn data(&self) -> &[u8] {
         self.data.as_deref().unwrap_or(&[])
     }
 
-    /// Record `k` as (key, oid text).
-    fn record(&self, k: usize) -> (&[u8], &[u8]) {
-        let d = self.data();
-        let a = self.starts[k] as usize;
-        let b = self.starts.get(k + 1).map_or(d.len(), |&b| b as usize);
-        let r = &d[a..b];
-        let r = r.strip_suffix(b"\n").unwrap_or(r);
-        match memchr::memchr(DATA_CHAR, r) {
-            Some(p) => (&r[..p], &r[p + 1..]),
-            None => (r, &[][..]),
-        }
+    /// `.nsd` offset of the first record of page `p`.
+    fn page_start(&self, p: usize) -> usize {
+        be32(&self.idx, HEADER_LEN + 4 * p) as usize
     }
 
+    /// The record at `at` as (key, oid text, offset of the next record).
+    fn record_at(&self, at: usize) -> (&[u8], &[u8], usize) {
+        let d = self.data();
+        let end = memchr::memchr(b'\n', &d[at..]).map_or(d.len(), |p| at + p);
+        let r = &d[at..end];
+        let (k, o) = match memchr::memchr(DATA_CHAR, r) {
+            Some(p) => (&r[..p], &r[p + 1..]),
+            None => (r, &[][..]),
+        };
+        (k, o, (end + 1).min(d.len()))
+    }
+
+    /// The number of records (a scan of the data file).
     pub fn len(&self) -> usize {
-        self.starts.len()
+        self.records().count()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.starts.is_empty()
+        self.pages == 0
     }
 
     /// The volume-local OIDs stored for `key`, compared without regard to
     /// ASCII case, in index order.
     pub fn lookup(&self, key: &[u8]) -> Vec<u32> {
         let key = key.to_ascii_lowercase();
-        let (mut lo, mut hi) = (0, self.len());
+        let key = key.as_slice();
+        // the first page whose first key is not below `key`; matches start
+        // in the page before it at the earliest
+        let (mut lo, mut hi) = (0, self.pages);
         while lo < hi {
             let mid = (lo + hi) / 2;
-            if self.record(mid).0 < key.as_slice() { lo = mid + 1 } else { hi = mid }
+            if self.record_at(self.page_start(mid)).0 < key { lo = mid + 1 } else { hi = mid }
         }
         let mut out = Vec::new();
-        for k in lo..self.len() {
-            let (rk, oid) = self.record(k);
-            if rk != key.as_slice() {
+        let mut at = if self.pages == 0 { 0 } else { self.page_start(lo.saturating_sub(1)) };
+        while at < self.data().len() {
+            let (k, oid, next) = self.record_at(at);
+            if k > key {
                 break;
             }
-            if let Some(o) = std::str::from_utf8(oid).ok().and_then(|s| s.parse().ok()) {
+            if k == key
+                && let Some(o) = std::str::from_utf8(oid).ok().and_then(|s| s.parse().ok())
+            {
                 out.push(o);
             }
+            at = next;
         }
         out
     }
 
     /// Every (key, local oid) record, in index order.
     pub fn records(&self) -> impl Iterator<Item = (&[u8], u32)> + '_ {
-        (0..self.len()).filter_map(|k| {
-            let (key, oid) = self.record(k);
-            Some((key, std::str::from_utf8(oid).ok()?.parse().ok()?))
+        let mut at = 0;
+        std::iter::from_fn(move || {
+            while at < self.data().len() {
+                let (k, oid, next) = self.record_at(at);
+                at = next;
+                if let Some(o) = std::str::from_utf8(oid).ok().and_then(|s| s.parse().ok()) {
+                    return Some((k, o));
+                }
+            }
+            None
         })
     }
 }

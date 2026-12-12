@@ -234,6 +234,11 @@ pub struct DbMasks {
     oid_start: Vec<usize>,
 }
 
+/// Whether volume `vol` carries mask data (an error counts as yes).
+pub fn volume_has_masks(vol: &Path, num_oids: u32) -> bool {
+    Column::find(vol, num_oids).map_or(true, |c| c.is_some())
+}
+
 impl DbMasks {
     /// Resolves the option against the database as `CSearchDatabase`,
     /// `SeqDbBlastSeqSrcInit` and `CBlastFormat` do. Returns `Ok(None)` where

@@ -40,6 +40,9 @@ mimalloc = ["dep:mimalloc"]
 name = "blastres"
 
 [[bin]]
+name = "blastdbcmd"
+
+[[bin]]
 name = "callcheck"
 required-features = ["devtools"]
 

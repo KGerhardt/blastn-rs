@@ -26,6 +26,7 @@ pub mod seq;
 pub mod traceback;
 
 // Stable public paths used by MaskerAide.
+pub use db::blastdbcmd;
 pub use db::makeblastdb;
 /// Re-exported so callers of `rmblastn::call_in` build their pool with the same rayon.
 pub use rayon;

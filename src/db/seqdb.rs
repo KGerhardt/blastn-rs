@@ -337,6 +337,14 @@ fn normalize_base(p: &Path) -> PathBuf {
     }
 }
 
+/// The search path as BLAST prints it in errors (`CSeqDB::GenerateSearchPath`):
+/// the working directory, $BLASTDB and .ncbirc's BLASTDB, unsplit and joined
+/// by `:` even when empty.
+pub fn search_path_text() -> String {
+    format!("{}:{}:{}", normalize(Path::new(".")).display(), std::env::var("BLASTDB").unwrap_or_default(),
+            ncbirc_blastdb().unwrap_or_default())
+}
+
 /// The database search path: the current directory, $BLASTDB, then BLASTDB
 /// from .ncbirc (`CSeqDBAtlas::GenerateSearchPath`).
 pub fn search_path() -> Vec<PathBuf> {
@@ -686,8 +694,9 @@ impl SeqDb {
         let mut top = AliasNode { file: None, values: BTreeMap::new(), subs: Vec::new(), vols: Vec::new() };
         for x in &names {
             let Some(base) = find_on_path(x, &r.roads) else {
-                return Err(bad(format!("No alias or index file found for nucleotide database [{x}] in search path [{}]",
-                                       r.roads.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(":"))));
+                return Err(bad(format!("No alias or index file found for nucleotide database [{x}] in search path [{}]. \
+                                        Please verify the spelling of the BLAST database and its molecule type.",
+                                       search_path_text())));
             };
             if with_ext(&base, ".nal").exists() {
                 top.subs.push(r.alias(&base, &mut Vec::new())?);
@@ -858,6 +867,23 @@ impl SeqDb {
         for (pos, len, code) in v.ambiguities(i) {
             let (a, b) = ((pos as usize).min(n), (pos as usize + len as usize).min(n));
             s[a..b].fill(NCBI4NA_IUPAC[code as usize]);
+        }
+        s
+    }
+
+    /// Positions `from..to` of [`Self::iupac`], clamped to the sequence,
+    /// decoding only the bytes and ambiguity runs that cover them.
+    pub fn iupac_window(&self, oid: usize, from: usize, to: usize) -> Vec<u8> {
+        let (v, i) = self.locate(oid);
+        let n = v.seq_len(i);
+        let (from, to) = (from.min(n), to.min(n).max(from.min(n)));
+        let p = v.packed(i);
+        let mut s: Vec<u8> = (from..to).map(|k| b"ACGT"[((p[k / 4] >> (6 - 2 * (k % 4))) & 3) as usize]).collect();
+        for (pos, len, code) in v.ambiguities(i) {
+            let (a, b) = ((pos as usize).max(from), (pos as usize + len as usize).min(to));
+            if a < b {
+                s[a - from..b - from].fill(NCBI4NA_IUPAC[code as usize]);
+            }
         }
         s
     }

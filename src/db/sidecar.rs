@@ -198,8 +198,28 @@ impl Sidecar {
             return None;
         }
         let batch = read_mapped(&p).ok()?;
-        let meta = batch.schema().metadata().clone();
-        if meta != fingerprint(v) || batch.schema().fields() != schema(HashMap::new()).fields() {
+        if batch.schema().metadata() != &fingerprint(v) {
+            return None;
+        }
+        Self::from_batch(&batch, v)
+    }
+
+    /// `v`'s sidecar: the file if it is current, else rebuilt and written
+    /// beside the volume, else (an unwritable directory) built in memory.
+    pub fn open_or_build(v: &Volume) -> Result<Sidecar, String> {
+        if let Some(s) = Self::open(v) {
+            return Ok(s);
+        }
+        if write(v).is_ok()
+            && let Some(s) = Self::open(v)
+        {
+            return Ok(s);
+        }
+        Self::from_batch(&build(v)?, v).ok_or_else(|| format!("{}: bad sidecar", v.path.display()))
+    }
+
+    fn from_batch(batch: &RecordBatch, v: &Volume) -> Option<Sidecar> {
+        if batch.schema().fields() != schema(HashMap::new()).fields() {
             return None;
         }
         let col = |name: &str| batch.column_by_name(name).cloned();
