@@ -35,6 +35,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "sqlite")]
 use crate::output::store::build::Builders;
 pub use crate::output::store::{Format, schema};
 
@@ -156,6 +157,7 @@ impl Filter {
     }
 
     /// The filter as an SQL WHERE clause plus its parameters.
+    #[cfg(feature = "sqlite")]
     fn sql(&self, schema: &SchemaRef) -> (String, Vec<rusqlite::types::Value>) {
         use rusqlite::types::Value as V;
         let mut w: Vec<String> = Vec::new();
@@ -291,6 +293,9 @@ impl Results {
                 kv.extend(r.custom_metadata().iter().map(|(k, v)| (k.clone(), v.clone())));
                 (strip_meta(&r.schema()), kv)
             }
+            #[cfg(not(feature = "sqlite"))]
+            Format::Sqlite => return Err(crate::no_sqlite("reading a sqlite result file")),
+            #[cfg(feature = "sqlite")]
             Format::Sqlite => {
                 let db = sqlite(&path)?;
                 let cols = sqlite_cols(&db, "hits")?;
@@ -401,6 +406,9 @@ impl Results {
     pub fn has_queries(&self) -> bool {
         match &self.backing {
             Backing::Memory { queries, .. } => queries.is_some(),
+            #[cfg(not(feature = "sqlite"))]
+            Backing::File(Format::Sqlite) => false,
+            #[cfg(feature = "sqlite")]
             Backing::File(Format::Sqlite) => sqlite(&self.path).is_ok_and(|db| {
                 db.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'queries'", [],
                              |r| r.get::<_, i64>(0))
@@ -419,6 +427,9 @@ impl Results {
             Backing::Memory { queries, .. } => Ok(queries.clone().unwrap_or_default()),
             Backing::File(fmt) => {
                 match fmt {
+                    #[cfg(not(feature = "sqlite"))]
+                    Format::Sqlite => Err(crate::no_sqlite("reading a sqlite result file")),
+                    #[cfg(feature = "sqlite")]
                     Format::Sqlite => {
                         let db = sqlite(&self.path)?;
                         let cols = sqlite_cols(&db, "queries")?;
@@ -562,6 +573,12 @@ impl Results {
                 let r = ipc_reader(&self.path, Some(idx))?;
                 Ok(Box::new(r.map(|b| b.map_err(|e| e.to_string()))))
             }
+            #[cfg(not(feature = "sqlite"))]
+            Backing::File(Format::Sqlite) => {
+                let _ = f;
+                Err(crate::no_sqlite("reading a sqlite result file"))
+            }
+            #[cfg(feature = "sqlite")]
             Backing::File(Format::Sqlite) => {
                 let db = sqlite(&self.path)?;
                 let (w, p) = f.sql(&self.schema);
@@ -615,16 +632,19 @@ fn ipc_reader(p: &Path, proj: Option<Vec<usize>>)
     arrow_ipc::reader::FileReader::try_new(std::io::BufReader::new(f), proj).map_err(|e| format!("{}: {e}", p.display()))
 }
 
+#[cfg(feature = "sqlite")]
 fn sqlite(p: &Path) -> Result<rusqlite::Connection, String> {
     rusqlite::Connection::open_with_flags(p, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| format!("{}: {e}", p.display()))
 }
 
+#[cfg(feature = "sqlite")]
 fn sqlite_cols(db: &rusqlite::Connection, table: &str) -> Result<Vec<String>, String> {
     let st = db.prepare(&format!("SELECT * FROM {table} LIMIT 0")).map_err(|e| e.to_string())?;
     Ok(st.column_names().into_iter().map(String::from).collect())
 }
 
+#[cfg(feature = "sqlite")]
 fn sqlite_read(db: &rusqlite::Connection, table: &str, cols: &[String], cond: &str, params: Vec<rusqlite::types::Value>)
                -> Result<Vec<RecordBatch>, String> {
     use crate::output::store::build::ColB;

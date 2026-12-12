@@ -7,8 +7,12 @@
 //! optional `queries` table goes into a [`companion`] file for Parquet and
 //! Arrow, and into a second table for SQLite.
 
-use arrow_array::{Array, RecordBatch};
-use arrow_schema::{DataType, SchemaRef};
+use arrow_array::RecordBatch;
+#[cfg(feature = "sqlite")]
+use arrow_array::Array;
+#[cfg(feature = "sqlite")]
+use arrow_schema::DataType;
+use arrow_schema::SchemaRef;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -118,7 +122,10 @@ pub fn create(fmt: Format, path: &Path, hits: SchemaRef, queries: Option<SchemaR
     Ok(match fmt {
         Format::Parquet => Box::new(ParquetSink::new(path, hits, queries, "hits")?),
         Format::Arrow => Box::new(IpcSink::new(path, hits, queries)?),
+        #[cfg(feature = "sqlite")]
         Format::Sqlite => Box::new(SqliteSink::new(path, &hits, queries.as_ref())?),
+        #[cfg(not(feature = "sqlite"))]
+        Format::Sqlite => return Err(crate::no_sqlite("the sqlite result format")),
     })
 }
 
@@ -389,8 +396,9 @@ impl Sink for MemorySink {
 }
 
 // ---------------------------------------------------------------------------
-// SQLite
+// SQLite (feature "sqlite")
 
+#[cfg(feature = "sqlite")]
 struct SqliteSink {
     path: PathBuf,
     db: rusqlite::Connection,
@@ -400,10 +408,12 @@ struct SqliteSink {
 }
 
 /// Quotes a column name as an SQL identifier.
+#[cfg(feature = "sqlite")]
 pub(crate) fn ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
 
+#[cfg(feature = "sqlite")]
 fn sql_cols(s: &SchemaRef) -> Result<String, String> {
     s.fields()
         .iter()
@@ -415,6 +425,7 @@ fn sql_cols(s: &SchemaRef) -> Result<String, String> {
         .map(|v| v.join(", "))
 }
 
+#[cfg(feature = "sqlite")]
 impl SqliteSink {
     fn new(path: &Path, hits: &SchemaRef, queries: Option<&SchemaRef>) -> Result<Self, String> {
         let p = partial(path);
@@ -473,6 +484,7 @@ impl SqliteSink {
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl Sink for SqliteSink {
     fn hits(&mut self, b: &RecordBatch) -> Result<(), String> {
         let cols = std::mem::take(&mut self.hits_cols);

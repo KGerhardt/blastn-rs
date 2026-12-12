@@ -53,6 +53,7 @@ impl Ty {
         }
     }
 
+    #[cfg(feature = "sqlite")]
     pub fn sql(self) -> &'static str {
         match self {
             Ty::U32 | Ty::I32 | Ty::I64 => "INTEGER",

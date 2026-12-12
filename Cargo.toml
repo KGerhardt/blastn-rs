@@ -13,7 +13,11 @@ members = ["python"]
 [features]
 # Parquet and Arrow IPC result files, the blastres tool and
 # blast_rs::results. On by default.
-default = ["store", "jemalloc"]
+default = ["store", "jemalloc", "sqlite"]
+# SQLite, compiled in (C): -taxids expansion through taxonomy4blast.sqlite3,
+# and the sqlite result format. Off, those report that the build lacks it;
+# everything else, Parquet and Arrow results included, works the same.
+sqlite = ["dep:rusqlite"]
 store = ["dep:arrow-array", "dep:bytes", "dep:arrow-schema", "dep:arrow-select", "dep:arrow-ipc", "dep:parquet", "dep:serde_json"]
 # Kernel counters for profiling. Off in normal builds.
 kstats = []
@@ -83,8 +87,9 @@ memchr = "2"
 # clock_gettime and other system calls
 libc = "0.2"
 needletail = "0.7.4"
-# reads taxonomy4blast.sqlite3 for -taxids (SQLite compiled in)
-rusqlite = { version = "0.37", features = ["bundled"] }
+# reads taxonomy4blast.sqlite3 for -taxids, and the sqlite result format
+# (feature "sqlite"; SQLite compiled in)
+rusqlite = { version = "0.37", features = ["bundled"], optional = true }
 # database result files (feature "store")
 arrow-array = { version = "60", optional = true }
 arrow-schema = { version = "60", optional = true }

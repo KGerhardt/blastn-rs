@@ -273,10 +273,12 @@ impl TaxFilter {
 }
 
 /// taxonomy4blast.sqlite3, table `TaxidInfo(taxid, parent)`.
+#[cfg(feature = "sqlite")]
 struct Taxonomy {
     conn: rusqlite::Connection,
 }
 
+#[cfg(feature = "sqlite")]
 impl Taxonomy {
     const NAME: &'static str = "taxonomy4blast.sqlite3";
 
@@ -312,5 +314,21 @@ impl Taxonomy {
             }
         }
         Ok(out)
+    }
+}
+
+/// Without SQLite, taxid expansion is unavailable (-no_taxid_expansion still works).
+#[cfg(not(feature = "sqlite"))]
+struct Taxonomy;
+
+#[cfg(not(feature = "sqlite"))]
+impl Taxonomy {
+    fn open() -> Result<Taxonomy, String> {
+        Err(crate::no_sqlite("expanding -taxids to their descendants (taxonomy4blast.sqlite3)")
+            + "; -no_taxid_expansion matches the taxids as given")
+    }
+
+    fn descendants(&self, _taxid: i64) -> Result<Vec<i64>, String> {
+        unreachable!("Taxonomy::open always fails without SQLite")
     }
 }

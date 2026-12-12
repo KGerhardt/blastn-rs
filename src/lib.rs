@@ -32,3 +32,9 @@ pub use db::makeblastdb;
 /// Re-exported so callers of `rmblastn::call_in` build their pool with the same rayon.
 pub use rayon;
 pub use repeatmasker::rmblastn;
+
+/// The error for a feature that needs SQLite in a build without it.
+#[cfg(not(feature = "sqlite"))]
+pub(crate) fn no_sqlite(what: &str) -> String {
+    format!("{what} needs SQLite, and this build of blast-rs has none (Cargo feature \"sqlite\")")
+}
