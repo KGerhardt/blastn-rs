@@ -1,6 +1,6 @@
 # Plan: queries read from a BLAST database
 
-Status: agreed 2026-12-12; branch `repeatmodeler-blastdb`. Merging waits
+Status: agreed 2026-12-12; steps 1 and 2 done; branch `repeatmodeler-blastdb`. Merging waits
 until the improvements are done.
 
 ## Why

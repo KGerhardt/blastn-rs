@@ -124,7 +124,7 @@ impl<'a> IupacReader<'a> {
             let bytes = &p[k / 4..whole];
             let at = out.len();
             out.resize(at + 4 * bytes.len(), 0);
-            for (dst, &b) in out[at..].chunks_exact_mut(4).zip(bytes) {
+            for (dst, &b) in out[at..].as_chunks_mut::<4>().0.iter_mut().zip(bytes) {
                 dst.copy_from_slice(&QUAD[b as usize]);
             }
             k = whole * 4;

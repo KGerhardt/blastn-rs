@@ -15,17 +15,11 @@
 //! names, `-target_only`, `-get_dups`, `-ctrl_a`, `-long_seqids`, database
 //! listing, and FASTA headers of sequences with several definition lines.
 
-mod lookup;
-
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 
-use crate::db::extract::{self, Header};
+use crate::db::fetch::{self, Fetcher, Pick, View, parse_range};
 use crate::db::seqdb::SeqDb;
-use crate::db::seqread::IupacReader;
-use crate::db::sidecar::Sidecar;
-
-pub use lookup::Index;
 
 const USAGE: &str = "USAGE
   blastdbcmd [-h] [-help] [-db dbname] [-dbtype molecule_type]
@@ -182,79 +176,6 @@ impl From<io::Error> for Fail {
     }
 }
 
-/// A sequence range: 0-based `from`, inclusive `to` (None: to the end).
-/// `from` is None for NCBI's "-1", which selects the whole sequence.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Range {
-    from: Option<u32>,
-    to: Option<u32>,
-}
-
-/// `NStr::StringToInt` with its messages.
-fn range_int(s: &str) -> Result<i64, String> {
-    let digits = s.strip_prefix('+').unwrap_or(s);
-    if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
-        return Err(format!("Cannot convert string '{s}' to Int8"));
-    }
-    digits.parse::<i64>().ok().filter(|n| *n <= i32::MAX as i64).ok_or_else(|| format!("Cannot convert string '{s}' to int, overflow"))
-}
-
-/// `ParseSequenceRangeOpenEnd`.
-fn parse_range(s: &str) -> Result<Range, String> {
-    const E: &str = "Failed to parse sequence range";
-    let tokens: Vec<&str> = s.split('-').collect();
-    let (front, back) = (tokens[0], tokens[tokens.len() - 1]);
-    if front.is_empty() {
-        return Err(format!("{E} (start cannot be empty)"));
-    }
-    let from = range_int(front)?;
-    let mut to = None;
-    if !back.is_empty() {
-        let t = range_int(back)?;
-        if from <= 0 || t <= 0 {
-            return Err(format!("{E} (range elements cannot be less than or equal to 0)"));
-        }
-        if from > t {
-            return Err(format!("{E} (start cannot be larger than stop)"));
-        }
-        to = Some((t - 1) as u32);
-    }
-    Ok(Range { from: (from >= 1).then(|| (from - 1) as u32), to })
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Config {
-    range: Option<Range>,
-    minus: bool,
-}
-
-/// One `-entry_batch` line's specifiers (`x_ModifyConfigForBatchEntry`).
-/// Returns None when a mask algorithm id is given (none can be valid).
-fn batch_config(spec: &str) -> Result<Option<Config>, Fail> {
-    let mut c = Config { range: None, minus: false };
-    for tok in spec.split([' ', '\t']).filter(|t| !t.is_empty()) {
-        if tok.contains('-') {
-            if let Ok(r) = parse_range(tok) {
-                c.range = Some(r);
-            }
-        } else if tok.eq_ignore_ascii_case("minus") {
-            c.minus = true;
-        } else if tok.bytes().all(|b| b.is_ascii_digit()) && tok.parse::<i32>().is_ok() {
-            return Ok(None);
-        }
-    }
-    Ok(Some(c))
-}
-
-/// The 0-based inclusive span a range selects in a sequence of `len`, or
-/// None for the whole sequence.
-fn span(r: Option<Range>, len: usize) -> Option<(usize, usize)> {
-    let r = r?;
-    let from = r.from? as usize;
-    let to = r.to.map_or(usize::MAX, |t| t as usize).min(len.wrapping_sub(1));
-    (from <= to && len > 0).then_some((from, to))
-}
-
 /// `-outfmt` other than `%f`, split as `CBlastDB_SeqFormatter` does.
 struct Spec {
     seps: Vec<Vec<u8>>,
@@ -338,86 +259,35 @@ fn date_key(d: &str) -> Option<(u32, u32, u32, u32, u32)> {
     Some((year, mon, day, h, m))
 }
 
-struct Cmd<'a> {
-    db: &'a SeqDb,
-    index: Index<'a>,
-    starts: Vec<usize>,
-    /// Per volume, for whole-database dumps.
-    sidecars: Vec<Option<Sidecar>>,
-    reader: IupacReader<'a>,
+/// Prints what a [`Fetcher`] selects, as `-outfmt` asks.
+struct Printer<'a> {
+    fetch: Fetcher<'a>,
+    spec: Option<Spec>,
     line_length: usize,
 }
 
-impl<'a> Cmd<'a> {
-    fn new(db: &'a SeqDb, line_length: usize) -> Self {
-        let mut starts = vec![0];
-        for v in &db.volumes {
-            starts.push(starts.last().unwrap() + v.num_oids as usize);
+impl Printer<'_> {
+    fn write(&self, oid: usize, view: View, out: &mut dyn Write) -> Result<(), Fail> {
+        match &self.spec {
+            None => self.fetch.write_fasta(oid, view, self.line_length, out).map_err(Fail::Msg),
+            Some(s) => self.lines(s, oid, view, out),
         }
-        Cmd { db, index: Index::new(db), starts, sidecars: Vec::new(), reader: IupacReader::new(db), line_length }
     }
 
-    /// Opens (building if needed) every volume's sidecar.
-    fn load_sidecars(&mut self) -> Result<(), Fail> {
-        self.sidecars = self.db.volumes.iter().map(|v| Sidecar::open_or_build(v).map(Some)).collect::<Result<_, _>>()
-            .map_err(Fail::Msg)?;
-        Ok(())
-    }
-
-    fn sidecar_row(&self, oid: usize) -> Option<(&Sidecar, std::ops::Range<usize>, usize)> {
-        let (v, local) = self.db.locate_index(oid);
-        let s = self.sidecars.get(v)?.as_ref()?;
-        Some((s, s.rows_of(local), self.starts[v]))
-    }
-
-    fn header(&self, oid: usize) -> Result<Header, Fail> {
-        if let Some((s, rows, _)) = self.sidecar_row(oid)
-            && let Some(h) = s.header(rows.start)
-        {
-            return Ok(h);
-        }
-        extract::header(&self.db.deflines(oid).map_err(Fail::Msg)?).map_err(Fail::Msg)
-    }
-
-    /// The `-outfmt` fields of each definition line of `oid`.
-    fn fields(&self, oid: usize) -> Result<Vec<extract::Fields>, Fail> {
-        if let Some((s, rows, base)) = self.sidecar_row(oid) {
-            return Ok(rows.map(|r| s.fields(r, base)).collect());
-        }
-        Ok(self.db.deflines(oid).map_err(Fail::Msg)?.iter().map(extract::fields).collect())
-    }
-
-    /// The span a record prints: 0-based, inclusive, or None for all.
-    fn span_of(&self, oid: usize, c: &Config) -> (usize, usize, Option<(usize, usize)>) {
-        let n = self.db.seq_len(oid);
-        let sp = span(c.range, n);
-        let (a, b) = sp.map_or((0, n), |(a, b)| (a, b + 1));
-        (a, b, sp)
-    }
-
-    /// The letters a record prints, after range and strand.
-    fn sequence(&self, oid: usize, c: &Config) -> Vec<u8> {
-        let (a, b, _) = self.span_of(oid, c);
+    fn sequence(&self, oid: usize, view: View) -> Vec<u8> {
         let mut s = Vec::new();
-        self.reader.read(oid, a, b, c.minus, &mut s);
+        self.fetch.sequence(oid, view, &mut s);
         s
     }
 
-    fn fasta(&self, oid: usize, c: &Config, out: &mut dyn Write) -> Result<(), Fail> {
-        let h = self.header(oid)?;
-        let (a, b, sp) = self.span_of(oid, c);
-        let range = sp.map(|(a, b)| if c.minus { format!(":c{}-{}", b + 1, a + 1) } else { format!(":{}-{}", a + 1, b + 1) });
-        let mut line = h.line(range.as_deref());
-        line.push(b'\n');
-        out.write_all(&line)?;
-        self.reader.write_lines(oid, a, b, c.minus, self.line_length, out)?;
-        Ok(())
-    }
-
-    fn lines(&self, spec: &Spec, oid: usize, c: &Config, out: &mut dyn Write) -> Result<(), Fail> {
-        let seq = spec.types.contains(&b's').then(|| self.sequence(oid, c));
-        let hash = spec.types.contains(&b'h').then(|| seq_hash(&self.sequence(oid, &Config { range: None, minus: false })));
-        let rows = if spec.needs_defline() { self.fields(oid)?.into_iter().map(Some).collect() } else { vec![None] };
+    fn lines(&self, spec: &Spec, oid: usize, view: View, out: &mut dyn Write) -> Result<(), Fail> {
+        let seq = spec.types.contains(&b's').then(|| self.sequence(oid, view));
+        let hash = spec.types.contains(&b'h').then(|| seq_hash(&self.sequence(oid, View::default())));
+        let rows = if spec.needs_defline() {
+            self.fetch.fields(oid).map_err(Fail::Msg)?.into_iter().map(Some).collect()
+        } else {
+            vec![None]
+        };
         for f in rows {
             for (k, &t) in spec.types.iter().enumerate() {
                 out.write_all(&spec.seps[k])?;
@@ -432,7 +302,7 @@ impl<'a> Cmd<'a> {
                     },
                     b'o' => write!(out, "{oid}")?,
                     b't' => out.write_all(f.unwrap().title.as_deref().unwrap_or(b"N/A"))?,
-                    b'l' => write!(out, "{}", self.db.seq_len(oid))?,
+                    b'l' => write!(out, "{}", self.fetch.db.seq_len(oid))?,
                     b'h' => out.write_all(hash.as_deref().unwrap_or_default().as_bytes())?,
                     b'T' => write!(out, "{}", f.unwrap().taxid)?,
                     _ => {
@@ -447,13 +317,6 @@ impl<'a> Cmd<'a> {
             out.write_all(b"\n")?;
         }
         Ok(())
-    }
-
-    fn write(&self, spec: Option<&Spec>, oid: usize, c: &Config, out: &mut dyn Write) -> Result<(), Fail> {
-        match spec {
-            None => self.fasta(oid, c, out),
-            Some(s) => self.lines(s, oid, c, out),
-        }
     }
 }
 
@@ -558,23 +421,23 @@ fn main_body(args: &Args, out: &mut dyn Write, stderr: &mut dyn Write) -> Result
     if spec.is_some_and(|s| s.contains("%m")) {
         return Err(Fail::Msg("blast-rs blastdbcmd does not support -outfmt %m yet".into()));
     }
-    let mut config = Config { range: None, minus: args.get("strand") == Some("minus") };
+    let mut view = View { range: None, minus: args.get("strand") == Some("minus") };
     if let Some(r) = args.get("range") {
-        config.range = Some(parse_range(r).map_err(Fail::Msg)?);
+        view.range = Some(parse_range(r).map_err(Fail::Msg)?);
     }
     let spec = spec.map(Spec::parse).transpose()?;
     let line_length = args.get("line_length").map_or(80, |v| v.parse().unwrap_or(80));
-    let mut cmd = Cmd::new(&db, line_length);
+    let mut p = Printer { fetch: Fetcher::new(&db), spec, line_length };
     let version5 = db.volumes.iter().any(|v| v.version == 5);
     let lookup_v5 = || Fail::Msg("blast-rs blastdbcmd does not look up ids in version 5 databases yet".into());
 
     if args.get("entry") == Some("all") {
-        if spec.as_ref().is_none_or(Spec::needs_defline) {
-            cmd.load_sidecars()?;
+        if p.spec.as_ref().is_none_or(Spec::needs_defline) {
+            p.fetch.load_sidecars().map_err(Fail::Msg)?;
         }
         for oid in 0..db.num_oids() {
             if db.included(oid) {
-                cmd.write(spec.as_ref(), oid, &config, out)?;
+                p.write(oid, view, out)?;
             }
         }
         return Ok(0);
@@ -593,38 +456,21 @@ fn main_body(args: &Args, out: &mut dyn Write, stderr: &mut dyn Write) -> Result
                 }
             }
         };
-        let mut lines = Vec::new();
-        for line in input.split(b'\n') {
-            let line = line?;
-            // NcbiGetlineEOL keeps a CR, which then ends the id or specifier
-            let line = String::from_utf8_lossy(&line).into_owned();
-            let t = line.trim_matches([' ', '\t']);
-            if t.is_empty() {
-                continue;
-            }
-            let (id, fmt) = match t.find([' ', '\t']) {
-                Some(p) => (&t[..p], t[p..].trim_matches([' ', '\t'])),
-                None => (t, ""),
-            };
-            lines.push((id.to_string(), fmt.to_string()));
-        }
-        // AccessionsToOids looks every id up before anything is written
-        let oids = lines.iter().map(|(id, _)| cmd.index.batch_oid(id)).collect::<Result<Vec<_>, _>>().map_err(Fail::Msg)?;
+        let lines = fetch::batch_lines(input)?;
         let mut errors = 0;
-        for ((id, fmt), oid) in lines.iter().zip(oids) {
-            let Some(oid) = oid else {
-                errors += 1;
-                writeln!(stderr, "Error: [blastdbcmd] Skipped {id}")?;
-                continue;
-            };
-            let Some(c) = batch_config(fmt)? else {
-                errors += 1;
-                let algo = fmt.split([' ', '\t']).find(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit())).unwrap_or("");
-                writeln!(stderr, "Error: [blastdbcmd] Invalid filtering algorithm ID: {}", algo.parse::<i64>().unwrap_or(0))?;
-                writeln!(stderr, "Error: [blastdbcmd] Skipped {id}")?;
-                continue;
-            };
-            cmd.write(spec.as_ref(), oid, &c, out)?;
+        for pick in p.fetch.batch(&lines).map_err(Fail::Msg)? {
+            match pick {
+                Pick::Seq { oid, view } => p.write(oid, view, out)?,
+                Pick::BadAlgorithm { id, algorithm } => {
+                    errors += 1;
+                    writeln!(stderr, "Error: [blastdbcmd] Invalid filtering algorithm ID: {algorithm}")?;
+                    writeln!(stderr, "Error: [blastdbcmd] Skipped {id}")?;
+                }
+                Pick::Skipped(id) | Pick::NotFound(id) => {
+                    errors += 1;
+                    writeln!(stderr, "Error: [blastdbcmd] Skipped {id}")?;
+                }
+            }
         }
         return Ok((errors > 0) as i32);
     }
@@ -634,17 +480,19 @@ fn main_body(args: &Args, out: &mut dyn Write, stderr: &mut dyn Write) -> Result
     if version5 {
         return Err(lookup_v5());
     }
+    // each id is looked up just before its output, so a bad id later in the
+    // list stops the run after the earlier ones have printed
     let queries: Vec<&str> = entry.split(',').collect();
     let mut errors = 0;
     for q in &queries {
-        let oids = cmd.index.entry_oids(q).map_err(Fail::Msg)?;
+        let oids = p.fetch.entry_oids(q).map_err(Fail::Msg)?;
         if oids.is_empty() {
             errors += 1;
             writeln!(stderr, "Error: [blastdbcmd] Entry not found: {q}")?;
             continue;
         }
         for oid in oids {
-            cmd.write(spec.as_ref(), oid, &config, out)?;
+            p.write(oid, view, out)?;
         }
     }
     if errors == queries.len() {
@@ -656,25 +504,6 @@ fn main_body(args: &Args, out: &mut dyn Write, stderr: &mut dyn Write) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn ranges() {
-        let r = |s| parse_range(s);
-        assert_eq!(r("5-20"), Ok(Range { from: Some(4), to: Some(19) }));
-        assert_eq!(r("5"), Ok(Range { from: Some(4), to: Some(4) }));
-        assert_eq!(r("5-10-20"), Ok(Range { from: Some(4), to: Some(19) }));
-        assert_eq!(r("5-"), Ok(Range { from: Some(4), to: None }));
-        assert_eq!(r("0-"), Ok(Range { from: None, to: None }));
-        assert_eq!(r("+5-10"), Ok(Range { from: Some(4), to: Some(9) }));
-        assert_eq!(r("-5").unwrap_err(), "Failed to parse sequence range (start cannot be empty)");
-        assert_eq!(r("20-5").unwrap_err(), "Failed to parse sequence range (start cannot be larger than stop)");
-        assert_eq!(r("0-5").unwrap_err(), "Failed to parse sequence range (range elements cannot be less than or equal to 0)");
-        assert_eq!(r(" 5-10").unwrap_err(), "Cannot convert string ' 5' to Int8");
-        assert_eq!(r("99999999999-1").unwrap_err(), "Cannot convert string '99999999999' to int, overflow");
-        assert_eq!(span(Some(Range { from: Some(989), to: Some(4999) }), 1000), Some((989, 999)));
-        assert_eq!(span(Some(Range { from: Some(1000), to: None }), 1000), None);
-        assert_eq!(span(Some(Range { from: Some(999), to: None }), 1000), Some((999, 999)));
-    }
 
     #[test]
     fn numbers() {

@@ -4,6 +4,7 @@
 pub mod blastdbcmd;
 pub mod defline;
 pub mod extract;
+pub mod fetch;
 pub mod filter;
 pub mod isam;
 pub mod makeblastdb;
