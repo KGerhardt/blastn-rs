@@ -1,0 +1,38 @@
+--- a/RepeatModeler
++++ b/RepeatModeler
+@@ -1393,7 +1393,7 @@
+         . "for reading!\n";
+     my $file;
+     while ( defined( $file = readdir( DIR ) ) ) {
+-      if (    $file =~ /batch-(\d+)(.fa|.gilist|.gilist.txt)/
++      if (    $file =~ /batch-(\d+)(.fa|.gilist|.gilist.txt|.entries)/
+            || $file =~ /family-(\d+)(-cons.html|-cons-\d+.fa)/ )
+       {
+ 
+@@ -1808,15 +1808,18 @@
+   my $NCBIDBALIAS_PRGM  = shift;
+   my $sampleDBSize = shift;
+ 
+-  # Generate query batch file
+-  my $sampleID = $startGID;
+-  while ( $sampleID <= $endGID ) {
+-    system(   "$NCBIDBCMD_PRGM -db $sampleFastaFile.masked "
+-            . "-entry \"gi|$sampleID\" "
+-            . ">> $roundTmpDir/batch-$batchNum.fa "
+-            . "2>>$roundTmpDir/blastdbcmd.log" );
+-    $sampleID++;
++  # Generate query batch file: one blastdbcmd call for the whole batch
++  # rather than one per sequence (same FASTA, far fewer processes)
++  open my $ENTRIES, ">", "$roundTmpDir/batch-$batchNum.entries"
++      or die "Could not open $roundTmpDir/batch-$batchNum.entries for writing!\n";
++  for ( my $sampleID = $startGID ; $sampleID <= $endGID ; $sampleID++ ) {
++    print $ENTRIES "gi|$sampleID\n";
+   }
++  close $ENTRIES;
++  system(   "$NCBIDBCMD_PRGM -db $sampleFastaFile.masked "
++          . "-entry_batch $roundTmpDir/batch-$batchNum.entries "
++          . ">> $roundTmpDir/batch-$batchNum.fa "
++          . "2>>$roundTmpDir/blastdbcmd.log" );
+ 
+   $searchEngineN->setQuery( "$roundTmpDir/batch-$batchNum.fa" );
+   $searchEngineN->setSubject( "$sampleFastaFile.masked" );
