@@ -13,7 +13,7 @@ reorganisation; keep it that way):
 | Layer | What it holds |
 |---|---|
 | `seq/` | `alphabet` (blastna, NCBI4na, complements, `encode`), `cmath` (C and NCBI number semantics: `c_int`, `gcd`, `nint`, NStr parsing), `fasta` (the one FASTA reader), `packed` (2-bit bases, padding), `crandom` (BLAST's RNG), `pool` (the process's worker pools, one per thread count), `sched` (caller-first scheduling: items committed in order by the calling thread, helpers ahead of it) |
-| `db/` | `seqdb` (BLAST databases: volumes, aliases, OID order, chunks), `subjects` (`-subject` sets), `defline`, `seqid` (ids and titles as BLAST prints them), `filter` (id and taxonomy lists), `mask` (database masks), `target` (database or subject set, as the engine reads it), `isam` (version 4 id indexes), `extract` (what blastdbcmd prints per sequence), `sidecar` (per-volume Arrow table of it), `makeblastdb`, `blastdbcmd` |
+| `db/` | `seqdb` (BLAST databases: volumes, aliases, OID order, chunks), `seqread` (fast IUPAC windows for blastdbcmd), `subjects` (`-subject` sets), `defline`, `seqid` (ids and titles as BLAST prints them), `filter` (id and taxonomy lists), `mask` (database masks), `target` (database or subject set, as the engine reads it), `isam` (version 4 id indexes), `extract` (what blastdbcmd prints per sequence), `sidecar` (per-volume Arrow table of it), `makeblastdb`, `blastdbcmd` |
 | `query/` | `layout` (the blastna query BLAST searches; `Query`, `context_at`), `layer` (records, masks, contexts, splitting long queries, lookup segments), `batch` (the batch-size chain), `mask/` (DUST, sdust, longdust, tantan, ULTRA, WindowMasker), `Strand`, `Range` |
 | `scoring/` | `matrix`, `ka` (Karlin–Altschul), `nucl_ka` / `rmblast_ka` (BLAST's tables), `params` (cutoffs, X-drops, effective lengths, e-values, bit scores), `complexity` (RMBlast's matrix lambda) |
 | `seed/` | `lookup` (table choice, word extension), `scan` (the query table and the ordered subject scan), `sparse` (the table's storage) |
@@ -62,3 +62,17 @@ into chunks) → per setup `engine::prelim::run_setup` (`seed::scan` →
 (`traceback` waves → `hits` pipes and filters) → `output::tabular`.
 
 Code kept out of the build is in `attic/` (attic/README.md).
+
+## Static builds
+
+Tools that pipelines start once per item (`blastdbcmd` in RepeatModeler's
+per-sequence loop) start fastest as fully static, non-PIE executables:
+
+    RUSTFLAGS="-C target-feature=+crt-static -C relocation-model=static" \
+      cargo build --release --target x86_64-unknown-linux-gnu --bin blastdbcmd
+
+Such a binary has no dynamic section, so no RPATH or library lookup (it
+starts in about the time of `/bin/true`). Leave out
+`-C relocation-model=static` and Rust makes a static-pie binary, which
+segfaults at start with the conda glibc toolchain. Use a separate
+`CARGO_TARGET_DIR`, since the flags rebuild every dependency.

@@ -9,6 +9,7 @@ pub mod isam;
 pub mod makeblastdb;
 pub mod mask;
 pub mod seqdb;
+pub mod seqread;
 pub mod seqid;
 pub mod sidecar;
 pub mod subjects;

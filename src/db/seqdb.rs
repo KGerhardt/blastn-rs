@@ -256,6 +256,11 @@ impl Volume {
         &self.nsq[self.word(self.seq_at, i)..self.word(self.amb_at, i)]
     }
 
+    /// The raw ambiguity table of local OID `i` (count word, then runs).
+    pub fn ambiguity_bytes(&self, i: usize) -> &[u8] {
+        &self.nsq[self.word(self.amb_at, i)..self.word(self.seq_at, i + 1)]
+    }
+
     /// Ambiguity runs as (position, length, ncbi4na code).
     pub fn ambiguities(&self, i: usize) -> Vec<(u32, u32, u8)> {
         decode_ambiguities(&self.nsq[self.word(self.amb_at, i)..self.word(self.seq_at, i + 1)])
@@ -867,23 +872,6 @@ impl SeqDb {
         for (pos, len, code) in v.ambiguities(i) {
             let (a, b) = ((pos as usize).min(n), (pos as usize + len as usize).min(n));
             s[a..b].fill(NCBI4NA_IUPAC[code as usize]);
-        }
-        s
-    }
-
-    /// Positions `from..to` of [`Self::iupac`], clamped to the sequence,
-    /// decoding only the bytes and ambiguity runs that cover them.
-    pub fn iupac_window(&self, oid: usize, from: usize, to: usize) -> Vec<u8> {
-        let (v, i) = self.locate(oid);
-        let n = v.seq_len(i);
-        let (from, to) = (from.min(n), to.min(n).max(from.min(n)));
-        let p = v.packed(i);
-        let mut s: Vec<u8> = (from..to).map(|k| b"ACGT"[((p[k / 4] >> (6 - 2 * (k % 4))) & 3) as usize]).collect();
-        for (pos, len, code) in v.ambiguities(i) {
-            let (a, b) = ((pos as usize).max(from), (pos as usize + len as usize).min(to));
-            if a < b {
-                s[a - from..b - from].fill(NCBI4NA_IUPAC[code as usize]);
-            }
         }
         s
     }

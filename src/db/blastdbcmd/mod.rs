@@ -22,6 +22,7 @@ use std::io::{self, BufRead, BufReader, BufWriter, Write};
 
 use crate::db::extract::{self, Header};
 use crate::db::seqdb::SeqDb;
+use crate::db::seqread::IupacReader;
 use crate::db::sidecar::Sidecar;
 
 pub use lookup::Index;
@@ -254,16 +255,6 @@ fn span(r: Option<Range>, len: usize) -> Option<(usize, usize)> {
     (from <= to && len > 0).then_some((from, to))
 }
 
-fn revcomp(s: &mut [u8]) {
-    s.reverse();
-    for c in s.iter_mut() {
-        *c = match *c {
-            b'A' => b'T', b'T' => b'A', b'C' => b'G', b'G' => b'C', b'M' => b'K', b'K' => b'M', b'R' => b'Y',
-            b'Y' => b'R', b'V' => b'B', b'B' => b'V', b'H' => b'D', b'D' => b'H', x => x,
-        };
-    }
-}
-
 /// `-outfmt` other than `%f`, split as `CBlastDB_SeqFormatter` does.
 struct Spec {
     seps: Vec<Vec<u8>>,
@@ -353,6 +344,7 @@ struct Cmd<'a> {
     starts: Vec<usize>,
     /// Per volume, for whole-database dumps.
     sidecars: Vec<Option<Sidecar>>,
+    reader: IupacReader<'a>,
     line_length: usize,
 }
 
@@ -362,7 +354,7 @@ impl<'a> Cmd<'a> {
         for v in &db.volumes {
             starts.push(starts.last().unwrap() + v.num_oids as usize);
         }
-        Cmd { db, index: Index::new(db), starts, sidecars: Vec::new(), line_length }
+        Cmd { db, index: Index::new(db), starts, sidecars: Vec::new(), reader: IupacReader::new(db), line_length }
     }
 
     /// Opens (building if needed) every volume's sidecar.
@@ -395,35 +387,36 @@ impl<'a> Cmd<'a> {
         Ok(self.db.deflines(oid).map_err(Fail::Msg)?.iter().map(extract::fields).collect())
     }
 
+    /// The span a record prints: 0-based, inclusive, or None for all.
+    fn span_of(&self, oid: usize, c: &Config) -> (usize, usize, Option<(usize, usize)>) {
+        let n = self.db.seq_len(oid);
+        let sp = span(c.range, n);
+        let (a, b) = sp.map_or((0, n), |(a, b)| (a, b + 1));
+        (a, b, sp)
+    }
+
     /// The letters a record prints, after range and strand.
-    fn sequence(&self, oid: usize, c: &Config) -> (Vec<u8>, Option<(usize, usize)>) {
-        let sp = span(c.range, self.db.seq_len(oid));
-        let mut s = match sp {
-            Some((a, b)) => self.db.iupac_window(oid, a, b + 1),
-            None => self.db.iupac(oid),
-        };
-        if c.minus {
-            revcomp(&mut s);
-        }
-        (s, sp)
+    fn sequence(&self, oid: usize, c: &Config) -> Vec<u8> {
+        let (a, b, _) = self.span_of(oid, c);
+        let mut s = Vec::new();
+        self.reader.read(oid, a, b, c.minus, &mut s);
+        s
     }
 
     fn fasta(&self, oid: usize, c: &Config, out: &mut dyn Write) -> Result<(), Fail> {
         let h = self.header(oid)?;
-        let (seq, sp) = self.sequence(oid, c);
+        let (a, b, sp) = self.span_of(oid, c);
         let range = sp.map(|(a, b)| if c.minus { format!(":c{}-{}", b + 1, a + 1) } else { format!(":{}-{}", a + 1, b + 1) });
-        out.write_all(&h.line(range.as_deref()))?;
-        out.write_all(b"\n")?;
-        for line in seq.chunks(self.line_length) {
-            out.write_all(line)?;
-            out.write_all(b"\n")?;
-        }
+        let mut line = h.line(range.as_deref());
+        line.push(b'\n');
+        out.write_all(&line)?;
+        self.reader.write_lines(oid, a, b, c.minus, self.line_length, out)?;
         Ok(())
     }
 
     fn lines(&self, spec: &Spec, oid: usize, c: &Config, out: &mut dyn Write) -> Result<(), Fail> {
-        let seq = spec.types.contains(&b's').then(|| self.sequence(oid, c).0);
-        let hash = spec.types.contains(&b'h').then(|| seq_hash(&self.db.iupac(oid)));
+        let seq = spec.types.contains(&b's').then(|| self.sequence(oid, c));
+        let hash = spec.types.contains(&b'h').then(|| seq_hash(&self.sequence(oid, &Config { range: None, minus: false })));
         let rows = if spec.needs_defline() { self.fields(oid)?.into_iter().map(Some).collect() } else { vec![None] };
         for f in rows {
             for (k, &t) in spec.types.iter().enumerate() {
