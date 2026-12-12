@@ -1,6 +1,6 @@
 # Plan: queries read from a BLAST database
 
-Status: agreed 2026-12-12; steps 1 and 2 done; branch `repeatmodeler-blastdb`. Merging waits
+Status: agreed 2026-12-12; steps 1-3 done; branch `repeatmodeler-blastdb`. Merging waits
 until the improvements are done.
 
 ## Why
@@ -39,7 +39,11 @@ queries from a database directly.
    - `-query-batch FILE`: lines as `blastdbcmd -entry_batch` (`-` reads stdin).
 
    `-query-db` excludes `-query` and `-query_loc`, and needs one of the
-   other two. The API (`rmblastn::call` family) gains a variant that takes
+   other two. An id with no sequence is an error (blastdbcmd skips it).
+   The selection is rendered in memory as the FASTA blastdbcmd prints and
+   read by the engine's own FASTA reader (blastn's and rmblastn's differ),
+   so results equal the file path's by construction; like standard input,
+   it is read whole and not split across -procs workers. The API (`rmblastn::call` family) gains a variant that takes
    a selection. Check: for many batches, results from `-query-db` equal
    those from `-query` on the FASTA blastdbcmd writes, byte for byte, for
    both blastn and rmblastn.

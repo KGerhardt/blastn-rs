@@ -17,7 +17,7 @@ use std::{env, process::exit};
 /// query in full-query coordinates. The masks are the `-mask-algo` maskers
 /// combined by `-mask-combine`, plus lower-case runs with `-lcase_masking`.
 fn write_masks(r: &Resolved, path: &str) -> Result<(), String> {
-    let (recs, _rep) = query_layer::read(&r.query, r.query_loc)?;
+    let recs = cli::frontend::read_for(r)?;
     let lo = query_layer::LayerOptions::from_resolved(r);
     let f = std::fs::File::create(path).map_err(|e| format!("{path}: {e}"))?;
     let mut out = std::io::BufWriter::new(f);
@@ -61,6 +61,8 @@ fn main() {
         println!("USAGE\n  blastn [options]: BLAST 2.17 blastn options; see `blastn -help` of NCBI BLAST+ 2.17.");
         println!("  blast-rs adds: -task rmblastn with RMBlast's -matrix, -complexity_adjust, -mask_level,");
         println!("  -mask_level_algo, -matrix_lambda/_k/_alpha/_beta; -clean-input (repair problem input);");
+        println!("  -query-db DB with -query-entries ID,ID,... or -query-batch FILE (blastdbcmd -entry_batch lines,");
+        println!("  with ranges and strands): the queries are read from a BLAST database, as blastdbcmd prints them;");
         println!("  -outfmt \"parquet|arrow|sqlite [columns]\" -out FILE (a result database; -query-table also lists");
         println!("  every searched query); see blastres.");
         println!("  Text output is rendered at the end of the run from the run's result database, which is");

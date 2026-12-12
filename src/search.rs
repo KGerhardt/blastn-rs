@@ -99,10 +99,10 @@ pub fn search(s: &Search, input: Input, output: Output) -> Result<Option<Results
         r.matrix_dir = Some(std::env::var("BLASTMAT").unwrap_or_else(|_| ".".into()));
     }
     match &input {
-        Input::Args if r.query == "-" => {
+        Input::Args if r.query == "-" && r.query_db.is_none() => {
             return Err("no query: give -query FILE, or the query text in memory".into());
         }
-        Input::Reader { .. } if crate::rmblastn::query_path(&argv).is_some() => {
+        Input::Reader { .. } if crate::rmblastn::query_path(&argv).is_some() || r.query_db.is_some() => {
             return Err("the query is given in memory: -query is not accepted".into());
         }
         _ => {}

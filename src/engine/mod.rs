@@ -302,6 +302,12 @@ pub(crate) struct Feed<'f> {
 impl<'f> Feed<'f> {
     /// Opens the query file and reads the first window.
     fn open(r: &Resolved) -> Result<Feed<'static>, String> {
+        if let Some(sel) = &r.query_db {
+            // the FASTA blastdbcmd would print, read like a query file
+            let text = sel.fasta()?;
+            let size = Some(text.len() as u64);
+            return Feed::reader(r, Box::new(std::io::Cursor::new(text)), size);
+        }
         let reader = QueryReader::open(&r.query, r.program == crate::cli::frontend::Program::Rmblastn, r.query_loc)?;
         let size = (r.query != "-").then(|| std::fs::metadata(&r.query).ok()).flatten().filter(|m| m.is_file())
             .map(|m| m.len());

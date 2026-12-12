@@ -105,6 +105,18 @@ pub fn out_path(args: &[String]) -> Option<&str> {
 }
 
 /// The `-query` file, or `None` for standard input.
+/// The call's query records: `query` (FASTA text), or with -query-db the
+/// sequences it names, read like the FASTA blastdbcmd prints for them.
+fn query_records(r: &crate::cli::frontend::Resolved, query: &[u8])
+                 -> Result<Vec<crate::query::layer::QueryRecord>, String> {
+    use crate::query::layer::read_bytes_rmblast;
+    match &r.query_db {
+        Some(_) if !query.is_empty() => Err("the query is given twice: as text and by -query-db".into()),
+        Some(sel) => Ok(read_bytes_rmblast(&sel.fasta()?, r.query_loc)),
+        None => Ok(read_bytes_rmblast(query, r.query_loc)),
+    }
+}
+
 pub fn query_path(args: &[String]) -> Option<&str> {
     opt(args, "-query").filter(|&p| p != "-")
 }
@@ -253,14 +265,14 @@ impl Sink for Hits {
 /// or an `-out` with a database extension) instead of returning rows.
 /// `args` are recorded in the file.
 pub fn call_store(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries) -> Result<(), String> {
-    use crate::{engine, cli::frontend, query::layer as query_layer, output::store, seq::pool::Threads};
+    use crate::{engine, cli::frontend, output::store, seq::pool::Threads};
     let (argv, spec) = store::from_argv(args)?;
     let spec = spec.ok_or("call_store needs -outfmt parquet|arrow|sqlite or a database -out")?;
     let mut r = frontend::resolve_program(frontend::Program::Rmblastn, &argv).map_err(|e| e.msg)?;
     crate::engine::procs::in_process(&r)?;
     r.matrix_dir = Some(matrix_dir.to_string_lossy().into_owned());
     let tgt = libs.target(&r)?;
-    let recs = query_layer::read_bytes_rmblast(query, r.query_loc);
+    let recs = query_records(&r, query)?;
     let db_arg = match &r.target {
         frontend::Target::Db(n) => n.trim().to_string(),
         frontend::Target::Subject { path, .. } => format!("User specified sequence set (Input: {path})"),
@@ -281,12 +293,12 @@ pub fn call_store(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libra
 /// is not opened here.
 pub fn call_kept(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries, kept: &str,
                  mut stream: Option<&mut dyn std::io::Write>) -> Result<(), String> {
-    use crate::{engine, cli::frontend, query::layer as query_layer, output::{store, tabular}, seq::pool::Threads};
+    use crate::{engine, cli::frontend, output::{store, tabular}, seq::pool::Threads};
     let mut r = frontend::resolve_program(frontend::Program::Rmblastn, args).map_err(|e| e.msg)?;
     crate::engine::procs::in_process(&r)?;
     r.matrix_dir = Some(matrix_dir.to_string_lossy().into_owned());
     let tgt = libs.target(&r)?;
-    let recs = query_layer::read_bytes_rmblast(query, r.query_loc);
+    let recs = query_records(&r, query)?;
     let db_arg = match &r.target {
         frontend::Target::Db(n) => n.trim().to_string(),
         frontend::Target::Subject { path, .. } => format!("User specified sequence set (Input: {path})"),
@@ -504,7 +516,7 @@ type SessionArg = crate::output::store::session::Session;
 fn call_rows<S: Sink>(args: &[String], matrix_dir: &Path, query: &[u8], libs: &Libraries,
                       pool: Option<&rayon::ThreadPool>, _sink: S, session: Option<&SessionArg>)
                       -> Result<(S::Out, Option<RowsOut>), String> {
-    use crate::{engine, cli::frontend, query::layer as query_layer, output::tabular, seq::pool::Threads};
+    use crate::{engine, cli::frontend, output::tabular, seq::pool::Threads};
     let mut r = frontend::resolve_program(frontend::Program::Rmblastn, args).map_err(|e| e.msg)?;
     crate::engine::procs::in_process(&r)?;
     r.matrix_dir = Some(matrix_dir.to_string_lossy().into_owned());
@@ -519,7 +531,7 @@ fn call_rows<S: Sink>(args: &[String], matrix_dir: &Path, query: &[u8], libs: &L
         }
     }
     let tgt = libs.target(&r)?;
-    let recs = query_layer::read_bytes_rmblast(query, r.query_loc);
+    let recs = query_records(&r, query)?;
     let db_arg = match &r.target {
         frontend::Target::Db(n) => n.trim().to_string(),
         frontend::Target::Subject { path, .. } => format!("User specified sequence set (Input: {path})"),

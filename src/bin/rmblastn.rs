@@ -2,7 +2,9 @@
 //! `RMBLAST_DIR` at a directory holding this binary and the stock BLAST
 //! tools. Searches every query of `-query` (a FASTA file, or standard input
 //! when `-` or absent) against the `-db` library and writes the same tabular
-//! rows as rmblastn. The matrix is read from `$BLASTMAT`. See
+//! rows as rmblastn. With `-query-db DB` and `-query-entries` or
+//! `-query-batch` (blastdbcmd's `-entry` and `-entry_batch` forms), the
+//! queries are read from a BLAST database instead. The matrix is read from `$BLASTMAT`. See
 //! `blast_rs::rmblastn` for what is supported.
 
 use blast_rs::rmblastn::{self, Libraries};
@@ -58,9 +60,10 @@ fn main() {
     blast_rs::engine::procs::binary(&given_all);
     // A query file is read in windows as the search goes. Standard input, or
     // a path that is not a plain file, is read whole first.
+    // -query-db reads the queries from a database, like a file.
     let file = rmblastn::query_path(&args).filter(|p| {
         std::fs::File::open(p).and_then(|f| f.metadata()).map(|m| !m.is_dir()).unwrap_or(false)
-    });
+    }).or(res.query_db.as_ref().map(|s| s.db.as_str()));
     let query = match rmblastn::query_path(&args) {
         _ if file.is_some() => Vec::new(),
         Some(path) => std::fs::read(path).unwrap_or_else(|e| fail(format!("cannot read {path}: {e}"))),

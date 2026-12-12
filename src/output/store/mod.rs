@@ -103,7 +103,11 @@ pub fn kept_path(r: &Resolved, given: Option<&str>) -> String {
     let stem = |p: &str| {
         std::path::Path::new(p.trim()).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "stdin".into())
     };
-    let q = if r.query == "-" || r.query.is_empty() { "stdin".to_string() } else { stem(&r.query) };
+    let q = match &r.query_db {
+        Some(sel) => stem(&sel.db),
+        None if r.query == "-" || r.query.is_empty() => "stdin".to_string(),
+        None => stem(&r.query),
+    };
     let db = match &r.target {
         crate::cli::frontend::Target::Db(name) => {
             std::path::Path::new(name.trim()).file_name().map_or("db".into(), |s| s.to_string_lossy().into_owned())

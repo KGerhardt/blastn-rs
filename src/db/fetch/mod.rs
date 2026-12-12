@@ -132,6 +132,55 @@ pub enum Pick {
     BadAlgorithm { id: String, algorithm: i64 },
 }
 
+/// Queries named in a database: blast-rs's `-query-db` with
+/// `-query-entries` or `-query-batch`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuerySelection {
+    pub db: String,
+    /// Comma-separated ids, as `blastdbcmd -entry`.
+    pub entries: Option<String>,
+    /// A file of `blastdbcmd -entry_batch` lines; `-` is standard input.
+    pub batch: Option<String>,
+}
+
+impl QuerySelection {
+    /// The selected sequences as the FASTA `blastdbcmd` prints for them,
+    /// which the engines read like a query file. An id with no sequence is
+    /// an error (blastdbcmd would skip it).
+    pub fn fasta(&self) -> Result<Vec<u8>, String> {
+        use crate::{db::mask::OPTIONS_ERROR, engine::DB_ERROR};
+        let db = SeqDb::open(self.db.trim()).map_err(|e| format!("{DB_ERROR}{e}"))?;
+        let f = Fetcher::new(&db);
+        let picks = match (&self.entries, &self.batch) {
+            (Some(list), _) => f.entries(list, View::default()).map_err(|e| format!("{OPTIONS_ERROR}-query-entries: {e}"))?,
+            (None, Some(path)) => {
+                let lines = if path == "-" {
+                    batch_lines(io::stdin().lock())
+                } else {
+                    std::fs::File::open(path).and_then(|h| batch_lines(io::BufReader::new(h)))
+                }
+                .map_err(|e| format!("{OPTIONS_ERROR}-query-batch {path}: {e}"))?;
+                f.batch(&lines).map_err(|e| format!("{OPTIONS_ERROR}-query-batch: {e}"))?
+            }
+            (None, None) => return Err("-query-db needs -query-entries or -query-batch".into()),
+        };
+        let mut out = Vec::new();
+        for p in picks {
+            match p {
+                Pick::Seq { oid, view } => f.write_fasta(oid, view, 80, &mut out)?,
+                Pick::NotFound(id) | Pick::Skipped(id) => {
+                    return Err(format!("{OPTIONS_ERROR}-query-db {}: no sequence has the id {id}", self.db));
+                }
+                Pick::BadAlgorithm { id, algorithm } => {
+                    return Err(format!("{OPTIONS_ERROR}-query-batch: the line for {id} names masking algorithm \
+                                        {algorithm}, which is not supported"));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
 const NO_V5: &str = "blast-rs does not look up ids in version 5 databases yet";
 
 /// Resolves selections in one database and reads what they select.

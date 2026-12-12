@@ -100,6 +100,10 @@ pub fn plan(r: &Resolved) -> Result<Option<Procs>, String> {
     } else {
         crate::query::window::seekable(&r.query)
     };
+    if r.query_db.is_some() {
+        note(r, "the queries come from -query-db, so they can't be cut into byte ranges of a file");
+        return Ok(None);
+    }
     if !file {
         note(r, "the query is not a plain FASTA/FASTQ file (standard input, compressed or empty), so it can't be cut into byte ranges");
         return Ok(None);

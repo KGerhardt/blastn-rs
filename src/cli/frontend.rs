@@ -186,8 +186,11 @@ pub struct Resolved {
     pub program: Program,
     pub task: Task,
     pub core: CoreOptions,
-    /// -query; `-` is standard input.
+    /// -query; `-` is standard input (or none, with `query_db`).
     pub query: String,
+    /// -query-db with -query-entries or -query-batch: the queries are read
+    /// from a BLAST database instead of -query.
+    pub query_db: Option<crate::db::fetch::QuerySelection>,
     /// -out; `-` is standard output.
     pub out: String,
     pub target: Target,
@@ -891,6 +894,17 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
         .or_else(|| a.int("threads"))
         .unwrap_or_else(|| a.int("num_threads").unwrap())
         .max(1) as usize;
+    let query_db = match a.get("query-db") {
+        None => None,
+        Some(_) if !a.given("query-entries") && !a.given("query-batch") => {
+            return Err(refuse(Class::Arg, "-query-db needs -query-entries (ids) or -query-batch (a file of them)"));
+        }
+        Some(db) => Some(crate::db::fetch::QuerySelection {
+            db: db.to_string(),
+            entries: a.get("query-entries").map(String::from),
+            batch: a.get("query-batch").map(String::from),
+        }),
+    };
     // -procs: worker processes sharing the threads. `auto` gives one per 8
     // threads. Never more processes than threads.
     let procs = match a.get("procs") {
@@ -977,6 +991,7 @@ pub fn resolve_program<S: AsRef<str>>(program: Program, argv: &[S]) -> Result<Re
         task,
         core: o,
         query: a.get("query").unwrap().to_string(),
+        query_db,
         out: a.get("out").unwrap().to_string(),
         target,
         strand,
@@ -1175,6 +1190,13 @@ fn mask_config(a: &args::Args, o: &CoreOptions, has_winmask: bool) -> Result<cra
 /// Reads the run's query records, with RMBlast's reader for rmblastn and
 /// blastn's otherwise.
 pub fn read_for(r: &Resolved) -> Result<Vec<crate::query::layer::QueryRecord>, String> {
+    if let Some(sel) = &r.query_db {
+        let text = sel.fasta()?;
+        return match r.program {
+            Program::Rmblastn => Ok(crate::query::layer::read_bytes_rmblast(&text, r.query_loc)),
+            Program::Blastn => Ok(crate::query::layer::read_bytes(&text, r.query_loc)?.0),
+        };
+    }
     if r.program == Program::Rmblastn {
         let raw = if r.query == "-" {
             use std::io::Read;

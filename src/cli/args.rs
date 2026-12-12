@@ -211,6 +211,11 @@ pub const OPTIONS: &[Desc] = &[
     key("matrix_beta", T::Real),
     // blast-rs's own options.
     flag("clean-input"),
+    // Queries from a BLAST database, named as blastdbcmd's -entry list or
+    // -entry_batch file names them (db::fetch).
+    key("query-db", T::Str).ex(&["query", "query_loc"]),
+    key("query-entries", T::Str).req(&["query-db"]).ex(&["query-batch"]),
+    key("query-batch", T::FileIn).req(&["query-db"]),
     flag("warts-and-all"),
     // Search each query alone and whole, without BLAST's query splitting,
     // keeping exact per-diagonal state.
@@ -274,7 +279,7 @@ pub fn rmblastn_options() -> &'static [Desc] {
 
 /// blast-rs's own options, accepted as `-name` or `--name`.
 pub const OWN: &[&str] = &[
-    "clean-input", "warts-and-all", "perf-mode", "query-parts", "part-rule", "mask-algo", "mask-combine", "culling-algo", "subject-memory", "longdust", "tantan-period", "tantan-r", "tantan-min-prob",
+    "clean-input", "query-db", "query-entries", "query-batch", "warts-and-all", "perf-mode", "query-parts", "part-rule", "mask-algo", "mask-combine", "culling-algo", "subject-memory", "longdust", "tantan-period", "tantan-r", "tantan-min-prob",
     "ultra-period", "ultra-indel", "ultra-min-score", "ultra-window", "mask-out", "threads", "procs",
 ];
 
