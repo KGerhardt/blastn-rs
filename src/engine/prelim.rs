@@ -277,13 +277,14 @@ pub(crate) fn run_unit(ctx: &Ctx, wfs: &mut [WordFinder], scratch: &mut Scratch,
                     // Run starts only, straight from the scan when the
                     // lookup allows.
                     let st = wf.take_start_table();
+                    let known = st.is_some();
                     let mut each = |qo: u32, so: u32, _range: u32| {
                         if want {
                             nseeds += 1;
                             sh = mix(mix(mix(sh, oid as u32), qo), so);
                         }
                         nhit += 1;
-                        if let Some(e) = wf.rule_hit(&view, qo, so) {
+                        if let Some(e) = wf.rule_hit(&view, qo, so, known) {
                             if e.saved {
                                 saved += 1;
                                 inits.push(InitHsp { q_off: e.q_off, s_off: e.s_off, q_start: e.q_start,

@@ -75,7 +75,9 @@ pub struct Plan {
 /// contiguous tables).
 /// See [`Lookup::start_table`].
 pub struct StartTable {
-    chains: Chains,
+    /// Chain of code c is `offs[heads[c]..heads[c + 1]]`, for every code.
+    heads: Vec<u32>,
+    offs: Vec<u32>,
     lut: usize,
 }
 
@@ -594,27 +596,28 @@ impl Lookup {
     /// For the run rule: chains keyed by the word and the base before it,
     /// holding only the query offsets not preceded by that base (`prev`
     /// gives the code before a q_off; anything but 0..=3 never matches), in
-    /// chain order. None unless every word position is a direct hit.
+    /// chain order. None unless every word position is a direct hit, or
+    /// when the dense table (4^(lut + 1) heads) would pass 1 MB.
     pub fn start_table(&self, prev: impl Fn(u32) -> u8) -> Option<StartTable> {
         let p = &self.params;
         if !self.plan.templates.is_empty() || p.extender != Extender::Direct || p.step != 1 || self.tables.len() != 1
-            || p.lut > 14
+            || p.lut > 8
         {
             return None;
         }
         let (t, lut) = (&self.tables[0], p.lut);
-        let mut lists = Vec::new();
+        let mut heads = Vec::with_capacity((4usize << (2 * lut)) + 1);
+        let mut offs = Vec::new();
         for b in 0..4u8 {
             for code in 0..1usize << (2 * lut) {
+                heads.push(offs.len() as u32);
                 if t.present(code) {
-                    let v: Vec<u32> = t.chain(code).iter().copied().filter(|&qo| prev(qo) != b).collect();
-                    if !v.is_empty() {
-                        lists.push(((b as usize) << (2 * lut) | code, v));
-                    }
+                    offs.extend(t.chain(code).iter().copied().filter(|&qo| prev(qo) != b));
                 }
             }
         }
-        Some(StartTable { chains: Chains::from_lists(2 * (lut + 1), &lists), lut })
+        heads.push(offs.len() as u32);
+        Some(StartTable { heads, offs, lut })
     }
 
     /// [`Self::scan`] of a whole chunk, emitting only hits whose subject
@@ -633,13 +636,22 @@ impl Lookup {
                 emit(qo, 0, len as u32);
             }
         }
-        let c = &st.chains;
+        // Chain starts are prefetched 2D positions ahead and chains D
+        // ahead; the table is too large for L1.
+        const D: usize = 16;
+        let (heads, offs) = (&st.heads[..], &st.offs[..]);
+        let code = |pos: usize| word_at(packed, pos - 1, lut + 1) as usize;
         for pos in 1..=r_end {
-            let code = word_at(packed, pos - 1, lut + 1) as usize;
-            if c.present(code) {
-                for &qo in c.chain(code) {
-                    emit(qo, pos as u32, len as u32);
-                }
+            if pos + 2 * D <= r_end {
+                crate::seed::sparse::prefetch(heads.as_ptr().wrapping_add(code(pos + 2 * D)));
+            }
+            if pos + D <= r_end {
+                crate::seed::sparse::prefetch(offs.as_ptr().wrapping_add(heads[code(pos + D)] as usize));
+            }
+            let c = code(pos);
+            let (a, b) = (heads[c] as usize, heads[c + 1] as usize);
+            for &qo in &offs[a..b] {
+                emit(qo, pos as u32, len as u32);
             }
         }
     }

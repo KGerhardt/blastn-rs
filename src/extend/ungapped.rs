@@ -1576,59 +1576,85 @@ impl WordFinder<'_> {
     /// the exact extension the sweep would make.
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
-    pub fn rule_hit(&mut self, subj: &SubjectView, q_off: u32, s_off: u32) -> Option<NaExtension> {
+    pub fn rule_hit(&mut self, subj: &SubjectView, q_off: u32, s_off: u32, known: bool) -> Option<NaExtension> {
         use crate::kstats::{bump, C};
         bump(C::Seeds, 1);
         let (buf, s0) = subj.decoded.unwrap();
         let rr = self.rule.as_deref_mut().unwrap();
         let wl = self.wp.word_length;
         let s_pos = s_off as i32 + self.offset;
-        // Only a run's first seed can add output: one further into a run is
-        // either skipped or extended to the same unsaved segment as the
-        // run's first seed (an extension never ends inside a run).
-        let first = s_off == 0 || unsafe {
-            *rr.runq.get_unchecked(RQPAD + q_off as usize - 1) != *buf.get_unchecked(s0 + s_off as usize - 1)
-        };
-        if starts_only() && !first {
-            bump(C::DiagSkip, 1);
-            return None;
-        }
-        let r = if starts_only() {
-            0
-        } else {
-            (unsafe {
-                run_left(rr.runq.as_ptr().add(RQPAD + q_off as usize), buf.as_ptr().add(s0 + s_off as usize), s_off as usize)
-            }) as i32
-        };
-        let mut base = s_pos - r;
         let diag = q_off as i64 - s_off as i64;
         let ctx_at = self.kern.context_index(self.q);
-        let qn = ctx_at[q_off as usize] / 2;
-        if !rr.kept.is_empty() {
-            // Seeds come at or after (latest start - margin); an entry whose
-            // run ended before that can affect none of them.
-            let floor = s_pos - wl - 8;
-            if rr.kmax <= floor {
-                rr.kept.clear();
-                rr.kmax = i32::MIN;
-            } else {
-                let mut k = 0;
-                while k < rr.kept.len() {
-                    let (d, qq, e, b) = rr.kept[k];
-                    if b <= floor {
-                        rr.kept.swap_remove(k);
-                        continue;
+        if starts_only() {
+            // Only a run's first seed can add output: one further into a run
+            // is either skipped or extended to the same unsaved segment as
+            // the run's first seed (an extension never ends inside a run).
+            // `known` says the scan emitted run starts only.
+            if !known
+                && s_off != 0
+                && unsafe { *rr.runq.get_unchecked(RQPAD + q_off as usize - 1) == *buf.get_unchecked(s0 + s_off as usize - 1) }
+            {
+                bump(C::DiagSkip, 1);
+                return None;
+            }
+            // A run start is extended unless a kept extension on its
+            // diagonal ends past it.
+            if !rr.kept.is_empty() {
+                let floor = s_pos - wl - 8;
+                if rr.kmax <= floor {
+                    rr.kept.clear();
+                    rr.kmax = i32::MIN;
+                } else {
+                    let qn = ctx_at[q_off as usize] / 2;
+                    let mut covered = false;
+                    let mut k = 0;
+                    while k < rr.kept.len() {
+                        let (d, qq, e, b) = rr.kept[k];
+                        if b <= floor {
+                            rr.kept.swap_remove(k);
+                            continue;
+                        }
+                        covered |= d == diag && qq == qn && e > s_pos;
+                        k += 1;
                     }
-                    if d == diag && qq == qn && e > base {
-                        base = e;
+                    if covered {
+                        bump(C::DiagSkip, 1);
+                        return None;
                     }
-                    k += 1;
                 }
             }
-        }
-        if s_pos < base || rr.rem((s_pos - base) as u32) != 0 {
-            bump(C::DiagSkip, 1);
-            return None;
+        } else {
+            let r = (unsafe {
+                run_left(rr.runq.as_ptr().add(RQPAD + q_off as usize), buf.as_ptr().add(s0 + s_off as usize), s_off as usize)
+            }) as i32;
+            let mut base = s_pos - r;
+            let qn = ctx_at[q_off as usize] / 2;
+            if !rr.kept.is_empty() {
+                // Seeds come at or after (latest start - margin); an entry
+                // whose run ended before that can affect none of them.
+                let floor = s_pos - wl - 8;
+                if rr.kmax <= floor {
+                    rr.kept.clear();
+                    rr.kmax = i32::MIN;
+                } else {
+                    let mut k = 0;
+                    while k < rr.kept.len() {
+                        let (d, qq, e, b) = rr.kept[k];
+                        if b <= floor {
+                            rr.kept.swap_remove(k);
+                            continue;
+                        }
+                        if d == diag && qq == qn && e > base {
+                            base = e;
+                        }
+                        k += 1;
+                    }
+                }
+            }
+            if s_pos < base || rr.rem((s_pos - base) as u32) != 0 {
+                bump(C::DiagSkip, 1);
+                return None;
+            }
         }
         let ctx = ctx_at[q_off as usize] as usize;
         self.exact_calls += 1;
@@ -1656,7 +1682,7 @@ impl WordFinder<'_> {
                 e + unsafe { run_right(rr.runq.as_ptr().add(RQPAD + eq), buf.as_ptr().add(s0 + es), subj.len - es) } as i32
             };
             let rr = self.rule.as_deref_mut().unwrap();
-            rr.kept.push((diag, qn, e, b));
+            rr.kept.push((diag, ctx_at[q_off as usize] / 2, e, b));
             rr.kmax = rr.kmax.max(b);
         } else {
             bump(C::UnsavedExact, 1);
