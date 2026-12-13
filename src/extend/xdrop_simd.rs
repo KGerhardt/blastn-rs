@@ -26,7 +26,7 @@
 /// kstats counters: left quiet, left fast stop, left exact, right quiet,
 /// right fast stop, right exact, extensions.
 #[cfg(feature = "kstats")]
-pub static KSTATS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+pub static KSTATS: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 
 #[inline(always)]
 fn kstat(_i: usize) {
@@ -81,6 +81,52 @@ pub struct SimdQuery {
     /// same-base score is positive. Used to skip the exact-match run around
     /// a seed in `extend_blocks`.
     self_sum: Option<Vec<i32>>,
+    /// Plain match/mismatch scoring on A/C/G/T: the match score and the
+    /// prefix tables of [`settle`]. None otherwise.
+    settle: Option<(i32, Box<SettleTables>)>,
+    /// The lean pre-check's data, when `settle` is present.
+    lean: Option<Lean>,
+}
+
+/// Per query position k: bases before the next sentinel to the left
+/// (bits 0..8, capped at 255) and from k on to the right (bits 8..16), and
+/// bit 16 when an ambiguity code (4..=14) is within 33 positions.
+pub struct Lean {
+    pos: Vec<u32>,
+    /// Tables with the first step in bit 7 of the byte (for the left side).
+    msb: Box<SettleTables>,
+}
+
+/// For `len` 1..=8 steps and a match mask (bit i set: step i+1 matches),
+/// the steps' total, maximum prefix and minimum prefix as i8s in a u32.
+type SettleTables = [[u32; 256]; 9];
+
+fn settle_tables(r: i32, p: i32) -> Option<SettleTables> {
+    settle_tables_order(r, p, false)
+}
+
+fn settle_tables_order(r: i32, p: i32, msb_first: bool) -> Option<SettleTables> {
+    if 8 * r.max(-p) > 127 {
+        return None;
+    }
+    let mut t = [[0u32; 256]; 9];
+    // len 0: no steps (total 0, max -128, min 127), neutral when combined
+    for e in t[0].iter_mut() {
+        *e = (0x80u32 << 8) | (127u32 << 16);
+    }
+    for (len, row) in t.iter_mut().enumerate().skip(1) {
+        for (mask, e) in row.iter_mut().enumerate() {
+            let (mut acc, mut mx, mut mn) = (0i32, i32::MIN, i32::MAX);
+            for k in 0..len {
+                let bit = if msb_first { 7 - k } else { k };
+                acc += if mask >> bit & 1 == 1 { r } else { p };
+                mx = mx.max(acc);
+                mn = mn.min(acc);
+            }
+            *e = (acc as i8 as u8 as u32) | (mx as i8 as u8 as u32) << 8 | (mn as i8 as u8 as u32) << 16;
+        }
+    }
+    Some(t)
 }
 
 impl SimdQuery {
@@ -139,7 +185,54 @@ impl SimdQuery {
             }
             v
         });
-        Some(SimdQuery { kernel, codes, tables, pair, qlen, max_x, self_sum })
+        // Plain scoring: one positive match score and one negative
+        // mismatch score among A/C/G/T.
+        let settle = (|| {
+            let r = m[0][0];
+            let p = m[0][1];
+            // Code 15 (the sentinel between contexts) must be a wall.
+            if r <= 0 || p >= 0 || self_sum.is_none() || tables.iter().any(|t| t[15] != -128) {
+                return None;
+            }
+            for a in 0..4 {
+                for b in 0..4 {
+                    if m[a][b] != if a == b { r } else { p } {
+                        return None;
+                    }
+                }
+            }
+            settle_tables(r, p).map(|t| (r, Box::new(t)))
+        })();
+        let lean = settle.as_ref().and_then(|_| {
+            let msb = settle_tables_order(m[0][0], m[0][1], true)?;
+            let n = qlen;
+            let code = |k: usize| codes[QPAD + 1 + k];
+            let mut pos = vec![0u32; n];
+            let mut run = 0u32;
+            for (k, e) in pos.iter_mut().enumerate() {
+                *e = run.min(255);
+                run = if code(k) == 15 { 0 } else { run + 1 };
+            }
+            let mut run = 0u32;
+            for k in (0..n).rev() {
+                run = if code(k) == 15 { 0 } else { run + 1 };
+                pos[k] |= run.min(255) << 8;
+            }
+            // ambiguity within [k-33, k+33)
+            let amb: Vec<bool> = (0..n).map(|k| (4..=14).contains(&code(k))).collect();
+            let mut pref = vec![0u32; n + 1];
+            for k in 0..n {
+                pref[k + 1] = pref[k] + amb[k] as u32;
+            }
+            for (k, e) in pos.iter_mut().enumerate() {
+                let (a, b) = (k.saturating_sub(33), (k + 33).min(n));
+                if pref[b] > pref[a] {
+                    *e |= 1 << 16;
+                }
+            }
+            Some(Lean { pos, msb: Box::new(msb) })
+        });
+        Some(SimdQuery { kernel, codes, tables, pair, qlen, max_x, self_sum, settle, lean })
     }
 
     /// Returns the query copies to `keep`.
@@ -270,6 +363,88 @@ unsafe fn score<B: B16>(t: &[B::Bytes; 4], tp: Option<B::Bytes>, qc: B::Bytes, s
         if n < 16 { v.keep_first(n) } else { v }
     }
 }
+
+
+/// A side's block summary from `n` steps of `bits` (first step in bit 0
+/// for `lsb`, else bit 15), with neutral entries for missing lengths.
+#[inline(always)]
+fn lean_block(t: &SettleTables, bits: u32, n: usize, msb: bool) -> (i32, i32) {
+    let lo = n.min(8);
+    let hi = n - lo;
+    let (b1, b2) = if msb { (bits >> 8, bits) } else { (bits, bits >> 8) };
+    let e = |len: usize, b: u32| {
+        let v = t[len.min(8)][(b & 0xFF) as usize];
+        (v as u8 as i8 as i32, (v >> 8) as u8 as i8 as i32, (v >> 16) as u8 as i8 as i32)
+    };
+    let (t1, m1, n1) = e(lo, b1);
+    let (_, m2, n2) = e(hi, b2);
+    (m1.max(t1 + m2), n1.min(t1 + n2))
+}
+
+impl SimdQuery {
+    /// The lean pre-check: [`settle`]'s answer with the sentinel and
+    /// ambiguity handling precomputed per query position.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    pub fn settle_lean(&self, bases: &[u8], s0: usize, s_len: usize, q_off: usize, s_off: usize, x: i32)
+                       -> Option<(i32, i32, i32, i32)> {
+        use std::arch::x86_64::*;
+        let (Some((r, t)), Some(lean)) = (&self.settle, &self.lean) else { return None };
+        let r = *r;
+        let info = *lean.pos.get(q_off)?;
+        if info >> 16 != 0 || s_off < 16 || s_off + 16 > s_len {
+            return None;
+        }
+        unsafe {
+            let xs = -x;
+            let qp = self.codes.as_ptr().add(QPAD + 1 + q_off);
+            let sp = bases.as_ptr().add(s0 + s_off);
+            let eq = |d: isize| {
+                let qv = _mm_loadu_si128(qp.offset(d) as *const __m128i);
+                let sv = _mm_loadu_si128(sp.offset(d) as *const __m128i);
+                _mm_movemask_epi8(_mm_cmpeq_epi8(qv, sv)) as u32
+            };
+            // Left: bit 31 is step 1 (position q_off-1).
+            let ml = eq(-16) << 16 | eq(-32);
+            let nl = s_off.min(q_off);
+            let lroom = (info & 0xFF) as usize;
+            let run_l = ((!ml).leading_zeros() as usize).min(nl);
+            let in_l = run_l <= 16 || run_l == nl;
+            let n0 = (nl - run_l).min(16);
+            let wl = lroom.saturating_sub(run_l);
+            let walled = wl < n0;
+            let n = n0.min(wl);
+            let bits = (ml << run_l.min(16)) >> 16 & (0xFFFFu32 << (16 - n)) & 0xFFFF;
+            let (mx, mn) = lean_block(&lean.msb, bits, n, true);
+            let mn = if walled { i32::MIN } else { mn };
+            let ok_l = in_l & ((n0 == 0) | ((mx <= 0) & (mn < xs)));
+            let score_left = r * run_l as i32;
+            // Right: bit 0 is step 1 (position q_off).
+            let mr = eq(0) | eq(16) << 16;
+            let nr = (self.qlen - q_off).min(s_len - s_off);
+            let rroom = ((info >> 8) & 0xFF) as usize;
+            let run_r = ((!mr).trailing_zeros() as usize).min(nr);
+            let in_r = run_r <= 16 || run_r == nr;
+            let n0 = (nr - run_r).min(16);
+            let wr = rroom.saturating_sub(run_r);
+            let walled = wr < n0;
+            let n = n0.min(wr);
+            let bits = (mr >> run_r.min(16)) & ((1u32 << n) - 1);
+            let (mx, mn) = lean_block(t, bits, n, false);
+            let mn = if walled { i32::MIN } else { mn };
+            let bc = r * run_r as i32;
+            let thr = if bc > 0 { xs.max(-(score_left + bc)) } else { xs };
+            let ok_r = in_r & ((n0 == 0) | ((mx <= 0) & (mn < thr)));
+            if ok_l & ok_r {
+                let run = run_l + run_r;
+                Some(((q_off - run_l) as i32, s_off as i32 - run_l as i32, run as i32, r * run as i32))
+            } else {
+                None
+            }
+        }
+    }
+}
+
 
 /// Bases pos..pos+16 of packed bytes `p` as a u32, base `pos` in bits
 /// 31:30. Bytes outside 0..nb read as 0.
@@ -448,12 +623,15 @@ unsafe fn extend_blocks<B: B16, const PK: bool>(sq: &SimdQuery, bases: &[u8], s0
         let run_score = |a: usize, b: usize| sq.self_sum.as_ref().map_or(0, |v| v[b] - v[a]);
 
         // Left pass: steps k = 1..=nl, query q_off-k, subject s_off-k.
+        crate::kstats::hist(crate::kstats::H::XRun, (run_left + run_right) as u64);
+        let mut nbl = 0u64;
         let left_run = run_score(q_off - run_left, q_off);
         let (mut pc, mut bc) = (left_run, left_run); // total and best before the block
         let mut beg_step = run_left; // step of the last improvement (0: none)
         let mut k0 = run_left;
         while k0 < nl {
             let n = (nl - k0).min(16);
+            nbl += 1;
             let qc = B::rev_bytes(B::load_bytes(qp.offset(q_off as isize - k0 as isize - 16)));
             let sc = s_rev::<B, PK>(sp, nb, s_off as isize - k0 as isize);
             let v = score::<B>(&t, tp, qc, sc, n);
@@ -485,6 +663,8 @@ unsafe fn extend_blocks<B: B16, const PK: bool>(sq: &SimdQuery, bases: &[u8], s0
             pc += blk.last_p;
             k0 += 16;
         }
+        crate::kstats::hist(crate::kstats::H::XBlocksL, nbl);
+        let mut nbr = 0u64;
         let score_left = bc;
         let q_start = (q_off - beg_step) as i32;
         let s_start = s_off as i32 - beg_step as i32;
@@ -496,6 +676,7 @@ unsafe fn extend_blocks<B: B16, const PK: bool>(sq: &SimdQuery, bases: &[u8], s0
         let mut k0 = run_right;
         while k0 < nr {
             let n = (nr - k0).min(16);
+            nbr += 1;
             let v = score::<B>(&t, tp, B::load_bytes(qp.add(q_off + k0)), s_fwd::<B, PK>(sp, nb, (s_off + k0) as isize), n);
             // Fast path as in the left pass. Without improvement the
             // threshold is fixed: X before the first improvement, else
@@ -532,6 +713,7 @@ unsafe fn extend_blocks<B: B16, const PK: bool>(sq: &SimdQuery, bases: &[u8], s0
             pc += blk.last_p;
             k0 += 16;
         }
+        crate::kstats::hist(crate::kstats::H::XBlocksR, nbr);
         let score = score_left + bc;
         (q_start, s_start, (q_off + end_step) as i32 - q_start, score)
     }

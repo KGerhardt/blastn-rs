@@ -23,6 +23,12 @@
 use crate::seq::packed::base_at;
 use crate::query::Query;
 
+/// BLAST_RS_NO_LEAN turns the lean pre-check off (for comparisons).
+fn lean_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BLAST_RS_NO_LEAN").is_none())
+}
+
 /// `s_NuclUngappedExtendExact`. X-drop extension left, then right, one base
 /// at a time with the full matrix. `x` is the positive X-drop. Returns
 /// (q_start, s_start, length, score).
@@ -716,6 +722,81 @@ pub struct WordFinder<'a> {
     last_exact: (u32, i32, (i32, i32, i32, i32)),
     /// Sort-and-sweep buffers, set by [`Self::enable_sweep`].
     sweep: Option<Box<Sweep>>,
+    /// Run-rule state, set by [`Self::enable_rule`].
+    rule: Option<Box<RunRule>>,
+}
+
+/// The run rule: in one-hit exact mode with every word position indexed,
+/// a seed's fate follows from the matching bases to its left on its
+/// diagonal. Each word position of a run of matches is a seed, extended
+/// ones that are not kept leave `last_hit` at their word end, so in a run
+/// starting at `a` the seed at `s` is extended iff `(s - a) % word_length
+/// == 0`. A kept extension ending at `e` inside a run moves `a` to `e` for
+/// the rest of that run, and skips seeds before `e`.
+pub(crate) struct RunRule {
+    /// Query codes by q_off from `RQPAD`, with every position outside the
+    /// lookup's segments set to the sentinel 15.
+    runq: Vec<u8>,
+    /// Kept extensions still inside their run: (diagonal, query, end,
+    /// end of the run holding `end`), positions with `offset`.
+    kept: Vec<(i64, u32, i32, i32)>,
+    /// Largest run end in `kept`.
+    kmax: i32,
+    /// Lemire's fastmod constant for `word_length`.
+    magic: u64,
+    wl: u32,
+}
+
+impl RunRule {
+    /// `a % wl` for any u32 `a`, without a division.
+    #[inline(always)]
+    fn rem(&self, a: u32) -> u32 {
+        let low = self.magic.wrapping_mul(a as u64);
+        ((low as u128 * self.wl as u128) >> 64) as u32
+    }
+}
+
+const RQPAD: usize = 64;
+
+/// Matching bases left of (`q`, `s`): `rq` and `sb` point at the bases
+/// just right of the seed start; at most `max`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn run_left(rq: *const u8, sb: *const u8, max: usize) -> usize {
+    use std::arch::x86_64::*;
+    unsafe {
+    let mut r = 0usize;
+    loop {
+        let qv = _mm_loadu_si128(rq.sub(r + 16) as *const __m128i);
+        let sv = _mm_loadu_si128(sb.sub(r + 16) as *const __m128i);
+        let m = _mm_movemask_epi8(_mm_cmpeq_epi8(qv, sv)) as u32;
+        let n = ((!m & 0xFFFF) << 16 | 0x8000).leading_zeros() as usize;
+        r += n;
+        if n < 16 || r >= max {
+            return r.min(max);
+        }
+    }
+    }
+}
+
+/// Matching bases from (`q`, `s`) rightward, at most `max`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn run_right(rq: *const u8, sb: *const u8, max: usize) -> usize {
+    use std::arch::x86_64::*;
+    unsafe {
+    let mut r = 0usize;
+    loop {
+        let qv = _mm_loadu_si128(rq.add(r) as *const __m128i);
+        let sv = _mm_loadu_si128(sb.add(r) as *const __m128i);
+        let m = _mm_movemask_epi8(_mm_cmpeq_epi8(qv, sv)) as u32;
+        let n = (!m | 0x1_0000).trailing_zeros() as usize;
+        r += n;
+        if n < 16 || r >= max {
+            return r.min(max);
+        }
+    }
+    }
 }
 
 impl<'a> WordFinder<'a> {
@@ -742,7 +823,7 @@ impl<'a> WordFinder<'a> {
             }
         };
         WordFinder { q, lookup, wp, matrix, table: nucl_score_table(reward, penalty), cut, diags, offset: wp.window,
-                     kern, exact_calls: 0, last_exact: (u32::MAX, 0, (0, 0, 0, 0)), sweep: None }
+                     kern, exact_calls: 0, last_exact: (u32::MAX, 0, (0, 0, 0, 0)), sweep: None, rule: None }
     }
 
     /// Exact ungapped extensions run so far.
@@ -1325,11 +1406,13 @@ impl WordFinder<'_> {
                 }
                 let mut qi = u32::MAX;
                 let mut last_hit = 0;
+                let mut kept_cover = i32::MIN;
                 while i < n && recs[i].0 >> ib == key {
                     let (kx, q) = recs[i];
                     i += 1;
                     let qn = ctx_at[q as usize] / 2;
                     if qn != qi {
+                        kept_cover = i32::MIN;
                         if qi != u32::MAX {
                             regs.push((qi, last_hit));
                         }
@@ -1343,6 +1426,32 @@ impl WordFinder<'_> {
                     let mut q_off = q as i32;
                     let mut s_off = (q as i64 - gd) as i32;
                     let s_off_pos = s_off + offset;
+                    if crate::kstats::ON {
+                        // Run rule: matching bases just left of the seed on its diagonal.
+                        let nl = s_off.min(q_off) as usize;
+                        let qb = &self.q.buf;
+                        let mut r = 0usize;
+                        while r < nl && r < 64 {
+                            let qc = qb[q_off as usize - r];
+                            let sc = crate::seq::packed::base_at(subj.packed, s_off as usize - r - 1);
+                            if qc > 3 || qc != sc { break; }
+                            r += 1;
+                        }
+                        if r >= 64 {
+                            bump(C::RuleLongRun, 1);
+                        } else {
+                            let pred = r % wl as usize == 0;
+                            let act = s_off_pos >= last_hit;
+                            if pred == act {
+                                bump(C::RuleAgree, 1);
+                            } else if pred {
+                                bump(C::RuleExtButSkipped, 1);
+                                if kept_cover > s_off_pos { bump(C::RuleExtButSkippedKept, 1); }
+                            } else {
+                                bump(C::RuleSkipButExt, 1);
+                            }
+                        }
+                    }
                     if s_off_pos < last_hit {
                         bump(C::DiagSkip, 1);
                         continue;
@@ -1360,11 +1469,19 @@ impl WordFinder<'_> {
                     let ctx = ctx_at[q_off as usize] as usize;
                     self.exact_calls += 1;
                     bump(C::ExactCalls, 1);
-                    let (q_start, s_start, length, score) =
-                        self.extend_exact_any(subj, q_off as usize, s_off as usize, self.cut.x_dropoff[ctx]);
+                    let x = self.cut.x_dropoff[ctx];
+                    let lean = match (&self.kern.simd, subj.decoded, self.kern.mask.is_none() && lean_on()) {
+                        (Some(v), Some((buf, s0)), true) => v.settle_lean(buf, s0, subj.len, q_off as usize, s_off as usize, x),
+                        _ => None,
+                    };
+                    let (q_start, s_start, length, score) = match lean {
+                        Some(r) => r,
+                        None => self.extend_exact_any(subj, q_off as usize, s_off as usize, x),
+                    };
                     let saved = score >= self.cut.cutoff[ctx];
                     if saved {
                         s_end_pos = length + s_start + offset;
+                        kept_cover = bits31(s_end_pos);
                         bump(C::Saved, 1);
                     } else {
                         bump(C::UnsavedExact, 1);
@@ -1390,6 +1507,123 @@ impl WordFinder<'_> {
             sw.n = 0;
         }
         self.sweep = Some(sw);
+    }
+}
+
+impl WordFinder<'_> {
+    /// Turns on the run rule on top of sort-and-sweep when its conditions
+    /// hold: every word position of `segments` (the lookup's inclusive
+    /// query ranges) indexed at stride 1, no retyping, the SIMD kernel.
+    /// The caller still sweeps chunks scanned in sub-ranges.
+    pub fn enable_rule(&mut self, segments: &[(i64, i64)]) -> bool {
+        let wp = self.wp;
+        let ok = self.sweep.is_some() && wp.word_length == wp.lut_word_length && !wp.masked_locations
+            && self.kern.simd.is_some() && self.kern.mask.is_none() && cfg!(target_arch = "x86_64")
+            && segments.windows(2).all(|w| w[1].0 > w[0].1 + 1);
+        if ok && std::env::var_os("BLAST_RS_NO_RULE").is_none() {
+            let n = self.q.buf.len();
+            let mut runq = vec![15u8; n + 2 * RQPAD];
+            for &(a, b) in segments {
+                for k in a.max(0) as usize..=(b as usize).min(n.saturating_sub(2)) {
+                    runq[RQPAD + k] = self.q.buf[k + 1];
+                }
+            }
+            let wl = wp.word_length as u32;
+            let rule = RunRule { runq, kept: Vec::new(), kmax: i32::MIN, magic: (u64::MAX / wl as u64).wrapping_add(1), wl };
+            debug_assert!((0..100_000u32).all(|a| rule.rem(a) == a % wl));
+            self.rule = Some(Box::new(rule));
+        }
+        self.rule.is_some()
+    }
+
+    pub fn rule_mode(&self) -> bool {
+        self.rule.is_some()
+    }
+
+    /// Chunk start: no diagonal state carries over.
+    pub fn rule_reset(&mut self) {
+        if let Some(r) = self.rule.as_deref_mut() {
+            r.kept.clear();
+            r.kmax = i32::MIN;
+        }
+    }
+
+    /// One seed, in scan order, on a decoded chunk: the run rule's skip, or
+    /// the exact extension the sweep would make.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    pub fn rule_hit(&mut self, subj: &SubjectView, q_off: u32, s_off: u32) -> Option<NaExtension> {
+        use crate::kstats::{bump, C};
+        bump(C::Seeds, 1);
+        let (buf, s0) = subj.decoded.unwrap();
+        let rr = self.rule.as_deref_mut().unwrap();
+        let wl = self.wp.word_length;
+        let s_pos = s_off as i32 + self.offset;
+        let r = unsafe {
+            run_left(rr.runq.as_ptr().add(RQPAD + q_off as usize), buf.as_ptr().add(s0 + s_off as usize), s_off as usize)
+        } as i32;
+        let mut base = s_pos - r;
+        let diag = q_off as i64 - s_off as i64;
+        let ctx_at = self.kern.context_index(self.q);
+        let qn = ctx_at[q_off as usize] / 2;
+        if !rr.kept.is_empty() {
+            // Seeds come at or after (latest start - margin); an entry whose
+            // run ended before that can affect none of them.
+            let floor = s_pos - wl - 8;
+            if rr.kmax <= floor {
+                rr.kept.clear();
+                rr.kmax = i32::MIN;
+            } else {
+                let mut k = 0;
+                while k < rr.kept.len() {
+                    let (d, qq, e, b) = rr.kept[k];
+                    if b <= floor {
+                        rr.kept.swap_remove(k);
+                        continue;
+                    }
+                    if d == diag && qq == qn && e > base {
+                        base = e;
+                    }
+                    k += 1;
+                }
+            }
+        }
+        if s_pos < base || rr.rem((s_pos - base) as u32) != 0 {
+            bump(C::DiagSkip, 1);
+            return None;
+        }
+        let ctx = ctx_at[q_off as usize] as usize;
+        self.exact_calls += 1;
+        bump(C::ExactCalls, 1);
+        let x = self.cut.x_dropoff[ctx];
+        let lean = match (&self.kern.simd, lean_on()) {
+            (Some(v), true) => v.settle_lean(buf, s0, subj.len, q_off as usize, s_off as usize, x),
+            _ => None,
+        };
+        let (q_start, s_start, length, score) = match lean {
+            Some(r) => r,
+            None => self.extend_exact_any(subj, q_off as usize, s_off as usize, x),
+        };
+        let saved = score >= self.cut.cutoff[ctx];
+        if saved {
+            bump(C::Saved, 1);
+            let e = bits31(length + s_start + self.offset);
+            // The run holding e: seeds there count from e, until it ends.
+            let es = (e - self.offset) as usize;
+            let eq = (es as i64 + diag) as usize;
+            let b = if es >= subj.len || eq + 1 >= self.q.buf.len() {
+                e
+            } else {
+                let rr = self.rule.as_deref_mut().unwrap();
+                e + unsafe { run_right(rr.runq.as_ptr().add(RQPAD + eq), buf.as_ptr().add(s0 + es), subj.len - es) } as i32
+            };
+            let rr = self.rule.as_deref_mut().unwrap();
+            rr.kept.push((diag, qn, e, b));
+            rr.kmax = rr.kmax.max(b);
+        } else {
+            bump(C::UnsavedExact, 1);
+        }
+        Some(NaExtension { q_off: q_off as i32, s_off: s_off as i32, saved, q_start, s_start, length, score })
     }
 }
 

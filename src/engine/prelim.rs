@@ -266,6 +266,38 @@ pub(crate) fn run_unit(ctx: &Ctx, wfs: &mut [WordFinder], scratch: &mut Scratch,
                 let lookup = &ctx.lookups[k];
                 let others: u64 = wfs.iter().enumerate().filter(|&(j, _)| j != k).map(|(_, w)| w.exact_calls()).sum();
                 let wf = &mut wfs[k];
+                if wf.rule_mode() && !scan_only && ranges.is_none() {
+                    // Run rule: each seed decided in scan order.
+                    if unpacked.is_none() {
+                        unpacked = Some(unpack_padded_cold(s, clen));
+                    }
+                    let b = unpacked.as_deref().unwrap();
+                    let view = SubjectView { packed: s, len: clen, decoded: Some((b, PAD)) };
+                    wf.rule_reset();
+                    lookup.scan(q, cq, s, clen, ranges, |qo, so, _range| {
+                        if want {
+                            nseeds += 1;
+                            sh = mix(mix(mix(sh, oid as u32), qo), so);
+                        }
+                        nhit += 1;
+                        if let Some(e) = wf.rule_hit(&view, qo, so) {
+                            if e.saved {
+                                saved += 1;
+                                inits.push(InitHsp { q_off: e.q_off, s_off: e.s_off, q_start: e.q_start,
+                                                     s_start: e.s_start, length: e.length, score: e.score });
+                            }
+                            if want {
+                                let mut x = eh;
+                                for v in [e.q_off, e.s_off, e.saved as i32, e.q_start, e.s_start, e.length] {
+                                    x = mix(x, v as u32);
+                                }
+                                eh = mix(x, e.score as u32);
+                                ne += 1;
+                            }
+                        }
+                    });
+                    continue;
+                }
                 if wf.sweep_mode() && !scan_only {
                     // Sort-and-sweep: seeds are buffered in blocks, and saved
                     // extensions put back in scan order.
@@ -770,7 +802,8 @@ pub(crate) fn tables<'q>(r: &Resolved, run: &Run, setup: &'q QueryBatch, bp: &Ba
 
 impl Tables<'_> {
     /// One word finder per seed class.
-    fn word_finders<'t>(&'t self, r: &Resolved, run: &Run, q: &'t crate::query::Query) -> Vec<WordFinder<'t>> {
+    fn word_finders<'t>(&'t self, r: &Resolved, run: &Run, q: &'t crate::query::Query, segments: &[(i64, i64)])
+                        -> Vec<WordFinder<'t>> {
         let o = &r.core;
         self.lookups
             .iter()
@@ -784,8 +817,8 @@ impl Tables<'_> {
                     w.exact_diagonals();
                     // One-hit exact extension sweeps sorted seed blocks
                     // instead of probing the table per seed. Same output.
-                    if diag_sweep() {
-                        w.enable_sweep();
+                    if diag_sweep() && w.enable_sweep() {
+                        w.enable_rule(segments);
                     }
                 }
                 w
@@ -803,7 +836,7 @@ pub(crate) struct State<'t> {
 
 impl<'t> State<'t> {
     pub(crate) fn new(r: &Resolved, run: &Run, t: &'t Tables, setup: &'t QueryBatch) -> Self {
-        State { wf: t.word_finders(r, run, &setup.query),
+        State { wf: t.word_finders(r, run, &setup.query, &setup.segments),
                 writer: Writer::new(&r.core, setup.records.len(), r.warts_and_all),
                 pend: Pending::new() }
     }
@@ -846,7 +879,7 @@ pub(crate) fn scan(r: &Resolved, run: &Run, tgt: &Target, oids: &[usize], setup:
         // reused from a stack.
         let states: std::sync::Mutex<Vec<(Vec<WordFinder>, ScratchGuard)>> = std::sync::Mutex::new(Vec::new());
         let spec = |k: usize| {
-            let (mut w, mut sc) = states.lock().unwrap().pop().unwrap_or_else(|| (t.word_finders(r, run, q), run.scratch()));
+            let (mut w, mut sc) = states.lock().unwrap().pop().unwrap_or_else(|| (t.word_finders(r, run, q, &setup.segments), run.scratch()));
             w.iter_mut().for_each(|x| x.reset_unit());
             let r = run_unit(&ctx, &mut w, &mut sc, &units[k]);
             states.lock().unwrap().push((w, sc));
@@ -1086,7 +1119,7 @@ pub(crate) fn scan_stretched<'t>(r: &Resolved, run: &Run, tgt: &Target, oids: &[
     let run_item = |k: usize, i: usize, u: usize, sc: &mut Scratch| -> Result<(), String> {
         if !hash[i] {
             let st = stretch(k);
-            let mut wf = lock(&wfs[i]).pop().unwrap_or_else(|| tables[i].word_finders(r, run, &setups[i].0.query));
+            let mut wf = lock(&wfs[i]).pop().unwrap_or_else(|| tables[i].word_finders(r, run, &setups[i].0.query, &setups[i].0.segments));
             wf.iter_mut().for_each(|x| x.reset_unit());
             let outs = run_unit(&ctxs[i], &mut wf, sc, &st.fine[u]);
             {

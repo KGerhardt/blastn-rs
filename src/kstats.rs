@@ -64,6 +64,11 @@ pub enum C {
     TbListsOut,
     TbTracedInOutLists,
     TbNeededInOutLists,
+    RuleAgree,
+    RuleExtButSkipped,
+    RuleExtButSkippedKept,
+    RuleSkipButExt,
+    RuleLongRun,
     N,
 }
 
@@ -85,6 +90,8 @@ const NAMES: [&str; C::N as usize] = [
     "T8 score-only greedy ns (same starts)", "T8 score-only score/box differs from tb",
        "T8 traced with raw >= list's m-th final", "T8 lists in the output",
     "T8 traced in output lists", "T8 needed in output lists",
+    "R run rule agrees", "R rule extends, sweep skips", "R   of those under a kept extension", "R rule skips, sweep extends",
+    "R left run >= 64 (not checked)",
 ];
 
 /// Log2 histograms.
@@ -100,13 +107,19 @@ pub enum H {
     /// Band width of a greedy side, in cells per distance.
     GreedyBand,
     TbListLen,
+    /// Exact kernel: 16-base blocks scored on the left / right side.
+    XBlocksL,
+    XBlocksR,
+    /// Exact kernel: exact-match run around the seed (left + right).
+    XRun,
     N,
 }
 
 #[cfg_attr(not(feature = "kstats"), allow(dead_code))]
 const HNAMES: [&str; H::N as usize] =
     ["M4 greedy run length (prelim)", "M4 greedy distance (prelim side)", "M8 greedy distance (traceback side)",
-     "M4 greedy band width", "M8 traceback list length"];
+     "M4 greedy band width", "M8 traceback list length",
+     "X exact blocks left", "X exact blocks right", "X exact seed run"];
 
 #[cfg_attr(not(feature = "kstats"), allow(dead_code))]
 const BUCKETS: usize = 33;
@@ -234,6 +247,11 @@ pub fn report() {
             eprintln!("kstats hist {name} (n {total}) {}", cells.join(" "));
         }
         // ALIGN_EX DPs sent to the scalar path by ambiguous query rows
+        let x: Vec<u64> = crate::extend::xdrop_simd::KSTATS.iter().map(|a| a.load(Relaxed)).collect();
+        eprintln!("kstats xdrop left quiet/stop/exact {} {} {}  right quiet/stop/exact {} {} {}  extensions {}",
+                  x[0], x[1], x[2], x[3], x[4], x[5], x[6]);
+        eprintln!("kstats settle hit {} | miss: L run16 {} L amb {} L improves {} L no-drop {} | R run16 {} R improves {} R no-drop {}",
+                  x[7], x[8], x[9], x[10], x[11], x[12], x[13], x[14]);
         let (dps, rows) = &crate::traceback::align_ex::TB_AMB;
         eprintln!("kstats {:45} {}", "M9 ALIGN_EX DPs with ambiguous rows", dps.load(Relaxed));
         eprintln!("kstats {:45} {}", "M9 ambiguous rows", rows.load(Relaxed));
