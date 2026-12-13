@@ -5,4 +5,5 @@
 pub mod edit;
 pub mod gapped;
 pub mod ungapped;
+pub mod xdrop_mask;
 pub mod xdrop_simd;

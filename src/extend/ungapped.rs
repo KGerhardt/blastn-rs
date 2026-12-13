@@ -575,6 +575,20 @@ fn exact_key(query: u32, diag: i32) -> u64 {
     (query as u64) << 32 | diag as u32 as u64
 }
 
+/// BLAST_RS_UNGAPPED_KERNEL picks the exact ungapped kernel for plain
+/// reward/penalty scoring: `simd` (the SIMD or profile kernel), `walk` or
+/// `table` (the mask kernels in `xdrop_mask`). Same results.
+fn mask_variant() -> Option<crate::extend::xdrop_mask::MaskVariant> {
+    use crate::extend::xdrop_mask::MaskVariant;
+    static V: std::sync::OnceLock<Option<MaskVariant>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("BLAST_RS_UNGAPPED_KERNEL").as_deref() {
+        Ok("simd") | Err(_) => None,
+        Ok("walk") => Some(MaskVariant::Walk),
+        Ok("table") => Some(MaskVariant::Table),
+        Ok(v) => panic!("BLAST_RS_UNGAPPED_KERNEL must be simd, walk or table, not {v}"),
+    })
+}
+
 /// Exact ungapped-extension kernels for one query setup, SIMD when
 /// available, else the profile. Read-only, built once per setup and shared
 /// by every worker's [`WordFinder`].
@@ -593,6 +607,8 @@ pub struct QueryKernels {
     qbytes_buf: std::sync::Mutex<Vec<u8>>,
     /// The context of every q_off, for the sweep; built on first use.
     ctx_at: std::sync::OnceLock<Vec<u32>>,
+    /// Match/mismatch mask kernel for plain reward/penalty scoring.
+    mask: Option<crate::extend::xdrop_mask::MaskQuery>,
 }
 
 impl QueryKernels {
@@ -622,8 +638,11 @@ impl QueryKernels {
         };
         // Not touched, so it costs no memory, until the approximate pass runs.
         let qbytes_buf = std::sync::Mutex::new(keep.take(q.buf.len(), Vec::with_capacity));
+        let mask = mask_variant().and_then(|v| {
+            crate::extend::xdrop_mask::MaskQuery::new(&q.buf, q.blast_len(), matrix, x_dropoff, v)
+        });
         QueryKernels { simd, prof, starts, blocks, qbytes: std::sync::OnceLock::new(), qbytes_buf,
-                       ctx_at: std::sync::OnceLock::new() }
+                       ctx_at: std::sync::OnceLock::new(), mask }
     }
 
     /// Returns the large buffers to `keep`.
@@ -758,6 +777,11 @@ impl<'a> WordFinder<'a> {
     /// `s_NuclUngappedExtendExact` on the fastest kernel available. All
     /// kernels give the same result.
     fn extend_exact_any(&self, subj: &SubjectView, q_off: usize, s_off: usize, x: i32) -> (i32, i32, i32, i32) {
+        if let Some(m) = &self.kern.mask
+            && let Some(r) = m.extend(subj.packed, subj.len, q_off, s_off, x)
+        {
+            return r;
+        }
         if let Some(v) = &self.kern.simd {
             return match subj.decoded {
                 Some((buf, s0)) => v.extend(buf, s0, subj.len, q_off, s_off, x),
