@@ -156,6 +156,29 @@ impl Chains {
         Chains { pv, rank, heads, offs }
     }
 
+    /// From (code, chain) lists in ascending code order, each non-empty,
+    /// keeping each chain's order.
+    pub(crate) fn from_lists(bits: usize, lists: &[(usize, Vec<u32>)]) -> Self {
+        let n = 1usize << bits;
+        let mut pv = vec![0u64; n.div_ceil(64)];
+        let mut heads = Vec::with_capacity(lists.len() + 1);
+        let mut offs = Vec::new();
+        for (code, l) in lists {
+            debug_assert!(!l.is_empty());
+            pv[code >> 6] |= 1 << (code & 63);
+            heads.push(offs.len() as u32);
+            offs.extend_from_slice(l);
+        }
+        heads.push(offs.len() as u32);
+        let mut rank = Vec::with_capacity(pv.len());
+        let mut c = 0u32;
+        for &x in &pv {
+            rank.push(c);
+            c += x.count_ones();
+        }
+        Chains { pv, rank, heads, offs }
+    }
+
     #[inline(always)]
     pub(crate) fn offs(&self) -> &[u32] {
         &self.offs

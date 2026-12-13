@@ -274,7 +274,10 @@ pub(crate) fn run_unit(ctx: &Ctx, wfs: &mut [WordFinder], scratch: &mut Scratch,
                     let b = unpacked.as_deref().unwrap();
                     let view = SubjectView { packed: s, len: clen, decoded: Some((b, PAD)) };
                     wf.rule_reset();
-                    lookup.scan(q, cq, s, clen, ranges, |qo, so, _range| {
+                    // Run starts only, straight from the scan when the
+                    // lookup allows.
+                    let st = wf.take_start_table();
+                    let mut each = |qo: u32, so: u32, _range: u32| {
                         if want {
                             nseeds += 1;
                             sh = mix(mix(mix(sh, oid as u32), qo), so);
@@ -295,7 +298,12 @@ pub(crate) fn run_unit(ctx: &Ctx, wfs: &mut [WordFinder], scratch: &mut Scratch,
                                 ne += 1;
                             }
                         }
-                    });
+                    };
+                    match &st {
+                        Some(t) => lookup.scan_starts(t, s, clen, &mut each),
+                        None => lookup.scan(q, cq, s, clen, ranges, &mut each),
+                    }
+                    wf.put_start_table(st);
                     continue;
                 }
                 if wf.sweep_mode() && !scan_only {
@@ -818,7 +826,7 @@ impl Tables<'_> {
                     // One-hit exact extension sweeps sorted seed blocks
                     // instead of probing the table per seed. Same output.
                     if diag_sweep() && w.enable_sweep() {
-                        w.enable_rule(segments);
+                        w.enable_rule(segments, l);
                     }
                 }
                 w

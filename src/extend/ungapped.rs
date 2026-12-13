@@ -749,6 +749,8 @@ pub(crate) struct RunRule {
     kept: Vec<(i64, u32, i32, i32)>,
     /// Largest run end in `kept`.
     kmax: i32,
+    /// Run-start chains for the scan, when the lookup allows.
+    pub(crate) starts: Option<crate::seed::scan::StartTable>,
     /// Lemire's fastmod constant for `word_length`.
     magic: u64,
     wl: u32,
@@ -1522,7 +1524,7 @@ impl WordFinder<'_> {
     /// hold: every word position of `segments` (the lookup's inclusive
     /// query ranges) indexed at stride 1, no retyping, the SIMD kernel.
     /// The caller still sweeps chunks scanned in sub-ranges.
-    pub fn enable_rule(&mut self, segments: &[(i64, i64)]) -> bool {
+    pub fn enable_rule(&mut self, segments: &[(i64, i64)], lookup: &crate::seed::scan::Lookup) -> bool {
         let wp = self.wp;
         let ok = self.sweep.is_some() && wp.word_length == wp.lut_word_length && !wp.masked_locations
             && self.kern.simd.is_some() && self.kern.mask.is_none() && cfg!(target_arch = "x86_64")
@@ -1536,11 +1538,26 @@ impl WordFinder<'_> {
                 }
             }
             let wl = wp.word_length as u32;
-            let rule = RunRule { runq, kept: Vec::new(), kmax: i32::MIN, magic: (u64::MAX / wl as u64).wrapping_add(1), wl };
+            let starts = starts_only()
+                .then(|| lookup.start_table(|qo| if qo == 0 { 15 } else { runq[RQPAD + qo as usize - 1] }))
+                .flatten();
+            let rule = RunRule { runq, kept: Vec::new(), kmax: i32::MIN, starts, magic: (u64::MAX / wl as u64).wrapping_add(1), wl };
             debug_assert!((0..100_000u32).all(|a| rule.rem(a) == a % wl));
             self.rule = Some(Box::new(rule));
         }
         self.rule.is_some()
+    }
+
+    /// Takes the run-start table out for a scan; give it back with
+    /// [`Self::put_start_table`].
+    pub fn take_start_table(&mut self) -> Option<crate::seed::scan::StartTable> {
+        self.rule.as_mut().and_then(|r| r.starts.take())
+    }
+
+    pub fn put_start_table(&mut self, t: Option<crate::seed::scan::StartTable>) {
+        if let Some(r) = self.rule.as_mut() {
+            r.starts = t;
+        }
     }
 
     pub fn rule_mode(&self) -> bool {
