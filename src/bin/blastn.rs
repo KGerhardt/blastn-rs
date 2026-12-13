@@ -66,7 +66,8 @@ fn main() {
         println!("  -outfmt \"parquet|arrow|sqlite [columns]\" -out FILE (a result database; -query-table also lists");
         println!("  every searched query); see blastres.");
         println!("  Text output is rendered at the end of the run from the run's result database, which is");
-        println!("  kept (<out>.parquet; -store FILE). -stream: text to standard output during the run instead,");
+        println!("  kept (<out>.parquet, else <query>.vs.<db>.parquet; -store FILE). A query on a pipe or standard");
+        println!("  input keeps none unless -store is given. -stream: text to standard output during the run instead,");
         println!("  -out FILE then names the result database.");
         println!("  -procs K|auto: the -num_threads threads shared among K worker processes (auto: one per 8");
         println!("  threads); output never depends on K.");
@@ -113,10 +114,12 @@ fn main() {
         finish(search_store(&res, &spec, &given));
         return;
     }
-    let kept = blast_rs::output::store::kept_path(&res, store_arg.as_deref().or(stream_out.as_deref()));
+    // The result file is written under a private name and moved into place
+    // (or removed, for a query on a pipe without -store) at the end.
+    let kept = blast_rs::output::store::kept_plan(&res, store_arg.as_deref().or(stream_out.as_deref()));
     if stream {
         engine::procs::note(&res, "-stream renders its text in one process");
-        finish(search(&res, Box::new(std::io::stdout()), Some((kept, given.as_slice()))));
+        finish(kept.close(search(&res, Box::new(std::io::stdout()), Some((kept.tmp.clone(), given.as_slice())))));
         return;
     }
     // Open -out before the search, as BLAST's argument check does.
@@ -131,7 +134,7 @@ fn main() {
             }
         }
     };
-    finish(search_final(&res, out, &kept, &given));
+    finish(kept.close(search_final(&res, out, &kept.tmp, &given)));
 }
 
 
@@ -173,8 +176,8 @@ fn search_store(res: &Resolved, spec: &blast_rs::output::store::StoreSpec, argv:
 }
 
 /// Default text output. The search writes a Parquet result database
-/// (`kept`) in completion order, and the text is rendered from it in BLAST's
-/// order once the search ends.
+/// (`kept`, this process's private name for it) in completion order, and the
+/// text is rendered from it in BLAST's order once the search ends.
 fn search_final(res: &Resolved, mut out: Box<dyn Write + Send>, kept: &str, argv: &[String]) -> Result<(), String> {
     use blast_rs::output::store;
     let db_arg = db_arg(res);

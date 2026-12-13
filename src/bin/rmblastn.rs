@@ -89,7 +89,14 @@ fn main() {
     // Text output: the search writes a result database and the text is
     // rendered from it at the end, or streamed as well with -stream.
     {
-        let kept = blast_rs::output::store::kept_path(&res, store_arg.as_deref().or(stream_out.as_deref()));
+        // Written under a private name, then moved into place (or removed,
+        // for a query on a pipe without -store) once the text is out.
+        let plan = blast_rs::output::store::kept_plan(&res, store_arg.as_deref().or(stream_out.as_deref()));
+        let kept = plan.tmp.clone();
+        let fail = |e: String| -> ! {
+            plan.discard();
+            fail(e)
+        };
         let libs = Libraries::default();
         if file.is_none() {
             blast_rs::engine::procs::note(&res, "the query is standard input (or not a plain file)");
@@ -103,6 +110,7 @@ fn main() {
                 None => rmblastn::call_kept(&args, Path::new(&matrix_dir), &query, &libs, &kept, Some(&mut out)),
             }
             .unwrap_or_else(|e| fail(e));
+            plan.settle().unwrap_or_else(|e| fail(e));
             blast_rs::extend::gapped::report_wave_counts();
             return;
         }
@@ -122,5 +130,7 @@ fn main() {
                                        &blast_rs::results::ViewOptions { threads: res.threads, ..Default::default() })
             .and_then(|_| out.flush().map_err(|e| e.to_string()))
             .unwrap_or_else(|e| fail(format!("cannot write output: {e}")));
+        drop(r);
+        plan.settle().unwrap_or_else(|e| fail(e));
     }
 }

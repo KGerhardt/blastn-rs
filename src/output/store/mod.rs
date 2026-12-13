@@ -117,6 +117,90 @@ pub fn kept_path(r: &Resolved, given: Option<&str>) -> String {
     format!("{q}.vs.{db}.parquet")
 }
 
+/// The result file behind a text run. The search writes it under a name
+/// private to this process ([`Self::tmp`]), the text is rendered from that
+/// file, and [`Self::settle`] then renames it into place atomically, or
+/// removes it when nothing is to be kept. Concurrent runs sharing a default
+/// name therefore never read or damage each other's results; the last one
+/// to finish owns the kept file.
+#[derive(Clone, Debug)]
+pub struct Kept {
+    /// Where the search writes, unique to this process and call.
+    pub tmp: String,
+    /// Where the file is kept, or `None` to remove it after the run.
+    pub keep: Option<String>,
+}
+
+/// True when `path` names a regular file (after following links). Pipes,
+/// `/dev/fd/N` process substitutions, `-` and empty paths are not.
+pub fn is_regular_file(path: &str) -> bool {
+    !path.is_empty() && path != "-" && std::fs::metadata(path).map(|m| m.is_file()).unwrap_or(false)
+}
+
+/// Plans the result file of a text run. `given` is `-store PATH` (or `-out`
+/// under `-stream`), always kept. Without it the default of [`kept_path`] is
+/// kept only when the queries come from a regular file or a database: a
+/// query on a pipe, process substitution or standard input keeps nothing,
+/// since such calls usually run many at once under one name.
+pub fn kept_plan(r: &Resolved, given: Option<&str>) -> Kept {
+    let path = kept_path(r, given);
+    let keep = given.is_some() || r.query_db.is_some() || is_regular_file(&r.query);
+    Kept { tmp: private_name(&path), keep: keep.then_some(path) }
+}
+
+/// `<path>.<pid>-<n>.tmp`, unique among live processes and calls.
+fn private_name(path: &str) -> String {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{path}.{}-{n}.tmp", std::process::id())
+}
+
+impl Kept {
+    /// Moves the finished file (and its `.queries` companion, if written)
+    /// into place, or removes them when nothing is kept.
+    pub fn settle(&self) -> Result<(), String> {
+        let tmp = std::path::Path::new(&self.tmp);
+        let pairs = [(tmp.to_path_buf(), self.keep.as_ref().map(std::path::PathBuf::from)),
+                     (companion(tmp), self.keep.as_ref().map(|k| companion(std::path::Path::new(k))))];
+        let mut first_err = None;
+        for (from, to) in pairs {
+            if !from.exists() {
+                continue;
+            }
+            let r = match to {
+                Some(to) => std::fs::rename(&from, &to)
+                    .map_err(|e| format!("cannot move {} to {}: {e}", from.display(), to.display())),
+                None => std::fs::remove_file(&from).map_err(|e| format!("cannot remove {}: {e}", from.display())),
+            };
+            if let Err(e) = r {
+                first_err.get_or_insert(e);
+            }
+        }
+        first_err.map_or(Ok(()), Err)
+    }
+
+    /// Removes whatever a failed run left under the private name.
+    pub fn discard(&self) {
+        let tmp = std::path::Path::new(&self.tmp);
+        for p in [tmp.to_path_buf(), companion(tmp)] {
+            let _ = std::fs::remove_file(sink::partial(&p));
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+
+    /// Settles after a successful run and discards after a failed one,
+    /// returning the run's error first.
+    pub fn close<T>(&self, r: Result<T, String>) -> Result<T, String> {
+        match r {
+            Ok(v) => self.settle().map(|_| v),
+            Err(e) => {
+                self.discard();
+                Err(e)
+            }
+        }
+    }
+}
+
 /// Canonical path, size and mtime of an input file, so it can be found and
 /// checked later. `null` for stdin or an unreadable path.
 pub fn file_id(path: &str) -> Value {

@@ -88,9 +88,13 @@ blast-rs they took 2.2 s, against NCBI's 190 s, for 1,397 entries at 4 processes
    the per-sequence fallbacks) and removes the file. With that, the same
    157 concurrent calls all succeed, and the per-sequence fallback paths on
    blast-rs give output identical to NCBI's (`rsseq` arm below).
-   **Unpatched EDTA must not be run on blast-rs** until blast-rs makes its
-   default store name unique per process (or stops keeping a store when
-   the query is a pipe).
+   **Fixed in blast-rs** (branch fix-edta-store-and-bare-fasta): a text
+   run writes its result file under a name private to the process, renders
+   the text from that file, and only then renames it into place, so runs
+   sharing a name (default or `-store`) never fail or read each other's
+   results. A query on a pipe, `/dev/fd/N` or standard input keeps no file
+   unless `-store` is given. Older blast-rs builds must not run unpatched
+   EDTA: with them, a run could also exit 0 and print another call's hits.
 2. **No-defline query.** TE_purifier.pl's per-region query is the bare
    sequence (`echo -e "$seq"`, no `>` line). NCBI reads it as one query;
    blast-rs refuses it (`not valid FASTA/FASTQ ... Expected '@' or '>'`,

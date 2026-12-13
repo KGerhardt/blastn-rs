@@ -2,7 +2,7 @@
 //! or memory. All take the same Arrow record batches, so files convert
 //! between formats without loss.
 //!
-//! Files are written as `<path>.partial` and renamed on [`Sink::finish`],
+//! Files are written as `<path>.<pid>.partial` and renamed on [`Sink::finish`],
 //! so a failed or killed run never leaves a file that looks complete. The
 //! optional `queries` table goes into a [`companion`] file for Parquet and
 //! Arrow, and into a second table for SQLite.
@@ -84,9 +84,12 @@ pub fn companion(path: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-fn partial(path: &Path) -> PathBuf {
+/// `<path>.<pid>.partial`, where a file is written before it is renamed
+/// into place. The process id keeps runs writing the same path at once
+/// from sharing (and corrupting) one partial file.
+pub(crate) fn partial(path: &Path) -> PathBuf {
     let mut s = path.as_os_str().to_owned();
-    s.push(".partial");
+    s.push(format!(".{}.partial", std::process::id()));
     PathBuf::from(s)
 }
 

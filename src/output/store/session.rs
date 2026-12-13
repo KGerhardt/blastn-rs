@@ -72,7 +72,7 @@ const CALLS_ROWS: usize = 1 << 16;
 
 impl Session {
     /// Opens a session store at `path`. The file is written as
-    /// `<path>.partial` and moved into place by [`Self::finish`].
+    /// `<path>.<pid>.partial` and moved into place by [`Self::finish`].
     pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = path.as_ref().to_path_buf();
         let names: Vec<&str> = schema::CALLS.iter().map(|c| c.0).collect();
