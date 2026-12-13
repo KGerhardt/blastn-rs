@@ -266,6 +266,57 @@ pub(crate) fn run_unit(ctx: &Ctx, wfs: &mut [WordFinder], scratch: &mut Scratch,
                 let lookup = &ctx.lookups[k];
                 let others: u64 = wfs.iter().enumerate().filter(|&(j, _)| j != k).map(|(_, w)| w.exact_calls()).sum();
                 let wf = &mut wfs[k];
+                if wf.sweep_mode() && !scan_only {
+                    // Sort-and-sweep: seeds are buffered in blocks, and saved
+                    // extensions put back in scan order.
+                    let mut blk: Vec<(u32, InitHsp)> = Vec::new();
+                    let mut all: Vec<(u32, NaExtension)> = Vec::new();
+                    let mut flush = |wf: &mut WordFinder| {
+                        if unpacked.is_none() && (bytes || others + wf.exact_calls() - c0 >= walk) {
+                            unpacked = Some(unpack_padded_cold(s, clen));
+                        }
+                        let view = match &unpacked {
+                            None => SubjectView::packed(s, clen),
+                            Some(b) => SubjectView { packed: s, len: clen, decoded: Some((&b[..], PAD)) },
+                        };
+                        wf.sweep_flush(&view, |idx, e| {
+                            if e.saved {
+                                blk.push((idx, InitHsp { q_off: e.q_off, s_off: e.s_off, q_start: e.q_start,
+                                                         s_start: e.s_start, length: e.length, score: e.score }));
+                            }
+                            if want {
+                                all.push((idx, *e));
+                            }
+                        });
+                        blk.sort_unstable_by_key(|x| x.0);
+                        saved += blk.len() as u64;
+                        inits.extend(blk.drain(..).map(|x| x.1));
+                        if want {
+                            all.sort_unstable_by_key(|x| x.0);
+                            for (_, e) in all.drain(..) {
+                                let mut x = eh;
+                                for v in [e.q_off, e.s_off, e.saved as i32, e.q_start, e.s_start, e.length] {
+                                    x = mix(x, v as u32);
+                                }
+                                eh = mix(x, e.score as u32);
+                                ne += 1;
+                            }
+                        }
+                    };
+                    lookup.scan(q, cq, s, clen, ranges, |qo, so, range| {
+                        if want {
+                            nseeds += 1;
+                            sh = mix(mix(mix(sh, oid as u32), qo), so);
+                        }
+                        nhit += 1;
+                        if !wf.sweep_push(qo, so, range) {
+                            flush(wf);
+                            wf.sweep_push(qo, so, range);
+                        }
+                    });
+                    flush(wf);
+                    continue;
+                }
                 lookup.scan(q, cq, s, clen, ranges, |qo, so, range| {
                     if scan_only {
                         nhit += 1;
@@ -321,6 +372,18 @@ pub(crate) fn run_unit(ctx: &Ctx, wfs: &mut [WordFinder], scratch: &mut Scratch,
     run_dps(ctx, scratch, &mut group);
     out.extend(finalize(ctx, group, metas));
     Ok(out)
+}
+
+/// BLAST_RS_DIAG_SWEEP=hash keeps the per-seed diagonal table for one-hit
+/// exact extension; `sweep` (the default) sorts and sweeps seed blocks
+/// where that is exact. For A/B tests; output is the same.
+fn diag_sweep() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| match std::env::var("BLAST_RS_DIAG_SWEEP").as_deref() {
+        Ok("hash") => false,
+        Ok("sweep") | Err(_) => true,
+        Ok(v) => panic!("BLAST_RS_DIAG_SWEEP must be hash or sweep, not {v}"),
+    })
 }
 
 /// BLAST_RS_SCAN_ONLY drops every seed hit so the scan can be timed alone.
@@ -719,6 +782,11 @@ impl Tables<'_> {
                 // BLAST's array or hash.
                 if per_query(r) {
                     w.exact_diagonals();
+                    // One-hit exact extension sweeps sorted seed blocks
+                    // instead of probing the table per seed. Same output.
+                    if diag_sweep() {
+                        w.enable_sweep();
+                    }
                 }
                 w
             })
@@ -1213,6 +1281,113 @@ mod tests {
             out[k].1.push((h.context % 2, h.score, h.q_off, h.q_end, h.s_off, h.s_end));
         }
         out
+    }
+
+    /// Sort-and-sweep gives exactly the extensions of the per-seed table
+    /// in one-hit exact mode, in scan order once put back: tiny blocks so
+    /// registers carry across many block edges, tandem repeats so one
+    /// diagonal gets many adjacent seeds, many short queries sharing
+    /// diagonals at their boundaries, masked scan ranges, re-checked words
+    /// (lut < word size), and two chunks in a row.
+    #[test]
+    fn sweep_matches_table() {
+        let mut x = 0x2545f4914f6cdd1du64;
+        let mut total = (0usize, 0usize);
+        for round in 0..60 {
+            let nq = 1 + (rng(&mut x) % 40) as usize;
+            let unit: Vec<u8> = (0..2 + rng(&mut x) % 7).map(|_| (rng(&mut x) % 4) as u8).collect();
+            let mut seqs: Vec<Vec<u8>> = Vec::new();
+            for k in 0..nq {
+                let len = 12 + (rng(&mut x) % 150) as usize;
+                seqs.push((0..len).map(|i| match (k + round) % 3 {
+                    0 => unit[i % unit.len()],
+                    1 => if rng(&mut x) % 9 == 0 { (rng(&mut x) % 4) as u8 } else { unit[i % unit.len()] },
+                    _ => (rng(&mut x) % 4) as u8,
+                }).collect());
+            }
+            // Fragments of one parent with a one-base gap: the subject holds
+            // the parent, so neighbouring queries share diagonals.
+            let parent: Vec<u8> = (0..1200).map(|i| if i % 3 == 0 { unit[i % unit.len()] } else { (rng(&mut x) % 4) as u8 }).collect();
+            if round % 4 == 3 {
+                seqs.clear();
+                let mut st = 0;
+                while st + 60 < parent.len() && seqs.len() < 15 {
+                    let flen = 20 + (rng(&mut x) % 40) as usize;
+                    seqs.push(parent[st..st + flen].to_vec());
+                    st += flen + 1;
+                }
+            }
+            let nq = seqs.len();
+            let mut subj: Vec<u8> = Vec::new();
+            if round % 4 == 3 {
+                subj.extend_from_slice(&parent);
+                subj.extend_from_slice(&parent);
+            }
+            while subj.len() < 6000 {
+                match rng(&mut x) % 4 {
+                    0 => subj.extend((0..300).map(|i| unit[i % unit.len()])),
+                    1 => {
+                        let s = &seqs[(rng(&mut x) % nq as u64) as usize];
+                        subj.extend(s.iter().map(|&b| if rng(&mut x) % 12 == 0 { (rng(&mut x) % 4) as u8 } else { b }));
+                    }
+                    2 => subj.extend(std::iter::repeat_n((rng(&mut x) % 4) as u8, 100)),
+                    _ => subj.extend((0..200).map(|_| (rng(&mut x) % 4) as u8)),
+                }
+            }
+            let (ws, lut) = [(7, 7), (7, 6), (8, 7), (9, 8), (10, 8), (10, 7), (4, 4)][round % 7];
+            let q = Query::from_seqs_strands(&seqs, true, round % 2 == 0);
+            let segs = query_layer::lookup_segments(&q, &vec![Vec::new(); nq]);
+            let lookup = Lookup::contiguous_with(&q, ws, &segs, Some((LutType::SmallNa, lut)));
+            let matrix = crate::scoring::ka::RpMatrix::new(1, -2).m;
+            let nctx = q.contexts.len();
+            let (lut_wl, wl) = lookup.word_lengths();
+            let wp = NaWordParams { word_length: wl as i32, lut_word_length: lut_wl as i32, window: 0, scan_range: 0,
+                                    masked_locations: wl > lut_wl, check_masks: true, exact_extension: true };
+            let cut = NaCutoffs { x_dropoff: vec![10 + (round % 4) as i32 * 5; nctx], cutoff: vec![14; nctx],
+                                  reduced: vec![14; nctx] };
+            let kern = QueryKernels::new(&q, &matrix, &cut.x_dropoff);
+            let packed: Vec<u8> =
+                subj.chunks(4).map(|c| (0..4).fold(0u8, |a, i| a << 2 | c.get(i).copied().unwrap_or(0))).collect();
+            let cq = CompressedQuery::per_query(&q);
+            let ranges = [(0i32, 1700i32), (1750, 1760), (1800, 3900), (3950, subj.len() as i32)];
+            let ranges = (round % 3 == 2).then_some(&ranges[..]);
+            let view = SubjectView::packed(&packed, subj.len());
+            let mut table = WordFinder::new(&q, &lookup, &kern, wp, matrix, 1, -2, cut.clone());
+            table.exact_diagonals();
+            let mut sweep = WordFinder::new(&q, &lookup, &kern, wp, matrix, 1, -2, cut);
+            sweep.exact_diagonals();
+            assert!(sweep.enable_sweep_bits(4 + (round % 5) as u32));
+            for _chunk in 0..2 {
+                let mut want = Vec::new();
+                lookup.scan(&q, &cq, &packed, subj.len(), ranges, |qo, so, range| {
+                    want.extend(table.hit(&view, qo, so, range));
+                });
+                table.subject_done_len(subj.len() as i32);
+                let mut got: Vec<(u32, NaExtension)> = Vec::new();
+                let mut blk = Vec::new();
+                let mut base = 0u32;
+                let mut pushed = 0u32;
+                lookup.scan(&q, &cq, &packed, subj.len(), ranges, |qo, so, range| {
+                    if !sweep.sweep_push(qo, so, range) {
+                        sweep.sweep_flush(&view, |i, e| blk.push((base + i, *e)));
+                        base = pushed;
+                        assert!(sweep.sweep_push(qo, so, range));
+                    }
+                    pushed += 1;
+                });
+                sweep.sweep_flush(&view, |i, e| blk.push((base + i, *e)));
+                got.append(&mut blk);
+                sweep.subject_done_len(subj.len() as i32);
+                got.sort_by_key(|g| g.0);
+                let got: Vec<NaExtension> = got.into_iter().map(|g| g.1).collect();
+                assert_eq!(got, want, "round {round}");
+                assert_eq!(sweep.exact_calls(), table.exact_calls(), "round {round}");
+                total.0 += want.len();
+                total.1 += pushed as usize - want.len();
+            }
+        }
+        // extensions, and seeds skipped or rejected
+        assert!(total.0 > 20000 && total.1 > 20000, "too few: {total:?}");
     }
 
     /// Queries searched together in one setup find exactly the ungapped

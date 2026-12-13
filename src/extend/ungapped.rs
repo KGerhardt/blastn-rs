@@ -13,6 +13,12 @@
 //! 3. Extend with the context's X-drop and keep the extension if its score
 //!    reaches the context's cutoff.
 //! 4. Set `last_hit` to the extension's end if kept, else the word's end.
+//!
+//! By default `last_hit` is kept exactly per (query, diagonal). In one-hit
+//! search with exact extension (word size below 11) a seed then depends
+//! only on its own diagonal, so [`Sweep`] buffers seeds in blocks, sorts
+//! them by diagonal and sweeps each diagonal instead of probing a table per
+//! seed, with the same result.
 
 use crate::seq::packed::base_at;
 use crate::query::Query;
@@ -585,6 +591,8 @@ pub struct QueryKernels {
     qbytes: std::sync::OnceLock<Vec<u8>>,
     /// Recycled buffer for `qbytes`.
     qbytes_buf: std::sync::Mutex<Vec<u8>>,
+    /// The context of every q_off, for the sweep; built on first use.
+    ctx_at: std::sync::OnceLock<Vec<u32>>,
 }
 
 impl QueryKernels {
@@ -614,7 +622,8 @@ impl QueryKernels {
         };
         // Not touched, so it costs no memory, until the approximate pass runs.
         let qbytes_buf = std::sync::Mutex::new(keep.take(q.buf.len(), Vec::with_capacity));
-        QueryKernels { simd, prof, starts, blocks, qbytes: std::sync::OnceLock::new(), qbytes_buf }
+        QueryKernels { simd, prof, starts, blocks, qbytes: std::sync::OnceLock::new(), qbytes_buf,
+                       ctx_at: std::sync::OnceLock::new() }
     }
 
     /// Returns the large buffers to `keep`.
@@ -637,6 +646,20 @@ impl QueryKernels {
         let lo = if k == 0 { 0 } else { self.starts[k as usize - 1] as usize };
         let hi = self.starts.get(k as usize).map_or(blast_len, |&n| n as usize - 1);
         (lo, hi)
+    }
+
+    /// [`context_at`] for every q_off of `q`, as one table. A context's
+    /// query is its index over 2, as [`Self::query_at`] gives.
+    fn context_index(&self, q: &Query) -> &[u32] {
+        self.ctx_at.get_or_init(|| {
+            (0..q.buf.len())
+                .map(|o| {
+                    let c = context_at(q, o) as u32;
+                    assert_eq!(c / 2, self.query_at(o as i32), "context table at {o}");
+                    c
+                })
+                .collect()
+        })
     }
 
     /// The query holding `q_off`.
@@ -672,6 +695,8 @@ pub struct WordFinder<'a> {
     exact_calls: u64,
     /// Last exact extension as (query, diagonal, result), for kstats.
     last_exact: (u32, i32, (i32, i32, i32, i32)),
+    /// Sort-and-sweep buffers, set by [`Self::enable_sweep`].
+    sweep: Option<Box<Sweep>>,
 }
 
 impl<'a> WordFinder<'a> {
@@ -698,7 +723,7 @@ impl<'a> WordFinder<'a> {
             }
         };
         WordFinder { q, lookup, wp, matrix, table: nucl_score_table(reward, penalty), cut, diags, offset: wp.window,
-                     kern, exact_calls: 0, last_exact: (u32::MAX, 0, (0, 0, 0, 0)) }
+                     kern, exact_calls: 0, last_exact: (u32::MAX, 0, (0, 0, 0, 0)), sweep: None }
     }
 
     /// Exact ungapped extensions run so far.
@@ -755,6 +780,9 @@ impl<'a> WordFinder<'a> {
     /// kernels, for a group of subjects that must not see earlier state.
     pub fn reset_unit(&mut self) {
         self.offset = self.wp.window;
+        if let Some(sw) = &mut self.sweep {
+            sw.reset();
+        }
         match &mut self.diags {
             Diags2::Array { last_hit, flag, hit_len, .. } => {
                 last_hit.fill(0);
@@ -769,6 +797,11 @@ impl<'a> WordFinder<'a> {
     /// [`Self::subject_done`] with BLAST's signed length, which can be
     /// negative for a hard-masked chunk.
     pub fn subject_done_len(&mut self, s_len: i32) {
+        // The sweep's carried diagonals end inside this chunk, like the
+        // exact table cleared below.
+        if let Some(sw) = &mut self.sweep {
+            sw.reset();
+        }
         if self.offset >= i32::MAX / 4 {
             self.offset = self.wp.window;
             match &mut self.diags {
@@ -1051,6 +1084,288 @@ impl<'a> WordFinder<'a> {
             }
         }
         ext
+    }
+}
+
+/// Sort-and-sweep state for one-hit search with exact extension and
+/// per-query diagonals.
+///
+/// In that mode a seed's fate depends only on earlier seeds of the same
+/// (query, diagonal): it is skipped if it starts before the diagonal's
+/// `last_hit`, else it is extended and `last_hit` becomes the end of the
+/// extension if kept, else the end of the word. Nothing else is read
+/// (`hit_len` and the saved flag only matter to two-hit search), and the
+/// table is cleared after every subject chunk. So instead of one table
+/// probe per seed, seeds are buffered in blocks, stably sorted by
+/// q_off - s_off, and each run is swept with one register per query
+/// (almost always one: queries share a q_off - s_off only near their
+/// boundaries in the concatenated buffer).
+///
+/// Registers carry to the next block of the same chunk in `carry`, sorted
+/// by (q_off - s_off, query). Scan order bounds how far back a later seed
+/// can start: every seed starts at or after the largest start seen so far
+/// minus `margin` (the scanner probes positions in increasing order and
+/// moves a word start by less than `word_length` left or 4 right). So a
+/// register at or below that floor can never skip a seed and is dropped.
+/// [`WordFinder::sweep_push`] checks the bound.
+pub(crate) struct Sweep {
+    /// Seeds as (key << idx_bits | position in the block, q_off). The key
+    /// is q_off - s_off shifted to be positive in the block, so it and
+    /// q_off give s_off.
+    recs: Vec<(u32, u32)>,
+    tmp: Vec<(u32, u32)>,
+    n: usize,
+    /// Radix digit counts, kept as seeds are pushed.
+    hist: Vec<u32>,
+    passes: u32,
+    digit: u32,
+    idx_bits: u32,
+    /// ((q_off - s_off) biased << 32 | query, last_hit)
+    carry: Vec<(u64, i32)>,
+    next: Vec<(u64, i32)>,
+    /// Per-run registers of other queries: (query, last_hit).
+    regs: Vec<(u32, i32)>,
+    margin: i32,
+    /// Block base: the first seed's start minus `margin`.
+    s_lo: i32,
+    /// The block's scan range end; a new range starts a new block.
+    s_range: u32,
+    /// Largest seed start so far in this chunk.
+    smax: i32,
+}
+
+impl Sweep {
+    /// A block spans fewer than `1 << SPAN_SHIFT` subject offsets.
+    const SPAN_SHIFT: u32 = 16;
+    /// Most seeds per block (8 bytes each, twice).
+    const IDX_BITS: u32 = 12;
+    /// Largest key the packing allows; larger query buffers keep the table.
+    const MAX_KEY_BITS: u32 = 22;
+
+    /// None if the query buffer is too long for the key packing.
+    fn new(buf_len: usize, word_length: i32, idx_bits: Option<u32>) -> Option<Self> {
+        let max_key = buf_len as u64 + (1u64 << Self::SPAN_SHIFT);
+        let key_bits = 64 - max_key.leading_zeros();
+        if key_bits > Self::MAX_KEY_BITS {
+            return None;
+        }
+        let want = std::env::var("BLAST_RS_SWEEP_IDX_BITS").ok().and_then(|v| v.parse().ok()).unwrap_or(Self::IDX_BITS);
+        let idx_bits = idx_bits.unwrap_or(want).clamp(4, 32 - key_bits);
+        let passes = key_bits.div_ceil(10).max(1);
+        let digit = key_bits.div_ceil(passes);
+        let cap = 1usize << idx_bits;
+        Some(Sweep { recs: vec![(0, 0); cap], tmp: vec![(0, 0); cap], n: 0, hist: vec![0; (passes as usize) << digit],
+                     passes, digit, idx_bits, carry: Vec::new(), next: Vec::new(), regs: Vec::new(),
+                     margin: word_length + 8, s_lo: 0, s_range: 0, smax: i32::MIN / 2 })
+    }
+
+    /// Chunk end: all blocks must have been swept.
+    fn reset(&mut self) {
+        assert_eq!(self.n, 0, "sweep block not flushed before the chunk ended");
+        self.carry.clear();
+        self.smax = i32::MIN / 2;
+    }
+
+    /// Stable LSD radix sort of `recs[..n]` by key, from the counts in
+    /// `hist`, which it clears.
+    fn sort(&mut self) {
+        let n = self.n;
+        let b = 1usize << self.digit;
+        let mask = (b - 1) as u32;
+        for p in 0..self.passes {
+            let h = &mut self.hist[p as usize * b..(p as usize + 1) * b];
+            let mut acc = 0u32;
+            let mut one = false;
+            for c in h.iter_mut() {
+                let v = *c;
+                one |= v as usize == n;
+                *c = acc;
+                acc += v;
+            }
+            // One bucket holds everything: this digit is already sorted.
+            if one {
+                h.fill(0);
+                continue;
+            }
+            let shift = self.idx_bits + p * self.digit;
+            let tmp = &mut self.tmp[..n];
+            for r in &self.recs[..n] {
+                let k = ((r.0 >> shift) & mask) as usize;
+                tmp[h[k] as usize] = *r;
+                h[k] += 1;
+            }
+            h.fill(0);
+            std::mem::swap(&mut self.recs, &mut self.tmp);
+        }
+    }
+}
+
+impl WordFinder<'_> {
+    /// Switches to sort-and-sweep when it is exact: one-hit search
+    /// (`window` 0) with exact extension and per-query diagonals. The
+    /// caller then feeds seeds to [`Self::sweep_push`] and
+    /// [`Self::sweep_flush`] instead of [`Self::hit`]. Returns whether it
+    /// did; very long query buffers keep the table.
+    pub fn enable_sweep(&mut self) -> bool {
+        if self.wp.window == 0 && self.wp.exact_extension && matches!(self.diags, Diags2::Exact(_)) {
+            self.sweep = Sweep::new(self.q.buf.len(), self.wp.word_length, None).map(Box::new);
+        }
+        self.sweep.is_some()
+    }
+
+    /// [`Self::enable_sweep`] with blocks of `1 << idx_bits` seeds, so tests
+    /// cross many block edges.
+    #[cfg(test)]
+    pub(crate) fn enable_sweep_bits(&mut self, idx_bits: u32) -> bool {
+        if self.enable_sweep() {
+            self.sweep = Sweep::new(self.q.buf.len(), self.wp.word_length, Some(idx_bits)).map(Box::new);
+        }
+        self.sweep.is_some()
+    }
+
+    /// Whether seeds go to [`Self::sweep_push`].
+    pub fn sweep_mode(&self) -> bool {
+        self.sweep.is_some()
+    }
+
+    /// Buffers one seed, in scan order. Returns false, buffering nothing,
+    /// when the block must be swept first with [`Self::sweep_flush`].
+    #[inline(always)]
+    pub fn sweep_push(&mut self, q_off: u32, s_off: u32, s_range: u32) -> bool {
+        let sw = self.sweep.as_deref_mut().unwrap();
+        let s = s_off as i32;
+        assert!(s >= sw.smax - sw.margin, "sweep: seed at {s} after one at {}", sw.smax);
+        if sw.n == 0 {
+            sw.s_lo = s - sw.margin;
+            sw.s_range = s_range;
+        } else if sw.n == sw.recs.len() || s_range != sw.s_range || (s - sw.s_lo) >> Sweep::SPAN_SHIFT != 0 {
+            return false;
+        }
+        // q_off - s_off, shifted to be positive in this block.
+        let key = q_off + (1 << Sweep::SPAN_SHIFT) - (s - sw.s_lo) as u32;
+        let b = 1usize << sw.digit;
+        let mask = (b - 1) as u32;
+        for p in 0..sw.passes {
+            sw.hist[p as usize * b + ((key >> (p * sw.digit)) & mask) as usize] += 1;
+        }
+        sw.recs[sw.n] = (key << sw.idx_bits | sw.n as u32, q_off);
+        sw.n += 1;
+        sw.smax = sw.smax.max(s);
+        true
+    }
+
+    /// Sweeps the buffered block: the same skips, extensions and diagonal
+    /// state as [`Self::hit`] on each seed in scan order. Calls `out(idx,
+    /// ext)` for each extension, grouped by diagonal; `idx` is the seed's
+    /// position in the block's scan order.
+    pub fn sweep_flush(&mut self, subj: &SubjectView, mut out: impl FnMut(u32, &NaExtension)) {
+        use crate::kstats::{bump, C};
+        let Some(mut sw) = self.sweep.take() else { return };
+        let n = sw.n;
+        if n > 0 {
+            sw.sort();
+            let ctx_at = self.kern.context_index(self.q);
+            let wp = self.wp;
+            let (wl, offset) = (wp.word_length, self.offset);
+            let retype = wp.check_masks && wp.word_length != wp.lut_word_length;
+            let s_range = sw.s_range as i32;
+            // A register at or below this can no longer skip a seed.
+            let floor = sw.smax - sw.margin + offset;
+            // key = q_off - s_off + base
+            let base = (1i64 << Sweep::SPAN_SHIFT) + sw.s_lo as i64;
+            let ib = sw.idx_bits;
+            let idx_mask = (1u32 << ib) - 1;
+            let gkey = |gd: i64, qi: u32| ((gd as i32 as u32 ^ 0x8000_0000) as u64) << 32 | qi as u64;
+            let mut carry = std::mem::take(&mut sw.carry);
+            let mut next = std::mem::take(&mut sw.next);
+            let mut regs = std::mem::take(&mut sw.regs);
+            next.clear();
+            let mut ci = 0;
+            let mut i = 0;
+            let recs = &sw.recs[..n];
+            while i < n {
+                let key = recs[i].0 >> ib;
+                let gd = key as i64 - base;
+                let gh = gkey(gd, 0) >> 32;
+                while ci < carry.len() && carry[ci].0 >> 32 < gh {
+                    if carry[ci].1 > floor {
+                        next.push(carry[ci]);
+                    }
+                    ci += 1;
+                }
+                // Registers carried in for this diagonal, of any query.
+                regs.clear();
+                while ci < carry.len() && carry[ci].0 >> 32 == gh {
+                    regs.push((carry[ci].0 as u32, carry[ci].1));
+                    ci += 1;
+                }
+                let mut qi = u32::MAX;
+                let mut last_hit = 0;
+                while i < n && recs[i].0 >> ib == key {
+                    let (kx, q) = recs[i];
+                    i += 1;
+                    let qn = ctx_at[q as usize] / 2;
+                    if qn != qi {
+                        if qi != u32::MAX {
+                            regs.push((qi, last_hit));
+                        }
+                        qi = qn;
+                        last_hit = match regs.iter().position(|r| r.0 == qi) {
+                            Some(k) => regs.swap_remove(k).1,
+                            None => 0,
+                        };
+                    }
+                    bump(C::Seeds, 1);
+                    let mut q_off = q as i32;
+                    let mut s_off = (q as i64 - gd) as i32;
+                    let s_off_pos = s_off + offset;
+                    if s_off_pos < last_hit {
+                        bump(C::DiagSkip, 1);
+                        continue;
+                    }
+                    let mut s_end = s_off + wl;
+                    if retype {
+                        let mut extended = 0;
+                        if self.type_of_word(subj.packed, &mut q_off, &mut s_off, s_range, false, &mut extended) == 0 {
+                            bump(C::WordReject, 1);
+                            continue;
+                        }
+                        s_end += extended;
+                    }
+                    let mut s_end_pos = s_end + offset;
+                    let ctx = ctx_at[q_off as usize] as usize;
+                    self.exact_calls += 1;
+                    bump(C::ExactCalls, 1);
+                    let (q_start, s_start, length, score) =
+                        self.extend_exact_any(subj, q_off as usize, s_off as usize, self.cut.x_dropoff[ctx]);
+                    let saved = score >= self.cut.cutoff[ctx];
+                    if saved {
+                        s_end_pos = length + s_start + offset;
+                        bump(C::Saved, 1);
+                    } else {
+                        bump(C::UnsavedExact, 1);
+                    }
+                    out(kx & idx_mask, &NaExtension { q_off, s_off, saved, q_start, s_start, length, score });
+                    last_hit = bits31(s_end_pos);
+                }
+                if regs.is_empty() {
+                    if last_hit > floor {
+                        next.push((gkey(gd, qi), last_hit));
+                    }
+                } else {
+                    regs.push((qi, last_hit));
+                    regs.sort_unstable_by_key(|r| r.0);
+                    next.extend(regs.iter().filter(|r| r.1 > floor).map(|r| (gkey(gd, r.0), r.1)));
+                }
+            }
+            next.extend(carry[ci..].iter().filter(|c| c.1 > floor));
+            carry.clear();
+            sw.carry = next;
+            sw.next = carry;
+            sw.regs = regs;
+            sw.n = 0;
+        }
+        self.sweep = Some(sw);
     }
 }
 
