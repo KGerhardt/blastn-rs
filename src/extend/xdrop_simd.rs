@@ -93,6 +93,11 @@ pub struct SimdQuery {
 /// bit 16 when an ambiguity code (4..=14) is within 33 positions.
 pub struct Lean {
     pos: Vec<u32>,
+    /// Per 16-step window after the run: the lowest score reached if the
+    /// window never rises above its start, else i8::MAX. `fast_l` has
+    /// step 1 in bit 15, `fast_r` in bit 0.
+    fast_l: Box<[i8]>,
+    fast_r: Box<[i8]>,
     /// Tables with the first step in bit 7 of the byte (for the left side).
     msb: Box<SettleTables>,
 }
@@ -230,7 +235,22 @@ impl SimdQuery {
                     *e |= 1 << 16;
                 }
             }
-            Some(Lean { pos, msb: Box::new(msb) })
+            let (r, p) = (m[0][0], m[0][1]);
+            let window = |lsb: bool| -> Box<[i8]> {
+                (0..1u32 << 16)
+                    .map(|b| {
+                        let (mut acc, mut mx, mut mn) = (0i32, 0i32, 0i32);
+                        for k in 0..16 {
+                            let bit = if lsb { k } else { 15 - k };
+                            acc += if b >> bit & 1 == 1 { r } else { p };
+                            mx = mx.max(acc);
+                            mn = mn.min(acc);
+                        }
+                        if mx > 0 { i8::MAX } else { mn.max(-127) as i8 }
+                    })
+                    .collect()
+            };
+            Some(Lean { pos, msb: Box::new(msb), fast_l: window(false), fast_r: window(true) })
         });
         Some(SimdQuery { kernel, codes, tables, pair, qlen, max_x, self_sum, settle, lean })
     }
@@ -392,7 +412,40 @@ impl SimdQuery {
         let (Some((r, t)), Some(lean)) = (&self.settle, &self.lean) else { return None };
         let r = *r;
         let info = *lean.pos.get(q_off)?;
-        if info >> 16 != 0 || s_off < 16 || s_off + 16 > s_len {
+        if info >> 16 == 0 && s_off >= 32 && s_off + 32 <= s_len {
+            // Fast path: no ambiguity within 33 bases either side. Steps
+            // past the nearest wall count as mismatches: they cannot raise
+            // a side's maximum, so a window that settles this way settles
+            // the same at the wall, and one that does not goes the slow way.
+            // SAFETY: within the QPAD and packed::PAD padding.
+            unsafe {
+                let qp = self.codes.as_ptr().add(QPAD + 1 + q_off);
+                let sp = bases.as_ptr().add(s0 + s_off);
+                let eq = |d: isize| {
+                    let qv = _mm_loadu_si128(qp.offset(d) as *const __m128i);
+                    let sv = _mm_loadu_si128(sp.offset(d) as *const __m128i);
+                    _mm_movemask_epi8(_mm_cmpeq_epi8(qv, sv)) as u32
+                };
+                let (lroom, rroom) = (info & 0xFF, (info >> 8) & 0xFF);
+                let keep_l = if lroom >= 32 { u32::MAX } else { !(u32::MAX >> lroom) };
+                let keep_r = if rroom >= 32 { u32::MAX } else { (1u32 << rroom) - 1 };
+                let ml = (eq(-16) << 16 | eq(-32)) & keep_l;
+                let mr = (eq(0) | eq(16) << 16) & keep_r;
+                let run_l = (!ml).leading_zeros();
+                let run_r = (!mr).trailing_zeros();
+                if run_l <= 16 && run_r <= 16 {
+                    let vl = *lean.fast_l.get_unchecked(((ml << run_l) >> 16) as usize) as i32;
+                    let vr = *lean.fast_r.get_unchecked(((mr >> run_r) & 0xFFFF) as usize) as i32;
+                    let run = (run_l + run_r) as i32;
+                    let xs = -x;
+                    let thr = xs.max(-(r * run));
+                    if vl < xs && vr < thr {
+                        return Some(((q_off as u32 - run_l) as i32, s_off as i32 - run_l as i32, run, r * run));
+                    }
+                }
+            }
+        }
+        if info >> 16 & 1 != 0 || s_off < 16 || s_off + 16 > s_len {
             return None;
         }
         unsafe {
