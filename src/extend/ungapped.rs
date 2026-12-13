@@ -740,6 +740,24 @@ pub struct WordFinder<'a> {
 /// starting at `a` the seed at `s` is extended iff `(s - a) % word_length
 /// == 0`. A kept extension ending at `e` inside a run moves `a` to `e` for
 /// the rest of that run, and skips seeds before `e`.
+/// See [`WordFinder::prefilter`].
+pub struct Prefilter<'a> {
+    simd: &'a crate::extend::xdrop_simd::SimdQuery,
+    x: i32,
+    cutoff: i32,
+}
+
+impl Prefilter<'_> {
+    /// True when the seed (`q_off`, `s_off`) adds no output: its extension
+    /// settles below the cutoff, so whether it is skipped or extended
+    /// nothing is kept and no state changes.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    pub fn drops(&self, bases: &[u8], s0: usize, s_len: usize, q_off: u32, s_off: u32) -> bool {
+        self.simd.settles_below(bases, s0, s_len, q_off as usize, s_off as usize, self.x, self.cutoff)
+    }
+}
+
 /// The run rule's per-query-batch data, built once and shared by every
 /// word finder (thread) of that batch and seed class.
 pub struct RuleShared {
@@ -1561,6 +1579,18 @@ impl<'a> WordFinder<'a> {
             self.rule = Some(Box::new(rule));
         }
         self.rule.is_some()
+    }
+
+    /// The scan's drop test for run starts: the fast pre-check settling a
+    /// seed below the cutoff. None unless the pre-check is on and every
+    /// context has the same X-drop and cutoff.
+    pub fn prefilter(&self) -> Option<Prefilter<'a>> {
+        let c = &self.cut;
+        let simd = self.kern.simd.as_ref()?;
+        let uniform = !c.cutoff.is_empty() && c.x_dropoff.len() == c.cutoff.len()
+            && c.x_dropoff.windows(2).all(|w| w[0] == w[1]) && c.cutoff.windows(2).all(|w| w[0] == w[1]);
+        (self.rule.is_some() && uniform && lean_on() && std::env::var_os("BLAST_RS_NO_PREFILTER").is_none())
+            .then(|| Prefilter { simd, x: c.x_dropoff[0], cutoff: c.cutoff[0] })
     }
 
     /// The shared run-start table, when the scan can emit run starts only.

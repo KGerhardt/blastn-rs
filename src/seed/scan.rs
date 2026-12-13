@@ -623,7 +623,9 @@ impl Lookup {
     /// [`Self::scan`] of a whole chunk, emitting only hits whose subject
     /// and query bases before the word differ (or that start the chunk), in
     /// the same order.
-    pub fn scan_starts(&self, st: &StartTable, packed: &[u8], len: usize, mut emit: impl FnMut(u32, u32, u32)) {
+    /// Hits `drop(q_off, s_off)` rejects are not emitted.
+    pub fn scan_starts(&self, st: &StartTable, packed: &[u8], len: usize, drop: impl Fn(u32, u32) -> bool,
+                       mut emit: impl FnMut(u32, u32, u32)) {
         let lut = st.lut;
         if len < lut {
             return;
@@ -633,7 +635,9 @@ impl Lookup {
         let c0 = word_at(packed, 0, lut) as usize;
         if t.present(c0) {
             for &qo in t.chain(c0) {
-                emit(qo, 0, len as u32);
+                if !drop(qo, 0) {
+                    emit(qo, 0, len as u32);
+                }
             }
         }
         // Chain starts are prefetched 2D positions ahead and chains D
@@ -651,7 +655,9 @@ impl Lookup {
             let c = code(pos);
             let (a, b) = (heads[c] as usize, heads[c + 1] as usize);
             for &qo in &offs[a..b] {
-                emit(qo, pos as u32, len as u32);
+                if !drop(qo, pos as u32) {
+                    emit(qo, pos as u32, len as u32);
+                }
             }
         }
     }

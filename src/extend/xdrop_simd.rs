@@ -89,10 +89,12 @@ pub struct SimdQuery {
 }
 
 /// Per query position k: bases before the next sentinel to the left
-/// (bits 0..8, capped at 255) and from k on to the right (bits 8..16), and
-/// bit 16 when an ambiguity code (4..=14) is within 33 positions.
+/// (bits 0..6) and from k on to the right (bits 6..12), each capped at 63,
+/// which no reader tells apart from more; and bit 12 when an ambiguity
+/// code (4..=14) is within 33 positions. Two bytes keep the table small
+/// enough to stay in cache.
 pub struct Lean {
-    pos: Vec<u32>,
+    pos: Vec<u16>,
     /// Per 16-step window after the run: the lowest score reached if the
     /// window never rises above its start, else i8::MAX. `fast_l` has
     /// step 1 in bit 15, `fast_r` in bit 0.
@@ -212,16 +214,16 @@ impl SimdQuery {
             let msb = settle_tables_order(m[0][0], m[0][1], true)?;
             let n = qlen;
             let code = |k: usize| codes[QPAD + 1 + k];
-            let mut pos = vec![0u32; n];
-            let mut run = 0u32;
+            let mut pos = vec![0u16; n];
+            let mut run = 0u16;
             for (k, e) in pos.iter_mut().enumerate() {
-                *e = run.min(255);
+                *e = run.min(63);
                 run = if code(k) == 15 { 0 } else { run + 1 };
             }
-            let mut run = 0u32;
+            let mut run = 0u16;
             for k in (0..n).rev() {
                 run = if code(k) == 15 { 0 } else { run + 1 };
-                pos[k] |= run.min(255) << 8;
+                pos[k] |= run.min(63) << 6;
             }
             // ambiguity within [k-33, k+33)
             let amb: Vec<bool> = (0..n).map(|k| (4..=14).contains(&code(k))).collect();
@@ -232,7 +234,7 @@ impl SimdQuery {
             for (k, e) in pos.iter_mut().enumerate() {
                 let (a, b) = (k.saturating_sub(33), (k + 33).min(n));
                 if pref[b] > pref[a] {
-                    *e |= 1 << 16;
+                    *e |= 1 << 12;
                 }
             }
             let (r, p) = (m[0][0], m[0][1]);
@@ -408,11 +410,32 @@ impl SimdQuery {
     #[inline(always)]
     pub fn settle_lean(&self, bases: &[u8], s0: usize, s_len: usize, q_off: usize, s_off: usize, x: i32)
                        -> Option<(i32, i32, i32, i32)> {
+        if let Some(v) = self.settle_fast(bases, s0, s_len, q_off, s_off, x) {
+            return Some(v);
+        }
+        self.settle_slow(bases, s0, s_len, q_off, s_off, x)
+    }
+
+    /// Whether the fast path settles the extension below `cutoff`: an
+    /// unkept extension, so a seed that adds no output.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    pub fn settles_below(&self, bases: &[u8], s0: usize, s_len: usize, q_off: usize, s_off: usize, x: i32, cutoff: i32)
+                         -> bool {
+        self.settle_fast(bases, s0, s_len, q_off, s_off, x).is_some_and(|v| v.3 < cutoff)
+    }
+
+    /// The pre-check's fast path: no ambiguity within 33 bases either side
+    /// and the subject not within 32 bases of its ends.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn settle_fast(&self, bases: &[u8], s0: usize, s_len: usize, q_off: usize, s_off: usize, x: i32)
+                   -> Option<(i32, i32, i32, i32)> {
         use std::arch::x86_64::*;
-        let (Some((r, t)), Some(lean)) = (&self.settle, &self.lean) else { return None };
+        let (Some((r, _)), Some(lean)) = (&self.settle, &self.lean) else { return None };
         let r = *r;
-        let info = *lean.pos.get(q_off)?;
-        if info >> 16 == 0 && s_off >= 32 && s_off + 32 <= s_len {
+        let info = *lean.pos.get(q_off)? as u32;
+        if info >> 12 == 0 && s_off >= 32 && s_off + 32 <= s_len {
             // Fast path: no ambiguity within 33 bases either side. Steps
             // past the nearest wall count as mismatches: they cannot raise
             // a side's maximum, so a window that settles this way settles
@@ -426,7 +449,7 @@ impl SimdQuery {
                     let sv = _mm_loadu_si128(sp.offset(d) as *const __m128i);
                     _mm_movemask_epi8(_mm_cmpeq_epi8(qv, sv)) as u32
                 };
-                let (lroom, rroom) = (info & 0xFF, (info >> 8) & 0xFF);
+                let (lroom, rroom) = (info & 63, (info >> 6) & 63);
                 let keep_l = if lroom >= 32 { u32::MAX } else { !(u32::MAX >> lroom) };
                 let keep_r = if rroom >= 32 { u32::MAX } else { (1u32 << rroom) - 1 };
                 let ml = (eq(-16) << 16 | eq(-32)) & keep_l;
@@ -445,7 +468,19 @@ impl SimdQuery {
                 }
             }
         }
-        if info >> 16 & 1 != 0 || s_off < 16 || s_off + 16 > s_len {
+        None
+    }
+
+    /// The pre-check's general path, for what the fast path leaves.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn settle_slow(&self, bases: &[u8], s0: usize, s_len: usize, q_off: usize, s_off: usize, x: i32)
+                   -> Option<(i32, i32, i32, i32)> {
+        use std::arch::x86_64::*;
+        let (Some((r, t)), Some(lean)) = (&self.settle, &self.lean) else { return None };
+        let r = *r;
+        let info = *lean.pos.get(q_off)? as u32;
+        if info >> 12 & 1 != 0 || s_off < 16 || s_off + 16 > s_len {
             return None;
         }
         unsafe {
@@ -460,7 +495,7 @@ impl SimdQuery {
             // Left: bit 31 is step 1 (position q_off-1).
             let ml = eq(-16) << 16 | eq(-32);
             let nl = s_off.min(q_off);
-            let lroom = (info & 0xFF) as usize;
+            let lroom = (info & 63) as usize;
             let run_l = ((!ml).leading_zeros() as usize).min(nl);
             let in_l = run_l <= 16 || run_l == nl;
             let n0 = (nl - run_l).min(16);
@@ -475,7 +510,7 @@ impl SimdQuery {
             // Right: bit 0 is step 1 (position q_off).
             let mr = eq(0) | eq(16) << 16;
             let nr = (self.qlen - q_off).min(s_len - s_off);
-            let rroom = ((info >> 8) & 0xFF) as usize;
+            let rroom = ((info >> 6) & 63) as usize;
             let run_r = ((!mr).trailing_zeros() as usize).min(nr);
             let in_r = run_r <= 16 || run_r == nr;
             let n0 = (nr - run_r).min(16);

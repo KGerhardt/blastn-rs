@@ -278,6 +278,10 @@ pub(crate) fn run_unit(ctx: &Ctx, wfs: &mut [WordFinder], scratch: &mut Scratch,
                     // lookup allows.
                     let st = wf.start_table();
                     let known = st.is_some();
+                    // Seeds the fast pre-check settles below the cutoff add
+                    // no output; the scan drops them. Not when counting
+                    // seeds for digests.
+                    let pf = wf.prefilter().filter(|_| !want);
                     let mut each = |qo: u32, so: u32, _range: u32| {
                         if want {
                             nseeds += 1;
@@ -301,7 +305,10 @@ pub(crate) fn run_unit(ctx: &Ctx, wfs: &mut [WordFinder], scratch: &mut Scratch,
                         }
                     };
                     match st {
-                        Some(t) => lookup.scan_starts(t, s, clen, &mut each),
+                        Some(t) => match &pf {
+                            Some(p) => lookup.scan_starts(t, s, clen, |qo, so| p.drops(b, PAD, clen, qo, so), &mut each),
+                            None => lookup.scan_starts(t, s, clen, |_, _| false, &mut each),
+                        },
                         None => lookup.scan(q, cq, s, clen, ranges, &mut each),
                     }
                     continue;
