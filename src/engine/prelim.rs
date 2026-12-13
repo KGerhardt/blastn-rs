@@ -276,7 +276,7 @@ pub(crate) fn run_unit(ctx: &Ctx, wfs: &mut [WordFinder], scratch: &mut Scratch,
                     wf.rule_reset();
                     // Run starts only, straight from the scan when the
                     // lookup allows.
-                    let st = wf.take_start_table();
+                    let st = wf.start_table();
                     let known = st.is_some();
                     let mut each = |qo: u32, so: u32, _range: u32| {
                         if want {
@@ -300,11 +300,10 @@ pub(crate) fn run_unit(ctx: &Ctx, wfs: &mut [WordFinder], scratch: &mut Scratch,
                             }
                         }
                     };
-                    match &st {
+                    match st {
                         Some(t) => lookup.scan_starts(t, s, clen, &mut each),
                         None => lookup.scan(q, cq, s, clen, ranges, &mut each),
                     }
-                    wf.put_start_table(st);
                     continue;
                 }
                 if wf.sweep_mode() && !scan_only {
@@ -736,6 +735,9 @@ pub(crate) struct Tables<'q> {
     kern: QueryKernels,
     gs: GapSetup,
     cq: CompressedQuery<'q>,
+    /// Per seed class: run-rule data shared by all word finders, built on
+    /// first use.
+    rule: Vec<std::sync::OnceLock<crate::extend::ungapped::RuleShared>>,
 }
 
 /// Builds a setup's tables, word parameters, cutoffs, kernels and gapped
@@ -806,7 +808,8 @@ pub(crate) fn tables<'q>(r: &Resolved, run: &Run, setup: &'q QueryBatch, bp: &Ba
     };
     // In the default mode the small-table extenders read each query alone.
     let cq = if per_query(r) { CompressedQuery::per_query(q) } else { CompressedQuery::new(q) };
-    Ok(Tables { lookups, wps, cut, kern, gs, cq })
+    let rule = lookups.iter().map(|_| std::sync::OnceLock::new()).collect();
+    Ok(Tables { lookups, wps, cut, kern, gs, cq, rule })
 }
 
 impl Tables<'_> {
@@ -817,7 +820,8 @@ impl Tables<'_> {
         self.lookups
             .iter()
             .zip(&self.wps)
-            .map(|(l, &wp)| {
+            .zip(&self.rule)
+            .map(|((l, &wp), shared)| {
                 let mut w = WordFinder::new(q, l, &self.kern, wp, run.matrix, o.reward, o.penalty, self.cut.clone());
                 // Default mode keeps exact per-query diagonal state, as if
                 // each query were searched alone. -warts-and-all uses
@@ -827,7 +831,7 @@ impl Tables<'_> {
                     // One-hit exact extension sweeps sorted seed blocks
                     // instead of probing the table per seed. Same output.
                     if diag_sweep() && w.enable_sweep() {
-                        w.enable_rule(segments, l);
+                        w.enable_rule(segments, l, shared);
                     }
                 }
                 w

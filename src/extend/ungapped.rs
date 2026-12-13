@@ -730,7 +730,7 @@ pub struct WordFinder<'a> {
     /// Sort-and-sweep buffers, set by [`Self::enable_sweep`].
     sweep: Option<Box<Sweep>>,
     /// Run-rule state, set by [`Self::enable_rule`].
-    rule: Option<Box<RunRule>>,
+    rule: Option<Box<RunRule<'a>>>,
 }
 
 /// The run rule: in one-hit exact mode with every word position indexed,
@@ -740,23 +740,45 @@ pub struct WordFinder<'a> {
 /// starting at `a` the seed at `s` is extended iff `(s - a) % word_length
 /// == 0`. A kept extension ending at `e` inside a run moves `a` to `e` for
 /// the rest of that run, and skips seeds before `e`.
-pub(crate) struct RunRule {
+/// The run rule's per-query-batch data, built once and shared by every
+/// word finder (thread) of that batch and seed class.
+pub struct RuleShared {
     /// Query codes by q_off from `RQPAD`, with every position outside the
     /// lookup's segments set to the sentinel 15.
     runq: Vec<u8>,
+    /// Run-start chains for the scan, when the lookup allows.
+    starts: Option<crate::seed::scan::StartTable>,
+}
+
+impl RuleShared {
+    fn build(q: &Query, segments: &[(i64, i64)], lookup: &crate::seed::scan::Lookup) -> Self {
+        let n = q.buf.len();
+        let mut runq = vec![15u8; n + 2 * RQPAD];
+        for &(a, b) in segments {
+            for k in a.max(0) as usize..=(b as usize).min(n.saturating_sub(2)) {
+                runq[RQPAD + k] = q.buf[k + 1];
+            }
+        }
+        let starts = starts_only()
+            .then(|| lookup.start_table(|qo| if qo == 0 { 15 } else { runq[RQPAD + qo as usize - 1] }))
+            .flatten();
+        RuleShared { runq, starts }
+    }
+}
+
+pub(crate) struct RunRule<'a> {
+    shared: &'a RuleShared,
     /// Kept extensions still inside their run: (diagonal, query, end,
     /// end of the run holding `end`), positions with `offset`.
     kept: Vec<(i64, u32, i32, i32)>,
     /// Largest run end in `kept`.
     kmax: i32,
-    /// Run-start chains for the scan, when the lookup allows.
-    pub(crate) starts: Option<crate::seed::scan::StartTable>,
     /// Lemire's fastmod constant for `word_length`.
     magic: u64,
     wl: u32,
 }
 
-impl RunRule {
+impl RunRule<'_> {
     /// `a % wl` for any u32 `a`, without a division.
     #[inline(always)]
     fn rem(&self, a: u32) -> u32 {
@@ -1519,45 +1541,32 @@ impl WordFinder<'_> {
     }
 }
 
-impl WordFinder<'_> {
+impl<'a> WordFinder<'a> {
     /// Turns on the run rule on top of sort-and-sweep when its conditions
     /// hold: every word position of `segments` (the lookup's inclusive
     /// query ranges) indexed at stride 1, no retyping, the SIMD kernel.
     /// The caller still sweeps chunks scanned in sub-ranges.
-    pub fn enable_rule(&mut self, segments: &[(i64, i64)], lookup: &crate::seed::scan::Lookup) -> bool {
+    pub fn enable_rule(&mut self, segments: &[(i64, i64)], lookup: &crate::seed::scan::Lookup,
+                       shared: &'a std::sync::OnceLock<RuleShared>) -> bool {
         let wp = self.wp;
         let ok = self.sweep.is_some() && wp.word_length == wp.lut_word_length && !wp.masked_locations
             && self.kern.simd.is_some() && self.kern.mask.is_none() && cfg!(target_arch = "x86_64")
             && segments.windows(2).all(|w| w[1].0 > w[0].1 + 1);
         if ok && std::env::var_os("BLAST_RS_NO_RULE").is_none() {
-            let n = self.q.buf.len();
-            let mut runq = vec![15u8; n + 2 * RQPAD];
-            for &(a, b) in segments {
-                for k in a.max(0) as usize..=(b as usize).min(n.saturating_sub(2)) {
-                    runq[RQPAD + k] = self.q.buf[k + 1];
-                }
-            }
+            let q = self.q;
+            let shared = shared.get_or_init(|| RuleShared::build(q, segments, lookup));
             let wl = wp.word_length as u32;
-            let starts = starts_only()
-                .then(|| lookup.start_table(|qo| if qo == 0 { 15 } else { runq[RQPAD + qo as usize - 1] }))
-                .flatten();
-            let rule = RunRule { runq, kept: Vec::new(), kmax: i32::MIN, starts, magic: (u64::MAX / wl as u64).wrapping_add(1), wl };
+            let rule = RunRule { shared, kept: Vec::new(), kmax: i32::MIN, magic: (u64::MAX / wl as u64).wrapping_add(1), wl };
             debug_assert!((0..100_000u32).all(|a| rule.rem(a) == a % wl));
             self.rule = Some(Box::new(rule));
         }
         self.rule.is_some()
     }
 
-    /// Takes the run-start table out for a scan; give it back with
-    /// [`Self::put_start_table`].
-    pub fn take_start_table(&mut self) -> Option<crate::seed::scan::StartTable> {
-        self.rule.as_mut().and_then(|r| r.starts.take())
-    }
-
-    pub fn put_start_table(&mut self, t: Option<crate::seed::scan::StartTable>) {
-        if let Some(r) = self.rule.as_mut() {
-            r.starts = t;
-        }
+    /// The shared run-start table, when the scan can emit run starts only.
+    pub fn start_table(&self) -> Option<&'a crate::seed::scan::StartTable> {
+        let sh: &'a RuleShared = self.rule.as_ref()?.shared;
+        sh.starts.as_ref()
     }
 
     pub fn rule_mode(&self) -> bool {
@@ -1592,7 +1601,7 @@ impl WordFinder<'_> {
             // `known` says the scan emitted run starts only.
             if !known
                 && s_off != 0
-                && unsafe { *rr.runq.get_unchecked(RQPAD + q_off as usize - 1) == *buf.get_unchecked(s0 + s_off as usize - 1) }
+                && unsafe { *rr.shared.runq.get_unchecked(RQPAD + q_off as usize - 1) == *buf.get_unchecked(s0 + s_off as usize - 1) }
             {
                 bump(C::DiagSkip, 1);
                 return None;
@@ -1625,7 +1634,7 @@ impl WordFinder<'_> {
             }
         } else {
             let r = (unsafe {
-                run_left(rr.runq.as_ptr().add(RQPAD + q_off as usize), buf.as_ptr().add(s0 + s_off as usize), s_off as usize)
+                run_left(rr.shared.runq.as_ptr().add(RQPAD + q_off as usize), buf.as_ptr().add(s0 + s_off as usize), s_off as usize)
             }) as i32;
             let mut base = s_pos - r;
             let qn = ctx_at[q_off as usize] / 2;
@@ -1679,7 +1688,7 @@ impl WordFinder<'_> {
                 e
             } else {
                 let rr = self.rule.as_deref_mut().unwrap();
-                e + unsafe { run_right(rr.runq.as_ptr().add(RQPAD + eq), buf.as_ptr().add(s0 + es), subj.len - es) } as i32
+                e + unsafe { run_right(rr.shared.runq.as_ptr().add(RQPAD + eq), buf.as_ptr().add(s0 + es), subj.len - es) } as i32
             };
             let rr = self.rule.as_deref_mut().unwrap();
             rr.kept.push((diag, ctx_at[q_off as usize] / 2, e, b));
