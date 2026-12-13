@@ -101,9 +101,10 @@ blast-rs they took 2.2 s, against NCBI's 190 s, for 1,397 entries at 4 processes
    exit 3), and EDTA then counts zero richness for every region. The patch
    adds a `>q` defline on that path when blastn is blast-rs. Outputs use only
    columns 3-4, so nothing else changes. The batched path writes its own
-   deflines. A blast-rs fix would accept defline-less FASTA as NCBI does
-   (id `Query_1`); not done here, since `src/seq/fasta.rs` deliberately
-   refuses it and the readers are shared.
+   deflines. **Fixed in blast-rs** (branch fix-edta-store-and-bare-fasta):
+   a query or `-subject` with no `>` line is read as one sequence,
+   `Query_1` / `Subject_1`, as NCBI 2.17 does; makeblastdb still refuses
+   it, as NCBI's does.
 3. blast-rs `makeblastdb` also writes a `<db>.blastrs.arrow` sidecar.
    flanking_filter.pl removes only `.nhr .nin .nsq` of the genome DB (it
    already leaves NCBI's `.ndb .not .ntf .nto .njs`), so the sidecar stays

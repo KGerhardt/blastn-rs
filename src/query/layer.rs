@@ -63,16 +63,16 @@ pub fn read(path: &str, loc: Option<crate::query::Range>) -> Result<(Vec<QueryRe
         use std::io::Read;
         let mut b = Vec::new();
         std::io::stdin().read_to_end(&mut b).map_err(|e| e.to_string())?;
-        fasta::read_bytes(&b)?
+        fasta::read_bytes_bare(&b)?
     } else {
-        fasta::read_file(std::path::Path::new(path))?
+        fasta::read_file_bare(std::path::Path::new(path))?
     };
     records(&raw, loc)
 }
 
 /// Like `read`, on FASTA text in memory.
 pub fn read_bytes(text: &[u8], loc: Option<crate::query::Range>) -> Result<(Vec<QueryRecord>, subjects::ReadReport), String> {
-    records(&fasta::read_bytes(text)?, loc)
+    records(&fasta::read_bytes_bare(text)?, loc)
 }
 
 /// rmblastn's query reader. Every non-space character is a residue, U becomes

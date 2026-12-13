@@ -55,7 +55,8 @@ impl Target {
                 Target::Db(db)
             }
             CliTarget::Subject { path, range } => {
-                let raw = crate::seq::fasta::read_file(std::path::Path::new(path))?;
+                // A subject without a definition line is one sequence, as in BLAST.
+                let raw = crate::seq::fasta::read_file_bare(std::path::Path::new(path))?;
                 if raw.is_empty() {
                     return Err(format!("{path}: the -subject file holds no sequences"));
                 }

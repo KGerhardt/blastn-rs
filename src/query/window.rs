@@ -234,7 +234,7 @@ impl QueryReader {
             };
             Src::Rmblast { r, cur: None, line: Vec::new(), done: false }
         } else {
-            Src::Ncbi { raw: fasta::RawStream::open(path)?, nucl: subjects::NuclReader::default(), done: false }
+            Src::Ncbi { raw: fasta::RawStream::open_query(path)?, nucl: subjects::NuclReader::default(), done: false }
         };
         Ok(QueryReader { src, loc, n: 0, peeked: None })
     }
@@ -247,7 +247,7 @@ impl QueryReader {
             Src::Rmblast { r: Box::new(std::io::BufReader::with_capacity(1 << 16, src)), cur: None, line: Vec::new(),
                            done: false }
         } else {
-            Src::Ncbi { raw: fasta::RawStream::from_reader(src, what)?, nucl: subjects::NuclReader::default(), done: false }
+            Src::Ncbi { raw: fasta::RawStream::from_reader_query(src, what)?, nucl: subjects::NuclReader::default(), done: false }
         };
         Ok(QueryReader { src, loc, n: first, peeked: None })
     }
@@ -409,7 +409,7 @@ impl<'i> Starts<'i> {
             StartSrc::Rmblast { rd: Box::new(std::io::BufReader::with_capacity(1 << 16, f)), off: 0, line: Vec::new(),
                                 cur: None, end: false }
         } else {
-            StartSrc::Ncbi { raw: fasta::RawStream::open(path)?, nucl: subjects::NuclReader::default(), end: false }
+            StartSrc::Ncbi { raw: fasta::RawStream::open_query(path)?, nucl: subjects::NuclReader::default(), end: false }
         };
         Ok(Starts { src, ids, done: 0, cum: 0, started: 0 })
     }

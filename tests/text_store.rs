@@ -8,6 +8,8 @@
 //! `--test-threads 1` to keep it so across tests).
 //! - A query on a pipe without `-store` keeps no file.
 //! - A query in a regular file keeps `<query>.vs.<db>.parquet` as before.
+//! - A query or subject with no `>` line is one sequence named `Query_1` /
+//!   `Subject_1`, as in NCBI blastn 2.17; makeblastdb still refuses it.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -21,13 +23,21 @@ const AT_ONCE: usize = 4;
 /// Rounds of concurrent runs.
 const ROUNDS: usize = 6;
 
-/// The database sequence.
+/// Subject and query of the NCBI 2.17 check below: the query is bases
+/// 101-300 of the subject.
 const SUBJECT: &str = "CCGTAATGCCTTTCCCTAACAGAGTTTTTCGAACTCGTGTTGTCGAGCGACGGAATTAGATCAGTTAAATGGCAGAAAACTGGCAGGGCTTTTAGTCGTG\
 GGATGATCAGTGGGTAAAGGTGGCGCGGGGTAACGCGCGCTAAGGCTCAGCTGCAACGCGGAGCTGGTGTGTTATCCATTCATGGCAGACAACTAATACG\
 CATAAGCGTAGCCAACCGCATTAGCGTATGAACAAAATAATGCGAGTTGGGCGTACATACAGTTATAGTGTTTACCGATCTCAGGGATATAGAATCCTAA\
 ATCAGAAATGGAACAAAGCACCCTTGGTGTATCTCTTCTCCATTTCCGCCGCGTGCGAGTTCCGCGTCTTCTATATATCCACGCCGCCAGCAGCTAAAAG\
 GAGTGAAGGTTTACTTCGAGATATGAGGTGGAGATGAGCCCGTAACGTGCTTGCAACTGAGGTACATGCGGTTAGTACGAAACCTTCCTCCCCGGGATTT\
 GGTGTACAACTCTCCCATAGCCTAAAGCATAGGGGCAAAGCACTCTGAATACCTTTATCTGATTTTCTAGGGTGTCACGGCTCCCACTCACACTTCAATT";
+
+/// NCBI blastn 2.17 `-outfmt 6` for the bare query against `subj1`.
+const NCBI_BARE: &str = "Query_1\tsubj1\t100.000\t200\t0\t0\t1\t200\t101\t300\t3.41e-107\t370\n";
+
+fn query() -> &'static str {
+    &SUBJECT[100..300]
+}
 
 /// A fresh directory under cargo's temporary directory for tests.
 fn tmp_dir(name: &str) -> PathBuf {
@@ -227,5 +237,64 @@ fn regular_file_query_keeps_its_default_file() {
     assert_eq!(rc, 0, "{err}");
     assert!(dir.join("o7.txt.parquet").is_file() && dir.join("o7.txt.parquet.queries").is_file());
     assert!(files(&dir).iter().all(|f| !f.contains(".partial") && !f.ends_with(".tmp")), "{:?}", files(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A query without a definition line is one sequence, `Query_1`, as NCBI
+/// blastn reads it, whatever blank lines and white space surround it; as a
+/// subject it is `Subject_1`. makeblastdb refuses it, as NCBI's does.
+#[test]
+fn bare_fasta_query_and_subject() {
+    let dir = tmp_dir("bare");
+    make_db(&dir);
+    let q = query();
+    let cases = [
+        ("bare.fa", format!("{}\n{}\n", &q[..80], &q[80..])),
+        ("blank.fa", format!("\n\n{q}\n")),
+        ("ws.fa", format!("  {}  \n\t{}\n", &q[..100], &q[100..])),
+        ("nonl.fa", q.to_string()),
+    ];
+    for (name, text) in &cases {
+        std::fs::write(dir.join(name), text).unwrap();
+        let (rc, out, err) = blastn(&dir, &["-query", name, "-db", "db", "-outfmt", "6"], None);
+        assert_eq!(rc, 0, "{name}: {err}");
+        assert_eq!(out, NCBI_BARE, "{name}");
+        // The same through a pipe.
+        let (rc, out, err) = blastn(&dir, &["-query", "-", "-db", "db", "-outfmt", "6"], Some(text));
+        assert_eq!(rc, 0, "{name} on stdin: {err}");
+        assert_eq!(out, NCBI_BARE, "{name} on stdin");
+    }
+    // Blank and white-space-only lines before the first residue, after a
+    // definition line too (NCBI 2.17: `x`, 200).
+    std::fs::write(dir.join("blank_after_defline.fa"), format!(">x\n\n \n\t\n{q}\n")).unwrap();
+    let (rc, out, err) = blastn(&dir, &["-query", "blank_after_defline.fa", "-db", "db", "-outfmt", "6 qseqid qlen length"], None);
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(out, "x\t200\t200\n");
+    // A bare first record followed by named ones; NCBI 2.17 gives Query_1
+    // then the names.
+    std::fs::write(dir.join("mixed.fa"), format!("{q}\n>second\n{q}\n")).unwrap();
+    let (rc, out, err) = blastn(&dir, &["-query", "mixed.fa", "-db", "db", "-outfmt", "6 qseqid qacc qlen sseqid"], None);
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(out, "Query_1\tQuery_1\t200\tsubj1\nsecond\tsecond\t200\tsubj1\n");
+    // outfmt 7 shows an empty title, as NCBI's "# Query: ".
+    let (rc, out, err) = blastn(&dir, &["-query", "bare.fa", "-db", "db", "-outfmt", "7"], None);
+    assert_eq!(rc, 0, "{err}");
+    assert!(out.lines().nth(1) == Some("# Query: "), "{out}");
+    // Subject without a definition line.
+    let (rc, out, err) = blastn(&dir, &["-query", "db.fa", "-subject", "bare.fa", "-outfmt", "6 qseqid sseqid slen"], None);
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(out, "subj1\tSubject_1\t200\n");
+    let (rc, out, err) = blastn(&dir, &["-query", "bare.fa", "-subject", "bare.fa", "-outfmt", "6 qseqid sseqid slen"], None);
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(out, "Query_1\tSubject_1\t200\n");
+    // makeblastdb still refuses it.
+    let st = Command::new(MAKEBLASTDB)
+        .current_dir(&dir)
+        .args(["-in", "bare.fa", "-dbtype", "nucl", "-out", "bdb"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!st.success());
     let _ = std::fs::remove_dir_all(&dir);
 }

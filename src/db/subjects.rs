@@ -120,6 +120,11 @@ impl NuclReader {
             if matches!(line.first(), Some(b'!' | b'#' | b';')) {
                 continue; // comment line
             }
+            // A blank or white-space-only line adds nothing, even before the
+            // first residue (NCBI 2.17 reads `>x\n\n  \nACGT` as x).
+            if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
             if cur.residues.is_empty() && !plausible(line) {
                 return Err(format!(
                     "CFastaReader: Near line {line_no}, there's a line that doesn't look like plausible data, but it's \
