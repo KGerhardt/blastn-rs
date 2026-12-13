@@ -23,6 +23,13 @@
 use crate::seq::packed::base_at;
 use crate::query::Query;
 
+/// BLAST_RS_ALL_SEEDS: decide every seed by the run rule, not only run
+/// starts (for comparisons).
+fn starts_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BLAST_RS_ALL_SEEDS").is_none())
+}
+
 /// BLAST_RS_NO_LEAN turns the lean pre-check off (for comparisons).
 fn lean_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1559,9 +1566,23 @@ impl WordFinder<'_> {
         let rr = self.rule.as_deref_mut().unwrap();
         let wl = self.wp.word_length;
         let s_pos = s_off as i32 + self.offset;
-        let r = unsafe {
-            run_left(rr.runq.as_ptr().add(RQPAD + q_off as usize), buf.as_ptr().add(s0 + s_off as usize), s_off as usize)
-        } as i32;
+        // Only a run's first seed can add output: one further into a run is
+        // either skipped or extended to the same unsaved segment as the
+        // run's first seed (an extension never ends inside a run).
+        let first = s_off == 0 || unsafe {
+            *rr.runq.get_unchecked(RQPAD + q_off as usize - 1) != *buf.get_unchecked(s0 + s_off as usize - 1)
+        };
+        if starts_only() && !first {
+            bump(C::DiagSkip, 1);
+            return None;
+        }
+        let r = if starts_only() {
+            0
+        } else {
+            (unsafe {
+                run_left(rr.runq.as_ptr().add(RQPAD + q_off as usize), buf.as_ptr().add(s0 + s_off as usize), s_off as usize)
+            }) as i32
+        };
         let mut base = s_pos - r;
         let diag = q_off as i64 - s_off as i64;
         let ctx_at = self.kern.context_index(self.q);
