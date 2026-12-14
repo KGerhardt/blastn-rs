@@ -26,7 +26,7 @@
 /// kstats counters: left quiet, left fast stop, left exact, right quiet,
 /// right fast stop, right exact, extensions.
 #[cfg(feature = "kstats")]
-pub static KSTATS: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+pub static KSTATS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
 #[inline(always)]
 fn kstat(_i: usize) {
@@ -82,7 +82,8 @@ pub struct SimdQuery {
     /// a seed in `extend_blocks`.
     self_sum: Option<Vec<i32>>,
     /// Plain match/mismatch scoring on A/C/G/T: the match score and the
-    /// prefix tables of [`settle`]. None otherwise.
+    /// prefix tables of the pre-check ([`Self::settle_lean`]). None
+    /// otherwise.
     settle: Option<(i32, Box<SettleTables>)>,
     /// The lean pre-check's data, when `settle` is present.
     lean: Option<Lean>,
@@ -93,6 +94,7 @@ pub struct SimdQuery {
 /// which no reader tells apart from more; and bit 12 when an ambiguity
 /// code (4..=14) is within 33 positions. Two bytes keep the table small
 /// enough to stay in cache.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub struct Lean {
     pos: Vec<u16>,
     /// Per 16-step window after the run: the lowest score reached if the
@@ -387,6 +389,7 @@ unsafe fn score<B: B16>(t: &[B::Bytes; 4], tp: Option<B::Bytes>, qc: B::Bytes, s
 }
 
 
+#[cfg(target_arch = "x86_64")]
 /// A side's block summary from `n` steps of `bits` (first step in bit 0
 /// for `lsb`, else bit 15), with neutral entries for missing lengths.
 #[inline(always)]
@@ -404,8 +407,12 @@ fn lean_block(t: &SettleTables, bits: u32, n: usize, msb: bool) -> (i32, i32) {
 }
 
 impl SimdQuery {
-    /// The lean pre-check: [`settle`]'s answer with the sentinel and
-    /// ambiguity handling precomputed per query position.
+    /// The pre-check: when the exact extension from (`q_off`, `s_off`)
+    /// gains nothing on either side beyond the seed's exact-match run, that
+    /// result (q_start, s_start, length, score), as the kernel would give
+    /// it; None when it may gain or the case is not covered, and the caller
+    /// runs the kernel. With plain match/mismatch scoring only. Sentinel
+    /// and ambiguity positions are precomputed per query position.
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     pub fn settle_lean(&self, bases: &[u8], s0: usize, s_len: usize, q_off: usize, s_off: usize, x: i32)
@@ -414,6 +421,22 @@ impl SimdQuery {
             return Some(v);
         }
         self.settle_slow(bases, s0, s_len, q_off, s_off, x)
+    }
+
+    /// The pre-check is x86_64 only: elsewhere every extension runs the
+    /// kernel.
+    #[cfg(not(target_arch = "x86_64"))]
+    #[inline(always)]
+    pub fn settle_lean(&self, _bases: &[u8], _s0: usize, _s_len: usize, _q_off: usize, _s_off: usize, _x: i32)
+                       -> Option<(i32, i32, i32, i32)> {
+        None
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    #[inline(always)]
+    pub fn settles_below(&self, _bases: &[u8], _s0: usize, _s_len: usize, _q_off: usize, _s_off: usize, _x: i32,
+                         _cutoff: i32) -> bool {
+        false
     }
 
     /// Whether the fast path settles the extension below `cutoff`: an

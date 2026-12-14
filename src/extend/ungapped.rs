@@ -756,6 +756,11 @@ impl Prefilter<'_> {
     pub fn drops(&self, bases: &[u8], s0: usize, s_len: usize, q_off: u32, s_off: u32) -> bool {
         self.simd.settles_below(bases, s0, s_len, q_off as usize, s_off as usize, self.x, self.cutoff)
     }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    pub fn drops(&self, _bases: &[u8], _s0: usize, _s_len: usize, _q_off: u32, _s_off: u32) -> bool {
+        false
+    }
 }
 
 /// The run rule's per-query-batch data, built once and shared by every
@@ -784,6 +789,7 @@ impl RuleShared {
     }
 }
 
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) struct RunRule<'a> {
     shared: &'a RuleShared,
     /// Kept extensions still inside their run: (diagonal, query, end,
@@ -796,6 +802,7 @@ pub(crate) struct RunRule<'a> {
     wl: u32,
 }
 
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 impl RunRule<'_> {
     /// `a % wl` for any u32 `a`, without a division.
     #[inline(always)]
@@ -1455,13 +1462,11 @@ impl WordFinder<'_> {
                 }
                 let mut qi = u32::MAX;
                 let mut last_hit = 0;
-                let mut kept_cover = i32::MIN;
                 while i < n && recs[i].0 >> ib == key {
                     let (kx, q) = recs[i];
                     i += 1;
                     let qn = ctx_at[q as usize] / 2;
                     if qn != qi {
-                        kept_cover = i32::MIN;
                         if qi != u32::MAX {
                             regs.push((qi, last_hit));
                         }
@@ -1475,32 +1480,6 @@ impl WordFinder<'_> {
                     let mut q_off = q as i32;
                     let mut s_off = (q as i64 - gd) as i32;
                     let s_off_pos = s_off + offset;
-                    if crate::kstats::ON {
-                        // Run rule: matching bases just left of the seed on its diagonal.
-                        let nl = s_off.min(q_off) as usize;
-                        let qb = &self.q.buf;
-                        let mut r = 0usize;
-                        while r < nl && r < 64 {
-                            let qc = qb[q_off as usize - r];
-                            let sc = crate::seq::packed::base_at(subj.packed, s_off as usize - r - 1);
-                            if qc > 3 || qc != sc { break; }
-                            r += 1;
-                        }
-                        if r >= 64 {
-                            bump(C::RuleLongRun, 1);
-                        } else {
-                            let pred = r % wl as usize == 0;
-                            let act = s_off_pos >= last_hit;
-                            if pred == act {
-                                bump(C::RuleAgree, 1);
-                            } else if pred {
-                                bump(C::RuleExtButSkipped, 1);
-                                if kept_cover > s_off_pos { bump(C::RuleExtButSkippedKept, 1); }
-                            } else {
-                                bump(C::RuleSkipButExt, 1);
-                            }
-                        }
-                    }
                     if s_off_pos < last_hit {
                         bump(C::DiagSkip, 1);
                         continue;
@@ -1530,7 +1509,6 @@ impl WordFinder<'_> {
                     let saved = score >= self.cut.cutoff[ctx];
                     if saved {
                         s_end_pos = length + s_start + offset;
-                        kept_cover = bits31(s_end_pos);
                         bump(C::Saved, 1);
                     } else {
                         bump(C::UnsavedExact, 1);
@@ -1609,6 +1587,13 @@ impl<'a> WordFinder<'a> {
             r.kept.clear();
             r.kmax = i32::MIN;
         }
+    }
+
+    /// The run rule is x86_64 only ([`Self::enable_rule`] never turns it
+    /// on elsewhere).
+    #[cfg(not(target_arch = "x86_64"))]
+    pub fn rule_hit(&mut self, _subj: &SubjectView, _q_off: u32, _s_off: u32, _known: bool) -> Option<NaExtension> {
+        unreachable!("the run rule is x86_64 only")
     }
 
     /// One seed, in scan order, on a decoded chunk: the run rule's skip, or

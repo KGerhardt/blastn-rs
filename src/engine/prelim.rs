@@ -1443,6 +1443,111 @@ mod tests {
         assert!(total.0 > 20000 && total.1 > 20000, "too few: {total:?}");
     }
 
+    /// The run rule keeps exactly the extensions the per-seed table keeps,
+    /// in the same order, both deciding every seed in scan order and from
+    /// the run-start scan with the in-scan pre-check. Unkept extensions may
+    /// differ by design (seeds inside a run add no output). Tandem repeats
+    /// give kept extensions that span several runs, many short queries put
+    /// sentinels near most seeds, masked query ranges break runs and
+    /// chains, and two chunks in a row reset the state.
+    #[test]
+    fn rule_matches_table() {
+        let mut x = 0x7f4a7c159e3779b9u64;
+        let (mut kept, mut seeds, mut starts) = (0usize, 0usize, 0usize);
+        for round in 0..80 {
+            let nq = 1 + (rng(&mut x) % 40) as usize;
+            let unit: Vec<u8> = (0..2 + rng(&mut x) % 7).map(|_| (rng(&mut x) % 4) as u8).collect();
+            let mut seqs: Vec<Vec<u8>> = Vec::new();
+            for k in 0..nq {
+                let len = 12 + (rng(&mut x) % 150) as usize;
+                seqs.push((0..len).map(|i| match (k + round) % 3 {
+                    0 => unit[i % unit.len()],
+                    1 => if rng(&mut x) % 9 == 0 { (rng(&mut x) % 4) as u8 } else { unit[i % unit.len()] },
+                    _ => (rng(&mut x) % 4) as u8,
+                }).collect());
+            }
+            let mut subj: Vec<u8> = Vec::new();
+            while subj.len() < 6000 {
+                match rng(&mut x) % 4 {
+                    0 => subj.extend((0..300).map(|i| unit[i % unit.len()])),
+                    1 => {
+                        let s = &seqs[(rng(&mut x) % nq as u64) as usize];
+                        subj.extend(s.iter().map(|&b| if rng(&mut x) % 12 == 0 { (rng(&mut x) % 4) as u8 } else { b }));
+                    }
+                    2 => subj.extend(std::iter::repeat_n((rng(&mut x) % 4) as u8, 100)),
+                    _ => subj.extend((0..200).map(|_| (rng(&mut x) % 4) as u8)),
+                }
+            }
+            // Soft masks (lookup only) on every third round.
+            let masks: Vec<Vec<(u32, u32)>> = seqs
+                .iter()
+                .map(|s| {
+                    if round % 3 == 1 && s.len() > 40 {
+                        let a = (rng(&mut x) % (s.len() as u64 - 30)) as u32;
+                        vec![(a, a + 3 + (rng(&mut x) % 15) as u32)]
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .collect();
+            let ws = [7, 4, 8, 6, 7, 5][round % 6];
+            let q = Query::from_seqs_strands(&seqs, true, round % 2 == 0);
+            let segs = query_layer::lookup_segments(&q, &masks);
+            let lookup = Lookup::contiguous_with(&q, ws, &segs, Some((LutType::SmallNa, ws)));
+            let matrix = crate::scoring::ka::RpMatrix::new(1, -2).m;
+            let nctx = q.contexts.len();
+            let (lut_wl, wl) = lookup.word_lengths();
+            let wp = NaWordParams { word_length: wl as i32, lut_word_length: lut_wl as i32, window: 0, scan_range: 0,
+                                    masked_locations: wl > lut_wl, check_masks: true, exact_extension: true };
+            let cut = NaCutoffs { x_dropoff: vec![10 + (round % 4) as i32 * 5; nctx], cutoff: vec![14; nctx],
+                                  reduced: vec![14; nctx] };
+            let kern = QueryKernels::new(&q, &matrix, &cut.x_dropoff);
+            let packed: Vec<u8> =
+                subj.chunks(4).map(|c| (0..4).fold(0u8, |a, i| a << 2 | c.get(i).copied().unwrap_or(0))).collect();
+            let decoded = unpack_padded(&packed, subj.len());
+            let view = SubjectView { packed: &packed, len: subj.len(), decoded: Some((&decoded[..], PAD)) };
+            let cq = CompressedQuery::per_query(&q);
+            let mut table = WordFinder::new(&q, &lookup, &kern, wp, matrix, 1, -2, cut.clone());
+            table.exact_diagonals();
+            let shared = std::sync::OnceLock::new();
+            let mut rule = WordFinder::new(&q, &lookup, &kern, wp, matrix, 1, -2, cut);
+            rule.exact_diagonals();
+            assert!(rule.enable_sweep());
+            if !rule.enable_rule(&segs, &lookup, &shared) {
+                // No SIMD kernel on this machine: nothing to compare.
+                return;
+            }
+            for _chunk in 0..2 {
+                let mut want = Vec::new();
+                lookup.scan(&q, &cq, &packed, subj.len(), None, |qo, so, range| {
+                    want.extend(table.hit(&view, qo, so, range).filter(|e| e.saved));
+                });
+                table.subject_done_len(subj.len() as i32);
+                // Every seed, decided in scan order.
+                rule.rule_reset();
+                let mut got = Vec::new();
+                lookup.scan(&q, &cq, &packed, subj.len(), None, |qo, so, _| {
+                    seeds += 1;
+                    got.extend(rule.rule_hit(&view, qo, so, false).filter(|e| e.saved));
+                });
+                assert_eq!(got, want, "round {round}, every seed");
+                // Run starts from the scan, with the in-scan pre-check.
+                if let Some(st) = rule.start_table() {
+                    rule.rule_reset();
+                    let pf = rule.prefilter();
+                    let mut got = Vec::new();
+                    lookup.scan_starts(st, &packed, subj.len(),
+                                       |qo, so| pf.as_ref().is_some_and(|p| p.drops(&decoded, PAD, subj.len(), qo, so)),
+                                       |qo, so, _| got.extend(rule.rule_hit(&view, qo, so, true).filter(|e| e.saved)));
+                    assert_eq!(got, want, "round {round}, run starts");
+                    starts += 1;
+                }
+                kept += want.len();
+            }
+        }
+        assert!(kept > 2000 && seeds > 100_000 && starts > 100, "too few: kept {kept}, seeds {seeds}, starts {starts}");
+    }
+
     /// Queries searched together in one setup find exactly the ungapped
     /// extensions and gapped HSPs they find alone, in the same order. This
     /// needs per-query diagonal keys, so two-hit pairs never cross a context

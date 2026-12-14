@@ -63,6 +63,51 @@ into chunks) → per setup `engine::prelim::run_setup` (`seed::scan` →
 
 Code kept out of the build is in `attic/` (attic/README.md).
 
+## Short words: one-hit exact extension
+
+For word sizes under 11 BLAST runs an exact ungapped extension on every
+seed that the diagonal state does not skip (one-hit, `window` 0). blast-rs
+keeps that state per query, exactly as if each query were searched
+alone, and reaches the same kept extensions in three layers, all in
+`extend::ungapped` and `seed::scan`:
+
+- **Sort-and-sweep** (`Sweep`): seeds are buffered per chunk, radix-sorted
+  by diagonal and swept with one register per (query, diagonal), instead
+  of one table probe per seed. Used whenever the one-hit exact conditions
+  hold; `BLAST_RS_DIAG_SWEEP=hash` keeps the per-seed table.
+- **Run rule** (`RunRule`, `WordFinder::rule_hit`), when every word
+  position is indexed at stride 1 (word length = lookup word length) and
+  the chunk is scanned whole. An exact extension ends just after a match
+  followed by a mismatch or a wall, never inside a run of matches. So a
+  seed further into a run either lies before a kept extension's end, and
+  is skipped, or is extended to the same unkept segment as the run's
+  first seed. Only run starts matter: a start is extended unless a kept
+  extension on its (query, diagonal) ends past it. Runs are measured on a
+  query copy where positions outside the lookup segments (masks) are
+  breaks. `BLAST_RS_NO_RULE` falls back to the sweep, and
+  `BLAST_RS_ALL_SEEDS` decides every seed by the run rule.
+- **Run-start scan** (`Lookup::start_table`, `scan_starts`), for direct
+  tables up to lut 8: chains keyed by the 8-mer (base before + word) hold
+  only the query offsets not preceded by that base, so only run starts
+  are emitted, in the original order. The query copy and this table are
+  built once per query batch (`RuleShared`) and shared by all threads.
+
+Extensions go through a pre-check (`SimdQuery::settle_lean`) before the
+SIMD kernel. Its fast path reads a 16-step window on each side of the
+seed's exact-match run and looks each up in a 64K-entry table. Steps past
+the nearest query sentinel count as mismatches, which cannot raise a
+side's maximum. Most extensions end within a few bases, and the pre-check
+settles about 88% of them; the rest run the kernel. In the run-start
+scan, seeds the fast path settles below the cutoff are dropped in the
+scan loop itself (`Prefilter`), since they add no output whether skipped
+or extended. `BLAST_RS_NO_LEAN` and `BLAST_RS_NO_PREFILTER` turn these
+off.
+
+Unkept extensions, and so the `exact_calls` and kstats counts, differ
+from NCBI's under the run rule; kept extensions and output do not.
+`engine::prelim::tests::rule_matches_table` checks the kept extensions
+against the per-seed table.
+
 ## Static builds
 
 Tools that pipelines start once per item (`blastdbcmd` in RepeatModeler's

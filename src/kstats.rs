@@ -64,11 +64,6 @@ pub enum C {
     TbListsOut,
     TbTracedInOutLists,
     TbNeededInOutLists,
-    RuleAgree,
-    RuleExtButSkipped,
-    RuleExtButSkippedKept,
-    RuleSkipButExt,
-    RuleLongRun,
     N,
 }
 
@@ -90,8 +85,6 @@ const NAMES: [&str; C::N as usize] = [
     "T8 score-only greedy ns (same starts)", "T8 score-only score/box differs from tb",
        "T8 traced with raw >= list's m-th final", "T8 lists in the output",
     "T8 traced in output lists", "T8 needed in output lists",
-    "R run rule agrees", "R rule extends, sweep skips", "R   of those under a kept extension", "R rule skips, sweep extends",
-    "R left run >= 64 (not checked)",
 ];
 
 /// Log2 histograms.
@@ -250,8 +243,6 @@ pub fn report() {
         let x: Vec<u64> = crate::extend::xdrop_simd::KSTATS.iter().map(|a| a.load(Relaxed)).collect();
         eprintln!("kstats xdrop left quiet/stop/exact {} {} {}  right quiet/stop/exact {} {} {}  extensions {}",
                   x[0], x[1], x[2], x[3], x[4], x[5], x[6]);
-        eprintln!("kstats settle hit {} | miss: L run16 {} L amb {} L improves {} L no-drop {} | R run16 {} R improves {} R no-drop {}",
-                  x[7], x[8], x[9], x[10], x[11], x[12], x[13], x[14]);
         let (dps, rows) = &crate::traceback::align_ex::TB_AMB;
         eprintln!("kstats {:45} {}", "M9 ALIGN_EX DPs with ambiguous rows", dps.load(Relaxed));
         eprintln!("kstats {:45} {}", "M9 ambiguous rows", rows.load(Relaxed));
